@@ -158,11 +158,11 @@ RISK_PROFILES: Mapping[RiskProfileName, RiskProfile] = {
     ),
     RiskProfileName.CANARY: RiskProfile(
         RiskProfileName.CANARY,
-        Decimal("50"),
-        Decimal("50"),
+        Decimal("25"),
+        Decimal("25"),
         1,
-        8,
-        2,
+        4,
+        1,
         Decimal("5"),
     ),
     RiskProfileName.BOUNDED_CHAMPION: RiskProfile(

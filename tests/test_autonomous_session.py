@@ -1,0 +1,1126 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Callable
+import unittest
+
+from alpaca_bot.autonomous_canary import (
+    AutonomousPaperCanary,
+)
+from alpaca_bot.autonomous_session import (
+    FROZEN_UNIVERSE,
+    PercentageEntryOutcome,
+    ScheduledPaperSessionEngine,
+    SessionStatus,
+    TradeUpdateObservation,
+)
+from alpaca_bot.autonomy import (
+    BOOTSTRAP_ACKNOWLEDGEMENT,
+    AutonomyController,
+    AutonomyState,
+)
+from alpaca_bot.autonomy_runtime import ProductionCanaryStack
+from alpaca_bot.broker import FakeBroker
+from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
+from alpaca_bot.data import Feed, MarketBar, MarketQuote
+from alpaca_bot.domain import (
+    OrderPurpose,
+    OrderSide,
+    OrderState,
+    RiskProfileName,
+    RuntimeMode,
+)
+from alpaca_bot.execution import OrderExecutor
+from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
+from alpaca_bot.market_data_adapter import MarketDataAdapterError
+from alpaca_bot.percent_equity_risk import (
+    PercentEquityRiskPolicy,
+    RiskBudgetSnapshot,
+    paper_canary_policy,
+    paper_standard_policy,
+)
+from alpaca_bot.reconciliation import Reconciler
+from alpaca_bot.safety import AccountEnrollmentManager, PaperArmToken, PaperSafetyGuard
+from alpaca_bot.storage import CoreStore, SQLiteLease
+
+
+UTC = timezone.utc
+ACCOUNT_ID = "dedicated-paper-session-account"
+SPECIFICATION_SHA256 = "a" * 64
+MANIFEST_BYTE_SHA256 = "b" * 64
+SESSION_DATE = date(2026, 7, 21)
+SESSION_OPEN = datetime(2026, 7, 21, 13, 30, tzinfo=UTC)
+FIRST_DECISION = datetime(2026, 7, 21, 14, 1, 2, tzinfo=UTC)
+
+
+class MutableClock:
+    def __init__(self, value: datetime) -> None:
+        self.value = value
+
+    def __call__(self) -> datetime:
+        return self.value
+
+    def sleep(self, seconds: float) -> None:
+        self.value += timedelta(seconds=seconds)
+
+
+def ready_controller(path: Path, clock: MutableClock) -> AutonomyController:
+    controller = AutonomyController(path, now=clock)
+    controller.acknowledge_bootstrap(
+        exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
+        credential_rotation_confirmed=True,
+        private_credentials_present=True,
+        windows_automation_enabled=True,
+    )
+    controller.transition(
+        AutonomyState.READ_ONLY_PREFLIGHT,
+        facts={
+            "bootstrap_receipt_valid": True,
+            "credential_rotation_confirmed": True,
+            "private_credentials_present": True,
+            "windows_automation_enabled": True,
+            "paper_host_exact": True,
+            "live_endpoint_absent": True,
+        },
+        reason_code="TEST_BOOTSTRAP_COMPLETE",
+    )
+    controller.transition(
+        AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+        facts={
+            "read_only_preflight_passed": True,
+            "account_binding_verified": True,
+            "official_session_calendar_loaded": True,
+            "data_streams_healthy": True,
+            "reconciliation_clean": True,
+            "broker_positions_flat": True,
+            "open_orders_zero": True,
+            "unresolved_intents_zero": True,
+        },
+        reason_code="TEST_PREFLIGHT_COMPLETE",
+    )
+    controller.transition(
+        AutonomyState.DETERMINISTIC_CANARY_READY,
+        facts={
+            "paper_lifecycle_validated": True,
+            "durable_intent_proved": True,
+            "paper_host_verified": True,
+            "broker_acknowledgement_proved": True,
+            "owner_scoped_cancel_proved": True,
+            "fill_and_partial_fill_handling_proved": True,
+            "owned_entry_exit_proved": True,
+            "flat_confirmed": True,
+            "restart_reconciliation_passed": True,
+            "zero_unowned_mutations": True,
+        },
+        reason_code="TEST_LIFECYCLE_COMPLETE",
+    )
+    return controller
+
+
+class FakeSessionData:
+    def __init__(self, clock: MutableClock) -> None:
+        self.clock = clock
+        self.breakouts: dict[str, int | None] = {
+            symbol: None for symbol in FROZEN_UNIVERSE
+        }
+        self.breakouts["SPY"] = 30
+        self.missing_quote = False
+        self.stale_quote = False
+        self.gap = False
+        self.early_close = False
+        self.holiday_dates: set[date] = set()
+        self.broker: FakeBroker | None = None
+
+    def calendar(
+        self, start_date: date, end_date: date, *, deadline_at_utc: datetime
+    ) -> OfficialSessionCalendar:
+        del deadline_at_utc
+        covered: list[date] = []
+        sessions = []
+        cursor = start_date
+        while cursor <= end_date:
+            covered.append(cursor)
+            if cursor.weekday() < 5 and cursor not in self.holiday_dates:
+                close = (
+                    time(13, 0)
+                    if self.early_close and cursor == SESSION_DATE
+                    else time(16, 0)
+                )
+                sessions.append(
+                    session_from_eastern(
+                        cursor,
+                        close_time=close,
+                        calendar_version="alpaca-test-calendar-v1",
+                        source="alpaca_test_calendar",
+                        is_early_close=close < time(16, 0),
+                    )
+                )
+            cursor += timedelta(days=1)
+        return OfficialSessionCalendar(
+            sessions,
+            covered_dates=covered,
+            calendar_name="XNYS",
+            calendar_version="alpaca-test-calendar-v1",
+            source="alpaca_test_calendar",
+        )
+
+    def _bars(
+        self, symbol: str, session_open: datetime, as_of: datetime
+    ) -> tuple[MarketBar, ...]:
+        count = max(0, min(390, int((as_of - session_open).total_seconds() // 60)))
+        output = []
+        anchor = self.breakouts[symbol]
+        for index in range(count):
+            start = session_open + timedelta(minutes=index)
+            breakout = anchor is not None and index == anchor
+            close = Decimal("100.20") if breakout else Decimal("100")
+            high = Decimal("100.25") if breakout else Decimal("100")
+            output.append(
+                MarketBar(
+                    event_id=f"bar-{symbol}-{index}",
+                    symbol=symbol,
+                    start_at=start,
+                    end_at=start + timedelta(minutes=1),
+                    available_at=start + timedelta(minutes=1),
+                    open=Decimal("100"),
+                    high=high,
+                    low=Decimal("99.95"),
+                    close=close,
+                    volume=Decimal("200") if breakout else Decimal("100"),
+                    feed=Feed.IEX,
+                    sequence=index,
+                )
+            )
+        if self.gap and len(output) > 10:
+            del output[10]
+        return tuple(output)
+
+    def closed_bars(
+        self,
+        symbol: str,
+        *,
+        session,
+        as_of_utc: datetime,
+        run_id: str,
+    ) -> tuple[MarketBar, ...]:
+        del run_id
+        return self._bars(symbol, session.open_utc, as_of_utc)
+
+    def latest_quote(self, symbol: str, *, deadline_at_utc: datetime) -> MarketQuote:
+        del deadline_at_utc
+        if self.missing_quote:
+            raise MarketDataAdapterError("fake missing quote")
+        now = self.clock()
+        has_position = bool(self.broker and self.broker.list_positions())
+        bid = Decimal("101.20") if has_position else Decimal("100.20")
+        ask = bid + Decimal("0.01")
+        event_at = now - (
+            timedelta(seconds=10) if self.stale_quote else timedelta(seconds=1)
+        )
+        return MarketQuote(
+            event_id=f"quote-{symbol}-{int(now.timestamp() * 1000000)}",
+            symbol=symbol,
+            event_at=event_at,
+            available_at=now,
+            bid=bid,
+            ask=ask,
+            bid_size=Decimal("100"),
+            ask_size=Decimal("100"),
+            feed=Feed.IEX,
+        )
+
+
+class FakeTradeUpdates:
+    def __init__(
+        self, clock: MutableClock, broker: FakeBroker, *, fill_mode: str = "full"
+    ) -> None:
+        self.clock = clock
+        self.broker = broker
+        self.fill_mode = fill_mode
+        self.healthy = True
+        self.connected = True
+        self.poll_count = 0
+
+    def poll(
+        self,
+        *,
+        run_id: str,
+        owned_client_order_ids,
+        deadline_at_utc: datetime,
+    ) -> TradeUpdateObservation:
+        del run_id, deadline_at_utc
+        self.poll_count += 1
+        if self.fill_mode != "none":
+            for client_id in tuple(owned_client_order_ids):
+                order = self.broker.get_order_by_client_order_id(client_id)
+                if order is None or order.state not in {
+                    OrderState.NEW,
+                    OrderState.PARTIALLY_FILLED,
+                }:
+                    continue
+                if order.side is OrderSide.BUY:
+                    if self.fill_mode == "partial" and order.filled_quantity == 0:
+                        self.broker.fill_order(
+                            client_id,
+                            filled_quantity=Decimal("0.05"),
+                            fill_price=Decimal("100.20"),
+                            final=False,
+                        )
+                    elif self.fill_mode == "full":
+                        self.broker.fill_order(
+                            client_id,
+                            filled_quantity=order.quantity or Decimal("0"),
+                            fill_price=Decimal("100.20"),
+                        )
+                elif order.quantity is not None:
+                    self.broker.fill_order(
+                        client_id,
+                        filled_quantity=order.quantity,
+                        fill_price=Decimal("101.20"),
+                    )
+        return TradeUpdateObservation(
+            healthy=self.healthy,
+            observed_at_utc=self.clock(),
+            connected=self.connected,
+            terminal_reason="ttl_complete",
+        )
+
+
+class FakeRiskSnapshotSource:
+    """Network-free, verified-flat PAPER_CANARY risk evidence."""
+
+    def __init__(self, clock: MutableClock, broker: FakeBroker) -> None:
+        self.clock = clock
+        self.broker = broker
+        self.startup_calls = 0
+        self.decision_calls = 0
+        self.management_calls = 0
+        self.anchor: RiskBudgetSnapshot | None = None
+        self.fail_startup = False
+        self.fail_decision = False
+        self.fail_management = False
+        self.decision_delay = timedelta(0)
+        self.decision_probe: Callable[[], None] | None = None
+        self.management_realized_pnl = Decimal("0")
+        self.policy = paper_canary_policy()
+
+    def _snapshot(
+        self,
+        *,
+        session_date: date,
+        observed_at_utc: datetime,
+        start_equity: Decimal,
+        high_water: Decimal,
+    ) -> RiskBudgetSnapshot:
+        account = self.broker.get_account()
+        positions = self.broker.list_positions()
+        return RiskBudgetSnapshot(
+            account_identity_fingerprint="a" * 12,
+            session_date=session_date,
+            observed_at_utc=observed_at_utc,
+            start_of_day_equity=start_equity,
+            current_equity=account.equity,
+            buying_power=account.buying_power,
+            cash=account.cash,
+            owned_gross_exposure=Decimal("0"),
+            total_account_gross_exposure=Decimal("0"),
+            symbol_gross_exposure=Decimal("0"),
+            cluster_gross_exposure=Decimal("0"),
+            owned_open_risk=Decimal("0"),
+            total_account_open_risk=Decimal("0"),
+            symbol_open_risk=Decimal("0"),
+            cluster_open_risk=Decimal("0"),
+            pending_entry_notional=Decimal("0"),
+            pending_symbol_notional=Decimal("0"),
+            pending_cluster_notional=Decimal("0"),
+            pending_order_risk=Decimal("0"),
+            pending_symbol_risk=Decimal("0"),
+            pending_cluster_risk=Decimal("0"),
+            realized_session_pnl=Decimal("0"),
+            unrealized_session_pnl=Decimal("0"),
+            execution_cost_reserve=Decimal("0"),
+            high_water_equity=high_water,
+            policy=self.policy,
+            paper_risk_capital_ceiling=Decimal("1000"),
+            current_positions=len(positions),
+            completed_round_trips=0,
+            account_reconciled=not positions,
+            broker_state_consistent=not positions,
+            trading_blocked=account.trading_blocked,
+            account_blocked=bool(account.account_blocked),
+        )
+
+    def capture_and_persist_startup(self, session, policy) -> RiskBudgetSnapshot:
+        self.startup_calls += 1
+        if self.fail_startup:
+            raise RuntimeError("simulated startup risk snapshot failure")
+        registered = {
+            item.policy_sha256: item
+            for item in (paper_canary_policy(), paper_standard_policy())
+        }
+        selected = registered.get(policy.policy_sha256)
+        if selected is None:
+            raise RuntimeError("test policy mismatch")
+        self.policy = selected
+        if self.anchor is None:
+            account = self.broker.get_account()
+            self.anchor = self._snapshot(
+                session_date=session.session_date,
+                observed_at_utc=self.clock(),
+                start_equity=account.last_equity,
+                high_water=max(account.last_equity, account.equity),
+            )
+        return self.anchor
+
+    def capture_decision_snapshot(
+        self,
+        startup_anchor: RiskBudgetSnapshot,
+        symbol: str,
+        decision_at_utc: datetime,
+    ) -> RiskBudgetSnapshot:
+        del symbol
+        self.decision_calls += 1
+        if self.fail_decision:
+            raise RuntimeError("simulated decision risk snapshot failure")
+        if self.decision_delay:
+            self.clock.value += self.decision_delay
+        account = self.broker.get_account()
+        snapshot = self._snapshot(
+            session_date=startup_anchor.session_date,
+            observed_at_utc=max(decision_at_utc, self.clock()),
+            start_equity=startup_anchor.start_of_day_equity,
+            high_water=max(startup_anchor.high_water_equity, account.equity),
+        )
+        if self.decision_probe is not None:
+            self.decision_probe()
+        return snapshot
+
+    def capture_management_snapshot(
+        self,
+        startup_anchor: RiskBudgetSnapshot,
+        symbol: str,
+        observed_not_before_utc: datetime,
+    ) -> RiskBudgetSnapshot:
+        del symbol
+        self.management_calls += 1
+        if self.fail_management:
+            raise RuntimeError("simulated management risk snapshot failure")
+        account = self.broker.get_account()
+        base = self._snapshot(
+            session_date=startup_anchor.session_date,
+            observed_at_utc=max(observed_not_before_utc, self.clock()),
+            start_equity=startup_anchor.start_of_day_equity,
+            high_water=max(startup_anchor.high_water_equity, account.equity),
+        )
+        gross = sum(
+            (
+                position.quantity * Decimal("100")
+                for position in self.broker.list_positions()
+            ),
+            Decimal("0"),
+        )
+        open_risk = gross * Decimal("0.01")
+        return replace(
+            base,
+            owned_gross_exposure=gross,
+            total_account_gross_exposure=gross,
+            symbol_gross_exposure=gross,
+            cluster_gross_exposure=gross,
+            owned_open_risk=open_risk,
+            total_account_open_risk=open_risk,
+            symbol_open_risk=open_risk,
+            cluster_open_risk=open_risk,
+            realized_session_pnl=self.management_realized_pnl,
+            account_reconciled=True,
+            broker_state_consistent=True,
+        )
+
+
+@dataclass
+class TestStack:
+    controller: AutonomyController
+    store: CoreStore
+    lease: SQLiteLease
+    arm_token: PaperArmToken
+    broker: FakeBroker
+    executor: OrderExecutor
+    canary: AutonomousPaperCanary
+    safety_guard: PaperSafetyGuard
+    reconciler: Reconciler
+    token_sink: Callable[[PaperArmToken], None]
+
+    def start_percentage_entry(
+        self,
+        original_candidate,
+        context,
+        proof,
+        risk_snapshot,
+        size_request,
+    ) -> PercentageEntryOutcome:
+        # Exercise the production proof -> V8 risk authority -> exact-quantity
+        # executor bridge while keeping every dependency fake and network-free.
+        bridge = ProductionCanaryStack(
+            controller=self.controller,
+            store=self.store,
+            lease=self.lease,
+            safety_guard=self.safety_guard,
+            arm_token=self.arm_token,
+            broker=self.broker,
+            executor=self.executor,
+            reconciler=self.reconciler,
+            canary=self.canary,
+        )
+        return bridge.start_percentage_entry(
+            original_candidate,
+            context,
+            proof,
+            risk_snapshot,
+            size_request,
+        )
+
+    def renew_session_authority(
+        self,
+        *,
+        official_session_open_utc: datetime,
+        official_session_close_utc: datetime,
+    ) -> bool:
+        now = self.safety_guard.arm_tokens.clock()
+        if not official_session_open_utc <= now < official_session_close_utc:
+            raise RuntimeError("test renewal is outside official RTH")
+        report = self.reconciler.startup_reconcile(
+            run_id=self.arm_token.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        renewed = self.safety_guard.arm_tokens.renew_autonomous_session(
+            self.arm_token,
+            self.safety_guard.config,
+            run_id=self.arm_token.run_id,
+            observed_account_id=ACCOUNT_ID,
+            lease=self.lease,
+            startup_reconciled=report.ok,
+            no_unexplained_orders=report.ok,
+            owned_exposure_verified=True,
+            official_session_open=True,
+            official_session_close_utc=official_session_close_utc,
+        )
+        self.arm_token = renewed
+        self.token_sink(renewed)
+        return True
+
+    def close(self) -> None:
+        self.lease.release()
+
+
+class PersistentFakeStackFactory:
+    def __init__(
+        self,
+        *,
+        clock: MutableClock,
+        controller: AutonomyController,
+        root: Path,
+        broker: FakeBroker,
+    ) -> None:
+        self.clock = clock
+        self.controller = controller
+        self.store = CoreStore(root / "core.sqlite3")
+        AccountEnrollmentManager(
+            self.store, process_nonce="session-enrollment"
+        ).enroll_read_only(
+            observed_account_id=ACCOUNT_ID,
+            trading_host=PAPER_TRADING_HOST,
+            mode=RuntimeMode.CONNECTIVITY,
+            dedicated=True,
+            observed_at_utc=clock(),
+        )
+        self.broker = broker
+        self.token = None
+        self.count = 0
+        self.recovery_flags: list[bool] = []
+        self.renewal_count = 0
+
+    def _record_renewal(self, token: PaperArmToken) -> None:
+        self.token = token
+        self.renewal_count += 1
+
+    def __call__(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+        candidate_authority,
+        recovery_required: bool,
+    ) -> TestStack:
+        self.count += 1
+        self.recovery_flags.append(recovery_required)
+        config = RuntimeConfig(
+            mode=RuntimeMode.PAPER_ARMED,
+            profile=RiskProfileName.CANARY,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            allowlisted_symbols=(symbol,),
+            arm_ttl=timedelta(minutes=30),
+        )
+        # Real read adapters timestamp each asset snapshot at receipt.  Refresh
+        # the contract fake so restart tests do not fail for fake-only staleness.
+        self.broker.set_asset(symbol)
+        guard = PaperSafetyGuard(
+            config,
+            self.store,
+            clock=self.clock,
+            process_nonce=f"session-stack-{self.count}",
+        )
+        lease = SQLiteLease(
+            self.store,
+            owner_id=f"session-owner-{self.count}",
+            clock=self.clock,
+        )
+        if not lease.acquire():
+            raise RuntimeError("test writer lease was unavailable")
+        if self.token is None:
+            self.token = guard.arm_tokens.issue(
+                config,
+                run_id=run_id,
+                observed_account_id=ACCOUNT_ID,
+                lease=lease,
+                startup_reconciled=True,
+                startup_flat=True,
+                no_unexplained_orders=True,
+            )
+        executor = OrderExecutor(
+            store=self.store,
+            broker=self.broker,
+            lease=lease,
+            risk_engine=guard.risk,
+            clock=self.clock,
+        )
+        reconciler = Reconciler(
+            store=self.store,
+            broker=self.broker,
+            state_machine=executor.state_machine,
+        )
+        executor.attach_reconciler(reconciler)
+        canary = AutonomousPaperCanary(
+            controller=_TestCanaryController(self.controller),
+            store=self.store,
+            executor=executor,
+            reconciler=reconciler,
+            candidate_authority=candidate_authority,
+        )
+        return TestStack(
+            self.controller,
+            self.store,
+            lease,
+            self.token,
+            self.broker,
+            executor,
+            canary,
+            guard,
+            reconciler,
+            self._record_renewal,
+        )
+
+    def close(self) -> None:
+        self.store.close()
+
+
+class _TestCanaryController:
+    """Expose conditional V8 authority only inside the fake bridge contract."""
+
+    def __init__(self, delegate: AutonomyController) -> None:
+        self.delegate = delegate
+
+    def status(self):
+        status = self.delegate.status()
+        if status.state in {
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }:
+            return replace(
+                status,
+                paper_order_authority="ENABLED_WITHIN_FIXED_LIMITS",
+            )
+        return status
+
+    def transition(self, *args, **kwargs):
+        return self.delegate.transition(*args, **kwargs)
+
+    def trip_safety(self, *args, **kwargs):
+        return self.delegate.trip_safety(*args, **kwargs)
+
+
+class AutonomousSessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.clock = MutableClock(FIRST_DECISION)
+        self.controller = ready_controller(self.root / "autonomy.sqlite3", self.clock)
+        self.broker = FakeBroker(account_id=ACCOUNT_ID, clock=self.clock)
+        self.data = FakeSessionData(self.clock)
+        self.data.broker = self.broker
+        self.risk_snapshots = FakeRiskSnapshotSource(self.clock, self.broker)
+        self.factory = PersistentFakeStackFactory(
+            clock=self.clock,
+            controller=self.controller,
+            root=self.root,
+            broker=self.broker,
+        )
+        self.trade_updates = FakeTradeUpdates(self.clock, self.broker)
+
+    def tearDown(self) -> None:
+        self.factory.close()
+        self.temporary.cleanup()
+
+    def engine(
+        self, *, risk_policy: PercentEquityRiskPolicy | None = None
+    ) -> ScheduledPaperSessionEngine:
+        return ScheduledPaperSessionEngine(
+            state_root=self.root,
+            controller=self.controller,
+            data_source=self.data,
+            risk_snapshot_source=self.risk_snapshots,
+            stack_factory=self.factory,
+            trade_updates=self.trade_updates,
+            specification_sha256=SPECIFICATION_SHA256,
+            manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+            risk_policy=risk_policy,
+            now=self.clock,
+            sleeper=self.clock.sleep,
+        )
+
+    def test_exact_standard_stage_is_reachable_and_reported_before_session(
+        self,
+    ) -> None:
+        self.clock.value = SESSION_OPEN - timedelta(minutes=1)
+        policy = paper_standard_policy()
+        result = self.engine(risk_policy=policy).run(max_iterations=1)
+        self.assertEqual(SessionStatus.WAITING_FOR_OPEN, result.status)
+        self.assertEqual("PAPER_STANDARD", result.active_risk_stage)
+        self.assertEqual(policy.policy_sha256, result.risk_policy_sha256)
+        self.assertEqual("PAPER_STANDARD", result.to_mapping()["active_risk_stage"])
+
+    def test_exact_standard_policy_reaches_percentage_executor_bridge(self) -> None:
+        policy = paper_standard_policy()
+
+        result = self.engine(risk_policy=policy).run(max_iterations=12)
+
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual("PAPER_STANDARD", result.active_risk_stage)
+        self.assertEqual(policy.policy_sha256, result.risk_policy_sha256)
+        entry = next(
+            item
+            for item in self.factory.store.list_intents(run_id=result.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        binding = entry.approval_snapshot["percentage_execution_authority"]
+        authority = self.factory.store.percentage_execution_authority(
+            binding["authority_id"]
+        )
+        self.assertIsNotNone(authority)
+        self.assertEqual(policy.policy_sha256, authority["policy_sha256"])
+
+    def test_full_entry_fill_target_exit_writes_immutable_receipt(self) -> None:
+        result = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual(
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE, self.controller.status().state
+        )
+        self.assertEqual(2, len(self.broker.submission_history))
+        self.assertEqual({}, self.factory.store.owned_positions(result.run_id))
+        self.assertIsNotNone(result.receipt_sha256)
+        receipt = list(
+            (self.root / "autonomy" / "session_evidence" / "nightly_inbox").glob(
+                "*.json"
+            )
+        )
+        self.assertEqual(1, len(receipt))
+        self.assertFalse(result.execution_lease_active)
+        self.assertFalse(result.full_autonomy_proven)
+        self.assertEqual("NONE", result.to_mapping()["github_runtime_authority"])
+        self.assertEqual(
+            "FIXED_FRACTIONAL_STOP_RISK",
+            result.to_mapping()["production_position_sizing_method"],
+        )
+        self.assertEqual(
+            "$25 TEST-ONLY", result.to_mapping()["broker_lifecycle_validation_cap"]
+        )
+        self.assertTrue(result.percentage_risk_authority)
+        self.assertIsNotNone(result.risk_budget_snapshot_sha256)
+        self.assertIsNotNone(result.percentage_risk_request_sha256)
+        self.assertIsNotNone(result.percentage_risk_decision_sha256)
+        self.assertIsNotNone(result.source_candidate_sha256)
+        self.assertIsNotNone(result.candidate_proof_sha256)
+        self.assertGreater(result.approved_quantity or Decimal("0"), Decimal("0"))
+        entry = next(
+            item
+            for item in self.factory.store.list_intents(run_id=result.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(result.approved_quantity, entry.intent.quantity)
+        self.assertIsNone(entry.intent.notional)
+        self.assertNotEqual(
+            Decimal("25"),
+            (entry.intent.quantity or Decimal("0")) * Decimal("100.20"),
+        )
+        authority_binding = entry.approval_snapshot["percentage_execution_authority"]
+        authority = self.factory.store.percentage_execution_authority(
+            authority_binding["authority_id"]
+        )
+        self.assertIsNotNone(authority)
+        self.assertEqual(entry.intent.intent_id, authority["consumed_by_intent_id"])
+        self.assertEqual(
+            result.percentage_risk_decision_sha256,
+            authority["decision_sha256"],
+        )
+
+    def test_session_uses_exact_v8_paper_canary_policy(self) -> None:
+        policy = paper_canary_policy()
+        self.assertEqual(Decimal("0.0010"), policy.risk_per_trade_pct)
+        self.assertEqual(Decimal("0.02"), policy.max_position_notional_pct)
+        self.assertEqual(Decimal("0.02"), policy.max_total_gross_exposure_pct)
+        self.assertEqual(Decimal("0.0010"), policy.max_total_open_risk_pct)
+        self.assertEqual(Decimal("0.0025"), policy.hard_daily_loss_pct)
+        self.assertEqual(1, policy.max_concurrent_positions)
+
+    def test_startup_risk_snapshot_failure_blocks_before_broker_stack(self) -> None:
+        self.risk_snapshots.fail_startup = True
+        result = self.engine().run(max_iterations=1)
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("STARTUP_RISK_BUDGET_SNAPSHOT_UNAVAILABLE", result.reason_codes)
+        self.assertEqual(1, self.risk_snapshots.startup_calls)
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_decision_risk_snapshot_failure_releases_writer_fence(self) -> None:
+        self.risk_snapshots.fail_decision = True
+        result = self.engine().run(max_iterations=1)
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("PERCENTAGE_RISK_INPUTS_UNAVAILABLE", result.reason_codes)
+        self.assertEqual(1, self.risk_snapshots.decision_calls)
+        self.assertEqual(1, self.factory.count)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_decision_risk_snapshot_is_fenced_from_concurrent_bot_writer(
+        self,
+    ) -> None:
+        competing_acquisitions: list[bool] = []
+
+        def probe_writer_lease() -> None:
+            competing = SQLiteLease(
+                self.factory.store,
+                owner_id="competing-bot-writer",
+                clock=self.clock,
+            )
+            acquired = competing.acquire()
+            competing_acquisitions.append(acquired)
+            if acquired:
+                competing.release()
+            raise RuntimeError("stop after observing the decision fence")
+
+        self.risk_snapshots.decision_probe = probe_writer_lease
+        result = self.engine().run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("PERCENTAGE_RISK_INPUTS_UNAVAILABLE", result.reason_codes)
+        self.assertEqual([False], competing_acquisitions)
+        self.assertEqual(1, self.factory.count)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_risk_capture_after_expiry_is_no_trade_with_snapshot_evidence(self) -> None:
+        self.risk_snapshots.decision_delay = timedelta(minutes=5)
+        result = self.engine().run(max_iterations=1)
+        self.assertEqual(SessionStatus.NO_TRADE, result.status)
+        self.assertIn(
+            "PERCENTAGE_RISK_CAPTURE_MISSED_CAUSAL_WINDOW", result.reason_codes
+        )
+        self.assertEqual(1, self.factory.count)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertEqual([], self.broker.submission_history)
+        snapshots = tuple(
+            (self.root / "autonomy" / "session_evidence" / "risk_budget_snapshot").glob(
+                "*/*.json"
+            )
+        )
+        self.assertEqual(2, len(snapshots))
+
+    def test_partial_fill_is_canceled_and_only_owned_quantity_exits(self) -> None:
+        self.trade_updates.fill_mode = "partial"
+        result = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual(1, len(self.broker.cancel_history))
+        exits = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=result.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(exits))
+        self.assertEqual(Decimal("0.05"), exits[0].intent.quantity)
+
+    def test_post_entry_hard_daily_loss_triggers_exact_owner_recovery(self) -> None:
+        # The fake risk ceiling is $1,000, so PAPER_CANARY's 0.25% hard
+        # daily-loss boundary is $2.50.  This observation is made only after
+        # the entry update, proving the management loop enforces the same V8
+        # limit and routes through the existing owner-scoped recovery path.
+        self.risk_snapshots.management_realized_pnl = Decimal("-3")
+
+        first = self.engine().run(max_iterations=12)
+
+        self.assertEqual(SessionStatus.RECOVERY_DUE, first.status)
+        self.assertIn("HARD_DAILY_LOSS_LIMIT", first.reason_codes)
+        self.assertIn("OWNER_SCOPED_EMERGENCY_EXIT_SUBMITTED", first.reason_codes)
+        result = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.SAFE_DISABLED, result.status)
+        self.assertIn("HARD_DAILY_LOSS_LIMIT", result.reason_codes)
+        self.assertIn("VERIFIED_FLAT_SAFE_DISABLED", result.reason_codes)
+        self.assertGreaterEqual(self.risk_snapshots.management_calls, 1)
+        self.assertEqual({}, self.factory.store.owned_positions(result.run_id))
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=result.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        exits = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=result.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(exits))
+        self.assertEqual(entries[0].intent.quantity, exits[0].intent.quantity)
+
+    def test_restart_reloads_durable_candidate_and_does_not_submit_second_entry(
+        self,
+    ) -> None:
+        self.trade_updates.fill_mode = "none"
+        first = self.engine().run(max_iterations=1)
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        self.assertEqual(1, len(self.broker.submission_history))
+        self.clock.value += timedelta(minutes=31)
+        self.trade_updates.fill_mode = "full"
+        second = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, second.status)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=second.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual([False, True], self.factory.recovery_flags)
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_restart_retains_session_frozen_standard_policy(self) -> None:
+        self.trade_updates.fill_mode = "none"
+        standard = paper_standard_policy()
+        first = self.engine(risk_policy=standard).run(max_iterations=1)
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        self.assertEqual("PAPER_STANDARD", first.active_risk_stage)
+
+        self.clock.value += timedelta(seconds=1)
+        self.trade_updates.fill_mode = "full"
+        resumed = self.engine().run(max_iterations=12)
+
+        self.assertEqual(SessionStatus.COMPLETE, resumed.status)
+        self.assertEqual("PAPER_STANDARD", resumed.active_risk_stage)
+        self.assertEqual(standard.policy_sha256, resumed.risk_policy_sha256)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=resumed.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+
+    def test_rest_catch_up_executes_still_valid_locked_candidate(self) -> None:
+        self.clock.value = datetime(2026, 7, 21, 14, 5, 58, tzinfo=UTC)
+        result = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual("SPY", result.selected_symbol)
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_completed_session_cannot_submit_a_second_entry(self) -> None:
+        first = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, first.status)
+        submission_count = len(self.broker.submission_history)
+        second = self.engine().run(max_iterations=4)
+        self.assertEqual(SessionStatus.COMPLETE, second.status)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(submission_count, len(self.broker.submission_history))
+
+    def test_standard_upper_limit_does_not_create_a_second_session_entry(self) -> None:
+        standard = paper_standard_policy()
+        self.assertEqual(2, standard.max_concurrent_positions)
+        first = self.engine(risk_policy=standard).run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, first.status)
+        submission_count = len(self.broker.submission_history)
+
+        second = self.engine(risk_policy=standard).run(max_iterations=4)
+
+        self.assertEqual(SessionStatus.COMPLETE, second.status)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(submission_count, len(self.broker.submission_history))
+
+    def test_near_expiry_session_arm_is_rotated_before_management(self) -> None:
+        self.trade_updates.fill_mode = "none"
+        first = self.engine().run(max_iterations=1)
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        original_expiry = self.factory.token.expires_at_utc
+        self.clock.value = original_expiry - timedelta(minutes=4, seconds=59)
+        self.trade_updates.fill_mode = "full"
+        second = self.engine().run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, second.status)
+        self.assertEqual(1, self.factory.renewal_count)
+        self.assertGreater(self.factory.token.expires_at_utc, original_expiry)
+
+    def test_no_candidate_finishes_no_trade_and_schedules_next_official_session(
+        self,
+    ) -> None:
+        for symbol in FROZEN_UNIVERSE:
+            self.data.breakouts[symbol] = None
+        self.clock.value = datetime(2026, 7, 21, 19, 56, tzinfo=UTC)
+        result = self.engine().run(max_iterations=2)
+        self.assertEqual(SessionStatus.NO_TRADE, result.status)
+        self.assertEqual(
+            datetime(2026, 7, 22, 13, 30, tzinfo=UTC), result.next_run_at_utc
+        )
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_weekend_and_holiday_persist_next_eligible_rth_job(self) -> None:
+        self.clock.value = datetime(
+            2026, 7, 24, 21, 0, tzinfo=UTC
+        )  # Friday after close
+        self.data.holiday_dates.add(date(2026, 7, 27))
+        result = self.engine().run(max_iterations=1)
+        self.assertEqual(SessionStatus.WAITING_FOR_OPEN, result.status)
+        self.assertEqual(date(2026, 7, 28).isoformat(), result.session_date)
+        self.assertEqual(
+            datetime(2026, 7, 28, 13, 30, tzinfo=UTC), result.next_run_at_utc
+        )
+        self.assertEqual(
+            date(2026, 7, 28).isoformat(),
+            self.engine().sessions.next_due()["session_date"],
+        )
+
+    def test_session_end_persists_prior_owner_recovery_before_next_scan(self) -> None:
+        engine = self.engine()
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE + timedelta(days=2),
+            deadline_at_utc=self.clock() + timedelta(seconds=5),
+        )
+        session = calendar.session_on(SESSION_DATE)
+        assert session is not None
+        record = engine.sessions.ensure(session, calendar.checksum)
+        record = engine.sessions.lock_candidate(
+            record,
+            symbol="SPY",
+            signal_event_id="bar-SPY-30",
+            signal_created_at_utc=datetime(2026, 7, 21, 14, 1, tzinfo=UTC),
+            now_utc=self.clock(),
+        )
+        engine.sessions.update(
+            record,
+            state="ENTRY_ACTIVE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="SIMULATED_PROCESS_STOP",
+        )
+        self.clock.value = datetime(2026, 7, 21, 21, 0, tzinfo=UTC)
+        result = engine.run(max_iterations=1)
+        self.assertEqual(SessionStatus.RECOVERY_DUE, result.status)
+        self.assertEqual(record.run_id, result.run_id)
+        self.assertEqual(
+            datetime(2026, 7, 22, 13, 30, tzinfo=UTC), result.next_run_at_utc
+        )
+        self.assertEqual(0, self.factory.count)
+
+    def test_early_close_uses_official_boundary_and_never_enters_after_cutoff(
+        self,
+    ) -> None:
+        self.data.early_close = True
+        self.clock.value = datetime(2026, 7, 21, 16, 56, tzinfo=UTC)
+        for symbol in FROZEN_UNIVERSE:
+            self.data.breakouts[symbol] = None
+        result = self.engine().run(max_iterations=2)
+        self.assertEqual(SessionStatus.NO_TRADE, result.status)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_stale_and_missing_decision_data_expire_to_no_trade(self) -> None:
+        with self.subTest("stale"):
+            self.data.stale_quote = True
+            self.clock.value = datetime(2026, 7, 21, 14, 5, 59, tzinfo=UTC)
+            result = self.engine().run(max_iterations=3)
+            self.assertEqual(SessionStatus.NO_TRADE, result.status)
+            self.assertEqual([], self.broker.submission_history)
+
+    def test_missing_decision_data_expires_to_no_trade(self) -> None:
+        self.data.missing_quote = True
+        self.clock.value = datetime(2026, 7, 21, 14, 5, 59, tzinfo=UTC)
+        result = self.engine().run(max_iterations=3)
+        self.assertEqual(SessionStatus.NO_TRADE, result.status)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_gap_blocks_before_broker_stack(self) -> None:
+        self.data.gap = True
+        result = self.engine().run(max_iterations=2)
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_earliest_anchor_wins_stable_universe_tie_and_later_cannot_replace(
+        self,
+    ) -> None:
+        self.data.breakouts["QQQ"] = 30
+        self.data.breakouts["SPY"] = 30
+        self.trade_updates.fill_mode = "none"
+        result = self.engine().run(max_iterations=1)
+        self.assertEqual("SPY", result.selected_symbol)
+        record = self.engine().sessions.get(SESSION_DATE)
+        self.assertEqual("bar-SPY-30", record.selected_signal_event_id)
+        self.data.breakouts["SPY"] = None
+        self.clock.value += timedelta(seconds=1)
+        resumed = self.engine().run(max_iterations=1)
+        self.assertEqual("SPY", resumed.selected_symbol)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_unowned_broker_state_blocks_without_cancel_or_exit(self) -> None:
+        self.broker.inject_external_order(
+            client_order_id="external-session", symbol="QQQ"
+        )
+        result = self.engine().run(max_iterations=3)
+        self.assertIn(
+            result.status, {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED}
+        )
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_stream_failure_after_entry_enters_exact_owner_recovery(self) -> None:
+        self.trade_updates.healthy = False
+        result = self.engine().run(max_iterations=3)
+        self.assertIn(
+            result.status, {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED}
+        )
+        self.assertNotEqual(
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE, self.controller.status().state
+        )
+        self.assertEqual("DISABLED", self.controller.status().paper_order_authority)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from tools.repository_preflight import (
+    FORBIDDEN_WORKFLOW_COMMANDS,
+    is_private_path,
+    scan_repository,
+    scan_staged_index,
+)
+
+
+def _git(root: Path, *arguments: str) -> None:
+    subprocess.run(
+        ["git", *arguments],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+
+
+class RepositoryPreflightTests(unittest.TestCase):
+    def test_private_operational_paths_are_never_candidates(self) -> None:
+        for path in (
+            ".env",
+            ".env.local",
+            "x application.txt",
+            "logs/decisions.jsonl",
+            "runtime/core.sqlite3",
+            "secrets/alpaca.key",
+            "provider_payloads/quote.json",
+            "artifacts/baselines/example_source.zip",
+            "artifacts/audits/offline_verification.json",
+            "artifacts/audits/local_integration_materials.json",
+            "artifacts/audits/unreviewed.json",
+            "artifacts/models/champion.json",
+            "data/bars.json",
+            "state/local.json",
+            "reports/private/account.md",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(is_private_path(path))
+        self.assertFalse(is_private_path(".env.example"))
+        self.assertFalse(is_private_path("tests/fixtures/replay_session.json"))
+        self.assertFalse(
+            is_private_path(
+                "artifacts/audits/historical_paper_execution_baseline.json"
+            )
+        )
+        self.assertFalse(
+            is_private_path("artifacts/research/strategy_experiment_ledger.jsonl")
+        )
+
+    def test_private_files_are_excluded_without_reading_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private_line = "OPENAI_API" + "_KEY=sk-private-value"
+            (root / ".env").write_text(private_line, encoding="utf-8")
+            (root / "source.py").write_text("value = 1\n", encoding="utf-8")
+            report = scan_repository(root)
+        self.assertEqual("PASSED", report["status"])
+        self.assertEqual([".env"], report["private_paths_present_but_excluded"])
+        self.assertNotIn("private-value", json.dumps(report))
+
+    def test_secret_shape_reports_only_path_rule_and_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bad.txt").write_text(
+                "token=sk-" "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
+            )
+            report = scan_repository(root)
+        self.assertEqual("FAILED", report["status"])
+        finding = report["findings"][0]
+        self.assertEqual("OPENAI_SECRET_PREFIX", finding["rule_id"])
+        self.assertEqual("bad.txt", finding["path"])
+        self.assertEqual(1, finding["line"])
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz", json.dumps(report))
+
+    def test_github_workflow_cannot_reference_secrets_or_trading_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workflow = root / ".github" / "workflows" / "bad.yml"
+            workflow.parent.mkdir(parents=True)
+            command_lines = "\n".join(
+                f"  - run: python -m alpaca_bot.cli {command}"
+                for command in FORBIDDEN_WORKFLOW_COMMANDS
+            )
+            workflow.write_text(
+                "key: ${{ secrets.ALPACA_API_KEY }}\n" + command_lines + "\n",
+                encoding="utf-8",
+            )
+            report = scan_repository(root)
+        rules = {item["rule_id"] for item in report["findings"]}
+        self.assertIn("GITHUB_ACTION_SECRET_REFERENCE", rules)
+        self.assertIn("GITHUB_ACTION_TRADING_COMMAND", rules)
+        command_findings = [
+            item
+            for item in report["findings"]
+            if item["rule_id"] == "GITHUB_ACTION_TRADING_COMMAND"
+        ]
+        self.assertEqual(len(FORBIDDEN_WORKFLOW_COMMANDS), len(command_findings))
+
+    def test_placeholders_and_synthetic_test_values_are_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".env.example").write_text(
+                "ALPACA_API_KEY=<rotate-and-insert-paper-key>\n", encoding="utf-8"
+            )
+            (root / "test_source.py").write_text(
+                'value = "ALPACA_SECRET_KEY=rotated-test-secret"\n', encoding="utf-8"
+            )
+            report = scan_repository(root)
+        self.assertEqual("PASSED", report["status"])
+
+    def test_placeholder_matching_does_not_accept_secret_substrings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "config.yml").write_text(
+                "password: contest-secret-value\n", encoding="utf-8"
+            )
+            report = scan_repository(root)
+        rules = {item["rule_id"] for item in report["findings"]}
+        self.assertIn("NON_PLACEHOLDER_SECRET_ASSIGNMENT", rules)
+
+    def test_generic_credentials_and_bearer_tokens_are_rejected(self) -> None:
+        credential_value = "Genuine-Passphrase-2026"
+        bearer_value = (
+            "aB3dE5fG7hJ9kLmN2pQrS4tUvW6xYz8A"
+            "cD1eF2gH3iJ4kL5mN6oP7qR8sT9uV0wX"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "config.yml").write_text(
+                "database_password: "
+                + credential_value
+                + "\ndatabase_url: postgresql://owner:"
+                + credential_value
+                + "@localhost/app\nauthorization: Bearer "
+                + bearer_value
+                + "\n",
+                encoding="utf-8",
+            )
+            report = scan_repository(root)
+        rules = {item["rule_id"] for item in report["findings"]}
+        self.assertIn("NON_PLACEHOLDER_SECRET_ASSIGNMENT", rules)
+        self.assertIn("CONNECTION_STRING_CREDENTIALS", rules)
+        self.assertIn("BEARER_AUTHORIZATION", rules)
+
+    def test_conservative_entropy_rule_rejects_opaque_token(self) -> None:
+        opaque_value = (
+            "aB3dE5fG7hJ9kLmN2pQrS4tUvW6xYz8A"
+            "cD1eF2gH3iJ4kL5mN6oP7qR8sT9uV0wX"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "payload.txt").write_text(opaque_value + "\n", encoding="utf-8")
+            report = scan_repository(root)
+        rules = {item["rule_id"] for item in report["findings"]}
+        self.assertIn("HIGH_ENTROPY_TOKEN", rules)
+
+    def test_unsupported_candidate_binary_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "opaque.bin").write_bytes(b"\xff\xfe\x00\x81")
+            report = scan_repository(root)
+        self.assertEqual("FAILED", report["status"])
+        self.assertEqual(
+            "UNSUPPORTED_CANDIDATE_BINARY", report["findings"][0]["rule_id"]
+        )
+
+    def test_staged_scan_reads_index_blob_not_rewritten_worktree(self) -> None:
+        provider_value = "sk-" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _git(root, "init", "--quiet")
+            candidate = root / "source.txt"
+            candidate.write_text(
+                "OPENAI_API_KEY=" + provider_value + "\n", encoding="utf-8"
+            )
+            _git(root, "add", "--", "source.txt")
+            candidate.write_text(
+                "OPENAI_API_KEY=<rotate-and-insert-key>\n", encoding="utf-8"
+            )
+            report = scan_staged_index(root)
+        rules = {item["rule_id"] for item in report["findings"]}
+        self.assertEqual("FAILED", report["status"])
+        self.assertIn("OPENAI_SECRET_PREFIX", rules)
+        self.assertNotIn(provider_value, json.dumps(report))
+
+    def test_staged_private_path_fails_without_reading_value(self) -> None:
+        private_value = "sk-" + "Zy9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _git(root, "init", "--quiet")
+            (root / ".env").write_text(
+                "OPENAI_API_KEY=" + private_value + "\n", encoding="utf-8"
+            )
+            _git(root, "add", "--force", "--", ".env")
+            report = scan_staged_index(root)
+        self.assertEqual("FAILED", report["status"])
+        self.assertEqual("PRIVATE_PATH_IS_STAGED", report["findings"][0]["rule_id"])
+        self.assertNotIn(private_value, json.dumps(report))
+
+
+if __name__ == "__main__":
+    unittest.main()

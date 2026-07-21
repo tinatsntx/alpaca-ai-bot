@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""Secret-safe, offline source-control preflight.
+
+The tool never prints matching values.  Its JSON output contains only rule
+identifiers, repository-relative paths, and line numbers.  It treats private
+runtime material as local-only even before Git has been initialized, then also
+checks the tracked set once a repository exists.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Iterable
+
+
+SKIP_DIRECTORY_NAMES = {
+    ".git",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    ".vscode",
+    ".idea",
+    "__pycache__",
+    "build",
+    "dist",
+    "htmlcov",
+    "venv",
+}
+PRIVATE_DIRECTORY_NAMES = {
+    ".codex",
+    "broker_exports",
+    "captures",
+    "credentials",
+    "data",
+    "datasets",
+    "logs",
+    "private",
+    "provider_payloads",
+    "raw_data",
+    "raw_market_data",
+    "runtime",
+    "screenshots",
+    "secrets",
+    "state",
+}
+PRIVATE_SUFFIXES = {
+    ".db",
+    ".har",
+    ".key",
+    ".log",
+    ".p12",
+    ".p8",
+    ".pem",
+    ".pfx",
+    ".sqlite",
+    ".sqlite3",
+}
+MAX_CANDIDATE_BYTES = 2_000_000
+REVIEWED_ARTIFACT_PATHS = frozenset(
+    {
+        "artifacts/audits/historical_paper_execution_baseline.json",
+        "artifacts/audits/historical_paper_execution_baseline.md",
+        "artifacts/audits/input_manifest_verification.json",
+        "artifacts/audits/percentage_equity_risk_audit.json",
+        "artifacts/audits/percentage_equity_risk_audit.md",
+        "artifacts/audits/post_rebuild_paper_lifecycle.json",
+        "artifacts/audits/post_rebuild_paper_lifecycle.md",
+        "artifacts/audits/prechange_security_scan.json",
+        "artifacts/baseline/environment.json",
+        "artifacts/baseline/source_inventory.json",
+        "artifacts/baselines/paper_execution_validated_20260721.json",
+        "artifacts/baselines/paper_execution_validated_20260721_manifest_errata.json",
+        "artifacts/baselines/paper_execution_validated_20260721_source_archive.json",
+        "artifacts/experiments/initial_registry.json",
+        "artifacts/experiments/price_vs_sentiment.json",
+        "artifacts/paper-runs/blocked_safely.json",
+        "artifacts/paper-runs/validated.json",
+        "artifacts/reconciliation/offline_status.json",
+        "artifacts/research/percentage_equity_risk_policy_v8_manifest.json",
+        "artifacts/research/strategy_edge_preregistration_v1.json",
+        "artifacts/research/strategy_experiment_ledger.jsonl",
+        "artifacts/research/strategy_specification_v1_manifest.json",
+    }
+)
+SENSITIVE_ASSIGNMENT_NAMES = frozenset(
+    {
+        "ACCESS_TOKEN",
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "API_KEY",
+        "AUTH_TOKEN",
+        "BEARER_TOKEN",
+        "CLIENT_SECRET",
+        "CONNECTION_STRING",
+        "DATABASE_DSN",
+        "DATABASE_URL",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "SECRET",
+        "SECRET_KEY",
+        "XAI_API_KEY",
+        "X_BEARER_TOKEN",
+    }
+)
+SENSITIVE_ASSIGNMENT_SUFFIXES = (
+    "_ACCESS_TOKEN",
+    "_API_KEY",
+    "_API_SECRET",
+    "_AUTH_TOKEN",
+    "_BEARER_TOKEN",
+    "_CLIENT_SECRET",
+    "_CONNECTION_STRING",
+    "_DATABASE_DSN",
+    "_DATABASE_URL",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PRIVATE_KEY",
+    "_SECRET_KEY",
+)
+ASSIGNMENT_RE = re.compile(
+    r"""
+    (?<![A-Za-z0-9_])
+    [\"']?(?P<name>[A-Za-z][A-Za-z0-9_]*)[\"']?
+    \s*(?P<operator>[:=])\s*
+    (?P<quote>[\"']?)
+    (?P<value>[^\s\"'\#,;]+)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+DIRECT_SECRET_RULES = (
+    (
+        "PRIVATE_KEY_MATERIAL",
+        re.compile(r"(?P<secret>-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"),
+    ),
+    (
+        "OPENAI_SECRET_PREFIX",
+        re.compile(r"\b(?P<secret>sk-[A-Za-z0-9_-]{20,})\b"),
+    ),
+    (
+        "GITHUB_SECRET_PREFIX",
+        re.compile(
+            r"\b(?P<secret>(?:gh[opsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}))\b"
+        ),
+    ),
+    (
+        "ALPACA_KEY_SHAPE",
+        re.compile(r"\b(?P<secret>(?:PK|AK)[A-Z0-9]{18,})\b"),
+    ),
+    (
+        "CREDENTIALS_EMBEDDED_IN_URL",
+        re.compile(
+            r"https?://[^\s/:\"']+:(?P<secret>[^\s/@\"']+)@",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "CONNECTION_STRING_CREDENTIALS",
+        re.compile(
+            r"(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?|mssql)"
+            r"://[^\s/:\"']+:(?P<secret>[^\s/@\"']+)@",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "BEARER_AUTHORIZATION",
+        re.compile(
+            r"\bBearer[ \t]+(?P<secret>[A-Za-z0-9._~+/=\-]{20,})",
+            re.IGNORECASE,
+        ),
+    ),
+)
+SAFE_PLACEHOLDER_LITERALS = frozenset(
+    {
+        "[redacted]",
+        "<redacted>",
+        "do-not-use",
+        "false",
+        "fake",
+        "must-never-appear",
+        "none",
+        "null",
+        "paper-key-that-must-not-escape",
+        "paper-secret-that-must-not-escape",
+        "redacted",
+        "sensitive",
+        "true",
+    }
+)
+SAFE_PLACEHOLDER_PREFIXES = (
+    "dummy",
+    "example",
+    "fake",
+    "paper-test",
+    "placeholder",
+    "redacted",
+    "rotate",
+    "rotated",
+    "test",
+    "unrotated",
+)
+PLACEHOLDER_REFERENCE_RES = (
+    re.compile(r"<[-A-Za-z0-9_.:]+>"),
+    re.compile(r"\$\{[-A-Za-z0-9_.:]+\}"),
+    re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*"),
+    re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%"),
+    re.compile(r"\{\{[- A-Za-z0-9_.:]+\}\}"),
+)
+HIGH_ENTROPY_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?P<secret>[A-Za-z0-9_+\-]{48,256}={0,2})(?![A-Za-z0-9])"
+)
+FORBIDDEN_WORKFLOW_COMMANDS = (
+    "enroll-paper-account",
+    "execution-validate",
+    "paper-bounded",
+    "paper-canary",
+    "paper-preflight",
+    "paper-smoke",
+    "paper-validate-execution",
+    "paper-validate-recover-owned",
+    "paper-validate-restart",
+    "run_session.ps1",
+)
+WORKFLOW_COMMAND_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    + "|".join(re.escape(command) for command in FORBIDDEN_WORKFLOW_COMMANDS)
+    + r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    rule_id: str
+    path: str
+    line: int | None = None
+
+
+def _relative(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def is_private_path(relative_path: str) -> bool:
+    """Return whether a path is categorically forbidden from source control."""
+
+    normalized = relative_path.replace("\\", "/").strip("/")
+    lowered = normalized.lower()
+    parts = tuple(part for part in lowered.split("/") if part)
+    name = parts[-1] if parts else ""
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if name == "x application.txt":
+        return True
+    if any(part in PRIVATE_DIRECTORY_NAMES for part in parts):
+        return True
+    if parts and parts[0] == "artifacts":
+        return lowered not in REVIEWED_ARTIFACT_PATHS
+    if name.endswith(".jsonl"):
+        return True
+    if Path(name).suffix.lower() in PRIVATE_SUFFIXES:
+        return True
+    if name.endswith((".db-wal", ".db-shm", ".sqlite3-wal", ".sqlite3-shm")):
+        return True
+    if lowered.startswith("market_data/raw/"):
+        return True
+    if lowered.startswith("ops/") and (
+        "credential" in name or "task-password" in name
+    ):
+        return True
+    if "codex-conversation" in name or "conversation-export" in name:
+        return True
+    return False
+
+
+def _walk(root: Path) -> Iterable[Path]:
+    for directory, names, files in os.walk(root, followlinks=False):
+        base = Path(directory)
+        names[:] = [
+            name
+            for name in names
+            if name not in SKIP_DIRECTORY_NAMES
+            and not (base / name).is_symlink()
+        ]
+        for name in files:
+            yield base / name
+
+
+def candidate_paths(root: Path) -> tuple[Path, ...]:
+    """Return the deterministic source-control candidate set without reading it."""
+
+    resolved = root.resolve(strict=True)
+    return tuple(
+        sorted(
+            (
+                path
+                for path in _walk(resolved)
+                if not path.is_symlink()
+                and not is_private_path(_relative(path, resolved))
+                and path.name not in {".DS_Store", "Thumbs.db"}
+            ),
+            key=lambda item: _relative(item, resolved),
+        )
+    )
+
+
+def _tracked_paths(root: Path) -> tuple[str, ...]:
+    if not (root / ".git").exists():
+        return ()
+    completed = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        return ()
+    return tuple(
+        item.decode("utf-8", "strict").replace("\\", "/")
+        for item in completed.stdout.split(b"\0")
+        if item
+    )
+
+
+def _is_sensitive_assignment_name(name: str) -> bool:
+    normalized = name.upper()
+    return normalized in SENSITIVE_ASSIGNMENT_NAMES or normalized.endswith(
+        SENSITIVE_ASSIGNMENT_SUFFIXES
+    )
+
+
+def _assignment_is_placeholder(value: str, *, name: str | None = None) -> bool:
+    normalized = value.strip().strip("\"'").rstrip(",;").strip()
+    lowered = normalized.lower()
+    if not lowered or lowered in SAFE_PLACEHOLDER_LITERALS:
+        return True
+    if name is not None and lowered == name.lower():
+        return True
+    if any(pattern.fullmatch(normalized) for pattern in PLACEHOLDER_REFERENCE_RES):
+        return True
+    return any(
+        lowered.startswith(f"{prefix}{separator}")
+        for prefix in SAFE_PLACEHOLDER_PREFIXES
+        for separator in ("-", "_", ".", ":", "/")
+    )
+
+
+def _direct_match_is_placeholder(value: str) -> bool:
+    if _assignment_is_placeholder(value):
+        return True
+    for provider_prefix in ("sk-", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_"):
+        if value.lower().startswith(provider_prefix) and _assignment_is_placeholder(
+            value[len(provider_prefix) :]
+        ):
+            return True
+    return False
+
+
+def _looks_high_entropy(value: str) -> bool:
+    if _direct_match_is_placeholder(value):
+        return False
+    if re.fullmatch(r"[0-9A-Fa-f]+", value) or value.isdecimal():
+        return False
+    if ("_" in value or "-" in value) and not any(
+        character in "+=" for character in value
+    ):
+        return False
+    character_classes = sum(
+        (
+            any(character.islower() for character in value),
+            any(character.isupper() for character in value),
+            any(character.isdigit() for character in value),
+            any(character in "+=" for character in value),
+        )
+    )
+    if character_classes < 3:
+        return False
+    length = len(value)
+    entropy = -sum(
+        (count / length) * math.log2(count / length)
+        for count in (value.count(character) for character in set(value))
+    )
+    return entropy >= 4.2
+
+
+def _scan_text_content(text: str, relative_path: str) -> list[Finding]:
+    findings: list[Finding] = []
+    workflow = relative_path.lower().startswith(".github/workflows/")
+    python_source = Path(relative_path).suffix.lower() == ".py" or (
+        relative_path.lower().startswith("legacy_grok_baseline/source/")
+        and relative_path.lower().endswith(".py.txt")
+    )
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for rule_id, pattern in DIRECT_SECRET_RULES:
+            for direct_match in pattern.finditer(line):
+                if _direct_match_is_placeholder(direct_match.group("secret")):
+                    continue
+                findings.append(Finding(rule_id, relative_path, line_number))
+        for assignment in ASSIGNMENT_RE.finditer(line):
+            name = assignment.group("name")
+            if not _is_sensitive_assignment_name(name):
+                continue
+            if python_source and assignment.group("operator") == ":":
+                continue
+            if python_source and not assignment.group("quote"):
+                continue
+            if _assignment_is_placeholder(assignment.group("value"), name=name):
+                continue
+            findings.append(
+                Finding("NON_PLACEHOLDER_SECRET_ASSIGNMENT", relative_path, line_number)
+            )
+        for entropy_match in HIGH_ENTROPY_TOKEN_RE.finditer(line):
+            if _looks_high_entropy(entropy_match.group("secret")):
+                findings.append(Finding("HIGH_ENTROPY_TOKEN", relative_path, line_number))
+        if workflow and re.search(r"\$\{\{\s*secrets\.", line, re.IGNORECASE):
+            findings.append(
+                Finding("GITHUB_ACTION_SECRET_REFERENCE", relative_path, line_number)
+            )
+        if workflow and WORKFLOW_COMMAND_RE.search(line):
+            findings.append(
+                Finding("GITHUB_ACTION_TRADING_COMMAND", relative_path, line_number)
+            )
+    return findings
+
+
+def _scan_bytes(data: bytes, relative_path: str) -> list[Finding]:
+    if len(data) > MAX_CANDIDATE_BYTES:
+        return [Finding("UNREVIEWED_LARGE_CANDIDATE", relative_path)]
+    if b"\0" in data:
+        return [Finding("UNSUPPORTED_CANDIDATE_BINARY", relative_path)]
+    try:
+        text = data.decode("utf-8-sig", "strict")
+    except UnicodeDecodeError:
+        return [Finding("UNSUPPORTED_CANDIDATE_BINARY", relative_path)]
+    return _scan_text_content(text, relative_path)
+
+
+def _scan_text(path: Path, relative_path: str) -> list[Finding]:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return [Finding("CANDIDATE_UNREADABLE", relative_path)]
+    return _scan_bytes(data, relative_path)
+
+
+def scan_repository(root: Path) -> dict[str, object]:
+    resolved = root.resolve(strict=True)
+    findings: list[Finding] = []
+    private_present: list[str] = []
+    scanned = 0
+    candidate_set = set(candidate_paths(resolved))
+    for path in _walk(resolved):
+        relative_path = _relative(path, resolved)
+        if path.is_symlink():
+            findings.append(Finding("SYMLINK_CANDIDATE_FORBIDDEN", relative_path))
+            continue
+        if is_private_path(relative_path):
+            private_present.append(relative_path)
+            continue
+        if path not in candidate_set:
+            continue
+        scanned += 1
+        findings.extend(_scan_text(path, relative_path))
+
+    for tracked in _tracked_paths(resolved):
+        if is_private_path(tracked):
+            findings.append(Finding("PRIVATE_PATH_IS_TRACKED", tracked))
+
+    unique = sorted(
+        set(findings),
+        key=lambda item: (item.path, item.line or 0, item.rule_id),
+    )
+    return {
+        "schema_version": 1,
+        "scope": "WORKTREE_AND_TRACKED_SET",
+        "status": "PASSED" if not unique else "FAILED",
+        "offline": True,
+        "secret_values_included": False,
+        "candidate_files_scanned": scanned,
+        "private_paths_present_but_excluded": sorted(private_present),
+        "findings": [asdict(item) for item in unique],
+    }
+
+
+def _staged_paths(root: Path) -> tuple[tuple[str, ...], list[Finding]]:
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=ACMR",
+                "-z",
+                "--",
+            ],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return (), [Finding("STAGED_INDEX_UNAVAILABLE", ".")]
+    if completed.returncode != 0:
+        return (), [Finding("STAGED_INDEX_UNAVAILABLE", ".")]
+    try:
+        paths = tuple(
+            item.decode("utf-8", "strict").replace("\\", "/")
+            for item in completed.stdout.split(b"\0")
+            if item
+        )
+    except UnicodeDecodeError:
+        return (), [Finding("UNSUPPORTED_STAGED_PATH_ENCODING", ".")]
+    return tuple(sorted(set(paths))), []
+
+
+def _staged_entry(root: Path, relative_path: str) -> tuple[str, str] | Finding:
+    pathspec = f":(literal){relative_path}"
+    try:
+        completed = subprocess.run(
+            ["git", "ls-files", "--stage", "-z", "--", pathspec],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return Finding("STAGED_INDEX_ENTRY_UNREADABLE", relative_path)
+    entries = tuple(item for item in completed.stdout.split(b"\0") if item)
+    if completed.returncode != 0 or len(entries) != 1:
+        return Finding("STAGED_INDEX_ENTRY_UNREADABLE", relative_path)
+    header, separator, staged_name = entries[0].partition(b"\t")
+    fields = header.split()
+    try:
+        decoded_name = staged_name.decode("utf-8", "strict").replace("\\", "/")
+        mode = fields[0].decode("ascii", "strict")
+        object_id = fields[1].decode("ascii", "strict")
+        stage = fields[2].decode("ascii", "strict")
+    except (IndexError, UnicodeDecodeError):
+        return Finding("STAGED_INDEX_ENTRY_UNREADABLE", relative_path)
+    if (
+        separator != b"\t"
+        or decoded_name != relative_path
+        or stage != "0"
+        or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", object_id) is None
+    ):
+        return Finding("STAGED_INDEX_ENTRY_UNREADABLE", relative_path)
+    return mode, object_id
+
+
+def _staged_blob(root: Path, object_id: str, relative_path: str) -> bytes | Finding:
+    try:
+        completed = subprocess.run(
+            ["git", "cat-file", "blob", object_id],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return Finding("STAGED_BLOB_UNREADABLE", relative_path)
+    if completed.returncode != 0:
+        return Finding("STAGED_BLOB_UNREADABLE", relative_path)
+    return completed.stdout
+
+
+def scan_staged_index(root: Path) -> dict[str, object]:
+    """Scan exact staged blobs so worktree rewrites cannot bypass the hook."""
+
+    resolved = root.resolve(strict=True)
+    paths, findings = _staged_paths(resolved)
+    scanned = 0
+    for relative_path in paths:
+        parts = relative_path.split("/")
+        if (
+            relative_path.startswith("/")
+            or "\\" in relative_path
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            findings.append(Finding("UNSUPPORTED_STAGED_PATH", relative_path))
+            continue
+        if is_private_path(relative_path):
+            findings.append(Finding("PRIVATE_PATH_IS_STAGED", relative_path))
+            continue
+        if Path(relative_path).name in {".DS_Store", "Thumbs.db"}:
+            findings.append(Finding("UNREVIEWED_STAGED_CANDIDATE", relative_path))
+            continue
+        entry = _staged_entry(resolved, relative_path)
+        if isinstance(entry, Finding):
+            findings.append(entry)
+            continue
+        mode, object_id = entry
+        if mode not in {"100644", "100755"}:
+            findings.append(Finding("UNSUPPORTED_STAGED_GIT_MODE", relative_path))
+            continue
+        blob = _staged_blob(resolved, object_id, relative_path)
+        if isinstance(blob, Finding):
+            findings.append(blob)
+            continue
+        scanned += 1
+        findings.extend(_scan_bytes(blob, relative_path))
+
+    unique = sorted(
+        set(findings),
+        key=lambda item: (item.path, item.line or 0, item.rule_id),
+    )
+    return {
+        "schema_version": 1,
+        "scope": "STAGED_INDEX",
+        "status": "PASSED" if not unique else "FAILED",
+        "offline": True,
+        "secret_values_included": False,
+        "candidate_files_scanned": scanned,
+        "staged_paths_considered": len(paths),
+        "private_paths_present_but_excluded": [],
+        "findings": [asdict(item) for item in unique],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="scan exact added, copied, modified, and renamed blobs from the Git index",
+    )
+    arguments = parser.parse_args(argv)
+    report = (
+        scan_staged_index(arguments.root)
+        if arguments.staged
+        else scan_repository(arguments.root)
+    )
+    if arguments.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(report["status"])
+        for finding in report["findings"]:  # type: ignore[assignment]
+            print(
+                f"{finding['rule_id']} {finding['path']}:{finding['line'] or '-'}"  # type: ignore[index]
+            )
+    return 0 if report["status"] == "PASSED" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

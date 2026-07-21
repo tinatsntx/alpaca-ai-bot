@@ -1,0 +1,2423 @@
+"""Trusted production workflow dispatch for paper-only Windows autonomy.
+
+The control plane does not accept transition facts from files.  This module is
+the sole producer used by :mod:`alpaca_bot.autonomy_service`: it invokes a
+small, fixed set of existing application workflows, validates their sanitized
+machine output, and emits a content-addressed receipt.  Missing production
+work remains durably due; it never becomes positive gate evidence.
+
+No workflow in this module can select a live trading endpoint.  Credentialed
+commands read only the repository-local ``.env`` through the existing CLI
+boundary, and the autonomous canary composition below can construct only the
+existing guarded Alpaca paper adapter factory.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable, Iterator, Mapping, Protocol, Sequence
+
+from .autonomy import (
+    AUTONOMOUS_CANARY_LIMITS,
+    GITHUB_RUNTIME_AUTHORITY,
+    INITIAL_CANARY_PROFILE_ID,
+    LIVE_MONEY_AUTHORITY,
+    PAPER_HOST,
+    PAPER_CANARY_RISK_POLICY_HASH,
+    POLICY_HASH,
+    PRODUCTION_PAPER_RISK_PROFILE,
+    STRATEGY_ID,
+    AutonomyController,
+    AutonomyState,
+)
+from .paper_execution_validation import VALIDATION_CONFIRMATION
+from .percent_equity_risk import (
+    CanaryStageEvidence,
+    paper_canary_policy,
+    paper_standard_policy,
+)
+
+
+UTC = timezone.utc
+RUNTIME_PRODUCER_ID = "AAB4_TRUSTED_PHASE_RUNTIME_V1"
+MAX_WORKFLOW_OUTPUT_BYTES = 2 * 1024 * 1024
+MAX_WORKFLOW_SECONDS = 8 * 60 * 60
+MAX_STRATEGY_MANIFEST_BYTES = 512 * 1024
+MAX_PRIVATE_ENV_BYTES = 64 * 1024
+NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
+PAPER_VALIDATION_PROFILE = "OWNER_SCOPED_MAX_25_BROKER_PLUMBING"
+_REGISTERED_DAY_RISK_POLICIES = {
+    policy.stage.value: policy.policy_sha256
+    for policy in (paper_canary_policy(), paper_standard_policy())
+}
+
+_REQUIRED_PREFLIGHT_GATES = frozenset(
+    {
+        "account_enrolled",
+        "exact_paper_host",
+        "account_match",
+        "account_active",
+        "account_flat",
+        "no_open_orders",
+        "market_open",
+        "all_assets_active",
+        "all_assets_tradable",
+        "all_assets_fractionable",
+        "all_assets_are_unleveraged_etfs",
+        "writer_lease_available",
+        "store_not_frozen",
+        "database_integrity",
+        "local_reconciliation_clear",
+        "official_calendar_open",
+        "official_calendar_agreement",
+        "iex_rest_quote_fresh",
+        "iex_stream_health",
+        "trade_update_stream_health",
+        "stream_reconnect_bounds",
+        "rest_reconciliation",
+    }
+)
+_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_SESSION_PHASE_STATES = frozenset(
+    {
+        AutonomyState.DETERMINISTIC_CANARY_READY,
+        AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+        AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+        AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+        AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        AutonomyState.NO_NEW_ENTRIES,
+        AutonomyState.RECONCILE,
+        AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+    }
+)
+
+
+class TrustedRuntimeError(RuntimeError):
+    """A fixed production workflow failed validation and cannot advance."""
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenStrategyManifestBinding:
+    specification_sha256: str
+    manifest_byte_sha256: str
+    path: Path
+
+
+def load_frozen_strategy_manifest_binding(
+    *,
+    repository_root: Path,
+) -> FrozenStrategyManifestBinding:
+    """Verify and return the content binding for the sealed Strategy V1 manifest."""
+
+    path = (
+        Path(repository_root).resolve()
+        / "artifacts"
+        / "research"
+        / "strategy_specification_v1_manifest.json"
+    )
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("sealed Strategy V1 manifest is unavailable")
+    raw = path.read_bytes()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
+        raise TrustedRuntimeError("sealed Strategy V1 manifest size is invalid")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError(
+            "sealed Strategy V1 manifest is invalid JSON"
+        ) from exc
+    if not isinstance(document, Mapping):
+        raise TrustedRuntimeError("sealed Strategy V1 manifest root is invalid")
+    integrity = document.get("integrity")
+    if not isinstance(integrity, Mapping):
+        raise TrustedRuntimeError("sealed Strategy V1 integrity record is missing")
+    claimed = str(integrity.get("specification_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    if (
+        len(claimed) != 64
+        or any(character not in "0123456789abcdef" for character in claimed)
+        or hashlib.sha256(canonical).hexdigest() != claimed
+        or document.get("strategy_id") != STRATEGY_ID
+        or document.get("specification_status") != "FROZEN_V1"
+        or document.get("research_status") != "PRE_REGISTERED_EXPERIMENT"
+        or document.get("edge_status") != "NO_EDGE_CLAIM"
+    ):
+        raise TrustedRuntimeError(
+            "sealed Strategy V1 manifest integrity did not verify"
+        )
+    return FrozenStrategyManifestBinding(
+        specification_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        path=path,
+    )
+
+
+def load_frozen_candidate_authority(
+    strategy: object,
+    *,
+    repository_root: Path,
+) -> object:
+    """Verify the currently sealed V1 manifest and bind candidate proofs to it."""
+
+    from .autonomous_canary import FrozenV1CandidateAuthority
+
+    binding = load_frozen_strategy_manifest_binding(repository_root=repository_root)
+    return FrozenV1CandidateAuthority(
+        strategy,
+        specification_sha256=binding.specification_sha256,
+        manifest_byte_sha256=binding.manifest_byte_sha256,
+    )
+
+
+def _jsonable(value: object) -> object:
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise TrustedRuntimeError("runtime timestamps must be timezone-aware")
+        return value.astimezone(UTC).isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(item) for item in value]
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    raise TrustedRuntimeError("unsupported runtime receipt value")
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(
+        _jsonable(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+
+
+def _sha256(value: object) -> str:
+    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _require_utc(value: datetime, name: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise TrustedRuntimeError(f"{name} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _read_private_runtime_env(path: Path) -> dict[str, str]:
+    """Parse only the fixed repository file without consulting ambient env."""
+
+    selected = Path(path).resolve()
+    if selected.is_symlink() or not selected.is_file():
+        raise TrustedRuntimeError("the fixed local credential file is unavailable")
+    raw = selected.read_bytes()
+    if not 1 <= len(raw) <= MAX_PRIVATE_ENV_BYTES:
+        raise TrustedRuntimeError("the fixed local credential file is invalid")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise TrustedRuntimeError(
+            "the fixed local credential file is not UTF-8"
+        ) from None
+    values: dict[str, str] = {}
+    for line_number, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export ") or "=" not in line:
+            raise TrustedRuntimeError(
+                f"the fixed local credential file has invalid syntax at line {line_number}"
+            )
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not _ENV_KEY.fullmatch(key) or key in values:
+            raise TrustedRuntimeError(
+                "the fixed local credential file has an invalid or duplicate key"
+            )
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _require_private_paper_credentials(path: Path) -> tuple[str, str, Decimal | None]:
+    values = _read_private_runtime_env(path)
+    if values.get("AAB4_CREDENTIALS_ROTATED") != "true":
+        raise TrustedRuntimeError("credential rotation is not confirmed")
+    api_key = values.get("ALPACA_API_KEY", "")
+    secret_key = values.get("ALPACA_SECRET_KEY", "")
+    if (
+        not api_key
+        or not secret_key
+        or api_key.startswith("<")
+        or secret_key.startswith("<")
+    ):
+        raise TrustedRuntimeError("rotated Alpaca paper credentials are unavailable")
+    ceiling_raw = values.get("AAB4_PAPER_RISK_CAPITAL_CEILING", "")
+    if not ceiling_raw:
+        ceiling = None
+    else:
+        try:
+            ceiling = Decimal(ceiling_raw)
+        except Exception:
+            raise TrustedRuntimeError("paper risk capital ceiling is invalid") from None
+        if not ceiling.is_finite() or ceiling <= 0:
+            raise TrustedRuntimeError("paper risk capital ceiling is invalid")
+    return api_key, secret_key, ceiling
+
+
+def _derive_canary_stage_evidence(
+    *,
+    state_root: Path,
+    specification_sha256: str,
+    controller: AutonomyController,
+) -> CanaryStageEvidence:
+    """Derive promotion facts only from retained, content-addressed evidence."""
+
+    evidence_root = Path(state_root) / "autonomy" / "session_evidence"
+    inbox = evidence_root / "nightly_inbox"
+    terminals: dict[str, Mapping[str, object]] = {}
+    violations = 0
+    hard_breaches = 0
+    specification_unchanged = True
+    complete_reports = True
+    if inbox.is_dir() and not inbox.is_symlink():
+        for pointer in sorted(inbox.glob("*.json")):
+            try:
+                if (
+                    pointer.is_symlink()
+                    or pointer.stat().st_size > MAX_STRATEGY_MANIFEST_BYTES
+                ):
+                    raise TrustedRuntimeError("session receipt pointer is unsafe")
+                pointer_value = json.loads(pointer.read_text(encoding="utf-8"))
+                if not isinstance(pointer_value, dict):
+                    raise TrustedRuntimeError("session receipt pointer is invalid")
+                digest = pointer_value.get("session_receipt_sha256")
+                if (
+                    pointer_value.get("schema_version")
+                    != "autonomous_paper_session_evidence_v1"
+                    or not isinstance(digest, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                    or pointer.stem != digest
+                ):
+                    raise TrustedRuntimeError("session receipt pointer is invalid")
+                source = (
+                    evidence_root / "session_receipt" / digest[:2] / f"{digest}.json"
+                )
+                body = source.read_bytes()
+                if (
+                    source.is_symlink()
+                    or len(body) > MAX_STRATEGY_MANIFEST_BYTES
+                    or hashlib.sha256(body).hexdigest() != digest
+                ):
+                    raise TrustedRuntimeError("session receipt content hash is invalid")
+                envelope = json.loads(body.decode("utf-8"))
+                if not isinstance(envelope, dict):
+                    raise TrustedRuntimeError("session receipt envelope is invalid")
+                receipt = envelope.get("payload")
+                if (
+                    envelope.get("schema_version")
+                    != "autonomous_paper_session_evidence_v1"
+                    or envelope.get("kind") != "session_receipt"
+                    or envelope.get("live_money_authority") != LIVE_MONEY_AUTHORITY
+                    or not isinstance(receipt, dict)
+                ):
+                    raise TrustedRuntimeError("session receipt envelope is invalid")
+                session_date = receipt.get("session_date")
+                status = receipt.get("status")
+                reasons = receipt.get("reason_codes")
+                if (
+                    not isinstance(session_date, str)
+                    or not isinstance(reasons, list)
+                    or any(not isinstance(value, str) for value in reasons)
+                ):
+                    raise TrustedRuntimeError("session receipt fields are invalid")
+                if "HARD_DAILY_LOSS_LIMIT" in reasons:
+                    hard_breaches += 1
+                if receipt.get("specification_sha256") != specification_sha256:
+                    specification_unchanged = False
+                if status not in {"COMPLETE", "NO_TRADE"}:
+                    violations += 1
+                    continue
+                if receipt.get("official_context_session_date") != session_date:
+                    raise TrustedRuntimeError("session receipt official date differs")
+                prior = terminals.get(session_date)
+                if prior is not None and prior.get("status") != status:
+                    raise TrustedRuntimeError(
+                        "session has conflicting terminal receipts"
+                    )
+                terminals[session_date] = receipt
+            except Exception:
+                violations += 1
+                complete_reports = False
+    else:
+        complete_reports = False
+
+    stressed_shadow_retained = False
+    report_path = Path(state_root) / "research" / "latest_report.json"
+    if report_path.is_file() and not report_path.is_symlink():
+        try:
+            from .research import load_research_report
+
+            report = load_research_report(report_path)
+            scenarios = report.get("scenarios")
+            scenario_names = (
+                {
+                    str(item.get("scenario"))
+                    for item in scenarios
+                    if isinstance(item, Mapping)
+                }
+                if isinstance(scenarios, list)
+                else set()
+            )
+            stressed_shadow_retained = bool(
+                {"base", "stressed", "severe"}.issubset(scenario_names)
+                and report.get("paper_fills_used_as_alpha_labels") is False
+            )
+        except Exception:
+            stressed_shadow_retained = False
+
+    closed_trades = sum(
+        1 for receipt in terminals.values() if receipt.get("status") == "COMPLETE"
+    )
+    no_trade_sessions = sum(
+        1 for receipt in terminals.values() if receipt.get("status") == "NO_TRADE"
+    )
+    validated_states = {
+        AutonomyState.DETERMINISTIC_CANARY_READY,
+        AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+        AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+        AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+        AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+    }
+    return CanaryStageEvidence(
+        clean_regular_sessions=len(terminals),
+        closed_owner_scoped_trades=closed_trades,
+        retained_no_trade_sessions=no_trade_sessions,
+        unresolved_integrity_violations=violations,
+        complete_session_reports=complete_reports and bool(terminals),
+        canary_hard_daily_limit_breaches=hard_breaches,
+        strategy_specification_unchanged=(specification_unchanged and bool(terminals)),
+        separate_paper_and_stressed_shadow_results=(
+            bool(terminals) and stressed_shadow_retained
+        ),
+        live_endpoint_reachable=False,
+        paper_lifecycle_validated=controller.status().state in validated_states,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowInvocation:
+    return_code: int
+    payload: Mapping[str, object]
+
+
+class WorkflowInvoker(Protocol):
+    def invoke(self, workflow: str, arguments: Sequence[str]) -> WorkflowInvocation: ...
+
+
+@dataclass(slots=True)
+class _OwnedSessionEngine:
+    delegate: object
+    close_resources: tuple[Callable[[], object], ...]
+
+    def run(self, *, max_iterations: int | None = None) -> object:
+        method = getattr(self.delegate, "run", None)
+        if not callable(method):
+            raise TrustedRuntimeError("owned session delegate is invalid")
+        return method(max_iterations=max_iterations)
+
+    def close(self) -> None:
+        first_error: Exception | None = None
+        for close in reversed(self.close_resources):
+            try:
+                close()
+            except Exception as exc:
+                first_error = first_error or exc
+        if first_error is not None:
+            raise TrustedRuntimeError(
+                "session resources did not close cleanly"
+            ) from None
+
+
+class FixedCliWorkflowInvoker:
+    """Invoke only the local fixed CLI with bounded, captured JSON output."""
+
+    _ALLOWLIST = frozenset(
+        {
+            "paper-preflight",
+            "paper-validate-execution",
+            "paper-validate-restart",
+            "nightly",
+            "weekly",
+        }
+    )
+
+    def __init__(self, *, repository_root: Path, state_root: Path) -> None:
+        self.repository_root = Path(repository_root).resolve()
+        self.state_root = Path(state_root).resolve()
+        if self.state_root == self.repository_root or self.state_root.is_symlink():
+            raise TrustedRuntimeError(
+                "runtime state root must be a direct private directory"
+            )
+
+    def invoke(self, workflow: str, arguments: Sequence[str]) -> WorkflowInvocation:
+        if workflow not in self._ALLOWLIST:
+            raise TrustedRuntimeError(
+                "workflow is not in the fixed production allowlist"
+            )
+        command = [
+            sys.executable,
+            "-m",
+            "alpaca_bot.cli",
+            "--state-root",
+            str(self.state_root),
+            workflow,
+            *tuple(str(item) for item in arguments),
+        ]
+        # The child receives the process environment because the existing CLI
+        # needs normal Python/Windows runtime variables.  Trading credentials
+        # are nevertheless read only from the explicit repository-local file.
+        completed = subprocess.run(
+            command,
+            cwd=self.repository_root,
+            check=False,
+            capture_output=True,
+            text=False,
+            timeout=MAX_WORKFLOW_SECONDS,
+        )
+        stdout = completed.stdout or b""
+        if len(stdout) <= 0 or len(stdout) > MAX_WORKFLOW_OUTPUT_BYTES:
+            raise TrustedRuntimeError("workflow returned no bounded machine output")
+        try:
+            decoded = stdout.decode("utf-8")
+            lines = tuple(line for line in decoded.splitlines() if line.strip())
+            payload = json.loads(lines[-1])
+        except (UnicodeError, json.JSONDecodeError, IndexError) as exc:
+            raise TrustedRuntimeError(
+                "workflow output is not one sanitized JSON object"
+            ) from exc
+        if not isinstance(payload, Mapping):
+            raise TrustedRuntimeError("workflow output root must be an object")
+        return WorkflowInvocation(completed.returncode, dict(payload))
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedPhaseResult:
+    phase: str
+    status: str
+    reason_code: str
+    observed_at_utc: datetime
+    source_state: AutonomyState
+    target_state: AutonomyState | None = None
+    transition_facts: Mapping[str, bool] | None = None
+    safety_trip: bool = False
+    workflow: str | None = None
+    due_job_id: str | None = None
+    credentials_read: bool = False
+    broker_clients_created: int | None = 0
+    orders_submitted: int | None = 0
+    execution_lease_active: bool = False
+    full_autonomy_proven: bool = False
+    execution_profile: str = NO_ORDER_PROFILE
+    effective_risk_stage: str = "PAPER_CANARY"
+    risk_policy_sha256: str = PAPER_CANARY_RISK_POLICY_HASH
+    risk_budget_snapshot_sha256: str | None = None
+    percentage_risk_decision_sha256: str | None = None
+    percentage_risk_authority: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "observed_at_utc",
+            _require_utc(self.observed_at_utc, "observed_at_utc"),
+        )
+        if self.target_state is not None and not self.transition_facts:
+            raise TrustedRuntimeError("a transition requires internally verified facts")
+        if self.transition_facts is not None and any(
+            not isinstance(value, bool) for value in self.transition_facts.values()
+        ):
+            raise TrustedRuntimeError("trusted transition facts must be boolean")
+        if self.full_autonomy_proven and not self.execution_lease_active:
+            raise TrustedRuntimeError(
+                "full autonomy requires a currently active executor lease"
+            )
+        if self.execution_profile not in {
+            NO_ORDER_PROFILE,
+            PAPER_VALIDATION_PROFILE,
+            INITIAL_CANARY_PROFILE_ID,
+        }:
+            raise TrustedRuntimeError(
+                "trusted receipt execution profile is not allowlisted"
+            )
+        if (
+            self.full_autonomy_proven
+            and self.execution_profile != INITIAL_CANARY_PROFILE_ID
+        ):
+            raise TrustedRuntimeError(
+                "full autonomy is currently authorized only for the initial bounded canary"
+            )
+        expected_policy_hash = _REGISTERED_DAY_RISK_POLICIES.get(
+            self.effective_risk_stage
+        )
+        if (
+            expected_policy_hash is None
+            or self.risk_policy_sha256 != expected_policy_hash
+        ):
+            raise TrustedRuntimeError(
+                "trusted receipt risk stage and policy hash are not an exact registered pair"
+            )
+        for name in (
+            "risk_policy_sha256",
+            "risk_budget_snapshot_sha256",
+            "percentage_risk_decision_sha256",
+        ):
+            value = getattr(self, name)
+            if value is not None and (
+                len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise TrustedRuntimeError(f"{name} must be lowercase SHA-256")
+        if self.full_autonomy_proven and (
+            not self.percentage_risk_authority
+            or self.risk_budget_snapshot_sha256 is None
+            or self.percentage_risk_decision_sha256 is None
+        ):
+            raise TrustedRuntimeError(
+                "full autonomy requires current percentage-risk snapshot and decision proofs"
+            )
+
+    @property
+    def receipt(self) -> dict[str, object]:
+        material = {
+            "schema_version": 1,
+            "producer_id": RUNTIME_PRODUCER_ID,
+            "policy_hash": POLICY_HASH,
+            "strategy_id": STRATEGY_ID,
+            "phase": self.phase,
+            "status": self.status,
+            "reason_code": self.reason_code,
+            "observed_at_utc": self.observed_at_utc,
+            "source_state": self.source_state.value,
+            "target_state": None
+            if self.target_state is None
+            else self.target_state.value,
+            "workflow": self.workflow,
+            "due_job_id": self.due_job_id,
+            "credentials_read": self.credentials_read,
+            "broker_clients_created": self.broker_clients_created,
+            "orders_submitted": self.orders_submitted,
+            "execution_lease_active": self.execution_lease_active,
+            "full_autonomy_proven": self.full_autonomy_proven,
+            "execution_profile": self.execution_profile,
+            "effective_risk_stage": self.effective_risk_stage,
+            "risk_policy_sha256": self.risk_policy_sha256,
+            "risk_budget_snapshot_sha256": self.risk_budget_snapshot_sha256,
+            "percentage_risk_decision_sha256": self.percentage_risk_decision_sha256,
+            "percentage_risk_authority": self.percentage_risk_authority,
+            "production_paper_risk_profile": PRODUCTION_PAPER_RISK_PROFILE,
+            "github_runtime_authority": GITHUB_RUNTIME_AUTHORITY,
+            "automatic_git_pull": False,
+            "automatic_source_mutation": False,
+            "automatic_pr_merge": False,
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+        }
+        return dict(_jsonable({**material, "receipt_sha256": _sha256(material)}))  # type: ignore[arg-type]
+
+
+class PhaseWorkStore:
+    """Durable, sanitized due-work and trusted-receipt registry."""
+
+    def __init__(self, database: Path) -> None:
+        self.database = Path(database)
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with self._connection() as connection:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS autonomy_due_work_v1 (
+                    job_id TEXT PRIMARY KEY,
+                    phase TEXT NOT NULL,
+                    work_kind TEXT NOT NULL,
+                    scheduled_for_utc TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS autonomy_phase_receipts_v1 (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phase TEXT NOT NULL,
+                    receipt_sha256 TEXT NOT NULL UNIQUE,
+                    receipt_json TEXT NOT NULL,
+                    observed_at_utc TEXT NOT NULL
+                );
+                """
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.database, timeout=5.0)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=WAL")
+        return connection
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def persist_due(
+        self,
+        *,
+        phase: str,
+        work_kind: str,
+        scheduled_for_utc: datetime,
+        reason_code: str,
+        now_utc: datetime,
+    ) -> str:
+        scheduled = _require_utc(scheduled_for_utc, "scheduled_for_utc")
+        now = _require_utc(now_utc, "now_utc")
+        job_id = (
+            "autowork_"
+            + _sha256(
+                {
+                    "policy_hash": POLICY_HASH,
+                    "phase": phase,
+                    "work_kind": work_kind,
+                    "scheduled_for_utc": scheduled,
+                }
+            )[:32]
+        )
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO autonomy_due_work_v1
+                    (job_id,phase,work_kind,scheduled_for_utc,state,reason_code,created_at_utc,updated_at_utc)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    reason_code=excluded.reason_code,
+                    updated_at_utc=excluded.updated_at_utc
+                """,
+                (
+                    job_id,
+                    phase,
+                    work_kind,
+                    scheduled.isoformat(),
+                    "DUE",
+                    reason_code,
+                    now.isoformat(),
+                    now.isoformat(),
+                ),
+            )
+        return job_id
+
+    def complete_due(self, job_id: str, *, now_utc: datetime) -> None:
+        now = _require_utc(now_utc, "now_utc")
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE autonomy_due_work_v1 SET state='COMPLETED',updated_at_utc=? WHERE job_id=?",
+                (now.isoformat(), job_id),
+            )
+
+    def append_receipt(self, receipt: Mapping[str, object]) -> None:
+        claimed = str(receipt.get("receipt_sha256", ""))
+        material = {
+            key: value for key, value in receipt.items() if key != "receipt_sha256"
+        }
+        if claimed != _sha256(material):
+            raise TrustedRuntimeError("trusted phase receipt hash is invalid")
+        observed = str(receipt.get("observed_at_utc", ""))
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO autonomy_phase_receipts_v1
+                    (phase,receipt_sha256,receipt_json,observed_at_utc)
+                VALUES(?,?,?,?)
+                """,
+                (str(receipt["phase"]), claimed, _canonical(receipt), observed),
+            )
+
+    def status(self) -> dict[str, object]:
+        with self._connection() as connection:
+            integrity = connection.execute("PRAGMA quick_check").fetchone()
+            due = connection.execute(
+                "SELECT COUNT(*) FROM autonomy_due_work_v1 WHERE state='DUE'"
+            ).fetchone()
+            row = connection.execute(
+                "SELECT receipt_json FROM autonomy_phase_receipts_v1 ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            phase_rows = connection.execute(
+                """
+                SELECT receipts.phase,receipts.receipt_json
+                FROM autonomy_phase_receipts_v1 AS receipts
+                INNER JOIN (
+                    SELECT phase,MAX(sequence) AS latest_sequence
+                    FROM autonomy_phase_receipts_v1 GROUP BY phase
+                ) AS latest ON latest.latest_sequence=receipts.sequence
+                """
+            ).fetchall()
+        latest = None if row is None else json.loads(str(row["receipt_json"]))
+        if latest is not None:
+            claimed = str(latest.get("receipt_sha256", ""))
+            material = {
+                key: value for key, value in latest.items() if key != "receipt_sha256"
+            }
+            if claimed != _sha256(material):
+                raise TrustedRuntimeError("stored trusted receipt was altered")
+        latest_by_phase: dict[str, object] = {}
+        for phase_row in phase_rows:
+            document = json.loads(str(phase_row["receipt_json"]))
+            claimed = str(document.get("receipt_sha256", ""))
+            material = {
+                key: value for key, value in document.items() if key != "receipt_sha256"
+            }
+            if claimed != _sha256(material):
+                raise TrustedRuntimeError("stored per-phase receipt was altered")
+            latest_by_phase[str(phase_row["phase"])] = document
+        return {
+            "integrity_ok": integrity is not None and str(integrity[0]).lower() == "ok",
+            "due_job_count": 0 if due is None else int(due[0]),
+            "latest_receipt": latest,
+            "latest_receipts_by_phase": latest_by_phase,
+        }
+
+
+class ProductionPhaseRunner:
+    """State-aware dispatcher whose positive facts come from fixed validators."""
+
+    def __init__(
+        self,
+        *,
+        state_root: Path,
+        repository_root: Path,
+        now: Callable[[], datetime] | None = None,
+        invoker: WorkflowInvoker | None = None,
+        adaptive_governance: object | None = None,
+        controller: AutonomyController | None = None,
+        session_engine_factory: Callable[[], object] | None = None,
+        risk_recovery_observer: Callable[[], Mapping[str, object]] | None = None,
+    ) -> None:
+        self.state_root = Path(state_root).resolve()
+        self.repository_root = Path(repository_root).resolve()
+        self._now = now or (lambda: datetime.now(UTC))
+        self.invoker = invoker or FixedCliWorkflowInvoker(
+            repository_root=self.repository_root,
+            state_root=self.state_root,
+        )
+        self.work = PhaseWorkStore(self.state_root / "autonomy" / "phase_work.sqlite3")
+        self.controller = controller
+        self._session_engine_factory = session_engine_factory
+        self._risk_recovery_observer = risk_recovery_observer
+        if adaptive_governance is None:
+            # No machine-evidence authority is installed by default.  The
+            # durable governance engine therefore remains SHADOW_ONLY while
+            # still performing journal verification and stale-evidence
+            # demotion.  Arbitrary local JSON can never become gate authority.
+            from .adaptive_governance import AutomaticAdaptiveGovernance
+
+            adaptive_governance = AutomaticAdaptiveGovernance(
+                self.state_root / "autonomy" / "adaptive_governance.sqlite3",
+                now=self._now,
+            )
+        self.adaptive_governance = adaptive_governance
+
+    def _now_utc(self) -> datetime:
+        return _require_utc(self._now(), "runtime clock")
+
+    def status(self) -> dict[str, object]:
+        return {
+            **self.work.status(),
+            "adaptive_governance": self._adaptive_governance_status(),
+        }
+
+    def _adaptive_artifact_ids(self) -> tuple[str, ...]:
+        events_method = getattr(self.adaptive_governance, "ledger_events", None)
+        if not callable(events_method):
+            raise TrustedRuntimeError("adaptive governance journal is unavailable")
+        events = events_method()
+        artifact_ids: list[str] = []
+        for event in events:
+            payload = event.get("payload") if isinstance(event, Mapping) else None
+            state = (
+                payload.get("artifact_state") if isinstance(payload, Mapping) else None
+            )
+            artifact_id = (
+                state.get("artifact_id") if isinstance(state, Mapping) else None
+            )
+            if isinstance(artifact_id, str) and artifact_id not in artifact_ids:
+                artifact_ids.append(artifact_id)
+        return tuple(artifact_ids)
+
+    def _adaptive_governance_status(self) -> dict[str, object]:
+        try:
+            artifact_ids = self._adaptive_artifact_ids()
+            snapshots: list[dict[str, object]] = []
+            authority_method = getattr(
+                self.adaptive_governance, "authority_snapshot", None
+            )
+            if not callable(authority_method):
+                raise TrustedRuntimeError(
+                    "adaptive governance authority is unavailable"
+                )
+            for artifact_id in artifact_ids:
+                value = authority_method(artifact_id)
+                snapshots.append(
+                    {
+                        "artifact_id": str(getattr(value, "artifact_id", artifact_id)),
+                        "artifact_sha256": getattr(value, "artifact_sha256", None),
+                        "stage": str(getattr(value, "stage", "RESEARCH")),
+                        "adaptive_model_authority": str(
+                            getattr(value, "adaptive_model_authority", "SHADOW_ONLY")
+                        ),
+                        "paper_overlay_enabled": bool(
+                            getattr(value, "paper_overlay_enabled", False)
+                        ),
+                        "reason_code": str(
+                            getattr(value, "reason_code", "GOVERNANCE_STATUS_UNKNOWN")
+                        ),
+                    }
+                )
+            return {
+                "status": "VERIFIED" if artifact_ids else "NO_GOVERNED_ARTIFACT",
+                "integrity_ok": True,
+                "artifact_count": len(artifact_ids),
+                "artifacts": snapshots,
+                "machine_evidence_authority": "NOT_CONFIGURED_FAIL_CLOSED",
+                "automatic_advancement": "HELD_SHADOW_ONLY",
+                "automatic_demotion": "ENABLED_FOR_REGISTERED_ARTIFACTS",
+            }
+        except Exception:
+            return {
+                "status": "INTEGRITY_FAILED",
+                "integrity_ok": False,
+                "artifact_count": 0,
+                "artifacts": [],
+                "machine_evidence_authority": "NOT_CONFIGURED_FAIL_CLOSED",
+                "automatic_advancement": "DISABLED_FAIL_CLOSED",
+                "automatic_demotion": "UNAVAILABLE",
+            }
+
+    def _maintain_adaptive_governance(self) -> dict[str, object]:
+        """Invoke durable startup recovery/demotion for every known artifact."""
+
+        recover_method = getattr(self.adaptive_governance, "recover_on_startup", None)
+        if not callable(recover_method):
+            raise TrustedRuntimeError("adaptive governance recovery is unavailable")
+        for artifact_id in self._adaptive_artifact_ids():
+            recover_method(artifact_id)
+        status = self._adaptive_governance_status()
+        if status.get("integrity_ok") is not True:
+            raise TrustedRuntimeError("adaptive governance integrity failed")
+        return status
+
+    def run_phase(
+        self,
+        phase: str,
+        *,
+        state: AutonomyState,
+        scheduled_for_utc: datetime,
+    ) -> TrustedPhaseResult:
+        now = self._now_utc()
+        scheduled = _require_utc(scheduled_for_utc, "scheduled_for_utc")
+        if (
+            phase in {"premarket", "session"}
+            and state is AutonomyState.READ_ONLY_PREFLIGHT
+        ):
+            result = self._run_preflight(phase, state, now, scheduled)
+        elif phase == "session" and state is AutonomyState.PAPER_LIFECYCLE_VALIDATION:
+            result = self._run_paper_validation(state, now, scheduled, phase=phase)
+        elif phase == "session" and state in _SESSION_PHASE_STATES:
+            result = self._run_autonomous_session(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                now=now,
+                max_iterations=None,
+            )
+        elif phase == "session-end" and state in _SESSION_PHASE_STATES:
+            result = self._run_autonomous_session(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                now=now,
+                max_iterations=1,
+            )
+        elif phase == "nightly":
+            result = self._run_learning("nightly", state, now, scheduled)
+        elif phase == "weekly":
+            result = self._run_learning("weekly", state, now, scheduled)
+        elif phase == "watchdog" and state is AutonomyState.READ_ONLY_PREFLIGHT:
+            # Task times are wake-up hints only.  The five-minute watchdog can
+            # claim a persisted next-RTH preflight after a missed trigger or a
+            # host-timezone/DST change; the official provider calendar remains
+            # the authority inside the fixed preflight validator.
+            result = self._run_preflight(phase, state, now, scheduled)
+        elif phase == "watchdog" and state is AutonomyState.PAPER_LIFECYCLE_VALIDATION:
+            result = self._run_paper_validation(state, now, scheduled, phase=phase)
+        elif (
+            phase in {"session-end", "watchdog"}
+            and state is AutonomyState.SAFE_DISABLED_STATE
+        ):
+            result = self._run_safe_disabled_risk_recovery(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                now=now,
+            )
+        elif phase == "watchdog" and state in _SESSION_PHASE_STATES:
+            result = self._run_autonomous_session(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                now=now,
+                max_iterations=1,
+            )
+        elif phase == "watchdog":
+            snapshot = self.work.status()
+            result = TrustedPhaseResult(
+                phase=phase,
+                status="CONTROL_PLANE_INTEGRITY_VERIFIED",
+                reason_code="TRUSTED_RUNTIME_INTEGRITY_OK",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="internal-integrity",
+                full_autonomy_proven=False,
+            )
+            if snapshot.get("integrity_ok") is not True:
+                result = TrustedPhaseResult(
+                    phase=phase,
+                    status="BLOCKED_SAFE",
+                    reason_code="TRUSTED_RUNTIME_INTEGRITY_FAILED",
+                    observed_at_utc=now,
+                    source_state=state,
+                    safety_trip=state
+                    not in {
+                        AutonomyState.BOOTSTRAP_REQUIRED,
+                        AutonomyState.NO_NEW_ENTRIES,
+                        AutonomyState.RECONCILE,
+                        AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                        AutonomyState.SAFE_DISABLED_STATE,
+                    },
+                )
+        else:
+            result = TrustedPhaseResult(
+                phase=phase,
+                status="NO_APPLICABLE_WORK",
+                reason_code="STATE_PHASE_NOT_APPLICABLE",
+                observed_at_utc=now,
+                source_state=state,
+            )
+        self.work.append_receipt(result.receipt)
+        return result
+
+    def _observe_safe_disabled_risk_recovery(self) -> Mapping[str, object]:
+        """Run one GET-only, official-session recovery observation.
+
+        This composition has no broker write interface. It is used only after
+        owner-scoped cleanup has already reached ``SAFE_DISABLED_STATE``.
+        """
+
+        if self.controller is None:
+            raise TrustedRuntimeError("risk recovery controller is unavailable")
+        api_key, secret_key, risk_cap = _require_private_paper_credentials(
+            self.repository_root / ".env"
+        )
+        from .broker import AlpacaPaperPreflightClient
+        from .market_calendar import NEW_YORK
+        from .market_data_adapter import AlpacaOfficialCalendarRest
+        from .production_risk import ProductionPaperRiskSnapshotSource
+        from .storage import CoreStore
+
+        now = self._now_utc()
+        risk_store = CoreStore(self.state_root / "core.sqlite3")
+        try:
+            source = ProductionPaperRiskSnapshotSource(
+                read_client=AlpacaPaperPreflightClient(
+                    api_key=api_key,
+                    secret_key=secret_key,
+                ),
+                store=risk_store,
+                state_root=self.state_root,
+                clock=self._now,
+                paper_risk_capital_ceiling=risk_cap,
+            )
+            before = source.governance_status()
+            if before.get("safe_disabled_research_only") is True:
+                return {
+                    "status": "SAFE_DISABLED_RESEARCH_ONLY",
+                    "reason_code": "FIVE_PERCENT_DRAWDOWN_RESEARCH_ONLY",
+                    "paper_host": PAPER_HOST,
+                    "broker_write_authority": "NONE",
+                    "next_run_at_utc": None,
+                }
+
+            local_day = now.astimezone(NEW_YORK).date()
+            start_day = local_day - timedelta(days=10)
+            end_day = local_day + timedelta(days=10)
+            calendar = AlpacaOfficialCalendarRest(
+                api_key=api_key,
+                secret_key=secret_key,
+                clock=self._now,
+            ).calendar(
+                start_day,
+                end_day,
+                deadline_at_utc=now + timedelta(seconds=10),
+            )
+            sessions = tuple(
+                session
+                for offset in range((end_day - start_day).days + 1)
+                if (session := calendar.session_on(start_day + timedelta(days=offset)))
+                is not None
+            )
+            disabled_at = self.controller.status().last_transition_at_utc
+            eligible = tuple(
+                session
+                for session in sessions
+                if session.open_utc > disabled_at and session.close_utc <= now
+            )
+            future = tuple(session for session in sessions if session.open_utc > now)
+            next_run = min(
+                (session.open_utc for session in future),
+                default=now + timedelta(days=1),
+            )
+            if not eligible:
+                return {
+                    "status": "RECOVERY_PENDING",
+                    "reason_code": "NEXT_ELIGIBLE_CLEAN_SESSION_NOT_COMPLETE",
+                    "paper_host": PAPER_HOST,
+                    "broker_write_authority": "NONE",
+                    "next_run_at_utc": next_run,
+                }
+
+            after = source.record_completed_clean_session(
+                max(eligible, key=lambda x: x.close_utc)
+            )
+            if after.get("safe_disabled_research_only") is True:
+                return {
+                    "status": "SAFE_DISABLED_RESEARCH_ONLY",
+                    "reason_code": "FIVE_PERCENT_DRAWDOWN_RESEARCH_ONLY",
+                    "paper_host": PAPER_HOST,
+                    "broker_write_authority": "NONE",
+                    "next_run_at_utc": None,
+                }
+            if after.get("drawdown_lock_active") is True:
+                return {
+                    "status": "RECOVERY_PENDING",
+                    "reason_code": "FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE",
+                    "paper_host": PAPER_HOST,
+                    "broker_write_authority": "NONE",
+                    "next_run_at_utc": next_run,
+                    "clean_recovery_sessions_remaining": after.get(
+                        "clean_recovery_sessions_remaining"
+                    ),
+                }
+            return {
+                "status": "RECOVERY_COMPLETE",
+                "reason_code": "FIXED_RISK_RECOVERY_GATES_COMPLETE",
+                "paper_host": PAPER_HOST,
+                "broker_write_authority": "NONE",
+                "next_run_at_utc": None,
+            }
+        finally:
+            risk_store.close()
+
+    def _run_safe_disabled_risk_recovery(
+        self,
+        *,
+        phase: str,
+        state: AutonomyState,
+        scheduled: datetime,
+        now: datetime,
+    ) -> TrustedPhaseResult:
+        try:
+            observer = (
+                self._risk_recovery_observer
+                or self._observe_safe_disabled_risk_recovery
+            )
+            observation = observer()
+        except Exception:
+            return self._persist_due(
+                phase=phase,
+                state=state,
+                scheduled=scheduled + timedelta(days=1),
+                work_kind="GET_ONLY_FIXED_RISK_RECOVERY",
+                reason_code="FIXED_RISK_RECOVERY_OBSERVATION_UNAVAILABLE",
+                now=now,
+            )
+        if (
+            observation.get("paper_host") != PAPER_HOST
+            or observation.get("broker_write_authority") != "NONE"
+        ):
+            raise TrustedRuntimeError(
+                "risk recovery observation lost its GET-only binding"
+            )
+        status = observation.get("status")
+        reason = str(observation.get("reason_code", "RISK_RECOVERY_STATUS_INVALID"))
+        if status == "SAFE_DISABLED_RESEARCH_ONLY":
+            return TrustedPhaseResult(
+                phase=phase,
+                status="SAFE_DISABLED",
+                reason_code=reason,
+                observed_at_utc=now,
+                source_state=state,
+                workflow="get-only-fixed-risk-recovery",
+                credentials_read=True,
+                broker_clients_created=1,
+                orders_submitted=0,
+            )
+        if status == "RECOVERY_PENDING":
+            due = observation.get("next_run_at_utc")
+            next_run = (
+                due if isinstance(due, datetime) else scheduled + timedelta(days=1)
+            )
+            return self._persist_due(
+                phase=phase,
+                state=state,
+                scheduled=_require_utc(next_run, "risk recovery next run"),
+                work_kind="GET_ONLY_FIXED_RISK_RECOVERY",
+                reason_code=reason,
+                now=now,
+            )
+        if status != "RECOVERY_COMPLETE":
+            raise TrustedRuntimeError("risk recovery observation status is invalid")
+        return TrustedPhaseResult(
+            phase=phase,
+            status="TRUSTED_TRANSITION_READY",
+            reason_code=reason,
+            observed_at_utc=now,
+            source_state=state,
+            target_state=AutonomyState.READ_ONLY_PREFLIGHT,
+            transition_facts={
+                "bootstrap_receipt_valid": True,
+                "fault_cleared": True,
+                "state_integrity_verified": True,
+                "paper_host_exact": True,
+                "live_endpoint_absent": True,
+                "executor_lease_available": True,
+            },
+            workflow="get-only-fixed-risk-recovery",
+            credentials_read=True,
+            broker_clients_created=1,
+            orders_submitted=0,
+        )
+
+    def _run_autonomous_session(
+        self,
+        *,
+        phase: str,
+        state: AutonomyState,
+        scheduled: datetime,
+        now: datetime,
+        max_iterations: int | None,
+    ) -> TrustedPhaseResult:
+        if self._session_engine_factory is None and self.controller is None:
+            return self._persist_due(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                work_kind=(
+                    "AUTONOMOUS_CANARY_SESSION"
+                    if phase == "session"
+                    else "OWNER_SCOPED_SESSION_WATCHDOG"
+                ),
+                reason_code="SESSION_RUNNER_NOT_CONFIGURED",
+                now=now,
+            )
+        try:
+            engine = (
+                self._session_engine_factory()
+                if self._session_engine_factory is not None
+                else self._build_production_session_engine()
+            )
+            run = getattr(engine, "run", None)
+            if not callable(run):
+                raise TrustedRuntimeError("session engine has no bounded run method")
+            try:
+                session_result = (
+                    run()
+                    if max_iterations is None
+                    else run(max_iterations=max_iterations)
+                )
+            finally:
+                close = getattr(engine, "close", None)
+                if callable(close):
+                    close()
+            return self._trusted_session_result(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                now=now,
+                session_result=session_result,
+            )
+        except Exception:
+            current_state = (
+                self.controller.status().state if self.controller is not None else state
+            )
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+                observed_at_utc=now,
+                source_state=state,
+                safety_trip=(
+                    current_state is state
+                    and state
+                    in {
+                        AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                        AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                        AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                        AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                    }
+                ),
+                workflow="autonomous-paper-session",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=None,
+                execution_profile=INITIAL_CANARY_PROFILE_ID,
+            )
+
+    def _trusted_session_result(
+        self,
+        *,
+        phase: str,
+        state: AutonomyState,
+        scheduled: datetime,
+        now: datetime,
+        session_result: object,
+    ) -> TrustedPhaseResult:
+        to_mapping = getattr(session_result, "to_mapping", None)
+        if not callable(to_mapping):
+            raise TrustedRuntimeError("session result has no sanitized mapping")
+        value = to_mapping()
+        if not isinstance(value, Mapping):
+            raise TrustedRuntimeError("session result mapping is invalid")
+        reasons = value.get("reason_codes")
+        effective_risk_stage = value.get("active_risk_stage")
+        risk_policy_sha256 = value.get("risk_policy_sha256")
+        registered_policy_hash = (
+            _REGISTERED_DAY_RISK_POLICIES.get(effective_risk_stage)
+            if isinstance(effective_risk_stage, str)
+            else None
+        )
+        if (
+            value.get("paper_host") != PAPER_HOST
+            or value.get("live_money_authority") != LIVE_MONEY_AUTHORITY
+            or value.get("strategy_id") != STRATEGY_ID
+            or value.get("execution_profile") != INITIAL_CANARY_PROFILE_ID
+            or registered_policy_hash is None
+            or risk_policy_sha256 != registered_policy_hash
+            or value.get("production_position_sizing_method")
+            != "FIXED_FRACTIONAL_STOP_RISK"
+            or value.get("github_runtime_authority") != GITHUB_RUNTIME_AUTHORITY
+            or not isinstance(reasons, list)
+            or not reasons
+            or any(not isinstance(item, str) or not item for item in reasons)
+        ):
+            raise TrustedRuntimeError("session result lost a fixed production binding")
+        status = str(value.get("status", ""))
+        allowed = {
+            "NEXT_SESSION_DUE",
+            "WAITING_FOR_OPEN",
+            "SCANNING",
+            "NO_TRADE",
+            "ENTRY_SUBMITTED",
+            "POSITION_MANAGED",
+            "COMPLETE",
+            "RECOVERY_DUE",
+            "SAFE_DISABLED",
+            "BLOCKED_SAFE",
+        }
+        if status not in allowed:
+            raise TrustedRuntimeError("session result status is not allowlisted")
+        broker_mutations = value.get("broker_mutations")
+        if (
+            isinstance(broker_mutations, bool)
+            or not isinstance(broker_mutations, int)
+            or broker_mutations < 0
+        ):
+            raise TrustedRuntimeError("session broker mutation count is invalid")
+        risk_snapshot = value.get("risk_budget_snapshot_sha256")
+        risk_decision = value.get("percentage_risk_decision_sha256")
+        percentage_authority = value.get("percentage_risk_authority") is True
+        common = {
+            "phase": phase,
+            "reason_code": str(reasons[0]),
+            "observed_at_utc": _require_utc(
+                getattr(session_result, "observed_at_utc", now),
+                "session result observed_at_utc",
+            ),
+            "source_state": state,
+            "workflow": "autonomous-paper-session",
+            "credentials_read": True,
+            "broker_clients_created": None,
+            "orders_submitted": None,
+            "execution_lease_active": bool(value.get("execution_lease_active", False)),
+            "full_autonomy_proven": bool(value.get("full_autonomy_proven", False)),
+            "execution_profile": INITIAL_CANARY_PROFILE_ID,
+            "effective_risk_stage": effective_risk_stage,
+            "risk_policy_sha256": risk_policy_sha256,
+            "risk_budget_snapshot_sha256": (
+                risk_snapshot if isinstance(risk_snapshot, str) else None
+            ),
+            "percentage_risk_decision_sha256": (
+                risk_decision if isinstance(risk_decision, str) else None
+            ),
+            "percentage_risk_authority": percentage_authority,
+        }
+        due_statuses = {
+            "NEXT_SESSION_DUE",
+            "WAITING_FOR_OPEN",
+            "SCANNING",
+            "ENTRY_SUBMITTED",
+            "POSITION_MANAGED",
+            "RECOVERY_DUE",
+        }
+        if status in due_statuses:
+            next_value = getattr(session_result, "next_run_at_utc", None)
+            next_run = (
+                _require_utc(next_value, "session next run")
+                if isinstance(next_value, datetime)
+                else scheduled
+            )
+            job_id = self.work.persist_due(
+                phase=phase,
+                work_kind=(
+                    "OWNER_SCOPED_SESSION_RECOVERY"
+                    if status == "RECOVERY_DUE"
+                    else "AUTONOMOUS_CANARY_SESSION"
+                ),
+                scheduled_for_utc=next_run,
+                reason_code=str(reasons[0]),
+                now_utc=now,
+            )
+            return TrustedPhaseResult(
+                status="DUE_WORK_PERSISTED",
+                due_job_id=job_id,
+                **common,
+            )
+        if status in {"BLOCKED_SAFE", "SAFE_DISABLED"}:
+            current_state = (
+                self.controller.status().state if self.controller is not None else state
+            )
+            return TrustedPhaseResult(
+                status=status,
+                safety_trip=(
+                    current_state is state
+                    and state
+                    in {
+                        AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                        AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                        AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                        AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                    }
+                ),
+                **common,
+            )
+        return TrustedPhaseResult(
+            status=(
+                "TRUSTED_SESSION_COMPLETE"
+                if status == "COMPLETE"
+                else "TRUSTED_SESSION_NO_TRADE"
+            ),
+            **common,
+        )
+
+    def _build_production_session_engine(self) -> object:
+        """Lazily compose fixed-origin paper data, risk, stream, and stack paths."""
+
+        if self.controller is None:
+            raise TrustedRuntimeError("production session controller is unavailable")
+        api_key, secret_key, risk_cap = _require_private_paper_credentials(
+            self.repository_root / ".env"
+        )
+        from .autonomous_session import (
+            AlpacaRestSessionDataSource,
+            BoundedPaperTradeUpdatePoller,
+            ScheduledPaperSessionEngine,
+        )
+        from .broker import AlpacaPaperPreflightClient
+        from .market_data_adapter import (
+            AlpacaMarketDataRest,
+            AlpacaOfficialCalendarRest,
+        )
+        from .paper_streams import AlpacaPaperTradeUpdatesObserver
+        from .production_risk import ProductionPaperRiskSnapshotSource
+        from .storage import CoreStore
+
+        manifest = load_frozen_strategy_manifest_binding(
+            repository_root=self.repository_root
+        )
+        read_client = AlpacaPaperPreflightClient(
+            api_key=api_key,
+            secret_key=secret_key,
+        )
+        risk_store = CoreStore(self.state_root / "core.sqlite3")
+        risk_source = ProductionPaperRiskSnapshotSource(
+            read_client=read_client,
+            store=risk_store,
+            state_root=self.state_root,
+            clock=self._now,
+            paper_risk_capital_ceiling=risk_cap,
+        )
+        try:
+            risk_source.governance_status()
+        except FileNotFoundError:
+            promotion_evidence = None
+        else:
+            promotion_evidence = _derive_canary_stage_evidence(
+                state_root=self.state_root,
+                specification_sha256=manifest.specification_sha256,
+                controller=self.controller,
+            )
+        session_risk_policy = risk_source.active_policy(promotion_evidence)
+        data_source = AlpacaRestSessionDataSource(
+            calendar_rest=AlpacaOfficialCalendarRest(
+                api_key=api_key,
+                secret_key=secret_key,
+                clock=self._now,
+            ),
+            market_data_rest=AlpacaMarketDataRest(
+                api_key=api_key,
+                secret_key=secret_key,
+                clock=self._now,
+            ),
+            specification_sha256=manifest.specification_sha256,
+        )
+        trade_updates = BoundedPaperTradeUpdatePoller(
+            AlpacaPaperTradeUpdatesObserver(
+                api_key,
+                secret_key,
+                clock=self._now,
+            ),
+            ttl_seconds=1,
+        )
+
+        def stack_factory(
+            *,
+            run_id: str,
+            symbol: str,
+            candidate_authority: object,
+            recovery_required: bool,
+        ) -> ProductionCanaryStack:
+            return compose_production_canary_stack(
+                state_root=self.state_root,
+                controller=self.controller,  # type: ignore[arg-type]
+                api_key=api_key,
+                secret_key=secret_key,
+                run_id=run_id,
+                symbol=symbol,
+                candidate_authority=candidate_authority,
+                cleanup_only=recovery_required,
+                clock=self._now,
+            )
+
+        return _OwnedSessionEngine(
+            delegate=ScheduledPaperSessionEngine(
+                state_root=self.state_root,
+                controller=self.controller,
+                data_source=data_source,
+                risk_snapshot_source=risk_source,
+                stack_factory=stack_factory,
+                trade_updates=trade_updates,
+                specification_sha256=manifest.specification_sha256,
+                manifest_byte_sha256=manifest.manifest_byte_sha256,
+                risk_policy=session_risk_policy,
+                now=self._now,
+            ),
+            close_resources=(risk_store.close,),
+        )
+
+    def _persist_due(
+        self,
+        *,
+        phase: str,
+        state: AutonomyState,
+        scheduled: datetime,
+        work_kind: str,
+        reason_code: str,
+        now: datetime,
+    ) -> TrustedPhaseResult:
+        job_id = self.work.persist_due(
+            phase=phase,
+            work_kind=work_kind,
+            scheduled_for_utc=scheduled,
+            reason_code=reason_code,
+            now_utc=now,
+        )
+        return TrustedPhaseResult(
+            phase=phase,
+            status="DUE_WORK_PERSISTED",
+            reason_code=reason_code,
+            observed_at_utc=now,
+            source_state=state,
+            due_job_id=job_id,
+        )
+
+    def _run_preflight(
+        self,
+        phase: str,
+        state: AutonomyState,
+        now: datetime,
+        scheduled: datetime,
+    ) -> TrustedPhaseResult:
+        env_path = self.repository_root / ".env"
+        invocation = self.invoker.invoke(
+            "paper-preflight",
+            (
+                "--profile",
+                "smoke",
+                "--symbol",
+                "SPY",
+                "--stream-ttl-seconds",
+                "5",
+                "--env-file",
+                str(env_path),
+            ),
+        )
+        payload = invocation.payload
+        gates = payload.get("gates")
+        gate_map = (
+            {
+                str(item.get("gate")): item.get("passed")
+                for item in gates
+                if isinstance(item, Mapping)
+            }
+            if isinstance(gates, list)
+            else {}
+        )
+        market_closed_only = (
+            payload.get("status") == "BLOCKED_SAFELY"
+            and gate_map.get("market_open") is False
+            and gate_map.get("official_calendar_open") is False
+        )
+        if market_closed_only:
+            return self._persist_due(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                work_kind="READ_ONLY_PREFLIGHT_NEXT_RTH",
+                reason_code="OFFICIAL_SESSION_CLOSED",
+                now=now,
+            )
+        valid = (
+            invocation.return_code == 0
+            and payload.get("status") == "PASSED"
+            and payload.get("paper_host") == PAPER_HOST
+            and payload.get("orders_submitted") == 0
+            and payload.get("secret_values_included") is False
+            and _REQUIRED_PREFLIGHT_GATES.issubset(gate_map)
+            and all(gate_map[name] is True for name in _REQUIRED_PREFLIGHT_GATES)
+        )
+        if not valid:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="READ_ONLY_PREFLIGHT_NOT_VERIFIED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="paper-preflight",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=0,
+            )
+        return TrustedPhaseResult(
+            phase=phase,
+            status="TRUSTED_TRANSITION_READY",
+            reason_code="READ_ONLY_PREFLIGHT_PASSED",
+            observed_at_utc=now,
+            source_state=state,
+            target_state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+            transition_facts={
+                "read_only_preflight_passed": True,
+                "account_binding_verified": True,
+                "official_session_calendar_loaded": True,
+                "data_streams_healthy": True,
+                "reconciliation_clean": True,
+                "broker_positions_flat": True,
+                "open_orders_zero": True,
+                "unresolved_intents_zero": True,
+            },
+            workflow="paper-preflight",
+            credentials_read=True,
+            broker_clients_created=None,
+            orders_submitted=0,
+        )
+
+    def _run_paper_validation(
+        self,
+        state: AutonomyState,
+        now: datetime,
+        scheduled: datetime,
+        *,
+        phase: str,
+    ) -> TrustedPhaseResult:
+        env_path = self.repository_root / ".env"
+        # The existing lifecycle command correctly requires a read-only
+        # preflight receipt no older than five minutes.  Never rely on the
+        # earlier state transition's historical receipt: refresh it in this
+        # same scheduled worker immediately before any paper mutation.
+        fresh_preflight = self._run_preflight(phase, state, now, scheduled)
+        if fresh_preflight.status != "TRUSTED_TRANSITION_READY":
+            if fresh_preflight.due_job_id is not None:
+                return TrustedPhaseResult(
+                    phase=phase,
+                    status="DUE_WORK_PERSISTED",
+                    reason_code="FRESH_PREFLIGHT_AWAITING_NEXT_RTH",
+                    observed_at_utc=now,
+                    source_state=state,
+                    due_job_id=fresh_preflight.due_job_id,
+                    credentials_read=fresh_preflight.credentials_read,
+                    broker_clients_created=fresh_preflight.broker_clients_created,
+                    orders_submitted=0,
+                )
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="FRESH_PREFLIGHT_NOT_VERIFIED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="paper-preflight",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=0,
+            )
+        lifecycle = self.invoker.invoke(
+            "paper-validate-execution",
+            (
+                "--symbol",
+                "SPY",
+                "--max-notional",
+                "25",
+                "--ttl-seconds",
+                "600",
+                "--state-timeout-seconds",
+                "10",
+                "--confirm",
+                VALIDATION_CONFIRMATION,
+                "--env-file",
+                str(env_path),
+            ),
+        )
+        payload = lifecycle.payload
+        if (
+            payload.get("status") == "BLOCKED_SAFELY"
+            and "MARKET" in str(payload.get("message", "")).upper()
+        ):
+            return self._persist_due(
+                phase=phase,
+                state=state,
+                scheduled=scheduled,
+                work_kind="PAPER_LIFECYCLE_NEXT_RTH",
+                reason_code="OFFICIAL_SESSION_CLOSED",
+                now=now,
+            )
+        lifecycle_valid = (
+            lifecycle.return_code == 0
+            and payload.get("status") == "LIFECYCLE_FLAT_AWAITING_PROCESS_RESTART"
+            and payload.get("paper_host") == PAPER_HOST
+            and payload.get("flat") is True
+            and payload.get("unowned_objects_modified") == 0
+            and payload.get("orders_submitted") in {2, 3, 4}
+            and payload.get("secret_values_included") is False
+            and isinstance(payload.get("run_id"), str)
+        )
+        if not lifecycle_valid:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="PAPER_LIFECYCLE_NOT_VERIFIED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="paper-validate-execution",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=(
+                    payload.get("orders_submitted")
+                    if isinstance(payload.get("orders_submitted"), int)
+                    else None
+                ),
+                execution_profile=PAPER_VALIDATION_PROFILE,
+            )
+        run_id = str(payload["run_id"])
+        restarted = self.invoker.invoke(
+            "paper-validate-restart",
+            ("--run-id", run_id, "--env-file", str(env_path)),
+        )
+        restart = restarted.payload
+        restart_valid = (
+            restarted.return_code == 0
+            and restart.get("status") == "VALIDATED"
+            and restart.get("run_id") == run_id
+            and restart.get("paper_host") == PAPER_HOST
+            and restart.get("flat") is True
+            and restart.get("owned_open_orders") == 0
+            and str(restart.get("owned_position_quantity")) in {"0", "0.0"}
+            and restart.get("unowned_objects_modified") == 0
+            and restart.get("secret_values_included") is False
+        )
+        if not restart_valid:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="PAPER_RESTART_RECONCILIATION_NOT_VERIFIED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="paper-validate-restart",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=int(payload.get("orders_submitted", 0)),
+                execution_profile=PAPER_VALIDATION_PROFILE,
+            )
+        intent_states = restart.get("intent_states")
+        expected = {
+            "nonmarketable_probe": "canceled",
+            "fillable_entry": "filled",
+            "owned_exit": "filled",
+        }
+        if intent_states != expected:
+            raise TrustedRuntimeError(
+                "validated lifecycle intent states are incomplete"
+            )
+        return TrustedPhaseResult(
+            phase=phase,
+            status="TRUSTED_TRANSITION_READY",
+            reason_code="PAPER_LIFECYCLE_AND_RESTART_VALIDATED",
+            observed_at_utc=now,
+            source_state=state,
+            target_state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            transition_facts={
+                "paper_lifecycle_validated": True,
+                "durable_intent_proved": True,
+                "paper_host_verified": True,
+                "broker_acknowledgement_proved": True,
+                "owner_scoped_cancel_proved": True,
+                "fill_and_partial_fill_handling_proved": True,
+                "owned_entry_exit_proved": True,
+                "flat_confirmed": True,
+                "restart_reconciliation_passed": True,
+                "zero_unowned_mutations": True,
+            },
+            workflow="paper-validate-execution+paper-validate-restart",
+            credentials_read=True,
+            broker_clients_created=None,
+            orders_submitted=int(payload.get("orders_submitted", 0)),
+            execution_profile=PAPER_VALIDATION_PROFILE,
+        )
+
+    def _run_learning(
+        self,
+        workflow: str,
+        state: AutonomyState,
+        now: datetime,
+        scheduled: datetime,
+    ) -> TrustedPhaseResult:
+        # This is the production call site for the durable adaptive-governance
+        # engine.  It verifies its hash-chained journal and automatically
+        # demotes registered artifacts whose evidence is stale.  Advancement
+        # remains held because no independent machine-evidence authority is
+        # configured; a training command's own JSON cannot self-attest gates.
+        governance = self._maintain_adaptive_governance()
+        invocation = self.invoker.invoke(
+            workflow,
+            ("--as-of", scheduled.isoformat()),
+        )
+        result = invocation.payload.get("result")
+        result_payload = result if isinstance(result, Mapping) else {}
+        did_work = any(
+            int(result_payload.get(name, 0)) > 0
+            for name in ("labels_finalized", "trial_count")
+            if isinstance(result_payload.get(name, 0), int)
+        )
+        if invocation.return_code != 0:
+            return TrustedPhaseResult(
+                phase=workflow,
+                status="BLOCKED_SAFE",
+                reason_code=f"{workflow.upper()}_WORKFLOW_FAILED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow=workflow,
+                broker_clients_created=None,
+                orders_submitted=0,
+            )
+        if not did_work:
+            return self._persist_due(
+                phase=workflow,
+                state=state,
+                scheduled=scheduled,
+                work_kind=f"{workflow.upper()}_EVIDENCE_INPUTS",
+                reason_code=f"{workflow.upper()}_INPUT_DATA_NOT_CONFIGURED",
+                now=now,
+            )
+        if governance.get("machine_evidence_authority") != "CONFIGURED_AND_VERIFIED":
+            return self._persist_due(
+                phase=workflow,
+                state=state,
+                scheduled=scheduled,
+                work_kind="ADAPTIVE_GOVERNANCE_MACHINE_EVIDENCE",
+                reason_code="MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED",
+                now=now,
+            )
+        return TrustedPhaseResult(
+            phase=workflow,
+            status="TRUSTED_WORKFLOW_COMPLETED",
+            reason_code=f"{workflow.upper()}_WORK_COMPLETED",
+            observed_at_utc=now,
+            source_state=state,
+            workflow=workflow,
+            orders_submitted=0,
+        )
+
+
+@dataclass(slots=True)
+class ProductionCanaryStack:
+    """Owned resources for one guarded, fixed-symbol paper canary process."""
+
+    controller: AutonomyController
+    store: object
+    lease: object
+    safety_guard: object
+    arm_token: object
+    broker: object
+    executor: object
+    reconciler: object
+    canary: object
+    cleanup_only: bool = False
+    arm_renewals: int = 0
+
+    def start_percentage_entry(
+        self,
+        original_candidate: object,
+        context: object,
+        proof: object,
+        risk_snapshot: object,
+        size_request: object,
+    ) -> object:
+        """Verify Strategy V1 proof, freeze V8 size, then use the old executor."""
+
+        if self.cleanup_only:
+            raise TrustedRuntimeError("cleanup-only stack cannot create an entry")
+        # Lazy imports keep status/bootstrap unable to construct strategy or
+        # risk execution objects merely by importing the runtime module.
+        from .autonomous_canary import FrozenCandidateProof
+        from .autonomous_session import PercentageEntryOutcome
+        from .data import canonical_sha256
+        from .domain import TradeCandidate, canonical_json
+        from .percent_equity_risk import (
+            PercentEquitySizeRequest,
+            RiskBudgetSnapshot,
+            paper_canary_policy,
+            paper_standard_policy,
+            size_percent_equity_entry,
+        )
+        from .safety import RiskContext
+
+        if (
+            not isinstance(original_candidate, TradeCandidate)
+            or not isinstance(context, RiskContext)
+            or not isinstance(proof, FrozenCandidateProof)
+            or not isinstance(risk_snapshot, RiskBudgetSnapshot)
+            or not isinstance(size_request, PercentEquitySizeRequest)
+        ):
+            raise TrustedRuntimeError("percentage entry inputs are not typed")
+        registered_policies = {
+            item.policy_sha256: item
+            for item in (paper_canary_policy(), paper_standard_policy())
+        }
+        policy = registered_policies.get(risk_snapshot.policy.policy_sha256)
+        if (
+            policy is None
+            or size_request.symbol != original_candidate.symbol
+            or original_candidate.stop_price is None
+            or size_request.protective_stop_price != original_candidate.stop_price
+            or size_request.decision_at_utc > context.now_utc
+            or context.now_utc - size_request.decision_at_utc
+            >= self.executor.risk_engine.config.max_quote_age
+            or original_candidate.run_id != context.run_id
+            or original_candidate.base_quantity is not None
+        ):
+            raise TrustedRuntimeError(
+                "percentage entry inputs lost their causal binding"
+            )
+        proof_reasons = self.canary.candidate_authority.verify_and_consume(
+            proof,
+            original_candidate,
+            context,
+        )
+        if proof_reasons:
+            self.store.append_audit(
+                "percentage_candidate_proof_rejected",
+                original_candidate.run_id,
+                {
+                    "candidate_id": original_candidate.stable_id,
+                    "reason_codes": proof_reasons,
+                    "broker_mutations": 0,
+                },
+                occurred_at_utc=context.now_utc,
+            )
+            raise TrustedRuntimeError("frozen Strategy V1 candidate proof was rejected")
+        decision = size_percent_equity_entry(
+            snapshot=risk_snapshot,
+            request=size_request,
+        )
+        if not decision.approved or decision.policy_sha256 != policy.policy_sha256:
+            raise TrustedRuntimeError(
+                "current percentage risk decision did not approve"
+            )
+        execution_candidate = replace(
+            original_candidate,
+            base_notional=None,
+            base_quantity=decision.approved_quantity,
+        )
+        source_sha256 = canonical_sha256(original_candidate)
+        # The durable executor/store boundary uses the domain canonical form
+        # for order candidates.  Strategy/proof lineage intentionally retains
+        # the type-tagged data canonical form consumed by the session engine.
+        sized_sha256 = hashlib.sha256(
+            canonical_json(execution_candidate.to_dict()).encode("utf-8")
+        ).hexdigest()
+        proof_sha256 = canonical_sha256(proof)
+        expires = min(
+            proof.signal_expires_at_utc,
+            risk_snapshot.observed_at_utc + timedelta(seconds=5),
+            self.arm_token.expires_at_utc,
+            context.run_deadline_at_utc,
+        )
+        if expires <= context.now_utc:
+            raise TrustedRuntimeError(
+                "percentage execution authority expired before persistence"
+            )
+        authority_material: dict[str, object] = {
+            "schema_version": "percentage_execution_authority_v1",
+            "authority_id": "pxauth_"
+            + hashlib.sha256(
+                canonical_json(
+                    {
+                        "source_candidate_sha256": source_sha256,
+                        "candidate_proof_sha256": proof_sha256,
+                        "decision_sha256": decision.decision_sha256,
+                    }
+                ).encode("utf-8")
+            ).hexdigest()[:32],
+            "run_id": original_candidate.run_id,
+            "source_candidate_id": original_candidate.stable_id,
+            "source_candidate_sha256": source_sha256,
+            "sized_candidate_sha256": sized_sha256,
+            "candidate_proof_id": proof.proof_id,
+            "candidate_proof_sha256": proof_sha256,
+            "policy_sha256": decision.policy_sha256,
+            "snapshot_sha256": decision.snapshot_sha256,
+            "request_sha256": decision.request_sha256,
+            "decision_sha256": decision.decision_sha256,
+            "approved_quantity": decision.approved_quantity,
+            "approved_notional": decision.approved_notional,
+            "approved_stop_risk": decision.approved_stop_risk,
+            "risk_equity": decision.risk_equity,
+            "risk_per_trade_pct": policy.risk_per_trade_pct,
+            "drawdown_multiplier": decision.drawdown_multiplier,
+            "max_position_notional_pct": policy.max_position_notional_pct,
+            "buying_power_reserve_factor": policy.buying_power_reserve_factor,
+            "leverage_cap": policy.leverage_cap,
+            "worst_case_entry_price": size_request.worst_case_entry_price,
+            "risk_per_share": size_request.risk_per_share,
+            "issued_at_utc": context.now_utc,
+            "expires_at_utc": expires,
+        }
+        authority = {
+            **authority_material,
+            "authority_sha256": hashlib.sha256(
+                canonical_json(authority_material).encode("utf-8")
+            ).hexdigest(),
+        }
+        self.store.register_percentage_execution_authority(
+            authority,
+            now_utc=context.now_utc,
+        )
+        canary_result = self.canary._start_verified_percentage_entry(
+            original_candidate,
+            execution_candidate,
+            context,
+            self.arm_token,
+            percentage_decision=decision,
+            percentage_authority=authority,
+        )
+        return PercentageEntryOutcome(
+            canary_result=canary_result,
+            risk_snapshot=risk_snapshot,
+            size_request=size_request,
+            risk_decision=decision,
+            execution_candidate=execution_candidate,
+            source_candidate_sha256=source_sha256,
+            candidate_proof_sha256=proof_sha256,
+        )
+
+    def renew_session_authority(
+        self,
+        *,
+        official_session_open_utc: datetime,
+        official_session_close_utc: datetime,
+    ) -> bool:
+        """Rotate a near-expiry <=30m canary arm without emergency cleanup."""
+
+        if self.cleanup_only:
+            raise TrustedRuntimeError("cleanup-only authority cannot be renewed")
+        now = _require_utc(
+            self.safety_guard.arm_tokens.clock(), "session renewal clock"
+        )
+        session_open = _require_utc(
+            official_session_open_utc, "official_session_open_utc"
+        )
+        session_close = _require_utc(
+            official_session_close_utc, "official_session_close_utc"
+        )
+        if not session_open <= now < session_close:
+            raise TrustedRuntimeError(
+                "session authority renewal is outside official RTH"
+            )
+        if self.arm_token.expires_at_utc - now > timedelta(minutes=5):
+            return False
+        status = self.controller.status()
+        if not status.bootstrap_complete or status.state not in {
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }:
+            raise TrustedRuntimeError(
+                "active autonomous canary state is required for renewal"
+            )
+        self.lease.require_held()
+        binding = self.store.get_account_binding()
+        if binding is None or not binding.dedicated:
+            raise TrustedRuntimeError(
+                "dedicated account binding is required for renewal"
+            )
+        report = self.reconciler.startup_reconcile(
+            run_id=self.arm_token.run_id,
+            expected_account_id=binding.account_id,
+            dedicated_account=True,
+        )
+        intents = tuple(self.store.list_intents(run_id=self.arm_token.run_id))
+        owned_exposure_verified = bool(
+            report.ok
+            and intents
+            and any(
+                item.intent.purpose.value == "entry"
+                and (
+                    self.store.owned_quantity(item.intent.run_id, item.intent.symbol)
+                    > 0
+                    or item.state.value
+                    in {
+                        "submitting",
+                        "submit_unknown",
+                        "submitted",
+                        "accepted",
+                        "new",
+                        "partially_filled",
+                        "replaced",
+                        "suspended",
+                        "cancel_pending",
+                    }
+                )
+                for item in intents
+            )
+        )
+        current = self.arm_token
+        renewed = self.safety_guard.arm_tokens.renew_autonomous_session(
+            current,
+            self.safety_guard.config,
+            run_id=current.run_id,
+            observed_account_id=binding.account_id,
+            lease=self.lease,
+            startup_reconciled=report.ok,
+            no_unexplained_orders=report.ok,
+            owned_exposure_verified=owned_exposure_verified,
+            official_session_open=True,
+            official_session_close_utc=session_close,
+        )
+        self.broker.rotate_autonomous_session_arm(current, renewed)
+        self.arm_token = renewed
+        self.arm_renewals += 1
+        return True
+
+    def close(self) -> None:
+        try:
+            self.safety_guard.arm_tokens.revoke(self.arm_token)
+        finally:
+            try:
+                self.lease.release()
+            finally:
+                self.store.close()
+
+    def __enter__(self) -> "ProductionCanaryStack":
+        return self
+
+    def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
+        self.close()
+
+
+def compose_production_canary_stack(
+    *,
+    state_root: Path,
+    controller: AutonomyController,
+    api_key: str,
+    secret_key: str,
+    run_id: str,
+    symbol: str,
+    candidate_authority: object,
+    cleanup_only: bool = False,
+    clock: Callable[[], datetime] | None = None,
+) -> ProductionCanaryStack:
+    """Create the sole production canary stack through the existing adapter.
+
+    The underlying validated adapter remains unchanged.  Ordinary entries can
+    reach it only through ``ProductionCanaryStack.start_percentage_entry``,
+    which consumes a one-use immutable V8 sizing authority.  The legacy $25
+    evaluator remains intact for the isolated broker-plumbing lifecycle and
+    for bounded cleanup compatibility; it is not production strategy sizing.
+    """
+
+    # Lazy imports keep status, bootstrap, and research commands unable to
+    # construct broker clients merely by importing the autonomy runtime.
+    from .autonomous_canary import compose_autonomous_canary
+    from .broker import AlpacaPaperPreflightClient, create_armed_paper_broker
+    from .config import PAPER_TRADING_HOST, RuntimeConfig
+    from .domain import RiskProfileName, RuntimeMode, utc_now
+    from .execution import OrderExecutor
+    from .reconciliation import Reconciler
+    from .safety import PaperArmToken, PaperSafetyGuard
+    from .storage import CoreStore, SQLiteLease
+
+    status = controller.status()
+    normal_states = {
+        AutonomyState.DETERMINISTIC_CANARY_READY,
+        AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+        AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+        AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+        AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+    }
+    recovery_states = {
+        AutonomyState.NO_NEW_ENTRIES,
+        AutonomyState.RECONCILE,
+        AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+    }
+    allowed_states = (
+        (recovery_states | normal_states) if cleanup_only else normal_states
+    )
+    if not status.bootstrap_complete or status.state not in allowed_states:
+        raise TrustedRuntimeError(
+            "deterministic paper canary preparation is not authorized"
+        )
+    if status.live_money_authority != LIVE_MONEY_AUTHORITY:
+        raise TrustedRuntimeError("live-money prohibition is not intact")
+    if symbol not in {"SPY", "QQQ", "IWM", "DIA"}:
+        raise TrustedRuntimeError("symbol is outside the frozen ETF universe")
+    selected_clock = clock or utc_now
+    store = CoreStore(Path(state_root).resolve() / "core.sqlite3")
+    lease = None
+    guard = None
+    token = None
+    try:
+        binding = store.get_account_binding()
+        if binding is None or not binding.dedicated:
+            raise TrustedRuntimeError("a dedicated enrolled paper account is required")
+        read_client = AlpacaPaperPreflightClient(api_key=api_key, secret_key=secret_key)
+        if read_client.trading_host != PAPER_HOST:
+            raise TrustedRuntimeError("read client is not fixed to Alpaca paper")
+        account = read_client.get_account()
+        if (
+            account.account_id != binding.account_id
+            or account.status.upper() != "ACTIVE"
+        ):
+            raise TrustedRuntimeError("paper account binding is not current")
+        startup = Reconciler(store=store, broker=read_client).startup_reconcile(
+            run_id=run_id,
+            expected_account_id=binding.account_id,
+            dedicated_account=True,
+        )
+        if not startup.ok or not store.integrity_check():
+            raise TrustedRuntimeError("startup reconciliation did not pass")
+        if cleanup_only:
+            durable_owned_exposure = any(
+                store.owned_quantity(item.intent.run_id, item.intent.symbol) > 0
+                or item.state.value
+                in {
+                    "accepted",
+                    "new",
+                    "partially_filled",
+                    "replaced",
+                    "suspended",
+                    "cancel_pending",
+                }
+                for item in store.list_intents(run_id=run_id)
+            )
+            if not durable_owned_exposure:
+                raise TrustedRuntimeError(
+                    "cleanup-only composition requires durable owned exposure"
+                )
+            if not store.is_frozen:
+                # Restart recovery deliberately enters the executor's existing
+                # risk-reduction-only path before constructing a mutation
+                # adapter.  This is owner/run scoped and cannot admit entries.
+                store.freeze(
+                    "autonomous_restart_owner_cleanup",
+                    now_utc=_require_utc(selected_clock(), "cleanup composition clock"),
+                )
+        config = RuntimeConfig(
+            mode=RuntimeMode.PAPER_ARMED,
+            profile=RiskProfileName.CANARY,
+            trading_host=PAPER_TRADING_HOST,
+            feed="iex",
+            allowlisted_symbols=(symbol,),
+            expected_account_id=binding.account_id,
+            dedicated_account=True,
+            arm_ttl=timedelta(minutes=30),
+        )
+        profile = config.risk_profile
+        if (
+            profile.max_order_notional
+            != AUTONOMOUS_CANARY_LIMITS["maximum_order_notional"]
+            or profile.max_gross_notional
+            != AUTONOMOUS_CANARY_LIMITS["maximum_gross_exposure"]
+            or profile.max_positions
+            != AUTONOMOUS_CANARY_LIMITS["maximum_concurrent_positions"]
+            or profile.max_round_trips_per_day
+            != AUTONOMOUS_CANARY_LIMITS["maximum_completed_round_trips_per_session"]
+            or profile.max_daily_loss
+            != AUTONOMOUS_CANARY_LIMITS["maximum_daily_paper_loss"]
+        ):
+            raise TrustedRuntimeError(
+                "canary profile differs from the immutable autonomy caps"
+            )
+        guard = PaperSafetyGuard(
+            config,
+            store,
+            process_nonce="autonomy_runtime_"
+            + hashlib.sha256(f"{os.getpid()}:{run_id}".encode("utf-8")).hexdigest()[
+                :24
+            ],
+            clock=selected_clock,
+        )
+        lease = SQLiteLease(
+            store,
+            owner_id="autonomy_writer_"
+            + hashlib.sha256(
+                f"{os.getpid()}:{run_id}:lease".encode("utf-8")
+            ).hexdigest()[:20],
+        )
+        if not lease.acquire():
+            raise TrustedRuntimeError("single autonomous executor lease is busy")
+        if cleanup_only:
+            # Deliberately invalid/expired and absent from the arm-token table.
+            # The existing broker factory admits it only when its independent
+            # durable-cleanup predicate observes a frozen store plus exact
+            # owned exposure.  The adapter/executor then permit risk reduction
+            # only; normal entries remain impossible.
+            observed_now = _require_utc(selected_clock(), "cleanup composition clock")
+            token = PaperArmToken(
+                value=secrets.token_urlsafe(32),
+                run_id=run_id,
+                account_hash=binding.account_hash,
+                profile=RiskProfileName.CANARY,
+                issued_at_utc=observed_now - timedelta(minutes=2),
+                expires_at_utc=observed_now - timedelta(minutes=1),
+            )
+        else:
+            token = guard.arm_tokens.issue(
+                config,
+                run_id=run_id,
+                observed_account_id=binding.account_id,
+                lease=lease,
+                startup_reconciled=startup.ok,
+                startup_flat=startup.position_count == 0,
+                no_unexplained_orders=startup.open_order_count == 0,
+            )
+        broker = create_armed_paper_broker(
+            api_key=api_key,
+            secret_key=secret_key,
+            safety_guard=guard,
+            lease=lease,
+            arm_token=token,
+            credentials_rotated="true",
+            timeout_seconds=10,
+        )
+        executor = OrderExecutor(
+            store=store,
+            broker=broker,
+            lease=lease,
+            risk_engine=guard.risk,
+            clock=selected_clock,
+        )
+        reconciler = Reconciler(
+            store=store,
+            broker=broker,
+            state_machine=executor.state_machine,
+        )
+        executor.attach_reconciler(reconciler)
+        canary = compose_autonomous_canary(
+            controller=controller,
+            store=store,
+            executor=executor,
+            reconciler=reconciler,
+            candidate_authority=candidate_authority,
+        )
+        return ProductionCanaryStack(
+            controller=controller,
+            store=store,
+            lease=lease,
+            safety_guard=guard,
+            arm_token=token,
+            broker=broker,
+            executor=executor,
+            reconciler=reconciler,
+            canary=canary,
+            cleanup_only=cleanup_only,
+        )
+    except Exception:
+        if guard is not None and token is not None:
+            guard.arm_tokens.revoke(token)
+        if lease is not None:
+            lease.release()
+        store.close()
+        raise
+
+
+__all__ = [
+    "FixedCliWorkflowInvoker",
+    "FrozenStrategyManifestBinding",
+    "NO_ORDER_PROFILE",
+    "PAPER_VALIDATION_PROFILE",
+    "PhaseWorkStore",
+    "ProductionCanaryStack",
+    "ProductionPhaseRunner",
+    "RUNTIME_PRODUCER_ID",
+    "TrustedPhaseResult",
+    "TrustedRuntimeError",
+    "WorkflowInvocation",
+    "WorkflowInvoker",
+    "compose_production_canary_stack",
+    "load_frozen_candidate_authority",
+    "load_frozen_strategy_manifest_binding",
+]

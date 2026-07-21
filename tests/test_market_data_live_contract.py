@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import unittest
 from datetime import date, datetime, timezone
-from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
 from alpaca_bot.market_data_adapter import (

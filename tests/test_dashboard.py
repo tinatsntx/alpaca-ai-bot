@@ -1,0 +1,562 @@
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+from alpaca_bot.dashboard import DashboardState, build_server, redact, validate_bind
+
+
+class DashboardTests(unittest.TestCase):
+    def _serve(self, **kwargs):
+        server, auth, csrf = build_server(port=0, **kwargs)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, auth, csrf
+
+    def test_non_loopback_bind_is_rejected(self) -> None:
+        for host in ("0.0.0.0", "::", "192.168.1.10"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                validate_bind(host)
+
+    def test_status_is_sanitized_and_has_no_cors(self) -> None:
+        state = DashboardState(
+            {
+                "account_id": "paper-account-value",
+                "sentiment": {"raw_text": "<script>alert(1)</script>"},
+            }
+        )
+        server, _, _ = self._serve(state=state)
+        url = f"http://127.0.0.1:{server.server_port}/api/status"
+        with urllib.request.urlopen(url, timeout=2) as response:
+            payload = json.loads(response.read())
+            self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+        self.assertTrue(payload["account_id"].startswith("[REDACTED:"))
+        self.assertEqual("owner_only", payload["cleanup"]["scope"])
+
+    def test_html_escapes_untrusted_content(self) -> None:
+        state = DashboardState(
+            {
+                "champion": {
+                    "artifact_id": "<script>alert(1)</script>",
+                    "lifecycle_state": "SHADOW_ONLY",
+                },
+                "research": {"unreviewed_html": "<img src=x onerror=alert(2)>"},
+            }
+        )
+        server, _, _ = self._serve(state=state)
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=2) as response:
+            body = response.read().decode("utf-8")
+        self.assertNotIn("<script>alert(1)</script>", body)
+        self.assertIn("&lt;script&gt;", body)
+        self.assertNotIn("onerror", body)
+
+    def test_artifact_shaped_status_builds_trading_operator_view(self) -> None:
+        state = DashboardState(
+            {
+                "completion_label": "BLOCKED_SAFELY",
+                "paper_only": True,
+                "live_order_routing": False,
+                "champion": {
+                    "artifact_id": "orb-price-v7",
+                    "artifact_sha256": "a" * 64,
+                    "lifecycle_state": "SHADOW_ONLY",
+                    "reason_code": "AWAITING_OOS_EVIDENCE",
+                    "updated_at_utc": "2026-07-20T18:00:00Z",
+                },
+                "champion_source": "runtime_registry",
+                "challengers": [
+                    {
+                        "artifact_id": "orb-sentiment-v8",
+                        "lifecycle_state": "REPLAY_VALIDATED",
+                        "oos_utility": 1.14,
+                        "reason_code": "PAPER_GATE_PENDING",
+                    }
+                ],
+                "gates": [
+                    {"gate": "drawdown", "passed": True},
+                    {
+                        "gate": "minimum_oos_sessions",
+                        "passed": False,
+                        "reason_code": "MINIMUM_OOS_SESSIONS_NOT_MET",
+                    },
+                ],
+                "experiments": {
+                    "trial_count": 18,
+                    "failed_trial_count": 3,
+                    "result": "COMPLETED",
+                    "trials": [],
+                },
+                "price_vs_sentiment": {
+                    "status": "IMPLEMENTED_AWAITING_HISTORICAL_DATASET",
+                    "report_sha256": "f" * 64,
+                    "session_count": 0,
+                    "edge_claim": "NO_EDGE_CLAIM",
+                    "reason_codes": ["STATIC_PLACEHOLDER"],
+                },
+                "research": {
+                    "status": "COMPLETED",
+                    "report_sha256": "b" * 64,
+                    "session_count": 72,
+                    "desk_note": "kept in JSON but not promoted to an HTML field",
+                    "price_only": {
+                        "status": "COMPLETED",
+                        "metrics": {
+                            "closed_trade_count": 31,
+                            "unclosed_trade_count": 1,
+                            "net_pnl": 428.2,
+                            "return_proxy": 0.071,
+                            "win_rate": 0.58,
+                            "max_drawdown": -0.034,
+                            "fill_rate": 0.94,
+                            "unreviewed_metric": 999,
+                        },
+                        "scenarios": {
+                            "stressed": {
+                                "status": "COMPLETED",
+                                "net_pnl": 180.5,
+                                "return_proxy": 0.03,
+                                "max_drawdown": -0.052,
+                                "fill_rate": 0.81,
+                            }
+                        },
+                    },
+                    "sentiment_incremental": {
+                        "status": "COMPLETED",
+                        "metrics": {
+                            "closed_trades": 29,
+                            "unclosed_trades": 0,
+                            "net_pnl": 467.9,
+                            "return_proxy": 0.078,
+                            "win_rate": 0.62,
+                            "max_drawdown": -0.031,
+                            "fill_rate": 0.92,
+                            "incremental_return_delta": 0.007,
+                            "coverage_rate": 0.76,
+                        },
+                        "scenarios": {
+                            "stressed": {
+                                "status": "COMPLETED",
+                                "net_pnl": 211.4,
+                                "return_proxy": 0.035,
+                                "max_drawdown": -0.049,
+                                "fill_rate": 0.79,
+                            }
+                        },
+                    },
+                    "edge_claim": "RESEARCH_ONLY",
+                    "paper_fills_used_as_alpha_labels": False,
+                },
+                "replay": {
+                    "status": "PASSED",
+                    "scenario": "base",
+                    "candidate_count": 12,
+                    "risk_decision_count": 12,
+                    "intent_count": 4,
+                    "execution_count": 3,
+                    "determinism_verified": True,
+                },
+                "meta_training": {
+                    "status": "EVIDENCE_ELIGIBLE",
+                    "artifact_id": "meta-orb-v1",
+                    "artifact_sha256": "c" * 64,
+                    "authority": "RESEARCH_OVERLAY_ONLY",
+                    "evidence": {"eligible": True, "reason_codes": []},
+                    "test_metrics": {
+                        "overall": {"count": 18, "log_loss": 0.41, "utility": 0.017}
+                    },
+                    "baseline_test_metrics": {
+                        "overall": {"count": 18, "log_loss": 0.68, "utility": 0.009}
+                    },
+                    "automatic_promotion": False,
+                },
+                "meta_dataset": {
+                    "status": "MATURE_MARKET_LABELS_FINALIZED",
+                    "observation_count": 90,
+                    "no_candidate_session_count": 12,
+                    "dataset_sha256": "d" * 64,
+                    "label_source": "immutable_market_data_mature_outcome",
+                    "paper_fills_used_as_labels": False,
+                },
+                "historical_capture": {
+                    "status": "CAPTURED",
+                    "classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+                    "symbol": "SPY",
+                    "feed": "iex",
+                    "session": {
+                        "date": "2026-07-17",
+                        "is_early_close": False,
+                    },
+                    "source_counts": {
+                        "bars": 390,
+                        "quotes": 12000,
+                        "selected_quotes": 4680,
+                    },
+                    "fixture": {
+                        "event_count": 5853,
+                        "sha256": "e" * 64,
+                    },
+                },
+                "feed": {"name": "sip", "status": "HEALTHY"},
+                "market_clock": {
+                    "is_open": True,
+                    "next_close_utc": "2026-07-20T20:00:00Z",
+                },
+                "data_freshness": {
+                    "status": "FRESH",
+                    "age_seconds": 1.7,
+                    "observed_at_utc": "2026-07-20T19:00:00Z",
+                },
+                "scheduler": {
+                    "jobs": [
+                        {
+                            "job_name": "weekly",
+                            "status": "SUCCEEDED",
+                            "scheduled_for_utc": "2026-07-19T23:00:00Z",
+                            "finished_at_utc": "2026-07-19T23:03:00Z",
+                            "result": {"trial_count": 18, "failed_trial_count": 3},
+                        }
+                    ]
+                },
+                "autonomy": {
+                    "state": "DETERMINISTIC_CANARY_READY",
+                    "strategy_specification": "FROZEN_V1",
+                    "paper_execution_path": "VALIDATED",
+                    "deterministic_canary": "READY",
+                    "adaptive_shadow": "NOT_ACTIVE",
+                    "adaptive_champion": "SHADOW_ONLY",
+                    "autonomous_scheduler": "NOT_INSTALLED",
+                    "paper_order_authority": "DISABLED",
+                    "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+                    "edge_claim": "NO_EDGE_CLAIM",
+                    "control_plane": {"status": "NOT_ACTIVE"},
+                    "full_autonomy": {
+                        "status": "NOT_PROVEN",
+                        "reason_code": "BOOTSTRAP_REQUIRED",
+                    },
+                    "phase_work": {
+                        "due_job_count": 1,
+                        "latest_receipt": {
+                            "phase": "session",
+                            "reason_code": "BOOTSTRAP_REQUIRED",
+                        },
+                    },
+                },
+                "paper_validation": {
+                    "status": "BLOCKED_SAFELY",
+                    "orders_submitted": 0,
+                    "paper_fills_observed": 0,
+                    "blocked_preconditions": ["PAPER_INTEGRATION_MARKER_DISABLED"],
+                },
+                "reconciliation": {
+                    "status": "CLEAR",
+                    "runtime_ledger_created": True,
+                    "broker_truth_queried": True,
+                    "local_owned_open_orders": 0,
+                    "local_owned_positions": 1,
+                    "owned_quantity": 0.42,
+                    "owned_gross_exposure": 101.25,
+                    "cleanup_attempted": False,
+                },
+            }
+        )
+        server, _, _ = self._serve(state=state)
+        url = f"http://127.0.0.1:{server.server_port}/api/status"
+        with urllib.request.urlopen(url, timeout=2) as response:
+            payload = json.loads(response.read())
+
+        view = payload["operator_view"]
+        self.assertEqual("orb-price-v7", view["models"]["champion"]["artifact_id"])
+        self.assertEqual(
+            ["MINIMUM_OOS_SESSIONS_NOT_MET"], view["models"]["failed_gates"]
+        )
+        self.assertEqual(18, view["research"]["trial_count"])
+        self.assertEqual("COMPLETED", view["research"]["status"])
+        self.assertEqual(72, view["research"]["sessions"])
+        self.assertEqual("b" * 64, view["research"]["report_sha256"])
+        self.assertEqual(
+            31, view["research"]["price_only"]["metrics"]["closed_trades"]
+        )
+        self.assertEqual(
+            0.007,
+            view["research"]["sentiment_incremental"]["metrics"]["sentiment_delta"],
+        )
+        self.assertEqual("stressed", view["research"]["scenarios"][0]["scenario"])
+        self.assertEqual(12, view["pipeline"]["candidates"])
+        self.assertEqual("OPEN", view["market"]["session"])
+        self.assertEqual("SUCCEEDED", view["scheduler"]["status"])
+        self.assertEqual(
+            "DETERMINISTIC_CANARY_READY", view["autonomy"]["state"]
+        )
+        self.assertEqual(
+            "STRUCTURALLY_FORBIDDEN", view["autonomy"]["live_money_authority"]
+        )
+        self.assertEqual("meta-orb-v1", view["meta_training"]["artifact_id"])
+        self.assertEqual(0.41, view["meta_training"]["test_log_loss"])
+        self.assertEqual(90, view["meta_training"]["dataset_observations"])
+        self.assertEqual(12, view["meta_training"]["dataset_no_candidate_sessions"])
+        self.assertFalse(view["meta_training"]["paper_fills_used_as_labels"])
+        self.assertEqual("CAPTURED", view["historical_capture"]["status"])
+        self.assertEqual(390, view["historical_capture"]["bars"])
+        self.assertEqual(4680, view["historical_capture"]["selected_quotes"])
+        self.assertEqual(101.25, view["reconciliation"]["owned_gross_exposure"])
+        self.assertEqual(
+            "kept in JSON but not promoted to an HTML field",
+            payload["research"]["desk_note"],
+        )
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{server.server_port}/", timeout=2
+        ) as response:
+            body = response.read().decode("utf-8")
+        for expected in (
+            "Research: price-only vs sentiment",
+            "orb-sentiment-v8",
+            "MINIMUM_OOS_SESSIONS_NOT_MET",
+            "Decision funnel",
+            "Reconciliation &amp; owned exposure",
+            "Cost &amp; execution scenarios",
+            "428.2",
+            "0.007",
+            "stressed",
+            "Adaptive meta-labeler",
+            "meta-orb-v1",
+            "Mature observations",
+            "Historical research capture",
+            "HISTORICAL_RECONSTRUCTION_ONLY",
+            "Autonomous paper operation",
+            "STRUCTURALLY_FORBIDDEN",
+        ):
+            self.assertIn(expected, body)
+        self.assertNotIn("unreviewed_metric", body)
+        self.assertNotIn("desk_note", body)
+
+    def test_unknown_and_not_run_are_explicit(self) -> None:
+        view = DashboardState().sanitized()["operator_view"]
+        self.assertEqual("UNKNOWN", view["safety"]["status"])
+        self.assertEqual("NOT_RUN", view["research"]["status"])
+        self.assertEqual("NOT_RUN", view["research"]["price_only"]["status"])
+        self.assertEqual("NOT_RUN", view["meta_training"]["status"])
+        self.assertEqual("NOT_RUN", view["meta_training"]["dataset_status"])
+        self.assertEqual("NOT_RUN", view["historical_capture"]["status"])
+        self.assertIsNone(view["pipeline"]["candidates"])
+        self.assertEqual("UNKNOWN", view["market"]["freshness_status"])
+        self.assertEqual("NOT_RUN", view["scheduler"]["status"])
+        self.assertEqual("NOT_RUN", view["reconciliation"]["status"])
+        self.assertEqual("NOT_ACTIVE", view["risk_budget"]["status"])
+        self.assertEqual("NOT_ACTIVE", view["risk_budget"]["active_risk_stage"])
+        self.assertEqual("UNKNOWN", view["risk_budget"]["current_equity"])
+        self.assertEqual("UNKNOWN", view["risk_budget"]["buying_power"])
+        self.assertEqual("NOT_ACTIVE", view["risk_budget"]["decision_action"])
+        self.assertEqual("NOT_ACTIVE", view["risk_budget"]["rejection_reasons"])
+
+    def test_v8_risk_budget_is_normalized_without_account_identity(self) -> None:
+        state = DashboardState(
+            {
+                "risk": {
+                    "risk_budget_snapshot": {
+                        "account_identity_fingerprint": "a" * 32,
+                        "status": "active",
+                        "observed_at_utc": "2026-07-21T14:01:00Z",
+                        "current_equity": "98000.00",
+                        "start_of_day_equity": "99000.00",
+                        "risk_equity": "98000.00",
+                        "paper_risk_capital_ceiling": None,
+                        "buying_power": "175000.00",
+                        "active_risk_stage": "PAPER_CANARY",
+                        "symbol_gross_exposure": "900.00",
+                        "cluster_gross_exposure": "1200.00",
+                        "total_account_gross_exposure": "1300.00",
+                        "symbol_open_risk": "18.00",
+                        "cluster_open_risk": "28.00",
+                        "total_account_open_risk": "31.00",
+                        "pending_order_risk": "7.00",
+                        "realized_session_pnl": "-12.50",
+                        "unrealized_session_pnl": "4.25",
+                        "high_water_equity": "100000.00",
+                        "current_drawdown": "0.02",
+                        "risk_policy": {
+                            "stage": "PAPER_CANARY",
+                            "risk_per_trade_pct": "0.0010",
+                            "max_position_notional_pct": "0.02",
+                            "soft_daily_loss_pct": None,
+                            "hard_daily_loss_pct": "0.0025",
+                        },
+                    },
+                    "percentage_risk_decision": {
+                        "action": "REJECTED",
+                        "trade_risk_budget": "98.00",
+                        "reason_codes": [
+                            "CLUSTER_OPEN_RISK_CAP_EXHAUSTED",
+                            "LIQUIDITY_CAP_BELOW_MINIMUM",
+                        ],
+                        "binding_caps": ["cluster_open_risk", "liquidity"],
+                    },
+                }
+            }
+        )
+
+        first = state.sanitized()["operator_view"]["risk_budget"]
+        second = state.sanitized()["operator_view"]["risk_budget"]
+        self.assertEqual(first, second)
+        self.assertEqual("ACTIVE", first["status"])
+        self.assertEqual("98000.00", first["current_equity"])
+        self.assertEqual("99000.00", first["start_of_day_equity"])
+        self.assertEqual("98000.00", first["effective_risk_equity"])
+        self.assertEqual("NOT_ACTIVE", first["paper_risk_capital_ceiling"])
+        self.assertEqual("PAPER_CANARY", first["active_risk_stage"])
+        self.assertEqual("0.0010", first["risk_per_trade_pct"])
+        self.assertEqual("98.00", first["risk_per_trade_amount"])
+        self.assertEqual("0.02", first["max_position_notional_pct"])
+        self.assertEqual("1960.0000", first["max_position_notional_amount"])
+        self.assertEqual("1300.00", first["total_gross_exposure"])
+        self.assertEqual("31.00", first["total_open_risk"])
+        self.assertEqual("7.00", first["pending_order_risk"])
+        self.assertEqual("NOT_ACTIVE", first["soft_daily_loss_pct"])
+        self.assertEqual("245.000000", first["hard_daily_loss_amount"])
+        self.assertEqual("cluster_open_risk, liquidity", first["binding_cap"])
+        self.assertNotIn("account_identity_fingerprint", first)
+        self.assertEqual(
+            "FINAL_BROKER_AVAILABILITY_CONSTRAINT_ONLY_NOT_INTENDED_DEPLOYMENT",
+            first["buying_power_role"],
+        )
+
+    def test_v8_risk_budget_html_uses_explicit_units_and_inactive_values(self) -> None:
+        state = DashboardState(
+            {
+                "risk_budget_snapshot": {
+                    "current_equity": "100000",
+                    "start_of_day_equity": "100000",
+                    "risk_equity": "100000",
+                    "paper_risk_capital_ceiling": None,
+                    "buying_power": "180000",
+                    "active_risk_stage": "PAPER_CANARY",
+                    "risk_policy": {
+                        "risk_per_trade_pct": "0.0010",
+                        "max_position_notional_pct": "0.02",
+                        "soft_daily_loss_pct": None,
+                        "hard_daily_loss_pct": "0.0025",
+                    },
+                },
+                "risk_decision": {
+                    "action": "REJECTED",
+                    "trade_risk_budget": "100",
+                    "reason_codes": ["BUYING_POWER_CAP_BELOW_MINIMUM"],
+                    "binding_caps": ["buying_power"],
+                },
+            }
+        )
+        server, _, _ = self._serve(state=state)
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{server.server_port}/", timeout=2
+        ) as response:
+            body = response.read().decode("utf-8")
+
+        for expected in (
+            "V8 percentage-equity risk budget",
+            "0.1000%",
+            "$100",
+            "2.00%",
+            "$2000.00",
+            "Buying power (final constraint only)",
+            "not intended deployment",
+            "NOT_ACTIVE",
+            "BUYING_POWER_CAP_BELOW_MINIMUM",
+            "buying_power",
+        ):
+            self.assertIn(expected, body)
+
+    def test_runtime_research_report_overrides_static_placeholder(self) -> None:
+        view = DashboardState(
+            {
+                "price_vs_sentiment": {
+                    "status": "IMPLEMENTED_AWAITING_HISTORICAL_DATASET",
+                    "session_count": 0,
+                    "report_sha256": "a" * 64,
+                    "reason_codes": ["STATIC_PLACEHOLDER"],
+                },
+                "research": {
+                    "status": "completed",
+                    "trial_id": "runtime-trial",
+                    "report_sha256": "b" * 64,
+                    "paper_fills_used_as_alpha_labels": False,
+                    "evidence": {
+                        "observed_sessions": 3,
+                        "edge_claim": "NO_EDGE_CLAIM",
+                        "reason_codes": ["MINIMUM_SESSION_EVIDENCE_NOT_MET"],
+                    },
+                    "scenarios": [
+                        {
+                            "scenario": "base",
+                            "aggregate": {
+                                "closed_trade_count": 2,
+                                "net_pnl_proxy": "1.25",
+                            },
+                        }
+                    ],
+                },
+            }
+        ).sanitized()["operator_view"]
+        research = view["research"]
+        self.assertEqual("COMPLETED", research["status"])
+        self.assertEqual(3, research["sessions"])
+        self.assertEqual(1, research["trial_count"])
+        self.assertEqual("b" * 64, research["report_sha256"])
+        self.assertEqual(2, research["price_only"]["metrics"]["closed_trades"])
+        self.assertEqual("base", research["scenarios"][0]["scenario"])
+        self.assertEqual(
+            2,
+            research["scenarios"][0]["price_only"]["metrics"]["closed_trades"],
+        )
+        self.assertEqual(
+            ["MINIMUM_SESSION_EVIDENCE_NOT_MET"], research["reason_codes"]
+        )
+
+    def test_kill_switch_is_read_only_by_default(self) -> None:
+        state = DashboardState()
+        server, auth, csrf = self._serve(state=state)
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/api/kill-switch",
+            method="POST",
+            headers={"Authorization": f"Bearer {auth}", "X-CSRF-Token": csrf},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(request, timeout=2)
+        self.assertEqual(403, raised.exception.code)
+        self.assertFalse(state.killed)
+
+    def test_control_requires_both_tokens(self) -> None:
+        state = DashboardState()
+        server, auth, csrf = self._serve(state=state, allow_controls=True)
+        url = f"http://127.0.0.1:{server.server_port}/api/kill-switch"
+        missing = urllib.request.Request(url, method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(missing, timeout=2)
+        self.assertEqual(403, raised.exception.code)
+
+        authorized = urllib.request.Request(
+            url,
+            method="POST",
+            headers={"Authorization": f"Bearer {auth}", "X-CSRF-Token": csrf},
+        )
+        with urllib.request.urlopen(authorized, timeout=2) as response:
+            self.assertEqual(200, response.status)
+        self.assertTrue(state.killed)
+
+    def test_recursive_redaction(self) -> None:
+        value = redact({"api_key": "sensitive", "safe": [{"access_token": "sensitive"}]})
+        rendered = json.dumps(value)
+        self.assertNotIn("sensitive", rendered)
+        self.assertIn("[REDACTED:", rendered)
+
+    def test_boolean_secret_disclosure_flag_remains_machine_readable(self) -> None:
+        value = redact({"secret_values_included": False})
+        self.assertEqual({"secret_values_included": False}, value)
+
+
+if __name__ == "__main__":
+    unittest.main()

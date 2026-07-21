@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "scan_id": "95822e0c-e68b-4f97-ba9b-6f63fbc4d2ed",
+  "target_digest": "codex-security-snapshot/v1:sha256:96c16018efcc74bb057e06506cb24f4aa0977d32135278c7dac62bed44337b1c",
+  "status": "completed_and_sealed",
+  "finding_counts": {"critical": 0, "high": 0, "medium": 4, "low": 2},
+  "finding_ids": ["DED-008", "DED-010", "DED-012", "DED-014", "DED-015", "DED-016"],
+  "credential_values_included": false,
+  "network_used": false
+}

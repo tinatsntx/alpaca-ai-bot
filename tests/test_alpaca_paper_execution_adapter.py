@@ -220,6 +220,9 @@ class AdapterPureContractTests(unittest.TestCase):
 
 class AdapterGuardedMutationTests(unittest.TestCase):
     def setUp(self) -> None:
+        offline = patch.dict("os.environ", {"AAB4_CI_OFFLINE": ""})
+        offline.start()
+        self.addCleanup(offline.stop)
         self.store = CoreStore(":memory:")
         AccountEnrollmentManager(
             self.store, process_nonce="adapter-enrollment"

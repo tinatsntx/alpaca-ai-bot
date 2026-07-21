@@ -1,0 +1,404 @@
+{
+  "schema_version": "strategy-edge-v1",
+  "protocol_id": "alpaca-adaptive-strategy-edge-v1",
+  "draft_generated_at_utc": "2026-07-21T15:18:54.7455979Z",
+  "registered_at_utc": "2026-07-21T17:35:19.018904Z",
+  "human_frozen_at_utc": "2026-07-21T17:35:19.018904Z",
+  "preregistration_effective": true,
+  "status": "PRE_REGISTERED_EXPERIMENT",
+  "specification_status": "FROZEN_V1",
+  "research_status": "PRE_REGISTERED_EXPERIMENT",
+  "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+  "edge_status": "NO_EDGE_CLAIM",
+  "strategy_edge_claim": "NONE",
+  "registration_origin": "HUMAN_PRE_REGISTERED",
+  "deterministic_execution_policy": "ORB_30M_EXPIRY_5M_V1",
+  "adaptive_model_authority": "SHADOW_ONLY",
+  "fixed_machine_gate_progression": true,
+  "one_time_credential_bootstrap_enablement_required": true,
+  "canary_scheduler_status": "NOT_ACTIVE_NOT_EVIDENCED",
+  "live_money_execution": "FORBIDDEN",
+  "strategy_specification_freeze": {
+    "manifest_path": "artifacts/research/strategy_specification_v1_manifest.json",
+    "specification_sha256": "3be2b32211b8d1fbb8149bdb560736dcd71ab05365fb850c6c640b847ce920ed",
+    "registration_origin": "HUMAN_PRE_REGISTERED",
+    "registered_at_utc": "2026-07-21T17:35:19.018904Z"
+  },
+  "criteria_provenance": {
+    "qualifying_candidate_outcomes_used_to_set_criteria": false,
+    "historical_grok_nvda_evidence_inspected": true,
+    "historical_grok_nvda_classification": "NON_INDEPENDENT_OPERATIONAL_EVIDENCE_NOT_STRATEGY_VALIDATION",
+    "validated_spy_paper_lifecycle_inspected": true,
+    "validated_spy_paper_lifecycle_classification": "BROKER_PLUMBING_ONLY_NOT_ALPHA_EVIDENCE"
+  },
+  "required_baseline_ids": [
+    "NO_TRADE",
+    "BUY_AND_HOLD",
+    "RANDOM_MATCHED_HOLD",
+    "SIMPLE_MOMENTUM",
+    "SIMPLE_MEAN_REVERSION"
+  ],
+  "canonical_baseline_arm_ids": [
+    "NO_TRADE",
+    "BUY_HOLD_SESSION",
+    "RANDOM_MATCHED_HOLD",
+    "PRICE_ONLY_ORB",
+    "SIMPLE_RANGE_MEAN_REVERSION"
+  ],
+  "baseline_aliases": {
+    "NO_TRADE": "NO_TRADE",
+    "BUY_AND_HOLD": "BUY_HOLD_SESSION",
+    "RANDOM_MATCHED_HOLD": "RANDOM_MATCHED_HOLD",
+    "SIMPLE_MOMENTUM": "PRICE_ONLY_ORB",
+    "SIMPLE_MEAN_REVERSION": "SIMPLE_RANGE_MEAN_REVERSION"
+  },
+  "baselines": [
+    {
+      "required_id": "NO_TRADE",
+      "arm_id": "NO_TRADE",
+      "definition": "One explicit zero-exposure, zero-turnover, zero-return row for every denominator opportunity.",
+      "generator_status": "IMPLEMENTED_ELSEWHERE"
+    },
+    {
+      "required_id": "BUY_AND_HOLD",
+      "arm_id": "BUY_HOLD_SESSION",
+      "definition": "Buy fixed USD 100 notional at the first decision-grade regular-session quote and exit at the final decision-grade quote before close under identical costs.",
+      "generator_status": "NOT_IMPLEMENTED"
+    },
+    {
+      "required_id": "RANDOM_MATCHED_HOLD",
+      "arm_id": "RANDOM_MATCHED_HOLD",
+      "definition": "Use all 1000 frozen deterministic seeds, matching symbol, session, USD 100 notional, candidate holding-period distribution, session constraints, and cost scenario; selecting a favorable seed is forbidden.",
+      "generator_status": "NOT_IMPLEMENTED",
+      "seed_count": 1000,
+      "seed_derivation": "sha256(protocol_id, split_id, symbol, session_date, seed_index)"
+    },
+    {
+      "required_id": "SIMPLE_MOMENTUM",
+      "arm_id": "PRICE_ONLY_ORB",
+      "definition": "The same 30-minute opening range, immutable first breakout anchor, later causal quote, exits, and costs without relative-volume or regime gates.",
+      "generator_status": "IMPLEMENTED_ELSEWHERE_REQUIRES_IDENTITY_PARITY"
+    },
+    {
+      "required_id": "SIMPLE_MEAN_REVERSION",
+      "arm_id": "SIMPLE_RANGE_MEAN_REVERSION",
+      "definition": "In point-in-time range_bound regime, anchor the first post-range closed bar at least 5 bps below its preceding five-bar mean; buy only on a later valid quote below that frozen mean; 40 bps stop, mean target, 60-minute or close exit.",
+      "generator_status": "NOT_IMPLEMENTED"
+    }
+  ],
+  "cost_scenarios": [
+    {
+      "id": "optimistic",
+      "spread_rule": "observed_adverse_side",
+      "slippage_bps_per_side": "0",
+      "latency_events": 1,
+      "latency_floor_ms": 100,
+      "modeled_fill_fraction": "1.00",
+      "rejection_probability": "0",
+      "cancellation_probability": "0",
+      "fees_bps_round_trip": "0.10"
+    },
+    {
+      "id": "base",
+      "spread_rule": "observed_adverse_side",
+      "slippage_bps_per_side": "1",
+      "latency_events": 1,
+      "latency_floor_ms": 250,
+      "modeled_fill_fraction": "0.95",
+      "rejection_probability": "0.005",
+      "cancellation_probability": "0.005",
+      "fees_bps_round_trip": "0.15"
+    },
+    {
+      "id": "stressed",
+      "spread_rule": "observed_adverse_side",
+      "slippage_bps_per_side": "3",
+      "latency_events": 2,
+      "latency_floor_ms": 1000,
+      "modeled_fill_fraction": "0.80",
+      "rejection_probability": "0.02",
+      "cancellation_probability": "0.02",
+      "fees_bps_round_trip": "0.20"
+    },
+    {
+      "id": "severe",
+      "spread_rule": "observed_adverse_side",
+      "slippage_bps_per_side": "5",
+      "latency_events": 3,
+      "latency_floor_ms": 2500,
+      "modeled_fill_fraction": "0.60",
+      "rejection_probability": "0.05",
+      "cancellation_probability": "0.05",
+      "fees_bps_round_trip": "0.30"
+    }
+  ],
+  "cost_policy_notes": {
+    "fee_schedule_id": "research_conservative_equity_v1",
+    "fee_values_are_model_assumptions_not_broker_claims": true,
+    "fractional_share_increment": "0.000001",
+    "partial_fill_exits_only_filled_quantity": true,
+    "rejected_canceled_unfilled_entry_exposure": "0",
+    "market_hours": "regular_session_only",
+    "overnight": "forbidden"
+  },
+  "deterministic_execution_rng": {
+    "algorithm": "sha256_counter_uniform_v1",
+    "seed_material_order": [
+      "protocol_id",
+      "dataset_manifest_sha256",
+      "evaluation_arm_id",
+      "opportunity_id",
+      "cost_scenario_id",
+      "component_name",
+      "counter"
+    ],
+    "separator": "NUL",
+    "uniform_conversion": "unsigned_big_endian_first_16_digest_bytes_divided_by_2_pow_128",
+    "component_precedence": [
+      "reject",
+      "cancel",
+      "partial_or_full_fill"
+    ],
+    "threshold_rule": "uniform_less_than_frozen_probability",
+    "partial_fill_rule": "use_scenario_modeled_fill_fraction_after_reject_and_cancel_both_fail",
+    "outcome_dependent_seed_material": false,
+    "seed_selection_after_results": "FORBIDDEN"
+  },
+  "chronological_splits": {
+    "source_availability_inventory_status": "NOT_BUILT",
+    "calendar_dates_selected": false,
+    "date_selection_before_source_inventory": "FORBIDDEN",
+    "algorithm": [
+      "Sort the source-available unique official sessions chronologically without inspecting returns.",
+      "Assign the first 60 percent to development and training only.",
+      "Assign the next 20 percent to validation and calibration only.",
+      "Seal the final 20 percent as the untouched chronological test.",
+      "Apply a 30-minute purge and 30-minute embargo at each boundary.",
+      "If minimum session counts fail after purge and embargo, return RESEARCH_BLOCKED without moving boundaries."
+    ],
+    "partitions": {
+      "development": "first_60_percent",
+      "validation": "next_20_percent",
+      "untouched_oos": "final_20_percent"
+    },
+    "anchored_walk_forward": {
+      "minimum_folds": 3,
+      "training_window": "anchored_expanding",
+      "oos_windows": "chronological_disjoint_contiguous_subranges_of_validation_partition",
+      "purge_minutes": 30,
+      "embargo_minutes": 30,
+      "oos_session_reuse": "FORBIDDEN",
+      "final_untouched_block_used_in_folds": false
+    },
+    "minimum_unique_oos_sessions_after_purge_embargo": 60,
+    "minimum_final_untouched_sessions_after_purge_embargo": 20,
+    "live_shadow_start": "qualifying_clock_only_after_historical_gate_machine_verification; nonqualifying_read_only_mechanics_allowed_earlier"
+  },
+  "evaluation_metrics": [
+    "unique_sessions",
+    "independent_opportunities",
+    "trade_and_no_trade_counts",
+    "filled_partial_rejected_canceled_unfilled_counts",
+    "gross_all_opportunity_expectancy",
+    "net_all_opportunity_expectancy",
+    "closed_trade_expectancy",
+    "maximum_drawdown",
+    "win_rate",
+    "profit_factor",
+    "false_positive_rate",
+    "largest_positive_session_fraction",
+    "top_five_positive_sessions_fraction",
+    "largest_symbol_positive_fraction",
+    "largest_regime_positive_fraction",
+    "net_after_best_session",
+    "regime_slices",
+    "latency_sensitivity",
+    "parameter_sensitivity"
+  ],
+  "sensitivity": {
+    "latency": [
+      "base_one_event",
+      "stressed_two_events",
+      "severe_three_events"
+    ],
+    "parameters": "Each frozen economic parameter independently at -10% and +10%; time values round outward to a whole minute; categorical regimes are not expanded.",
+    "selection_from_sensitivity_results": "FORBIDDEN"
+  },
+  "advancement_criteria_authority": {
+    "json_advancement_criteria_status": "NON_AUTHORITATIVE_SUMMARY_ONLY",
+    "authoritative_path": "docs/ADVANCEMENT_CRITERIA.md",
+    "authoritative_sha256": "082f385aaa2e6422c9d2236cad5ece52aca3f62c5420897f20498795347edabc",
+    "evaluation_rule": "EVALUATORS_MUST_VERIFY_HASH_AND_CONSUME_FULL_AUTHORITATIVE_DOCUMENT",
+    "summary_may_produce_a_pass": false,
+    "missing_or_mismatched_authoritative_document_result": "FAIL_TO_ADVANCE"
+  },
+  "advancement_criteria": {
+    "historical_oos": {
+      "minimum_unique_sessions": 60,
+      "minimum_final_untouched_sessions": 20,
+      "minimum_symbol_session_opportunities": 120,
+      "minimum_symbols": 3,
+      "minimum_closed_trades_per_required_cost_scenario": 30,
+      "integrity_violations_allowed": 0,
+      "net_expectancy_positive_scenarios": [
+        "base",
+        "stressed",
+        "severe"
+      ],
+      "stressed_day_block_lower_95_bound_greater_than": "0",
+      "paired_parent_lower_95_bound_greater_than": "0",
+      "random_seed_distribution_percentile_to_beat": "0.95",
+      "profit_factor_minimum": {
+        "base": "1.20",
+        "stressed": "1.10",
+        "severe_strictly_greater_than": "1.00"
+      },
+      "stressed_maximum_drawdown_fraction": "0.05",
+      "maximum_parent_drawdown_multiple": "1.25",
+      "largest_positive_session_fraction_maximum": "0.20",
+      "top_five_positive_sessions_fraction_maximum": "0.60",
+      "largest_symbol_positive_fraction_maximum": "0.60",
+      "minimum_positive_regime_slices": 2,
+      "populated_slice_minimum_trades": 15,
+      "populated_slice_profit_factor_minimum": "0.80",
+      "minimum_positive_parameter_perturbation_fraction": "0.80",
+      "fixed_machine_gate_progression": true,
+      "pass_status": "HISTORICAL_OOS_GATE_PASSED_MACHINE_VERIFIED"
+    },
+    "live_shadow": {
+      "logic": "ALL_CLAUSES_CONJUNCTIVE",
+      "minimum_consecutive_planned_regular_sessions": 20,
+      "minimum_terminal_eligible_opportunities": 100,
+      "minimum_symbols_unless_claim_narrowed": 3,
+      "immutable_denominator_rows_required_for_every_planned_symbol_session": true,
+      "decision_fields_required": [
+        "source_hashes",
+        "information_cutoff",
+        "signal_and_confidence_status",
+        "reason_codes",
+        "risk_decision",
+        "intended_order",
+        "matured_conservative_outcome"
+      ],
+      "unresolved_gaps_out_of_order_events_ambiguous_corrections_duplicate_terminal_opportunities_allowed": 0,
+      "deterministic_replay_parity": "1.00",
+      "fresh_quote_evaluation_fraction_minimum": "0.995",
+      "fresh_emitted_candidate_fraction": "1.00",
+      "decision_latency_p95_seconds_maximum": "2",
+      "decision_latency_p99_seconds_maximum": "5",
+      "planned_minute_capture_or_typed_unavailable_fraction": "0.99",
+      "net_expectancy_positive_scenarios": [
+        "base",
+        "stressed",
+        "severe"
+      ],
+      "stressed_paired_parent_daily_incremental_expectancy_positive": true,
+      "populated_slice_minimum_trades": 15,
+      "populated_slice_profit_factor_minimum": "0.80",
+      "historical_concentration_limits_remain_required": true,
+      "restart_drills": 3,
+      "provider_writes": 0,
+      "broker_or_executor_constructions": 0,
+      "submitted_orders": 0,
+      "adaptive_model_authority": "SHADOW_ONLY",
+      "deterministic_policy_activation": "ABSENT",
+      "credential_endpoint_schema_lineage_safety_or_high_severity_unresolved_defects_allowed": 0,
+      "fixed_machine_gate_progression": true,
+      "pass_status": "LIVE_SHADOW_GATE_PASSED_MACHINE_VERIFIED"
+    },
+    "strategy_driven_paper_admission": {
+      "historical_and_shadow_gates_required": true,
+      "immutable_registered_candidate_symbol_window_profile_selection": true,
+      "one_time_credential_bootstrap_enablement_required": true,
+      "paper_execution_infrastructure_must_remain": "OPERATIONAL",
+      "paper_only_endpoint_required": true,
+      "account_must_be_flat_and_reconciled": true,
+      "production_position_sizing_method": "FIXED_FRACTIONAL_STOP_RISK",
+      "risk_denominator": "ACCOUNT_EQUITY_NOT_BUYING_POWER",
+      "initial_risk_stage": "PAPER_CANARY",
+      "risk_per_trade_pct": "0.0010",
+      "max_position_notional_pct": "0.02",
+      "max_total_gross_exposure_pct": "0.02",
+      "max_total_open_risk_pct": "0.0010",
+      "max_cluster_notional_pct": "0.02",
+      "max_cluster_open_risk_pct": "0.0010",
+      "hard_daily_loss_pct": "0.0025",
+      "soft_daily_loss_pct": null,
+      "buying_power_reserve_factor": "0.90",
+      "broker_lifecycle_validation_cap": "$25_TEST_ONLY_SEPARATE_AUTHORITY",
+      "maximum_positions": 1,
+      "regular_hours_long_only_leverage_cap_1_no_overnight": true,
+      "paper_fills_as_alpha_labels": false,
+      "fixed_policy_activation_only_after_all_gates": true,
+      "current_canary_scheduler_status": "NOT_ACTIVE_NOT_EVIDENCED"
+    }
+  },
+  "unresolved_strategy_choices": [],
+  "resolved_strategy_choices": [
+    {
+      "field": "opening_range_duration",
+      "value": "30_minutes",
+      "reference": "official_regular_session_open",
+      "bar_membership": "interval_start_gte_open_and_lt_open_plus_30m"
+    },
+    {
+      "field": "bar_interval",
+      "value": "1_minute_fully_closed"
+    },
+    {
+      "field": "signal_to_decision_expiry",
+      "value": "5_minutes",
+      "valid_interval": "[signal_created_at,signal_expires_at)"
+    },
+    {
+      "field": "candidate_count",
+      "value": "maximum_one_per_symbol_session",
+      "replacement": "FORBIDDEN"
+    }
+  ],
+  "implementation_scope": {
+    "immutable_row_schemas": "PARTIAL_CORE_ROWS_ONLY_MISSING_FULL_RUN_STRATEGY_MODEL_PARENT_LINEAGE",
+    "aggregate_evaluator": "PARTIAL_PENDING_INDEPENDENT_ACCOUNTING_REVIEW",
+    "protocol_hash_verification": "IMPLEMENTED",
+    "baseline_generators": "PARTIAL_EXISTING_OUTSIDE_THIS_MODULE",
+    "historical_dataset": "NOT_BUILT",
+    "qualifying_shadow_evidence": "NOT_COLLECTED",
+    "gate_0_framework_parity": "BLOCKED_REMAINING_FRAMEWORK_REQUIREMENTS"
+  },
+  "authoritative_documents": [
+    {
+      "path": "docs/STRATEGY_SPECIFICATION.md",
+      "sha256": "686f01e7cf92492baa919d0f83924b0bc17e809e6983a0270fa7ab97d44c3276",
+      "length_bytes": 21810,
+      "role": "frozen_strategy_hypothesis_and_rule_contract"
+    },
+    {
+      "path": "docs/ADVANCEMENT_CRITERIA.md",
+      "sha256": "082f385aaa2e6422c9d2236cad5ece52aca3f62c5420897f20498795347edabc",
+      "length_bytes": 15311,
+      "role": "authoritative_full_conjunctive_gate_criteria"
+    },
+    {
+      "path": "docs/LEAKAGE_TIMESTAMP_AUDIT.md",
+      "sha256": "e3cff1082d62ca9c57e01a30e30e00233b60871752fab887be539bc11d9d6280",
+      "length_bytes": 18542,
+      "role": "availability_split_leakage_and_revision_contract"
+    }
+  ],
+  "safety": {
+    "research_only": true,
+    "broker_access": false,
+    "executor_imports": false,
+    "order_submission": false,
+    "live_money_execution": "FORBIDDEN",
+    "automatic_live_money": false,
+    "automatic_gate_status_progression": true,
+    "one_time_credential_bootstrap_enablement_required": true,
+    "canary_scheduler_status": "NOT_ACTIVE_NOT_EVIDENCED"
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "sha256": "96d4b9cb30367444eb28977d261f0664cf70d4a81f24daba279f86e55629b1cd"
+  }
+}

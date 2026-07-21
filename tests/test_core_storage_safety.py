@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -12,6 +11,7 @@ from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
 from alpaca_bot.domain import OrderSide, RiskProfileName, RuntimeMode, TradeCandidate
 from alpaca_bot.safety import (
     AccountEnrollmentManager,
+    ArmError,
     EnrollmentError,
     PaperSafetyGuard,
     RestartRequired,
@@ -238,6 +238,100 @@ class ArmAndRiskTests(CoreSafetyFixture):
                 now_utc=self.token.expires_at_utc,
             )
         )
+
+    def test_autonomous_canary_rotates_only_near_expiry_inside_same_session(self) -> None:
+        store = CoreStore(":memory:")
+        self.addCleanup(store.close)
+        AccountEnrollmentManager(store, process_nonce="renew-enrollment").enroll_read_only(
+            observed_account_id=ACCOUNT_ID,
+            trading_host=PAPER_TRADING_HOST,
+            mode=RuntimeMode.CONNECTIVITY,
+            dedicated=True,
+            observed_at_utc=NOW,
+        )
+        clock = [NOW]
+        config = RuntimeConfig(
+            mode=RuntimeMode.PAPER_ARMED,
+            profile=RiskProfileName.CANARY,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            arm_ttl=timedelta(minutes=30),
+        )
+        guard = PaperSafetyGuard(
+            config,
+            store,
+            clock=lambda: clock[0],
+            process_nonce="renew-armed",
+        )
+        lease = SQLiteLease(
+            store,
+            owner_id="renew-writer",
+            ttl=timedelta(hours=2),
+            clock=lambda: clock[0],
+        )
+        self.addCleanup(lease.release)
+        self.assertTrue(lease.acquire())
+        original = guard.arm_tokens.issue(
+            config,
+            run_id="renew-run",
+            observed_account_id=ACCOUNT_ID,
+            lease=lease,
+            startup_reconciled=True,
+            startup_flat=True,
+            no_unexplained_orders=True,
+        )
+        with self.assertRaisesRegex(ArmError, "not yet due"):
+            guard.arm_tokens.renew_autonomous_session(
+                original,
+                config,
+                run_id="renew-run",
+                observed_account_id=ACCOUNT_ID,
+                lease=lease,
+                startup_reconciled=True,
+                no_unexplained_orders=True,
+                owned_exposure_verified=True,
+                official_session_open=True,
+                official_session_close_utc=NOW + timedelta(hours=2),
+            )
+        clock[0] = NOW + timedelta(minutes=26)
+        renewed = guard.arm_tokens.renew_autonomous_session(
+            original,
+            config,
+            run_id="renew-run",
+            observed_account_id=ACCOUNT_ID,
+            lease=lease,
+            startup_reconciled=True,
+            no_unexplained_orders=True,
+            owned_exposure_verified=True,
+            official_session_open=True,
+            official_session_close_utc=NOW + timedelta(hours=2),
+        )
+        self.assertFalse(
+            guard.arm_tokens.validate(
+                original,
+                run_id="renew-run",
+                account_id=ACCOUNT_ID,
+                profile=RiskProfileName.CANARY,
+                now_utc=clock[0],
+            )
+        )
+        self.assertTrue(
+            guard.arm_tokens.validate(
+                renewed,
+                run_id="renew-run",
+                account_id=ACCOUNT_ID,
+                profile=RiskProfileName.CANARY,
+                now_utc=clock[0],
+            )
+        )
+        self.assertLessEqual(
+            renewed.expires_at_utc - renewed.issued_at_utc,
+            timedelta(minutes=30),
+        )
+        events = store.audit_events("autonomous_session_arm_rotated")
+        self.assertEqual(1, len(events))
+        self.assertNotIn(original.value, str(events[0].details))
+        self.assertNotIn(renewed.value, str(events[0].details))
         self.assertFalse(
             self.guard.arm_tokens.validate(
                 self.token,

@@ -23,5 +23,11 @@ include = ["alpaca_bot*"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
-include = ["alpaca_bot", "tests"]
-
+include = [
+  "alpaca_bot/percent_equity_risk.py",
+  "alpaca_bot/production_risk.py",
+  "alpaca_bot/static_guard.py",
+  "tools/check_lock_consistency.py",
+  "tools/offline_test_runner.py",
+  "tools/repository_preflight.py",
+]

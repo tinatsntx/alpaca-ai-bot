@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
 import hashlib
 import json
@@ -234,6 +234,20 @@ class CoreStore:
             issued_at_utc TEXT NOT NULL,
             expires_at_utc TEXT NOT NULL,
             revoked_at_utc TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS percentage_execution_authorities_v1 (
+            authority_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            source_candidate_id TEXT NOT NULL,
+            decision_sha256 TEXT NOT NULL UNIQUE,
+            candidate_proof_sha256 TEXT NOT NULL UNIQUE,
+            authority_sha256 TEXT NOT NULL UNIQUE,
+            authority_json TEXT NOT NULL,
+            issued_at_utc TEXT NOT NULL,
+            expires_at_utc TEXT NOT NULL,
+            consumed_by_intent_id TEXT UNIQUE,
+            consumed_at_utc TEXT
         );
 
         CREATE TABLE IF NOT EXISTS system_state (
@@ -637,6 +651,123 @@ class CoreStore:
                 ),
             )
 
+    def rotate_arm_token(
+        self,
+        current_raw_token: str,
+        new_raw_token: str,
+        *,
+        run_id: str,
+        account_hash: str,
+        profile: str,
+        rotated_at_utc: datetime,
+        expires_at_utc: datetime,
+        official_session_close_utc: datetime,
+    ) -> AuditEvent:
+        """Atomically revoke and replace one bounded same-session token.
+
+        This is deliberately narrower than ``store_arm_token``: the prior
+        capability must still be current, every authority binding is copied
+        exactly, and the replacement cannot outlive either thirty minutes or
+        the official regular-session close.  Raw token values never enter the
+        audit trail.
+        """
+
+        require_identifier(run_id, "run_id")
+        require_identifier(account_hash, "account_hash")
+        require_identifier(profile, "profile")
+        rotated = require_utc(rotated_at_utc, "rotated_at_utc")
+        expires = require_utc(expires_at_utc, "expires_at_utc")
+        session_close = require_utc(
+            official_session_close_utc, "official_session_close_utc"
+        )
+        if not rotated < expires <= min(
+            rotated + timedelta(minutes=30), session_close
+        ):
+            raise ValueError("rotated arm token exceeds its bounded session expiry")
+        current_digest = token_digest(current_raw_token)
+        new_digest = token_digest(new_raw_token)
+        if secrets.compare_digest(current_digest, new_digest):
+            raise ValueError("rotated arm token must use new entropy")
+        details = {
+            "account_hash": account_hash,
+            "profile": profile,
+            "expires_at_utc": expires,
+            "official_session_close_utc": session_close,
+            "rotation_scope": "same_run_account_profile_held_lease",
+        }
+        clean = redact_details(details)
+        event_id = "ae_" + stable_digest(
+            {
+                "type": "autonomous_session_arm_rotated",
+                "run": run_id,
+                "at": rotated,
+                "details": clean,
+            },
+            24,
+        )
+        event = AuditEvent(
+            event_id,
+            "autonomous_session_arm_rotated",
+            run_id,
+            rotated,
+            clean,
+        )
+        with self._transaction() as connection:
+            current = connection.execute(
+                "SELECT * FROM arm_tokens WHERE token_hash=?",
+                (current_digest,),
+            ).fetchone()
+            if (
+                current is None
+                or current["run_id"] != run_id
+                or current["account_hash"] != account_hash
+                or current["profile"] != profile
+                or current["revoked_at_utc"] is not None
+                or _from_db_time(current["issued_at_utc"]) > rotated
+                or _from_db_time(current["expires_at_utc"]) <= rotated
+            ):
+                raise StorageError("current arm capability cannot be rotated")
+            connection.execute(
+                """
+                INSERT INTO arm_tokens(
+                    token_hash,run_id,account_hash,profile,
+                    issued_at_utc,expires_at_utc,revoked_at_utc
+                ) VALUES(?,?,?,?,?,?,NULL)
+                """,
+                (
+                    new_digest,
+                    run_id,
+                    account_hash,
+                    profile,
+                    _to_db_time(rotated),
+                    _to_db_time(expires),
+                ),
+            )
+            changed = connection.execute(
+                """
+                UPDATE arm_tokens SET revoked_at_utc=?
+                WHERE token_hash=? AND revoked_at_utc IS NULL
+                """,
+                (_to_db_time(rotated), current_digest),
+            ).rowcount
+            if changed != 1:
+                raise StorageError("current arm capability rotation was fenced")
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO audit_events(
+                    event_id,event_type,run_id,occurred_at_utc,details_json
+                ) VALUES(?,?,?,?,?)
+                """,
+                (
+                    event.event_id,
+                    event.event_type,
+                    event.run_id,
+                    _to_db_time(event.occurred_at_utc),
+                    canonical_json(clean),
+                ),
+            )
+        return event
+
     def get_arm_token_record(self, raw_token: str) -> Mapping[str, Any] | None:
         row = self._fetchone(
             "SELECT * FROM arm_tokens WHERE token_hash = ?", (token_digest(raw_token),)
@@ -740,6 +871,172 @@ class CoreStore:
 
     # ---- transactional intent and outbox -----------------------------------
 
+    def register_percentage_execution_authority(
+        self,
+        authority: Mapping[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Persist one immutable V8 sizing authority before intent creation."""
+
+        required = {
+            "schema_version",
+            "authority_id",
+            "run_id",
+            "source_candidate_id",
+            "source_candidate_sha256",
+            "sized_candidate_sha256",
+            "candidate_proof_id",
+            "candidate_proof_sha256",
+            "policy_sha256",
+            "snapshot_sha256",
+            "request_sha256",
+            "decision_sha256",
+            "approved_quantity",
+            "approved_notional",
+            "approved_stop_risk",
+            "risk_equity",
+            "risk_per_trade_pct",
+            "drawdown_multiplier",
+            "max_position_notional_pct",
+            "buying_power_reserve_factor",
+            "leverage_cap",
+            "worst_case_entry_price",
+            "risk_per_share",
+            "issued_at_utc",
+            "expires_at_utc",
+            "authority_sha256",
+        }
+        if set(authority) != required:
+            raise StorageError("percentage execution authority schema is invalid")
+        if authority.get("schema_version") != "percentage_execution_authority_v1":
+            raise StorageError("percentage execution authority version is invalid")
+        authority_id = require_identifier(
+            authority.get("authority_id"), "percentage authority_id"
+        )
+        run_id = require_identifier(authority.get("run_id"), "percentage run_id")
+        source_candidate_id = require_identifier(
+            authority.get("source_candidate_id"), "percentage source_candidate_id"
+        )
+        require_identifier(
+            authority.get("candidate_proof_id"), "percentage candidate_proof_id"
+        )
+        for name in (
+            "source_candidate_sha256",
+            "sized_candidate_sha256",
+            "candidate_proof_sha256",
+            "policy_sha256",
+            "snapshot_sha256",
+            "request_sha256",
+            "decision_sha256",
+            "authority_sha256",
+        ):
+            value = authority.get(name)
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise StorageError(f"percentage authority {name} is invalid")
+        for name in (
+            "approved_quantity",
+            "approved_notional",
+            "approved_stop_risk",
+            "risk_equity",
+            "risk_per_trade_pct",
+            "drawdown_multiplier",
+            "max_position_notional_pct",
+            "buying_power_reserve_factor",
+            "leverage_cap",
+            "worst_case_entry_price",
+            "risk_per_share",
+        ):
+            finite_decimal(authority.get(name), name, positive=True)
+
+        def timestamp(value: object, name: str) -> datetime:
+            if isinstance(value, datetime):
+                return require_utc(value, name)
+            if not isinstance(value, str):
+                raise StorageError(f"percentage authority {name} is invalid")
+            try:
+                return require_utc(datetime.fromisoformat(value), name)
+            except ValueError:
+                raise StorageError(
+                    f"percentage authority {name} is invalid"
+                ) from None
+
+        issued = timestamp(authority.get("issued_at_utc"), "issued_at_utc")
+        expires = timestamp(authority.get("expires_at_utc"), "expires_at_utc")
+        now = require_utc(now_utc or utc_now(), "now_utc")
+        if issued > now or expires <= now or expires <= issued:
+            raise StorageError("percentage execution authority is outside its validity window")
+        material = {
+            key: value for key, value in authority.items() if key != "authority_sha256"
+        }
+        expected_hash = hashlib.sha256(
+            canonical_json(material).encode("utf-8")
+        ).hexdigest()
+        if not secrets.compare_digest(
+            str(authority["authority_sha256"]), expected_hash
+        ):
+            raise StorageError("percentage execution authority hash is invalid")
+        encoded = canonical_json(authority)
+        with self._transaction() as connection:
+            existing = connection.execute(
+                "SELECT authority_json FROM percentage_execution_authorities_v1 "
+                "WHERE authority_id=?",
+                (authority_id,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["authority_json"]) != encoded:
+                    raise IntentCollision(
+                        "percentage authority ID already has different immutable data"
+                    )
+                return False
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO percentage_execution_authorities_v1(
+                        authority_id,run_id,source_candidate_id,decision_sha256,
+                        candidate_proof_sha256,authority_sha256,authority_json,
+                        issued_at_utc,expires_at_utc,consumed_by_intent_id,consumed_at_utc
+                    ) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)
+                    """,
+                    (
+                        authority_id,
+                        run_id,
+                        source_candidate_id,
+                        str(authority["decision_sha256"]),
+                        str(authority["candidate_proof_sha256"]),
+                        str(authority["authority_sha256"]),
+                        encoded,
+                        _to_db_time(issued),
+                        _to_db_time(expires),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise IntentCollision(
+                    "percentage execution authority was already registered"
+                ) from exc
+        return True
+
+    def percentage_execution_authority(
+        self, authority_id: str
+    ) -> Mapping[str, Any] | None:
+        normalized = require_identifier(authority_id, "percentage authority_id")
+        row = self._fetchone(
+            "SELECT authority_json,consumed_by_intent_id,consumed_at_utc "
+            "FROM percentage_execution_authorities_v1 WHERE authority_id=?",
+            (normalized,),
+        )
+        if row is None:
+            return None
+        return {
+            **json.loads(str(row["authority_json"])),
+            "consumed_by_intent_id": row["consumed_by_intent_id"],
+            "consumed_at_utc": row["consumed_at_utc"],
+        }
+
     def persist_intent(
         self,
         intent: OrderIntent,
@@ -748,6 +1045,7 @@ class CoreStore:
         *,
         approval_expires_at_utc: datetime,
         approval_snapshot: Mapping[str, Any],
+        percentage_authority_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> bool:
         if not decision.approved or decision.decision_id != intent.risk_decision_id:
@@ -794,6 +1092,19 @@ class CoreStore:
                     or existing["approval_expires_at_utc"] != _to_db_time(approval_expires)
                 ):
                     raise IntentCollision("intent ID already exists with different immutable data")
+                if percentage_authority_id is not None:
+                    authority_row = connection.execute(
+                        "SELECT consumed_by_intent_id FROM percentage_execution_authorities_v1 "
+                        "WHERE authority_id=?",
+                        (percentage_authority_id,),
+                    ).fetchone()
+                    if (
+                        authority_row is None
+                        or authority_row["consumed_by_intent_id"] != intent.intent_id
+                    ):
+                        raise IntentCollision(
+                            "intent does not own the percentage execution authority"
+                        )
                 return False
             client_collision = connection.execute(
                 "SELECT intent_id FROM order_intents WHERE client_order_id = ?",
@@ -875,6 +1186,82 @@ class CoreStore:
                 if pending_rows:
                     raise IntentCollision(
                         "run and symbol already have a pending exit reservation"
+                    )
+            if percentage_authority_id is not None:
+                authority_row = connection.execute(
+                    "SELECT authority_json,expires_at_utc,consumed_by_intent_id "
+                    "FROM percentage_execution_authorities_v1 WHERE authority_id=?",
+                    (percentage_authority_id,),
+                ).fetchone()
+                if authority_row is None:
+                    raise IntentCollision("percentage execution authority is absent")
+                authority = json.loads(str(authority_row["authority_json"]))
+                binding = approval_snapshot.get("percentage_execution_authority")
+                sized_sha256 = hashlib.sha256(
+                    canonical_json(candidate.to_dict()).encode("utf-8")
+                ).hexdigest()
+                authority_material = {
+                    key: value
+                    for key, value in authority.items()
+                    if key != "authority_sha256"
+                }
+                authority_hash_valid = secrets.compare_digest(
+                    str(authority.get("authority_sha256", "")),
+                    hashlib.sha256(
+                        canonical_json(authority_material).encode("utf-8")
+                    ).hexdigest(),
+                )
+                bound_hash_names = (
+                    "source_candidate_sha256",
+                    "sized_candidate_sha256",
+                    "candidate_proof_sha256",
+                    "policy_sha256",
+                    "snapshot_sha256",
+                    "request_sha256",
+                    "decision_sha256",
+                )
+                try:
+                    authority_quantity = Decimal(
+                        str(authority.get("approved_quantity"))
+                    )
+                    if not authority_quantity.is_finite() or authority_quantity <= 0:
+                        raise ValueError("invalid authority quantity")
+                except (ArithmeticError, TypeError, ValueError):
+                    raise IntentCollision(
+                        "percentage execution authority has an invalid quantity"
+                    ) from None
+                if (
+                    intent.purpose is not OrderPurpose.ENTRY
+                    or authority_row["consumed_by_intent_id"] is not None
+                    or _from_db_time(str(authority_row["expires_at_utc"])) <= now
+                    or not isinstance(binding, Mapping)
+                    or not authority_hash_valid
+                    or binding.get("authority_id") != percentage_authority_id
+                    or binding.get("authority_sha256")
+                    != authority.get("authority_sha256")
+                    or any(
+                        binding.get(name) != authority.get(name)
+                        for name in bound_hash_names
+                    )
+                    or authority.get("run_id") != intent.run_id
+                    or authority.get("source_candidate_id") != intent.candidate_id
+                    or authority.get("sized_candidate_sha256") != sized_sha256
+                    or authority.get("policy_sha256") != decision.policy_hash
+                    or authority_quantity != intent.quantity
+                    or decision.approved_quantity != intent.quantity
+                ):
+                    raise IntentCollision(
+                        "percentage execution authority does not match the intent"
+                    )
+                changed = connection.execute(
+                    "UPDATE percentage_execution_authorities_v1 "
+                    "SET consumed_by_intent_id=?,consumed_at_utc=? "
+                    "WHERE authority_id=? AND consumed_by_intent_id IS NULL",
+                    (intent.intent_id, _to_db_time(now), percentage_authority_id),
+                ).rowcount
+                if changed != 1:
+                    raise IntentCollision(
+                        "percentage execution authority was already consumed"
                     )
             try:
                 connection.execute(
@@ -1812,6 +2199,7 @@ class CoreStore:
             "current_gross_notional": remaining_cost,
             "owned_cost_notional": owned_cost,
             "round_trips_today": round_trips_today,
+            "realized_session_pnl": realized_pnl_today,
             "daily_loss": max(Decimal("0"), -realized_pnl_today),
             "owned_quantity": quantities.get((run_id, symbol), Decimal("0")),
         }

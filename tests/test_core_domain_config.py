@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 import unittest
+from unittest.mock import patch
 
 import alpaca_bot
 import alpaca_bot.broker as broker_module
@@ -134,7 +135,7 @@ class DomainAndConfigurationTests(unittest.TestCase):
             RiskProfileName.OFFLINE: ("0", "0", 0, 0, 0, "0"),
             RiskProfileName.CONNECTIVITY: ("0", "0", 0, 0, 0, "0"),
             RiskProfileName.SMOKE: ("25", "25", 1, 4, 1, "5"),
-            RiskProfileName.CANARY: ("50", "50", 1, 8, 2, "5"),
+            RiskProfileName.CANARY: ("25", "25", 1, 4, 1, "5"),
             RiskProfileName.BOUNDED_CHAMPION: ("100", "100", 1, 12, 3, "10"),
         }
         for name, values in expected.items():
@@ -194,9 +195,10 @@ class DomainAndConfigurationTests(unittest.TestCase):
         self.assertNotIn("strategy-1", first)
 
     def test_preflight_client_is_lazy_read_only_and_redacts_repr(self) -> None:
-        adapter = AlpacaPaperPreflightClient(
-            api_key="fake-key", secret_key="fake-secret"
-        )
+        with patch.dict("os.environ", {"AAB4_CI_OFFLINE": ""}):
+            adapter = AlpacaPaperPreflightClient(
+                api_key="fake-key", secret_key="fake-secret"
+            )
         self.assertEqual(PAPER_TRADING_HOST, adapter.trading_host)
         self.assertFalse(hasattr(adapter, "submit_order"))
         self.assertFalse(hasattr(adapter, "cancel_order"))

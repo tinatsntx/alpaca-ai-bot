@@ -2,7 +2,7 @@
   "schema_version": 1,
   "baseline_id": "paper_execution_validated_20260721_pval_09802ddd8d06_sha256_6bae0c231b94",
   "created_at_utc": "2026-07-21T14:49:54.3144333Z",
-  "repository_path": "C:\\Users\\mstin\\code\\alpaca_ai_bot",
+  "repository_path": "<REPOSITORY_ROOT_SANITIZED_AFTER_VALIDATION>",
   "version_control": {
     "git_repository": false,
     "commit": null,

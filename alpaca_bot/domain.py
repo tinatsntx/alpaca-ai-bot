@@ -629,6 +629,8 @@ class PositionSnapshot:
     symbol: str
     quantity: Decimal
     observed_at_utc: datetime
+    market_value: Decimal | None = None
+    unrealized_intraday_pnl: Decimal | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "symbol", require_symbol(self.symbol))
@@ -638,20 +640,49 @@ class PositionSnapshot:
         object.__setattr__(
             self, "observed_at_utc", require_utc(self.observed_at_utc, "observed_at_utc")
         )
+        if self.market_value is not None:
+            object.__setattr__(
+                self,
+                "market_value",
+                finite_decimal(self.market_value, "market_value", nonnegative=True),
+            )
+        if self.unrealized_intraday_pnl is not None:
+            object.__setattr__(
+                self,
+                "unrealized_intraday_pnl",
+                finite_decimal(
+                    self.unrealized_intraday_pnl,
+                    "unrealized_intraday_pnl",
+                ),
+            )
 
 
 @dataclass(frozen=True, slots=True)
 class AccountSnapshot:
     account_id: str = field(repr=False)
     status: str
+    equity: Decimal
+    last_equity: Decimal
     buying_power: Decimal
     cash: Decimal
+    trading_blocked: bool
+    account_blocked: bool | None
     observed_at_utc: datetime
 
     def __post_init__(self) -> None:
         if not isinstance(self.account_id, str) or not self.account_id.strip():
             raise ValueError("account_id cannot be blank")
         object.__setattr__(self, "status", require_identifier(self.status, "status"))
+        object.__setattr__(
+            self,
+            "equity",
+            finite_decimal(self.equity, "equity", nonnegative=True),
+        )
+        object.__setattr__(
+            self,
+            "last_equity",
+            finite_decimal(self.last_equity, "last_equity", nonnegative=True),
+        )
         object.__setattr__(
             self,
             "buying_power",
@@ -662,6 +693,18 @@ class AccountSnapshot:
             "cash",
             finite_decimal(self.cash, "cash", nonnegative=True),
         )
+        if not isinstance(self.trading_blocked, bool):
+            raise TypeError("trading_blocked must be a boolean")
+        if self.account_blocked is not None and not isinstance(
+            self.account_blocked, bool
+        ):
+            raise TypeError("account_blocked must be a boolean when present")
+        if self.account_blocked is True and not self.trading_blocked:
+            raise ValueError(
+                "account_blocked cannot be true while trading_blocked is false"
+            )
+        if self.equity == 0 and (self.cash > 0 or self.buying_power > 0):
+            raise ValueError("zero equity is inconsistent with available account capital")
         object.__setattr__(
             self, "observed_at_utc", require_utc(self.observed_at_utc, "observed_at_utc")
         )
@@ -669,6 +712,18 @@ class AccountSnapshot:
     @property
     def safe_suffix(self) -> str:
         return self.account_id[-4:] if len(self.account_id) >= 4 else "****"
+
+    @property
+    def order_entry_eligible(self) -> bool:
+        """Whether current typed broker facts permit evaluating a new entry."""
+
+        return bool(
+            self.status.upper() == "ACTIVE"
+            and self.equity > 0
+            and self.last_equity > 0
+            and not self.trading_blocked
+            and self.account_blocked is not True
+        )
 
 
 @dataclass(frozen=True, slots=True)

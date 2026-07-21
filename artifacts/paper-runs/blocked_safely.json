@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "evidence_scope": "HISTORICAL_PRECURSOR_SNAPSHOT",
+  "superseded": true,
+  "superseded_by": "validated.json",
+  "status": "BLOCKED_SAFELY",
+  "historical_paper_execution": "USER_CONFIRMED",
+  "post_rebuild_paper_execution": "NOT_YET_REVALIDATED",
+  "adaptive_champion": "NO_TRADE",
+  "live_money_execution": "FORBIDDEN",
+  "paper_execution_path_validated": false,
+  "paper_execution_path_status": "NOT_YET_REVALIDATED",
+  "strategy_edge_validated": false,
+  "strategy_edge_status": "NO_EDGE_CLAIM",
+  "paper_execution_infrastructure": "READ_ONLY_PREFLIGHT_BLOCKED_SAFELY",
+  "credential_rotation": "USER_CONFIRMED",
+  "rotation_acknowledgment": "PRESENT_USER_AUTHORIZED",
+  "dedicated_paper_account_enrolled": true,
+  "orders_scope": "V4_REBUILD_ONLY",
+  "orders_submitted": 0,
+  "paper_fills_observed": 0,
+  "broker_mutations": 0,
+  "blocked_preconditions": [
+    "ACCOUNT_NOT_FLAT_UNOWNED_LEGACY_POSITION",
+    "MARKET_CLOSED",
+    "STORE_FROZEN_STARTUP_RECONCILIATION_MISMATCH",
+    "IEX_AFTER_HOURS_FRESHNESS_NOT_PASSED",
+    "IEX_AFTER_HOURS_STREAM_NOT_PASSED",
+    "REST_RECONCILIATION_POSITION_OWNERSHIP_MISMATCH",
+    "TTL_LIFECYCLE_NOT_POST_REBUILD_VALIDATED",
+    "CONTROLLED_OWNER_SCOPED_PAPER_LIFECYCLE_NOT_RUN"
+  ],
+  "safe_preflight_result": "BLOCKED_SAFELY_AFTER_READ_ONLY_BROKER_QUERY",
+  "broker_truth_queried": true,
+  "broker_open_orders": 0,
+  "broker_positions": [
+    {
+      "symbol": "NVDA",
+      "quantity": "30",
+      "ownership": "UNOWNED_BY_REBUILT_RUNTIME"
+    }
+  ],
+  "market_open": false,
+  "official_calendar_open": false,
+  "paper_trade_update_stream": "PASSED",
+  "iex_freshness_and_stream": "NOT_PASSED_AFTER_HOURS",
+  "runtime_ledger_created": true,
+  "local_order_intents": 0,
+  "local_owned_fills": 0,
+  "freeze_reason": "startup_reconciliation_mismatch",
+  "secret_values_included": false
+}

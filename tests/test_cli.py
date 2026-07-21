@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -75,12 +76,38 @@ class CliTests(unittest.TestCase):
         self.assertEqual("PASSED", json.loads(persisted.read_text())["status"])
 
     def test_fixture_shadow_never_claims_live_data_or_orders(self) -> None:
-        code, payload = self.run_cli("shadow", "--fixture", str(FIXTURE))
+        with patch(
+            "alpaca_bot.replay.ReplayEngine.run",
+            side_effect=AssertionError("fixture shadow invoked ReplayEngine.run"),
+        ), patch(
+            "alpaca_bot.domain.build_order_intent",
+            side_effect=AssertionError("fixture shadow built an order intent"),
+        ), patch(
+            "alpaca_bot.domain.deterministic_client_order_id",
+            side_effect=AssertionError("fixture shadow built a client order ID"),
+        ):
+            code, payload = self.run_cli("shadow", "--fixture", str(FIXTURE))
         self.assertEqual(0, code)
-        self.assertEqual("historical_replay", payload["run_label"])
+        self.assertEqual("historical_fixture_shadow", payload["run_label"])
         self.assertTrue(payload["shadow_only"])
         self.assertEqual(0, payload["orders_submitted"])
-        self.assertIn("not a live-data-shadow claim", payload["note"])
+        self.assertEqual("ORB_30M_EXPIRY_5M_V1", payload["deterministic_execution_policy"])
+        self.assertEqual("SHADOW_ONLY", payload["adaptive_model_authority"])
+        self.assertEqual("NONE", payload["strategy_edge_claim"])
+        self.assertEqual("FORBIDDEN", payload["live_money_execution"])
+        for field in (
+            "broker_clients_constructed",
+            "order_intents_created",
+            "client_order_ids_created",
+            "order_submissions",
+            "order_cancellations",
+            "order_replacements",
+            "broker_position_mutations",
+            "provider_writes",
+            "network_calls",
+        ):
+            self.assertEqual(0, payload[field], field)
+        self.assertIn("no ReplayEngine execution", payload["note"])
         persisted = self.state_root / "live-shadow" / "latest_status.json"
         self.assertTrue(persisted.is_file())
         self.assertTrue(json.loads(persisted.read_text())["shadow_only"])
@@ -156,6 +183,10 @@ class CliTests(unittest.TestCase):
         self.assertEqual("COMPLETED", payload["status"])
         self.assertEqual("live_data_shadow", payload["run_label"])
         self.assertEqual("NO_TRADE", payload["active_order_authority"])
+        self.assertEqual("ORB_30M_EXPIRY_5M_V1", payload["deterministic_execution_policy"])
+        self.assertEqual("SHADOW_ONLY", payload["adaptive_model_authority"])
+        self.assertEqual("NONE", payload["strategy_edge_claim"])
+        self.assertEqual("FORBIDDEN", payload["live_money_execution"])
         self.assertEqual(0, payload["orders_submitted"])
         self.assertTrue(payload["counterfactual_production_risk_evaluation"])
         self.assertTrue(payload["fixed_alpaca_get_adapters_only"])
@@ -164,6 +195,10 @@ class CliTests(unittest.TestCase):
         self.assertFalse(payload["provider_response_payloads_included"])
         self.assertEqual("QQQ", payload["symbol"])
         self.assertEqual("sip", payload["feed"])
+        self.assertEqual(
+            "CONTEXT_GATED_ORB_FROZEN_V1",
+            payload["selected_research_model_id"],
+        )
         self.assertEqual(3, payload["capture"]["polls"])
         self.assertEqual(17, payload["bounds"]["max_events"])
         self.assertNotIn("rotated-read", json.dumps(payload))
@@ -195,6 +230,12 @@ class CliTests(unittest.TestCase):
         self.assertEqual(0, status["pipeline"]["intent_count"])
         self.assertEqual(0, status["pipeline"]["execution_count"])
         self.assertEqual("NO_TRADE", status["pipeline"]["active_order_authority"])
+        self.assertEqual(
+            "ORB_30M_EXPIRY_5M_V1",
+            status["pipeline"]["deterministic_execution_policy"],
+        )
+        self.assertEqual("SHADOW_ONLY", status["pipeline"]["adaptive_model_authority"])
+        self.assertEqual("NONE", status["pipeline"]["strategy_edge_claim"])
 
     def test_live_shadow_official_closure_skips_market_data(self) -> None:
         now = datetime(2026, 7, 18, 14, 0, tzinfo=timezone.utc)
@@ -235,6 +276,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual("official_calendar_closed", payload["terminal_reason"])
         self.assertEqual("OFFICIAL_CLOSURE", payload["market_clock"]["status"])
         self.assertEqual("NO_TRADE", payload["active_order_authority"])
+        self.assertEqual("ORB_30M_EXPIRY_5M_V1", payload["deterministic_execution_policy"])
+        self.assertEqual("SHADOW_ONLY", payload["adaptive_model_authority"])
         self.assertEqual(0, payload["orders_submitted"])
         data_constructor.assert_not_called()
 
@@ -518,6 +561,39 @@ class CliTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("PAPER_EXECUTION_PATH_VALIDATED", payload["completion_label"])
         self.assertIn("risk", payload)
+        self.assertIn("autonomy", payload)
+        autonomy = payload["autonomy"]
+        self.assertEqual("NOT_INSTALLED", autonomy["autonomous_scheduler"])
+        self.assertEqual("DISABLED", autonomy["paper_order_authority"])
+        self.assertEqual(
+            "STRUCTURALLY_FORBIDDEN", autonomy["live_money_authority"]
+        )
+
+    def test_dashboard_autonomy_status_fails_closed_on_content_tampering(self) -> None:
+        status_dir = self.state_root / "autonomy"
+        status_dir.mkdir(parents=True)
+        document = {
+            "status": "READY",
+            "state": "DETERMINISTIC_CANARY_READY",
+            "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+            "sanitized": True,
+        }
+        encoded = json.dumps(
+            document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        document["status_sha256"] = hashlib.sha256(encoded).hexdigest()
+        path = status_dir / "latest_status.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+        trusted = cli._autonomy_status_snapshot(self.state_root)
+        self.assertEqual("DETERMINISTIC_CANARY_READY", trusted["state"])
+
+        document["state"] = "DETERMINISTIC_CANARY_ACTIVE"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        failed_closed = cli._autonomy_status_snapshot(self.state_root)
+        self.assertEqual("TAMPERED_FAIL_CLOSED", failed_closed["status"])
+        self.assertEqual("SAFE_DISABLED_STATE", failed_closed["state"])
+        self.assertEqual("DISABLED", failed_closed["paper_order_authority"])
 
     def test_nightly_and_weekly_jobs_are_idempotent_no_mutation(self) -> None:
         for command in ("nightly", "weekly"):

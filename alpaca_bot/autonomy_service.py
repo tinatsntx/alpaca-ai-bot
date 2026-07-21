@@ -1,0 +1,1199 @@
+"""Windows autonomy control service with trusted production dispatch.
+
+The module imports neither a broker nor the execution stack.  It coordinates
+the durable :mod:`alpaca_bot.autonomy` state machine with the existing local
+scheduler and a fixed application-owned phase runner.  Order-capable state can
+no longer be advanced by dropping a self-attested JSON file into a directory.
+
+Installing the tasks and acknowledging bootstrap are explicit, separate
+operator actions.  Merely importing or running this module cannot create the
+one-time acknowledgement and cannot submit, cancel, replace, or close an
+order.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable, Mapping, Sequence
+
+from .autonomy import (
+    GITHUB_RUNTIME_AUTHORITY,
+    INITIAL_CANARY_PROFILE_ID,
+    LIVE_MONEY_AUTHORITY,
+    PAPER_HOST,
+    PAPER_CANARY_RISK_POLICY_HASH,
+    POLICY_HASH,
+    PRODUCTION_PAPER_RISK_PROFILE,
+    AutonomyController,
+    AutonomyError,
+    AutonomyState,
+)
+from .percent_equity_risk import paper_canary_policy, paper_standard_policy
+from .scheduler import JobOverlap, LocalScheduler
+
+
+UTC = timezone.utc
+TASK_SET_ID = "AAB4_WINDOWS_AUTONOMY_V1"
+TASK_PATH = "\\AlpacaAdaptivePaperV4\\"
+REQUIRED_TASK_NAMES = (
+    "Premarket",
+    "Session",
+    "SessionEnd",
+    "Nightly",
+    "Weekly",
+    "Watchdog",
+)
+PHASES = (
+    "premarket",
+    "session",
+    "session-end",
+    "nightly",
+    "weekly",
+    "watchdog",
+)
+HEARTBEAT_FRESHNESS = timedelta(minutes=15)
+MAX_EVIDENCE_BYTES = 512 * 1024
+EXIT_BLOCKED = 3
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+FULL_AUTONOMY_HEARTBEAT_FRESHNESS = timedelta(seconds=30)
+_REGISTERED_DAY_RISK_POLICIES = {
+    policy.stage.value: policy.policy_sha256
+    for policy in (paper_canary_policy(), paper_standard_policy())
+}
+
+_HEX_64 = re.compile(r"^[0-9a-f]{64}$")
+_FORBIDDEN_KEYS = ("secret", "password", "api_key", "token", "private_key")
+
+
+class AutonomyServiceError(RuntimeError):
+    """A control-service operation failed closed."""
+
+
+def _jsonable(value: object) -> object:
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise AutonomyServiceError("timestamps must be timezone-aware")
+        return value.astimezone(UTC).isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(item) for item in value]
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    raise AutonomyServiceError("unsupported value in sanitized control evidence")
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(
+        _jsonable(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+
+
+def _sha256(value: object) -> str:
+    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _parse_utc(value: str, name: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise AutonomyServiceError(f"{name} must be an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None:
+        raise AutonomyServiceError(f"{name} must include a UTC offset")
+    return parsed.astimezone(UTC)
+
+
+def _load_local_document(path: Path, name: str) -> Mapping[str, object]:
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise AutonomyServiceError(f"{name} cannot be a symbolic link")
+    try:
+        size = candidate.stat().st_size
+    except OSError as exc:
+        raise AutonomyServiceError(f"{name} is unavailable") from exc
+    if size <= 0 or size > MAX_EVIDENCE_BYTES:
+        raise AutonomyServiceError(f"{name} has an invalid bounded size")
+    try:
+        # Windows PowerShell 5.1 writes a UTF-8 signature for ``-Encoding
+        # UTF8``.  Accepting that signature does not weaken the strict JSON
+        # schema or bounded-size checks.
+        value = json.loads(candidate.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise AutonomyServiceError(f"{name} is not valid UTF-8 JSON") from exc
+    if not isinstance(value, Mapping):
+        raise AutonomyServiceError(f"{name} must contain one JSON object")
+    return value
+
+
+def _atomic_json(path: Path, payload: Mapping[str, object]) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    encoded = _canonical(payload) + "\n"
+    try:
+        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _contains_forbidden_key(value: object) -> bool:
+    if isinstance(value, Mapping):
+        for raw_key, item in value.items():
+            key = str(raw_key).lower()
+            if any(marker in key for marker in _FORBIDDEN_KEYS):
+                return True
+            if _contains_forbidden_key(item):
+                return True
+    elif isinstance(value, list):
+        return any(_contains_forbidden_key(item) for item in value)
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class ServicePaths:
+    state_root: Path
+
+    @property
+    def autonomy_root(self) -> Path:
+        return self.state_root / "autonomy"
+
+    @property
+    def autonomy_database(self) -> Path:
+        return self.autonomy_root / "autonomy.sqlite3"
+
+    @property
+    def scheduler_database(self) -> Path:
+        return self.state_root / "scheduler.sqlite3"
+
+    @property
+    def task_receipt(self) -> Path:
+        return self.autonomy_root / "windows_tasks.json"
+
+    @property
+    def heartbeat(self) -> Path:
+        return self.autonomy_root / "heartbeat.json"
+
+    @property
+    def latest_status(self) -> Path:
+        return self.autonomy_root / "latest_status.json"
+
+
+class AutonomyService:
+    """Durable, sanitized orchestration around the broker-neutral controller."""
+
+    def __init__(
+        self,
+        state_root: Path,
+        *,
+        now: Callable[[], datetime] | None = None,
+        phase_runner: object | None = None,
+        task_verifier: Callable[[], bool] | None = None,
+    ) -> None:
+        self.paths = ServicePaths(Path(state_root).resolve())
+        self._now = now or (lambda: datetime.now(UTC))
+        self.controller = AutonomyController(
+            self.paths.autonomy_database, now=self._now
+        )
+        self.scheduler = LocalScheduler(self.paths.scheduler_database, now=self._now)
+        self._task_verifier = task_verifier or self._verify_windows_task_set
+        if phase_runner is None:
+            # Lazy import preserves a broker-free/read-only import boundary for
+            # status and bootstrap.  The production runner itself invokes only
+            # fixed local CLI workflows and never accepts external gate facts.
+            from .autonomy_runtime import ProductionPhaseRunner
+
+            phase_runner = ProductionPhaseRunner(
+                state_root=self.paths.state_root,
+                repository_root=REPOSITORY_ROOT,
+                now=self._now,
+                controller=self.controller,
+            )
+        self.phase_runner = phase_runner
+
+    @staticmethod
+    def _verify_windows_task_set() -> bool:
+        """Independently re-query the exact installed Task Scheduler objects."""
+
+        if os.name != "nt":
+            return False
+        names_json = json.dumps(list(REQUIRED_TASK_NAMES), separators=(",", ":"))
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$names=ConvertFrom-Json '{names_json}';"
+            "$items=@();"
+            "foreach($name in $names){"
+            f"$task=Get-ScheduledTask -TaskPath '{TASK_PATH}' -TaskName $name;"
+            "$action=@($task.Actions)[0];"
+            "$items += [pscustomobject]@{"
+            "Name=$task.TaskName;Path=$task.TaskPath;"
+            "RunLevel=[string]$task.Principal.RunLevel;"
+            "LogonType=[string]$task.Principal.LogonType;"
+            "MultipleInstances=[string]$task.Settings.MultipleInstances;"
+            "RestartCount=[int]$task.Settings.RestartCount;"
+            "Execute=[string]$action.Execute;Arguments=[string]$action.Arguments;"
+            "WorkingDirectory=[string]$action.WorkingDirectory;"
+            "TriggerCount=@($task.Triggers).Count}};"
+            "$items | ConvertTo-Json -Compress"
+        )
+        try:
+            completed = subprocess.run(
+                [
+                    os.path.join(
+                        os.environ.get("SystemRoot", r"C:\Windows"),
+                        "System32",
+                        "WindowsPowerShell",
+                        "v1.0",
+                        "powershell.exe",
+                    ),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    script,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            payload = (
+                json.loads(completed.stdout) if completed.returncode == 0 else None
+            )
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return False
+        items = payload if isinstance(payload, list) else [payload]
+        if len(items) != len(REQUIRED_TASK_NAMES) or any(
+            not isinstance(item, Mapping) for item in items
+        ):
+            return False
+        by_name = {str(item.get("Name")): item for item in items}
+        expected_wrappers = {
+            "Premarket": "run_premarket.ps1",
+            "Session": "run_session.ps1",
+            "SessionEnd": "run_session_end.ps1",
+            "Nightly": "run_nightly_autonomy.ps1",
+            "Weekly": "run_weekly_autonomy.ps1",
+            "Watchdog": "run_watchdog.ps1",
+        }
+        for name in REQUIRED_TASK_NAMES:
+            item = by_name.get(name)
+            if item is None:
+                return False
+            args = str(item.get("Arguments", ""))
+            if (
+                item.get("Path") != TASK_PATH
+                or str(item.get("RunLevel", "")).lower() != "limited"
+                or str(item.get("LogonType", "")).lower() != "s4u"
+                or str(item.get("MultipleInstances", "")).lower() != "ignorenew"
+                or int(item.get("RestartCount", 0)) != 3
+                or int(item.get("TriggerCount", 0)) < 1
+                or "powershell.exe" not in str(item.get("Execute", "")).lower()
+                or "-NoProfile" not in args
+                or "-NonInteractive" not in args
+                or "ops\\autonomy\\" not in args
+                or expected_wrappers[name].lower() not in args.lower()
+                or Path(str(item.get("WorkingDirectory", ""))).resolve()
+                != REPOSITORY_ROOT.resolve()
+            ):
+                return False
+        return True
+
+    def _now_utc(self) -> datetime:
+        value = self._now()
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            raise AutonomyServiceError("autonomy service clock must be timezone-aware")
+        return value.astimezone(UTC)
+
+    def _task_receipt_status(self) -> dict[str, object]:
+        if not self.paths.task_receipt.exists():
+            return {
+                "status": "NOT_INSTALLED",
+                "receipt_valid": False,
+                "task_count": 0,
+            }
+        try:
+            document = _load_local_document(
+                self.paths.task_receipt, "Windows task receipt"
+            )
+            claimed = str(document.get("receipt_sha256", ""))
+            material = {
+                key: value for key, value in document.items() if key != "receipt_sha256"
+            }
+            valid = (
+                _HEX_64.fullmatch(claimed) is not None
+                and _sha256(material) == claimed
+                and material.get("schema_version") == 1
+                and material.get("task_set_id") == TASK_SET_ID
+                and material.get("task_path") == TASK_PATH
+                and tuple(material.get("task_names", ())) == REQUIRED_TASK_NAMES
+                and material.get("run_level") == "LIMITED"
+                and material.get("logon_type") == "S4U"
+                and material.get("multiple_instances") == "IGNORE_NEW"
+                and material.get("private_state_acl_applied") is True
+                and material.get("private_credential_acl_applied") is True
+                and material.get("paper_only") is True
+                and material.get("live_endpoint_absent") is True
+                and material.get("loopback_dashboard") is True
+                and material.get("status") in {"INSTALLED", "NOT_INSTALLED"}
+            )
+        except AutonomyServiceError:
+            valid = False
+            material = {}
+        if not valid:
+            return {
+                "status": "TAMPERED_FAIL_CLOSED",
+                "receipt_valid": False,
+                "task_count": 0,
+            }
+        installed = material.get("status") == "INSTALLED"
+        if installed and not self._task_verifier():
+            return {
+                "status": "INSTALLATION_NOT_REPROVED",
+                "receipt_valid": True,
+                "task_count": 0,
+            }
+        return {
+            "status": "INSTALLED" if installed else "NOT_INSTALLED",
+            "receipt_valid": True,
+            "task_count": len(REQUIRED_TASK_NAMES) if installed else 0,
+            "receipt_sha256": str(document["receipt_sha256"]),
+        }
+
+    def _heartbeat_status(self) -> dict[str, object]:
+        if not self.paths.heartbeat.exists():
+            return {"status": "NOT_OBSERVED", "fresh": False}
+        try:
+            document = _load_local_document(self.paths.heartbeat, "autonomy heartbeat")
+            claimed = str(document.get("heartbeat_sha256", ""))
+            material = {
+                key: value
+                for key, value in document.items()
+                if key != "heartbeat_sha256"
+            }
+            observed = _parse_utc(
+                str(material.get("observed_at_utc")), "observed_at_utc"
+            )
+            age = self._now_utc() - observed
+            valid = (
+                _HEX_64.fullmatch(claimed) is not None
+                and _sha256(material) == claimed
+                and material.get("schema_version") == 1
+                and material.get("policy_hash") == POLICY_HASH
+                and material.get("phase") in PHASES
+                and timedelta(0) <= age <= HEARTBEAT_FRESHNESS
+            )
+        except AutonomyServiceError:
+            valid = False
+            observed = None
+        if not valid:
+            return {"status": "STALE_OR_INVALID", "fresh": False}
+        return {
+            "status": "FRESH",
+            "fresh": True,
+            "observed_at_utc": observed.isoformat() if observed else None,
+            "phase": material["phase"],
+        }
+
+    def _scheduler_executor_worker_status(self) -> dict[str, object]:
+        """Re-prove a long-running session worker from its fenced lane lease."""
+
+        method = getattr(self.scheduler, "active_lane", None)
+        if not callable(method):
+            return {"status": "UNAVAILABLE", "active": False}
+        try:
+            value = method("executor")
+        except Exception:
+            return {"status": "INVALID", "active": False}
+        if not isinstance(value, Mapping):
+            return {"status": "INVALID", "active": False}
+        job_name = str(value.get("job_name", ""))
+        exact_session_worker = bool(
+            value.get("active") is True and job_name.startswith("autonomy_session_")
+        )
+        return {
+            "status": "ACTIVE_SESSION_WORKER"
+            if exact_session_worker
+            else str(value.get("status", "INACTIVE")),
+            "active": exact_session_worker,
+            "lane": "executor",
+            "job_id": value.get("job_id") if exact_session_worker else None,
+            "job_name": job_name if exact_session_worker else None,
+            "started_at_utc": (
+                value.get("started_at_utc") if exact_session_worker else None
+            ),
+            "heartbeat_at_utc": (
+                value.get("heartbeat_at_utc") if exact_session_worker else None
+            ),
+            "expires_at_utc": (
+                value.get("expires_at_utc") if exact_session_worker else None
+            ),
+        }
+
+    def _phase_work_status(self) -> dict[str, object]:
+        status_method = getattr(self.phase_runner, "status", None)
+        if not callable(status_method):
+            return {
+                "integrity_ok": False,
+                "due_job_count": 0,
+                "latest_receipt": None,
+                "reason_code": "TRUSTED_PHASE_RUNNER_STATUS_UNAVAILABLE",
+            }
+        try:
+            value = status_method()
+        except Exception:
+            return {
+                "integrity_ok": False,
+                "due_job_count": 0,
+                "latest_receipt": None,
+                "reason_code": "TRUSTED_PHASE_RUNNER_STATUS_FAILED",
+            }
+        if not isinstance(value, Mapping):
+            return {
+                "integrity_ok": False,
+                "due_job_count": 0,
+                "latest_receipt": None,
+                "reason_code": "TRUSTED_PHASE_RUNNER_STATUS_INVALID",
+            }
+        return dict(value)
+
+    def _full_autonomy_status(
+        self,
+        *,
+        phase_work: Mapping[str, object],
+        scheduler_active: bool,
+    ) -> dict[str, object]:
+        receipt = phase_work.get("latest_receipt")
+        by_phase = phase_work.get("latest_receipts_by_phase")
+        if isinstance(by_phase, Mapping) and isinstance(
+            by_phase.get("session"), Mapping
+        ):
+            receipt = by_phase["session"]
+        fresh = False
+        if isinstance(receipt, Mapping):
+            try:
+                observed = _parse_utc(
+                    str(receipt.get("observed_at_utc")), "phase receipt observed_at_utc"
+                )
+                age = self._now_utc() - observed
+                fresh = timedelta(0) <= age <= FULL_AUTONOMY_HEARTBEAT_FRESHNESS
+            except AutonomyServiceError:
+                fresh = False
+        receipt_risk_stage = (
+            receipt.get("effective_risk_stage")
+            if isinstance(receipt, Mapping)
+            else None
+        )
+        receipt_risk_policy_sha256 = (
+            receipt.get("risk_policy_sha256") if isinstance(receipt, Mapping) else None
+        )
+        expected_risk_policy_sha256 = (
+            _REGISTERED_DAY_RISK_POLICIES.get(receipt_risk_stage)
+            if isinstance(receipt_risk_stage, str)
+            else None
+        )
+        risk_policy_bound = bool(
+            expected_risk_policy_sha256 is not None
+            and receipt_risk_policy_sha256 == expected_risk_policy_sha256
+        )
+        percentage_risk_proven = bool(
+            risk_policy_bound
+            and isinstance(receipt, Mapping)
+            and isinstance(receipt.get("risk_budget_snapshot_sha256"), str)
+            and _HEX_64.fullmatch(str(receipt.get("risk_budget_snapshot_sha256")))
+            is not None
+            and isinstance(receipt.get("percentage_risk_decision_sha256"), str)
+            and _HEX_64.fullmatch(str(receipt.get("percentage_risk_decision_sha256")))
+            is not None
+            and receipt.get("percentage_risk_authority") is True
+        )
+        operational_proven = bool(
+            scheduler_active
+            and phase_work.get("integrity_ok") is True
+            and isinstance(receipt, Mapping)
+            and receipt.get("producer_id") == "AAB4_TRUSTED_PHASE_RUNTIME_V1"
+            and receipt.get("policy_hash") == POLICY_HASH
+            and receipt.get("phase") == "session"
+            and receipt.get("full_autonomy_proven") is True
+            and receipt.get("execution_profile") == INITIAL_CANARY_PROFILE_ID
+            and percentage_risk_proven
+            and receipt.get("github_runtime_authority") == GITHUB_RUNTIME_AUTHORITY
+            and receipt.get("automatic_git_pull") is False
+            and receipt.get("automatic_source_mutation") is False
+            and receipt.get("automatic_pr_merge") is False
+        )
+        current_session_active = (
+            bool(
+                operational_proven
+                and receipt.get("execution_lease_active") is True
+                and fresh
+            )
+            if isinstance(receipt, Mapping)
+            else False
+        )
+        return {
+            "status": "ACTIVE" if operational_proven else "NOT_PROVEN",
+            "proven": operational_proven,
+            "operational_readiness_proven": operational_proven,
+            "current_session_active": current_session_active,
+            "fresh_execution_lease_receipt": current_session_active,
+            "effective_risk_stage": (
+                receipt_risk_stage if risk_policy_bound else "PAPER_CANARY"
+            ),
+            "risk_policy_sha256": (
+                receipt_risk_policy_sha256
+                if risk_policy_bound
+                else PAPER_CANARY_RISK_POLICY_HASH
+            ),
+            "risk_policy_bound": risk_policy_bound,
+            "current_risk_budget_and_percentage_decision_proven": (
+                percentage_risk_proven and fresh
+            ),
+            "reason_code": (
+                "FULL_AUTONOMY_ACTIVE"
+                if operational_proven
+                else (
+                    "CURRENT_RISK_BUDGET_AND_PERCENTAGE_DECISION_NOT_PROVEN"
+                    if isinstance(receipt, Mapping)
+                    and receipt.get("full_autonomy_proven") is True
+                    else "SESSION_ENGINE_AND_ACTIVE_LEASE_NOT_PROVEN"
+                )
+            ),
+        }
+
+    def _persist_latest_status(self, payload: Mapping[str, object]) -> None:
+        material = dict(payload)
+        material.pop("status_sha256", None)
+        _atomic_json(
+            self.paths.latest_status,
+            {**material, "status_sha256": _sha256(material)},
+        )
+
+    def status(self) -> dict[str, object]:
+        controller_status = self.controller.status()
+        task_status = self._task_receipt_status()
+        heartbeat = self._heartbeat_status()
+        executor_worker = self._scheduler_executor_worker_status()
+        control_plane_active = task_status["status"] == "INSTALLED" and (
+            heartbeat.get("fresh") is True or executor_worker.get("active") is True
+        )
+        phase_work = self._phase_work_status()
+        full_autonomy = self._full_autonomy_status(
+            phase_work=phase_work,
+            scheduler_active=control_plane_active,
+        )
+        full_autonomy_active = full_autonomy["proven"] is True
+        current_session_active = full_autonomy["current_session_active"] is True
+        active_risk_stage = str(full_autonomy["effective_risk_stage"])
+        active_risk_policy_sha256 = str(full_autonomy["risk_policy_sha256"])
+        state = controller_status.state
+        execution_validated = state in {
+            AutonomyState.DETERMINISTIC_CANARY_READY,
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }
+        deterministic_active = state in {
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }
+        adaptive_shadow = state in {
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }
+        paper_authority = (
+            f"ENABLED_{active_risk_stage}_FIXED_FRACTIONAL_STOP_RISK"
+            if current_session_active
+            else controller_status.paper_order_authority
+        )
+        if not control_plane_active:
+            paper_authority = "DISABLED_AUTOMATION_NOT_HEALTHY"
+        elif (
+            state
+            in {
+                AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+            }
+            and not current_session_active
+        ):
+            paper_authority = (
+                "DISABLED_CURRENT_RISK_SNAPSHOT_OR_DECISION_NOT_PROVEN"
+                if full_autonomy_active
+                else "DISABLED_FULL_AUTONOMY_NOT_PROVEN"
+            )
+        latest_receipt = phase_work.get("latest_receipt")
+        latest = latest_receipt if isinstance(latest_receipt, Mapping) else {}
+        receipts_by_phase = phase_work.get("latest_receipts_by_phase")
+        session_receipt = (
+            receipts_by_phase.get("session")
+            if isinstance(receipts_by_phase, Mapping)
+            else None
+        )
+        execution_receipt = (
+            session_receipt if isinstance(session_receipt, Mapping) else latest
+        )
+        current_execution_profile = (
+            str(execution_receipt.get("execution_profile"))
+            if current_session_active
+            and execution_receipt.get("execution_profile") == INITIAL_CANARY_PROFILE_ID
+            else "NO_ORDER_AUTHORITY"
+        )
+        payload = {
+            **controller_status.as_dict(),
+            "schema_version": 1,
+            "strategy_specification": "FROZEN_V1",
+            "paper_execution_path": "VALIDATED"
+            if execution_validated
+            else "AWAITING_MACHINE_EVIDENCE",
+            "deterministic_canary": (
+                "ACTIVE_AUTONOMOUS_PAPER"
+                if deterministic_active and full_autonomy_active
+                else (
+                    "READY"
+                    if state is AutonomyState.DETERMINISTIC_CANARY_READY
+                    else (
+                        "BOOTSTRAP_REQUIRED"
+                        if state is AutonomyState.BOOTSTRAP_REQUIRED
+                        else "NOT_ACTIVE"
+                    )
+                )
+            ),
+            "adaptive_shadow": "ACTIVE"
+            if adaptive_shadow and full_autonomy_active
+            else "NOT_ACTIVE",
+            "adaptive_champion": (
+                "ACTIVE"
+                if state is AutonomyState.BOUNDED_ADAPTIVE_CHAMPION
+                and full_autonomy_active
+                else "SHADOW_ONLY"
+            ),
+            "autonomous_scheduler": (
+                "ACTIVE"
+                if full_autonomy_active
+                else (
+                    "CONTROL_PLANE_ACTIVE_FULL_AUTONOMY_NOT_PROVEN"
+                    if control_plane_active
+                    else (
+                        "INSTALLED_NOT_ACTIVE"
+                        if task_status["status"] == "INSTALLED"
+                        else task_status["status"]
+                    )
+                )
+            ),
+            "paper_order_authority": paper_authority,
+            "active_risk_stage": active_risk_stage,
+            "risk_policy_sha256": active_risk_policy_sha256,
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+            "edge_claim": "NO_EDGE_CLAIM",
+            "execution_profiles": {
+                "current_authorized_profile": current_execution_profile,
+                "broker_plumbing_validation": {
+                    "profile_id": "OWNER_SCOPED_MAX_25_BROKER_PLUMBING",
+                    "purpose": "ONE_TIME_EXECUTOR_PATH_VALIDATION_ONLY",
+                    "maximum_notional_usd": "25",
+                    "permanent_production_sizing": False,
+                },
+                "initial_deterministic_canary": {
+                    "profile_id": INITIAL_CANARY_PROFILE_ID,
+                    "purpose": "PAPER_CANARY_FIXED_FRACTIONAL_STOP_RISK",
+                    "limits": PRODUCTION_PAPER_RISK_PROFILE,
+                    "risk_policy_sha256": PAPER_CANARY_RISK_POLICY_HASH,
+                    "risk_budget_snapshot_required": True,
+                    "percentage_risk_decision_required": True,
+                    "permanent_production_sizing": False,
+                    "currently_authorized": (
+                        current_execution_profile == INITIAL_CANARY_PROFILE_ID
+                    ),
+                },
+                "production_paper": {
+                    **PRODUCTION_PAPER_RISK_PROFILE,
+                    "active_risk_stage": active_risk_stage,
+                    "risk_policy_sha256": active_risk_policy_sha256,
+                },
+            },
+            "github_runtime": {
+                "authority": GITHUB_RUNTIME_AUTHORITY,
+                "automatic_git_pull": False,
+                "automatic_source_mutation": False,
+                "automatic_pr_merge": False,
+            },
+            "task_installation": task_status,
+            "scheduler_heartbeat": heartbeat,
+            "scheduler_executor_worker": executor_worker,
+            "control_plane": {
+                "status": "ACTIVE" if control_plane_active else "NOT_ACTIVE",
+                "task_installation": task_status,
+                "heartbeat": heartbeat,
+                "executor_worker": executor_worker,
+            },
+            "full_autonomy": full_autonomy,
+            "phase_work": phase_work,
+            "credentials_read": bool(latest.get("credentials_read", False)),
+            "broker_clients_created": latest.get("broker_clients_created", 0),
+            "orders_submitted": latest.get("orders_submitted", 0),
+            "sanitized": True,
+        }
+        serialized = dict(_jsonable(payload))  # type: ignore[arg-type]
+        self._persist_latest_status(serialized)
+        return serialized
+
+    def record_tasks_installed(
+        self, manifest: Mapping[str, object]
+    ) -> dict[str, object]:
+        if _contains_forbidden_key(manifest):
+            raise AutonomyServiceError("task manifest contains a forbidden key")
+        expected = {
+            "schema_version": 1,
+            "task_set_id": TASK_SET_ID,
+            "task_path": TASK_PATH,
+            "task_names": list(REQUIRED_TASK_NAMES),
+            "run_level": "LIMITED",
+            "logon_type": "S4U",
+            "multiple_instances": "IGNORE_NEW",
+            "private_state_acl_applied": True,
+            "private_credential_acl_applied": True,
+            "paper_only": True,
+            "live_endpoint_absent": True,
+            "loopback_dashboard": True,
+        }
+        for key, value in expected.items():
+            if manifest.get(key) != value:
+                raise AutonomyServiceError(f"task installation evidence failed: {key}")
+        if not self._task_verifier():
+            raise AutonomyServiceError(
+                "the exact Windows task set could not be independently re-verified"
+            )
+        installed_at = _parse_utc(
+            str(manifest.get("installed_at_utc")), "installed_at_utc"
+        )
+        material = {
+            **expected,
+            "status": "INSTALLED",
+            "installed_at_utc": installed_at,
+            "recorded_at_utc": self._now_utc(),
+        }
+        document = {**material, "receipt_sha256": _sha256(material)}
+        _atomic_json(self.paths.task_receipt, document)
+        return self._task_receipt_status()
+
+    def record_tasks_uninstalled(self) -> dict[str, object]:
+        state = self.controller.status().state
+        if state not in {
+            AutonomyState.BOOTSTRAP_REQUIRED,
+            AutonomyState.NO_NEW_ENTRIES,
+            AutonomyState.RECONCILE,
+            AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            AutonomyState.SAFE_DISABLED_STATE,
+        }:
+            self.controller.trip_safety(
+                reason_code="WINDOWS_AUTOMATION_DISABLED",
+                facts={
+                    "safety_failure_detected": True,
+                    "windows_automation_enabled": False,
+                },
+            )
+        material = {
+            "schema_version": 1,
+            "task_set_id": TASK_SET_ID,
+            "task_path": TASK_PATH,
+            "task_names": list(REQUIRED_TASK_NAMES),
+            "run_level": "LIMITED",
+            "logon_type": "S4U",
+            "multiple_instances": "IGNORE_NEW",
+            "private_state_acl_applied": True,
+            "private_credential_acl_applied": True,
+            "paper_only": True,
+            "live_endpoint_absent": True,
+            "loopback_dashboard": True,
+            "status": "NOT_INSTALLED",
+            "installed_at_utc": None,
+            "recorded_at_utc": self._now_utc(),
+        }
+        document = {**material, "receipt_sha256": _sha256(material)}
+        _atomic_json(self.paths.task_receipt, document)
+        return self._task_receipt_status()
+
+    def acknowledge_bootstrap(
+        self,
+        *,
+        exact_acknowledgement: str,
+        credential_rotation_confirmed: bool,
+        private_credentials_present: bool,
+    ) -> dict[str, object]:
+        tasks = self._task_receipt_status()
+        if tasks.get("status") != "INSTALLED" or tasks.get("receipt_valid") is not True:
+            raise AutonomyServiceError(
+                "verified Windows automation installation is required"
+            )
+        receipt = self.controller.acknowledge_bootstrap(
+            exact_acknowledgement=exact_acknowledgement,
+            credential_rotation_confirmed=credential_rotation_confirmed,
+            private_credentials_present=private_credentials_present,
+            windows_automation_enabled=True,
+        )
+        return {
+            "status": "BOOTSTRAP_ACKNOWLEDGED",
+            "receipt_id": receipt.receipt_id,
+            "policy_hash": receipt.policy_hash,
+            "acknowledged_at_utc": receipt.acknowledged_at_utc,
+            "registration_origin": receipt.registration_origin,
+            "paper_only": True,
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+            "credentials_read": False,
+            "orders_submitted": 0,
+        }
+
+    def _bootstrap_transition_if_ready(self) -> bool:
+        status = self.controller.status()
+        if status.state is not AutonomyState.BOOTSTRAP_REQUIRED:
+            return False
+        if not status.bootstrap_complete:
+            return False
+        tasks = self._task_receipt_status()
+        if tasks.get("status") != "INSTALLED" or tasks.get("receipt_valid") is not True:
+            return False
+        self.controller.transition(
+            AutonomyState.READ_ONLY_PREFLIGHT,
+            facts={
+                "bootstrap_receipt_valid": True,
+                "credential_rotation_confirmed": True,
+                "private_credentials_present": True,
+                "windows_automation_enabled": True,
+                "paper_host_exact": PAPER_HOST == "https://paper-api.alpaca.markets",
+                "live_endpoint_absent": True,
+            },
+            reason_code="BOOTSTRAP_RECEIPT_VERIFIED",
+        )
+        return True
+
+    def _integrity_ok(self) -> bool:
+        self.controller.verify_event_chain()
+        for database in (self.paths.autonomy_database, self.paths.scheduler_database):
+            with closing(sqlite3.connect(database)) as connection:
+                row = connection.execute("PRAGMA quick_check").fetchone()
+                if row is None or str(row[0]).lower() != "ok":
+                    return False
+        return True
+
+    def _write_heartbeat(
+        self, *, phase: str, job_id: str, result: Mapping[str, object]
+    ) -> None:
+        material = {
+            "schema_version": 1,
+            "policy_hash": POLICY_HASH,
+            "phase": phase,
+            "job_id": job_id,
+            "job_status": str(result.get("status", "UNKNOWN")),
+            "state": self.controller.status().state.value,
+            "observed_at_utc": self._now_utc(),
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+        }
+        _atomic_json(
+            self.paths.heartbeat,
+            {**material, "heartbeat_sha256": _sha256(material)},
+        )
+
+    def run_phase(
+        self,
+        phase: str,
+        *,
+        evidence_path: Path | None = None,
+        scheduled_for_utc: datetime | None = None,
+    ) -> dict[str, object]:
+        if phase not in PHASES:
+            raise AutonomyServiceError("autonomy phase is not allowlisted")
+        if evidence_path is not None:
+            raise AutonomyServiceError(
+                "external transition evidence is disabled; trusted workflows produce receipts"
+            )
+        initial = self.controller.status()
+        invocation_key = f"r{initial.revision}_{initial.state.value.lower()}"
+        job_name = f"autonomy_{phase.replace('-', '_')}_{invocation_key}"
+        lane = "research" if phase in {"nightly", "weekly"} else "executor"
+        scheduled = scheduled_for_utc or self._stable_slot(phase)
+
+        def handler(job_id: str) -> Mapping[str, object]:
+            if not self._integrity_ok():
+                raise AutonomyServiceError("durable state integrity check failed")
+            bootstrap_advanced = False
+            if phase in {"premarket", "watchdog"}:
+                bootstrap_advanced = self._bootstrap_transition_if_ready()
+            current = self.controller.status()
+            run_method = getattr(self.phase_runner, "run_phase", None)
+            if not callable(run_method):
+                raise AutonomyServiceError("trusted phase runner is unavailable")
+            try:
+                trusted = run_method(
+                    phase,
+                    state=current.state,
+                    scheduled_for_utc=scheduled,
+                )
+            except Exception as exc:
+                if current.state not in {
+                    AutonomyState.BOOTSTRAP_REQUIRED,
+                    AutonomyState.READ_ONLY_PREFLIGHT,
+                    AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                    AutonomyState.DETERMINISTIC_CANARY_READY,
+                    AutonomyState.NO_NEW_ENTRIES,
+                    AutonomyState.RECONCILE,
+                    AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                    AutonomyState.SAFE_DISABLED_STATE,
+                }:
+                    self.controller.trip_safety(
+                        reason_code="TRUSTED_PHASE_WORKFLOW_FAILED",
+                        facts={
+                            "safety_failure_detected": True,
+                            "trusted_phase_workflow_valid": False,
+                        },
+                    )
+                raise AutonomyServiceError(
+                    f"trusted phase workflow failed ({type(exc).__name__})"
+                ) from None
+            source_state = getattr(trusted, "source_state", None)
+            if source_state is not current.state:
+                raise AutonomyServiceError("trusted phase result source state is stale")
+            target = getattr(trusted, "target_state", None)
+            facts = getattr(trusted, "transition_facts", None)
+            if getattr(trusted, "safety_trip", False) is True:
+                next_status = self.controller.trip_safety(
+                    reason_code=str(getattr(trusted, "reason_code")),
+                    facts={
+                        "safety_failure_detected": True,
+                        "trusted_phase_workflow_valid": False,
+                    },
+                )
+            elif target is not None:
+                if not isinstance(facts, Mapping) or not facts:
+                    raise AutonomyServiceError("trusted transition facts are missing")
+                next_status = self.controller.transition(
+                    target,
+                    facts=facts,
+                    reason_code=str(getattr(trusted, "reason_code")),
+                )
+            else:
+                next_status = self.controller.status()
+            receipt = getattr(trusted, "receipt", None)
+            if not isinstance(receipt, Mapping):
+                raise AutonomyServiceError("trusted phase receipt is missing")
+            result = {
+                "status": str(getattr(trusted, "status", "BLOCKED_SAFE")),
+                "reason_code": str(
+                    getattr(trusted, "reason_code", "TRUSTED_RESULT_INVALID")
+                ),
+                "bootstrap_advanced": bootstrap_advanced,
+                "state": next_status.state.value,
+                "revision": next_status.revision,
+                "trusted_receipt_sha256": receipt.get("receipt_sha256"),
+                "due_job_id": getattr(trusted, "due_job_id", None),
+                "state_integrity_verified": True,
+                "credentials_read": bool(getattr(trusted, "credentials_read", False)),
+                "broker_clients_created": getattr(
+                    trusted, "broker_clients_created", None
+                ),
+                "orders_submitted": getattr(trusted, "orders_submitted", None),
+                "execution_lease_active": bool(
+                    getattr(trusted, "execution_lease_active", False)
+                ),
+                "full_autonomy_proven": bool(
+                    getattr(trusted, "full_autonomy_proven", False)
+                ),
+                "execution_profile": str(
+                    getattr(trusted, "execution_profile", "NO_ORDER_AUTHORITY")
+                ),
+                "effective_risk_stage": str(
+                    getattr(trusted, "effective_risk_stage", "PAPER_CANARY")
+                ),
+                "risk_policy_sha256": getattr(
+                    trusted, "risk_policy_sha256", PAPER_CANARY_RISK_POLICY_HASH
+                ),
+                "risk_budget_snapshot_sha256": getattr(
+                    trusted, "risk_budget_snapshot_sha256", None
+                ),
+                "percentage_risk_decision_sha256": getattr(
+                    trusted, "percentage_risk_decision_sha256", None
+                ),
+                "percentage_risk_authority": bool(
+                    getattr(trusted, "percentage_risk_authority", False)
+                ),
+            }
+            self._write_heartbeat(phase=phase, job_id=job_id, result=result)
+            return result
+
+        result = self.scheduler.run_once(
+            job_name=job_name,
+            lane=lane,
+            scheduled_for=scheduled,
+            owner=f"autonomy-service-{os.getpid()}",
+            handler=handler,
+            lease_ttl=timedelta(minutes=30),
+            market_is_open=False,
+        )
+        payload = {
+            "schema_version": 1,
+            "phase": phase,
+            "job_id": result.job_id,
+            "job_status": result.status,
+            "reused": result.reused,
+            "result": result.result,
+            "paper_host": PAPER_HOST,
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+            "broker_clients_created": (
+                result.result.get("broker_clients_created")
+                if isinstance(result.result, Mapping)
+                else None
+            ),
+            "orders_submitted": (
+                result.result.get("orders_submitted")
+                if isinstance(result.result, Mapping)
+                else None
+            ),
+        }
+        # Refresh and atomically publish the sanitized dashboard artifact after
+        # the scheduler commit, never while a job transaction is in progress.
+        self.status()
+        return payload
+
+    def _stable_slot(self, phase: str) -> datetime:
+        now = self._now_utc().replace(second=0, microsecond=0)
+        if phase == "watchdog":
+            return now.replace(minute=now.minute - (now.minute % 5))
+        if phase == "weekly":
+            monday = now - timedelta(days=now.weekday())
+            return monday.replace(hour=0, minute=0)
+        return now.replace(hour=0, minute=0)
+
+    def trip_safety(self, evidence_path: Path) -> dict[str, object]:
+        del evidence_path
+        raise AutonomyServiceError(
+            "external safety evidence is disabled; trusted runtime failures trip safety"
+        )
+
+    def recover(self, evidence_path: Path) -> dict[str, object]:
+        del evidence_path
+        raise AutonomyServiceError(
+            "external recovery evidence is disabled; trusted owner-scoped recovery is required"
+        )
+
+
+def _emit(payload: Mapping[str, object]) -> None:
+    sys.stdout.write(_canonical(payload) + "\n")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m alpaca_bot.autonomy_service",
+        description="Broker-neutral durable autonomy control service",
+    )
+    parser.add_argument("--state-root", default="runtime")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="show sanitized autonomy and task status")
+
+    bootstrap = commands.add_parser(
+        "acknowledge-bootstrap",
+        help="record the one permitted paper-only bootstrap acknowledgement",
+    )
+    bootstrap.add_argument("--acknowledgement", required=True)
+    bootstrap.add_argument("--credential-rotation-confirmed", action="store_true")
+    bootstrap.add_argument("--private-credentials-present", action="store_true")
+
+    installed = commands.add_parser(
+        "record-tasks-installed", help="record verified generated task installation"
+    )
+    installed.add_argument("--manifest", required=True)
+    commands.add_parser(
+        "record-tasks-uninstalled", help="record removal of the exact task set"
+    )
+
+    phase = commands.add_parser(
+        "run-phase", help="run one leased fail-closed task phase"
+    )
+    phase.add_argument("--phase", choices=PHASES, required=True)
+    phase.add_argument("--scheduled-for-utc")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        service = AutonomyService(Path(args.state_root))
+        if args.command == "status":
+            payload = service.status()
+        elif args.command == "acknowledge-bootstrap":
+            payload = service.acknowledge_bootstrap(
+                exact_acknowledgement=args.acknowledgement,
+                credential_rotation_confirmed=bool(args.credential_rotation_confirmed),
+                private_credentials_present=bool(args.private_credentials_present),
+            )
+        elif args.command == "record-tasks-installed":
+            payload = service.record_tasks_installed(
+                _load_local_document(Path(args.manifest), "task installation manifest")
+            )
+        elif args.command == "record-tasks-uninstalled":
+            payload = service.record_tasks_uninstalled()
+        elif args.command == "run-phase":
+            scheduled = (
+                None
+                if args.scheduled_for_utc is None
+                else _parse_utc(args.scheduled_for_utc, "scheduled_for_utc")
+            )
+            payload = service.run_phase(
+                args.phase,
+                scheduled_for_utc=scheduled,
+            )
+        else:  # pragma: no cover - argparse owns this boundary
+            raise AutonomyServiceError("unknown command")
+    except (AutonomyError, AutonomyServiceError, JobOverlap, OSError) as exc:
+        _emit(
+            {
+                "status": "BLOCKED_SAFELY",
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+                "credentials_read": False,
+                "broker_clients_created": 0,
+                "orders_submitted": 0,
+                "live_money_authority": LIVE_MONEY_AUTHORITY,
+            }
+        )
+        return EXIT_BLOCKED
+    _emit(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "AutonomyService",
+    "AutonomyServiceError",
+    "PHASES",
+    "REQUIRED_TASK_NAMES",
+    "TASK_PATH",
+    "TASK_SET_ID",
+    "main",
+]

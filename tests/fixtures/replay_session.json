@@ -1,0 +1,627 @@
+{
+  "schema_version": 2,
+  "run_id": "run_fixture_001",
+  "correlation_id": "corr_fixture_001",
+  "model_id": "CONTEXT_GATED_ORB_FROZEN_V1",
+  "feed": "iex",
+  "seed": 17,
+  "scenario": "base",
+  "session": {
+    "date": "2026-07-20",
+    "open": "09:30:00",
+    "close": "16:00:00",
+    "is_early_close": false,
+    "calendar_name": "XNYS",
+    "calendar_version": "official_fixture_1",
+    "source": "versioned_offline_fixture"
+  },
+  "strategy": {
+    "universe": [
+      "SPY"
+    ],
+    "opening_range_minutes": 30,
+    "bar_interval_minutes": 1,
+    "signal_expiry_minutes": 5,
+    "breakout_buffer_bps": "2",
+    "max_quote_age_seconds": 5,
+    "max_feature_age_seconds": 300,
+    "max_spread_bps": "20",
+    "min_relative_volume": "1.25",
+    "relative_volume_lookback_bars": 5,
+    "regime_lookback_bars": 5,
+    "regime_trend_threshold_bps": "5",
+    "allowed_regimes": [
+      "risk_on"
+    ],
+    "stop_loss_bps": "40",
+    "take_profit_bps": "80",
+    "maximum_holding_minutes": 60,
+    "base_notional": "100",
+    "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+    "strategy_version": "FROZEN_V1"
+  },
+  "events": [
+    {
+      "event_id": "bar_open_00",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:31:00Z",
+      "sequence": 0,
+      "payload": {
+        "start_at": "2026-07-20T13:30:00Z",
+        "end_at": "2026-07-20T13:31:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_01",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:32:00Z",
+      "sequence": 1,
+      "payload": {
+        "start_at": "2026-07-20T13:31:00Z",
+        "end_at": "2026-07-20T13:32:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_02",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:33:00Z",
+      "sequence": 2,
+      "payload": {
+        "start_at": "2026-07-20T13:32:00Z",
+        "end_at": "2026-07-20T13:33:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_03",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:34:00Z",
+      "sequence": 3,
+      "payload": {
+        "start_at": "2026-07-20T13:33:00Z",
+        "end_at": "2026-07-20T13:34:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_04",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:35:00Z",
+      "sequence": 4,
+      "payload": {
+        "start_at": "2026-07-20T13:34:00Z",
+        "end_at": "2026-07-20T13:35:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_05",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:36:00Z",
+      "sequence": 5,
+      "payload": {
+        "start_at": "2026-07-20T13:35:00Z",
+        "end_at": "2026-07-20T13:36:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_06",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:37:00Z",
+      "sequence": 6,
+      "payload": {
+        "start_at": "2026-07-20T13:36:00Z",
+        "end_at": "2026-07-20T13:37:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_07",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:38:00Z",
+      "sequence": 7,
+      "payload": {
+        "start_at": "2026-07-20T13:37:00Z",
+        "end_at": "2026-07-20T13:38:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_08",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:39:00Z",
+      "sequence": 8,
+      "payload": {
+        "start_at": "2026-07-20T13:38:00Z",
+        "end_at": "2026-07-20T13:39:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_09",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:40:00Z",
+      "sequence": 9,
+      "payload": {
+        "start_at": "2026-07-20T13:39:00Z",
+        "end_at": "2026-07-20T13:40:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_10",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:41:00Z",
+      "sequence": 10,
+      "payload": {
+        "start_at": "2026-07-20T13:40:00Z",
+        "end_at": "2026-07-20T13:41:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_11",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:42:00Z",
+      "sequence": 11,
+      "payload": {
+        "start_at": "2026-07-20T13:41:00Z",
+        "end_at": "2026-07-20T13:42:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_12",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:43:00Z",
+      "sequence": 12,
+      "payload": {
+        "start_at": "2026-07-20T13:42:00Z",
+        "end_at": "2026-07-20T13:43:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_13",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:44:00Z",
+      "sequence": 13,
+      "payload": {
+        "start_at": "2026-07-20T13:43:00Z",
+        "end_at": "2026-07-20T13:44:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_14",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:45:00Z",
+      "sequence": 14,
+      "payload": {
+        "start_at": "2026-07-20T13:44:00Z",
+        "end_at": "2026-07-20T13:45:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_15",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:46:00Z",
+      "sequence": 15,
+      "payload": {
+        "start_at": "2026-07-20T13:45:00Z",
+        "end_at": "2026-07-20T13:46:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_16",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:47:00Z",
+      "sequence": 16,
+      "payload": {
+        "start_at": "2026-07-20T13:46:00Z",
+        "end_at": "2026-07-20T13:47:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_17",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:48:00Z",
+      "sequence": 17,
+      "payload": {
+        "start_at": "2026-07-20T13:47:00Z",
+        "end_at": "2026-07-20T13:48:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_18",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:49:00Z",
+      "sequence": 18,
+      "payload": {
+        "start_at": "2026-07-20T13:48:00Z",
+        "end_at": "2026-07-20T13:49:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_19",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:50:00Z",
+      "sequence": 19,
+      "payload": {
+        "start_at": "2026-07-20T13:49:00Z",
+        "end_at": "2026-07-20T13:50:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_20",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:51:00Z",
+      "sequence": 20,
+      "payload": {
+        "start_at": "2026-07-20T13:50:00Z",
+        "end_at": "2026-07-20T13:51:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_21",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:52:00Z",
+      "sequence": 21,
+      "payload": {
+        "start_at": "2026-07-20T13:51:00Z",
+        "end_at": "2026-07-20T13:52:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_22",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:53:00Z",
+      "sequence": 22,
+      "payload": {
+        "start_at": "2026-07-20T13:52:00Z",
+        "end_at": "2026-07-20T13:53:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_23",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:54:00Z",
+      "sequence": 23,
+      "payload": {
+        "start_at": "2026-07-20T13:53:00Z",
+        "end_at": "2026-07-20T13:54:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_24",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:55:00Z",
+      "sequence": 24,
+      "payload": {
+        "start_at": "2026-07-20T13:54:00Z",
+        "end_at": "2026-07-20T13:55:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_25",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:56:00Z",
+      "sequence": 25,
+      "payload": {
+        "start_at": "2026-07-20T13:55:00Z",
+        "end_at": "2026-07-20T13:56:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_26",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:57:00Z",
+      "sequence": 26,
+      "payload": {
+        "start_at": "2026-07-20T13:56:00Z",
+        "end_at": "2026-07-20T13:57:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_27",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:58:00Z",
+      "sequence": 27,
+      "payload": {
+        "start_at": "2026-07-20T13:57:00Z",
+        "end_at": "2026-07-20T13:58:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_28",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T13:59:00Z",
+      "sequence": 28,
+      "payload": {
+        "start_at": "2026-07-20T13:58:00Z",
+        "end_at": "2026-07-20T13:59:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_open_29",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T14:00:00Z",
+      "sequence": 29,
+      "payload": {
+        "start_at": "2026-07-20T13:59:00Z",
+        "end_at": "2026-07-20T14:00:00Z",
+        "open": "99",
+        "high": "100",
+        "low": "98.5",
+        "close": "99.8",
+        "volume": "1000"
+      }
+    },
+    {
+      "event_id": "bar_signal",
+      "event_type": "bar",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T14:01:00Z",
+      "sequence": 30,
+      "payload": {
+        "start_at": "2026-07-20T14:00:00Z",
+        "end_at": "2026-07-20T14:01:00Z",
+        "open": "99.8",
+        "high": "101.2",
+        "low": "99.7",
+        "close": "101",
+        "volume": "3000"
+      }
+    },
+    {
+      "event_id": "rv_0",
+      "event_type": "relative_volume",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T14:01:00.100Z",
+      "sequence": 0,
+      "payload": {
+        "value": "3",
+        "observed_at": "2026-07-20T14:01:00Z",
+        "version": "rolling_relative_volume_v1",
+        "source_event_ids": [
+          "bar_open_25",
+          "bar_open_26",
+          "bar_open_27",
+          "bar_open_28",
+          "bar_open_29",
+          "bar_signal"
+        ]
+      }
+    },
+    {
+      "event_id": "regime_0",
+      "event_type": "regime",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T14:01:00.200Z",
+      "sequence": 0,
+      "payload": {
+        "value": "risk_on",
+        "observed_at": "2026-07-20T14:01:00Z",
+        "version": "closed_bar_regime_v1",
+        "source_event_ids": [
+          "bar_open_25",
+          "bar_open_26",
+          "bar_open_27",
+          "bar_open_28",
+          "bar_open_29",
+          "bar_signal"
+        ]
+      }
+    },
+    {
+      "event_id": "quote_decision",
+      "event_type": "quote",
+      "symbol": "SPY",
+      "available_at": "2026-07-20T14:01:01Z",
+      "sequence": 0,
+      "payload": {
+        "event_at": "2026-07-20T14:01:00.900Z",
+        "bid": "100.95",
+        "ask": "101.05",
+        "bid_size": "100",
+        "ask_size": "100"
+      }
+    },
+    {
+      "event_id": "heartbeat_0",
+      "event_type": "heartbeat",
+      "symbol": null,
+      "available_at": "2026-07-20T14:01:02Z",
+      "sequence": 0,
+      "payload": {}
+    },
+    {
+      "event_id": "heartbeat_1",
+      "event_type": "heartbeat",
+      "symbol": null,
+      "available_at": "2026-07-20T14:01:03Z",
+      "sequence": 1,
+      "payload": {}
+    },
+    {
+      "event_id": "heartbeat_2",
+      "event_type": "heartbeat",
+      "symbol": null,
+      "available_at": "2026-07-20T14:01:04Z",
+      "sequence": 2,
+      "payload": {}
+    },
+    {
+      "event_id": "heartbeat_3",
+      "event_type": "heartbeat",
+      "symbol": null,
+      "available_at": "2026-07-20T14:01:05Z",
+      "sequence": 3,
+      "payload": {}
+    }
+  ]
+}
