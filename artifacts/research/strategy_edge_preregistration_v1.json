@@ -20,7 +20,7 @@
   "live_money_execution": "FORBIDDEN",
   "strategy_specification_freeze": {
     "manifest_path": "artifacts/research/strategy_specification_v1_manifest.json",
-    "specification_sha256": "3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b",
+    "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac",
     "registration_origin": "HUMAN_PRE_REGISTERED",
     "registered_at_utc": "2026-07-21T17:35:19.018904Z"
   },
@@ -399,6 +399,6 @@
   "integrity": {
     "algorithm": "sha256",
     "scope": "canonical_json_excluding_top_level_integrity",
-    "sha256": "8a453c2bbb4d4538acf671003128109c0c71f31ebb2394c15f209baa056c1118"
+    "sha256": "9de4925652504808e6eb9581ba1ef737854362ff7192c54ed5925b23212307c8"
   }
 }

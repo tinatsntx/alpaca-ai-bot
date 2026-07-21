@@ -19,7 +19,13 @@ if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
     throw "Place the paper-only credentials in the private .env file before installation."
 }
 
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$windowsIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$identity = $windowsIdentity.Name
+$privateAclSids = @(
+    $windowsIdentity.User,
+    [Security.Principal.SecurityIdentifier]::new("S-1-5-18"),
+    [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+)
 $stateRoot = Join-Path $RepositoryRoot "runtime"
 $privateRoot = Join-Path $stateRoot "autonomy"
 foreach ($directory in @(
@@ -32,14 +38,91 @@ foreach ($directory in @(
     }
 }
 
-& icacls.exe $privateRoot /inheritance:r /grant:r "${identity}:(OI)(CI)F" /c | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to apply the private autonomy-state ACL."
+function Set-ExactPrivateAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][bool]$IsContainer
+    )
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($windowsIdentity.User)
+    $existing = @($acl.GetAccessRules(
+        $true,
+        $true,
+        [Security.Principal.SecurityIdentifier]
+    ))
+    foreach ($rule in $existing) {
+        [void]$acl.RemoveAccessRuleSpecific($rule)
+    }
+    $inheritance = if ($IsContainer) {
+        [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor `
+            [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    } else {
+        [Security.AccessControl.InheritanceFlags]::None
+    }
+    foreach ($sid in $privateAclSids) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritance,
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        [void]$acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
 }
-& icacls.exe $envPath /inheritance:r /grant:r "${identity}:F" /c | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to apply the private credential-file ACL."
+
+function Assert-ExactPrivateAcl {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $acl = Get-Acl -LiteralPath $Path
+    try {
+        $ownerSid = ([Security.Principal.NTAccount]::new(
+            $acl.Owner
+        )).Translate([Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        try {
+            $ownerSid = [Security.Principal.SecurityIdentifier]::new($acl.Owner).Value
+        } catch {
+            throw "A private runtime ACL owner is invalid."
+        }
+    }
+    $rules = @($acl.GetAccessRules(
+        $true,
+        $true,
+        [Security.Principal.SecurityIdentifier]
+    ))
+    $expected = @($privateAclSids | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    $actual = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+    if (-not $acl.AreAccessRulesProtected -or $expected -notcontains $ownerSid) {
+        throw "A private runtime ACL inheritance or owner contract is invalid."
+    }
+    if (@(Compare-Object -ReferenceObject $expected -DifferenceObject $actual).Count -ne 0) {
+        throw "A private runtime ACL contains an unexpected principal."
+    }
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            (($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne
+                [Security.AccessControl.FileSystemRights]::FullControl)) {
+            throw "A private runtime ACL is not exact full control."
+        }
+    }
 }
+
+$stateItems = @(
+    (Get-Item -LiteralPath $stateRoot -Force)
+) + @(Get-ChildItem -LiteralPath $stateRoot -Force -Recurse)
+foreach ($item in $stateItems) {
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "A reparse point is forbidden inside private runtime state."
+    }
+    Set-ExactPrivateAcl -Path $item.FullName -IsContainer $item.PSIsContainer
+}
+Set-ExactPrivateAcl -Path $envPath -IsContainer $false
+foreach ($item in $stateItems) {
+    Assert-ExactPrivateAcl -Path $item.FullName
+}
+Assert-ExactPrivateAcl -Path $envPath
 
 $taskPath = "\AlpacaAdaptivePaperV4\"
 $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -59,6 +142,7 @@ function New-AutonomyTaskAction {
     return New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $RepositoryRoot
 }
 
+$watchdogRepeatStart = [DateTime]::Now.AddMinutes(1)
 $definitions = @(
     @{
         Name = "Premarket"
@@ -90,7 +174,7 @@ $definitions = @(
         Wrapper = "run_watchdog.ps1"
         Triggers = @(
             (New-ScheduledTaskTrigger -AtStartup),
-            (New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddMinutes(1)) `
+            (New-ScheduledTaskTrigger -Once -At $watchdogRepeatStart `
                 -RepetitionInterval (New-TimeSpan -Minutes 5) `
                 -RepetitionDuration (New-TimeSpan -Days 3650))
         )
@@ -112,6 +196,14 @@ foreach ($taskName in $taskNames) {
         throw "A registered autonomy task failed the least-privilege verification."
     }
 }
+$watchdog = Get-ScheduledTask -TaskPath $taskPath -TaskName "Watchdog" -ErrorAction Stop
+$watchdogTimeTriggers = @($watchdog.Triggers | Where-Object {
+    $_.CimClass.CimClassName -eq "MSFT_TaskTimeTrigger"
+})
+if ($watchdogTimeTriggers.Count -ne 1 -or -not $watchdogTimeTriggers[0].StartBoundary) {
+    throw "The watchdog repeat trigger could not be bound to installation evidence."
+}
+$watchdogRepeatStartBoundary = [string]$watchdogTimeTriggers[0].StartBoundary
 
 $manifestPath = Join-Path $privateRoot "windows_tasks_installation.json"
 $manifest = [ordered]@{
@@ -122,11 +214,20 @@ $manifest = [ordered]@{
     run_level = "LIMITED"
     logon_type = "S4U"
     multiple_instances = "IGNORE_NEW"
+    principal_current_user = $true
+    tasks_enabled = $true
+    exact_action_trigger_settings = $true
+    restart_count = 3
+    restart_interval_seconds = 60
+    execution_time_limit_seconds = 28800
+    acl_principals = @("CURRENT_USER", "SYSTEM", "ADMINISTRATORS")
+    runtime_parent_acl_applied = $true
     private_state_acl_applied = $true
     private_credential_acl_applied = $true
     paper_only = $true
     live_endpoint_absent = $true
     loopback_dashboard = $true
+    watchdog_repeat_start_boundary = $watchdogRepeatStartBoundary
     installed_at_utc = [DateTimeOffset]::UtcNow.ToString("o")
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding UTF8

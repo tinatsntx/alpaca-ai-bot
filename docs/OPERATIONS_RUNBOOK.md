@@ -77,9 +77,20 @@ Paper preflight is separate:
 
 ```powershell
 python -m alpaca_bot.cli paper-preflight --profile smoke --symbol SPY --stream-ttl-seconds 5
+python -m alpaca_bot.cli paper-preflight --profile canary --symbol SPY --stream-ttl-seconds 5
 ```
 
 With rotated credentials and an enrolled account, preflight reads sanitized paper truth for account identity/status/cash, broker clock, official calendar, all four allowlisted ETF assets, fresh IEX REST data, IEX WebSocket, paper `trade_updates`, open orders, positions, local unresolved intents, SQLite integrity, freeze state, writer-lease availability, and startup REST reconciliation. It submits nothing. Every gate must pass during the regular session before it records the five-minute validation receipt.
+
+The smoke profile belongs only to the isolated broker-plumbing procedure.  The
+autonomous phase runner always uses the canary profile.  Canary additionally
+requires the dedicated account assertion, content-verified frozen Strategy V1
+manifest and hashes, exact V8 `PAPER_CANARY` policy hash, current reconciled
+risk-budget snapshot, valid unchanged-or-decreased optional capital ceiling,
+and offline derivation that the live Alpaca host is unreachable.  The report
+publishes sanitized hashes and state labels, not the full account ID or account
+balances.  An invalid optional capital ceiling blocks before broker-client
+construction.
 
 Read-only shadow evidence is persisted independently and does not flip any paper gate. A preflight receipt also is not order authority; it is one input to the separately signed validation command.
 
@@ -95,6 +106,22 @@ python -m alpaca_bot.cli paper-bounded --symbol SPY --ttl-seconds 1800
 
 The separate autonomy service, production phase runner, Strategy V1 proof authority, session engine, and exact-owner recovery are implemented and network-free tested in front of the validated executor. They are not active on this machine: the six generated tasks are not installed, the exact acknowledgement `ENABLE_AUTONOMOUS_ALPACA_PAPER_ORDERS_WITHIN_FIXED_LIMITS` is absent, and no installed-runtime lifecycle evidence exists. Do not infer paper-order authority from code presence, task templates, credential-rotation attestation, or the historical validation run.
 
+After bootstrap, autonomy does **not** rerun the broker-plumbing lifecycle.  A
+fresh GET-only canary preflight is paired with the argument-free local verifier:
+
+```powershell
+python -m alpaca_bot.cli --state-root runtime paper-verify-preserved-validation
+```
+
+The verifier is pinned in code to
+`pval_20260721T135314Z_09802ddd8d06` and exact tracked artifact hashes.  It
+cross-checks those immutable reports against the three terminal private-ledger
+intents, hashed broker identities, dedicated account fingerprint, flat owned
+quantity, clear reconciliation state, and database integrity.  It creates zero
+broker clients, submits zero orders, and cannot accept a caller-supplied report,
+path, or run ID.  It is not current broker proof by itself; the production phase
+runner trusts it only in the same workflow as the fresh canary preflight.
+
 The execution-plumbing test remains a separate, explicitly confirmed mutation path:
 
 ```powershell
@@ -105,6 +132,10 @@ python -m alpaca_bot.cli --state-root runtime paper-validate-restart --run-id <r
 Run those as separate processes immediately after a passing smoke preflight. The first command acquires the writer lease and internal short-lived arm, uses deterministic owned intents, confirms lifecycle states through both stream and REST, and performs exact-owner recovery only. It deliberately returns `NOT_YET_REVALIDATED` even when flat. The second command is read-only, requires a different process ID, and may mark the path validated only after terminal intent states, zero open orders, zero positions, zero unresolved intent, matching account identity, and database integrity all pass. No arm/signing secret is printed or accepted as a CLI argument. Read `PAPER_EXECUTION_VALIDATION.md` before use.
 
 This procedure is provider-validated for run `pval_20260721T135314Z_09802ddd8d06`: the owned nonmarketable probe canceled, the `$10` SPY entry filled, the exact owned exit filled, and a different process reconciled the run against a flat account with zero open orders and zero unresolved intents. No unowned object was modified.
+
+The explicit mutation and restart commands remain manual, separately confirmed
+tools.  They are absent from the autonomous production workflow allowlist and
+must not be rerun merely to activate the already preserved provider baseline.
 
 ### Exceptional owner-recovery continuation
 

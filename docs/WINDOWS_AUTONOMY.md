@@ -47,8 +47,10 @@ When installed, every task runs as the current user with `S4U`, `RunLevel Limite
 `MultipleInstances IgnoreNew`, bounded restart attempts, and a persistent
 Task Scheduler registration. The application retains its independent durable
 single-writer/executor lease. Logs rotate under `runtime/autonomy/logs`, state
-and the existing `.env` receive a current-user-only Windows ACL, and the health
-dashboard binds only to `127.0.0.1:8765`.
+and the existing `.env` receive an exact current-user, SYSTEM, and built-in
+Administrators Windows ACL, and the health dashboard binds only to
+`127.0.0.1:8765`. ACL hardening inspects metadata only; it never reads the
+credential file. Reparse points inside private runtime state are rejected.
 
 ## One-time installation boundary
 
@@ -61,9 +63,13 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File ops\autonomy\windows_t
 ```
 
 The installer is idempotent and records a content-addressed installation
-receipt only after all six exact tasks are visible with the expected
-least-privilege principal. It does not create the user's bootstrap
-acknowledgement.
+receipt only after an independent query proves the six-task folder contains no
+extra task, every task is enabled under the exact current-user least-privilege
+principal, every task has one exact action and the registered trigger contract,
+and all restart, overlap, working-directory, battery, and wake settings match.
+The same receipt re-proves the private ACL contract for `runtime`, the autonomy
+subtree, the scheduler database, and `.env`. It does not create the user's
+bootstrap acknowledgement.
 
 The separate one-time acknowledgement command exists only for an operator who
 has completed those prerequisites:
@@ -83,12 +89,12 @@ constitute this exact autonomous-paper acknowledgement.
 
 ## Evidence handoff and recovery
 
-Trusted application components may place one exact, content-addressed evidence
-envelope at `runtime/autonomy/inbox/<phase>.json`. The phase runner validates
-the policy hash, Strategy V1 identifier, source and fixed next state, reason
-code, boolean facts, and content hash before a transition. A successful input
-is archived by hash. Safety-trip evidence immediately enters
-`NO_NEW_ENTRIES`; recovery evidence can advance only one step through the fixed
+The service accepts phase evidence only from its fixed, allowlisted internal
+workflow producer. Each result binds the policy hash, Strategy V1 identifier,
+source and fixed next state, reason code, machine facts, and a content-addressed
+receipt before a transition. Caller-supplied transition, safety, and recovery
+files are unconditionally rejected. A trusted safety result immediately enters
+`NO_NEW_ENTRIES`; trusted recovery can advance only one step through the fixed
 owner-scoped reconciliation sequence.
 
 Task installation is infrastructure evidence, not proof of full autonomy. The
@@ -114,3 +120,9 @@ durable evidence:
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File ops\autonomy\windows_task_status.ps1
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File ops\autonomy\uninstall_windows_tasks.ps1
 ```
+
+Removal first advances the control plane to its fail-closed removal state, then
+disables and unregisters only the six named tasks. `NOT_INSTALLED` evidence is
+written only after an independent query proves that the task folder is empty;
+a partial or access-denied removal retains fail-closed evidence and reports the
+residual task instead of claiming success.

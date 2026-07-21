@@ -21,6 +21,14 @@ The post-rebuild paper execution path is provider-validated for broker plumbing.
 
 Every preflight failure emits a typed reason code and grants zero submission authority.
 
+The autonomous production runner uses `--profile canary`, not the lighter
+broker-plumbing smoke profile.  That profile additionally requires a dedicated
+binding, the content-verified frozen Strategy V1 manifest, the exact V8
+`PAPER_CANARY` policy hash, a current reconciled risk-budget snapshot, a valid
+optional decrease-only capital-ceiling binding, and locally derived proof that
+the live Alpaca host is rejected.  Its output contains hashes and states, not
+account values or a full account identifier.
+
 ## Fixed maximum profiles
 
 | Profile | Order notional | Gross exposure | Positions | Submissions/day | Round trips/day | Daily simulated-loss stop |
@@ -54,6 +62,32 @@ python -m alpaca_bot.cli --state-root runtime paper-validate-restart --run-id <r
 ```
 
 Each command runs as a separate process. A preflight receipt is not reusable general order authority. No arm or signing secret is printed or accepted from the command line.
+
+## Preserved validation in the autonomous control plane
+
+Production autonomy does not repeat the maximum-$25 lifecycle above.  After a
+fresh canary read-only preflight proves current dedicated-account broker and
+local reconciliation, the phase runner invokes the argument-free local command:
+
+```text
+python -m alpaca_bot.cli --state-root runtime paper-verify-preserved-validation
+```
+
+That command accepts no evidence path or run identifier.  Code pins run
+`pval_20260721T135314Z_09802ddd8d06` and the SHA-256 of four tracked immutable
+validation artifacts, verifies their cross-document terminal facts, and then
+matches the three exact terminal intents, hashed broker identities, flat owned
+quantity, validation audit, account fingerprint, database integrity, and clear
+freeze state in the private local ledger.  It constructs zero broker clients
+and performs zero broker mutations.  Its local result is trusted for an
+autonomy transition only when immediately paired by the fixed phase runner with
+the fresh GET-only canary preflight.  Missing, modified, or mismatched evidence
+blocks safely.
+
+The explicit `paper-validate-execution`, owner-recovery, and restart commands
+remain available only for deliberately authorized broker-plumbing validation
+or incident recovery.  They are not in the production autonomy workflow
+allowlist and are never invoked to activate the preserved baseline.
 
 ## Exceptional exact-owner recovery
 

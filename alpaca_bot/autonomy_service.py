@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import ntpath
 import os
 import re
 import sqlite3
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping, Sequence, cast
 
 from .autonomy import (
     GITHUB_RUNTIME_AUTHORITY,
@@ -55,6 +56,26 @@ REQUIRED_TASK_NAMES = (
     "Nightly",
     "Weekly",
     "Watchdog",
+)
+TASK_WRAPPERS = {
+    "Premarket": "run_premarket.ps1",
+    "Session": "run_session.ps1",
+    "SessionEnd": "run_session_end.ps1",
+    "Nightly": "run_nightly_autonomy.ps1",
+    "Weekly": "run_weekly_autonomy.ps1",
+    "Watchdog": "run_watchdog.ps1",
+}
+TASK_LOCAL_TIMES = {
+    "Premarket": (7, 45),
+    "Session": (8, 31),
+    "SessionEnd": (15, 5),
+    "Nightly": (18, 0),
+    "Weekly": (18, 30),
+}
+PRIVATE_ACL_PRINCIPALS = (
+    "CURRENT_USER",
+    "SYSTEM",
+    "ADMINISTRATORS",
 )
 PHASES = (
     "premarket",
@@ -171,6 +192,147 @@ def _contains_forbidden_key(value: object) -> bool:
     return False
 
 
+def _normalized_windows_path(value: object) -> str:
+    return ntpath.normcase(ntpath.normpath(str(value).strip().strip('"')))
+
+
+def _trigger_local_time(trigger: Mapping[str, object]) -> tuple[int, int] | None:
+    raw = str(trigger.get("StartBoundary", ""))
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone()
+    if parsed.second != 0 or parsed.microsecond != 0:
+        return None
+    return parsed.hour, parsed.minute
+
+
+def _validate_windows_task_payload(
+    payload: object,
+    *,
+    repository_root: Path,
+    system_root: Path,
+    expected_watchdog_start_boundary: str,
+) -> bool:
+    """Validate the complete, sanitized Task Scheduler query result."""
+
+    if not isinstance(payload, Mapping):
+        return False
+    current_user = str(payload.get("CurrentUser", "")).strip()
+    raw_tasks = payload.get("Tasks")
+    if not current_user or not isinstance(raw_tasks, list):
+        return False
+    if len(raw_tasks) != len(REQUIRED_TASK_NAMES) or any(
+        not isinstance(item, Mapping) for item in raw_tasks
+    ):
+        return False
+    tasks = {str(item.get("Name", "")): item for item in raw_tasks}
+    if set(tasks) != set(REQUIRED_TASK_NAMES):
+        return False
+
+    powershell = system_root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    expected_execute = _normalized_windows_path(powershell)
+    expected_working_directory = _normalized_windows_path(repository_root)
+    wrapper_root = repository_root / "ops/autonomy"
+
+    for name in REQUIRED_TASK_NAMES:
+        item = tasks[name]
+        wrapper = wrapper_root / TASK_WRAPPERS[name]
+        expected_arguments = (
+            "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned "
+            f'-File "{wrapper}"'
+        )
+        if (
+            str(item.get("Path", "")) != TASK_PATH
+            or str(item.get("UserId", "")).casefold() != current_user.casefold()
+            or str(item.get("RunLevel", "")).casefold() != "limited"
+            or str(item.get("LogonType", "")).casefold() != "s4u"
+            or str(item.get("State", "")).casefold() == "disabled"
+            or item.get("Enabled") is not True
+            or int(item.get("ActionCount", 0)) != 1
+            or _normalized_windows_path(item.get("Execute", ""))
+            != expected_execute
+            or str(item.get("Arguments", "")) != expected_arguments
+            or _normalized_windows_path(item.get("WorkingDirectory", ""))
+            != expected_working_directory
+            or str(item.get("MultipleInstances", "")).casefold() != "ignorenew"
+            or int(item.get("RestartCount", 0)) != 3
+            or int(item.get("RestartIntervalSeconds", 0)) != 60
+            or int(item.get("ExecutionTimeLimitSeconds", 0)) != 8 * 60 * 60
+            or item.get("StartWhenAvailable") is not True
+            or item.get("WakeToRun") is not True
+            or item.get("DisallowStartIfOnBatteries") is not False
+            or item.get("StopIfGoingOnBatteries") is not False
+            or str(item.get("Description", ""))
+            != f"Alpaca paper-only autonomy: {name}"
+        ):
+            return False
+
+        raw_triggers = item.get("Triggers")
+        if not isinstance(raw_triggers, list) or any(
+            not isinstance(trigger, Mapping) for trigger in raw_triggers
+        ):
+            return False
+        triggers = list(raw_triggers)
+        if any(trigger.get("Enabled") is not True for trigger in triggers):
+            return False
+        if name == "Watchdog":
+            if len(triggers) != 2:
+                return False
+            by_type = {str(trigger.get("Type", "")): trigger for trigger in triggers}
+            if set(by_type) != {"MSFT_TaskBootTrigger", "MSFT_TaskTimeTrigger"}:
+                return False
+            boot = by_type["MSFT_TaskBootTrigger"]
+            repeated = by_type["MSFT_TaskTimeTrigger"]
+            if (
+                int(boot.get("DelaySeconds", 0)) != 0
+                or bool(str(boot.get("StartBoundary", "")))
+                or int(boot.get("RandomDelaySeconds", 0)) != 0
+                or int(boot.get("RepetitionIntervalSeconds", 0)) != 0
+                or int(boot.get("RepetitionDurationSeconds", 0)) != 0
+                or str(repeated.get("StartBoundary", ""))
+                != expected_watchdog_start_boundary
+                or _trigger_local_time(repeated) is None
+                or int(repeated.get("DelaySeconds", 0)) != 0
+                or int(repeated.get("RandomDelaySeconds", 0)) != 0
+                or int(repeated.get("RepetitionIntervalSeconds", 0)) != 5 * 60
+                or int(repeated.get("RepetitionDurationSeconds", 0))
+                != 3650 * 24 * 60 * 60
+                or repeated.get("StopAtDurationEnd") is not True
+            ):
+                return False
+            continue
+
+        if len(triggers) != 1:
+            return False
+        trigger = triggers[0]
+        expected_time = TASK_LOCAL_TIMES[name]
+        if _trigger_local_time(trigger) != expected_time:
+            return False
+        if name == "Weekly":
+            if (
+                str(trigger.get("Type", "")) != "MSFT_TaskWeeklyTrigger"
+                or int(trigger.get("DaysOfWeek", 0)) != 1
+                or int(trigger.get("WeeksInterval", 0)) != 1
+            ):
+                return False
+        elif (
+            str(trigger.get("Type", "")) != "MSFT_TaskDailyTrigger"
+            or int(trigger.get("DaysInterval", 0)) != 1
+        ):
+            return False
+        if (
+            int(trigger.get("DelaySeconds", 0)) != 0
+            or int(trigger.get("RandomDelaySeconds", 0)) != 0
+            or int(trigger.get("RepetitionIntervalSeconds", 0)) != 0
+            or int(trigger.get("RepetitionDurationSeconds", 0)) != 0
+        ):
+            return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class ServicePaths:
     state_root: Path
@@ -209,7 +371,9 @@ class AutonomyService:
         *,
         now: Callable[[], datetime] | None = None,
         phase_runner: object | None = None,
-        task_verifier: Callable[[], bool] | None = None,
+        task_verifier: Callable[[str], bool] | None = None,
+        task_absence_verifier: Callable[[], bool] | None = None,
+        private_acl_verifier: Callable[[], bool] | None = None,
     ) -> None:
         self.paths = ServicePaths(Path(state_root).resolve())
         self._now = now or (lambda: datetime.now(UTC))
@@ -218,6 +382,12 @@ class AutonomyService:
         )
         self.scheduler = LocalScheduler(self.paths.scheduler_database, now=self._now)
         self._task_verifier = task_verifier or self._verify_windows_task_set
+        self._task_absence_verifier = (
+            task_absence_verifier or self._verify_windows_task_set_absent
+        )
+        self._private_acl_verifier = (
+            private_acl_verifier or self._verify_private_acl_contract
+        )
         if phase_runner is None:
             # Lazy import preserves a broker-free/read-only import boundary for
             # status and bootstrap.  The production runner itself invokes only
@@ -233,30 +403,9 @@ class AutonomyService:
         self.phase_runner = phase_runner
 
     @staticmethod
-    def _verify_windows_task_set() -> bool:
-        """Independently re-query the exact installed Task Scheduler objects."""
-
+    def _run_windows_json_query(script: str) -> object | None:
         if os.name != "nt":
-            return False
-        names_json = json.dumps(list(REQUIRED_TASK_NAMES), separators=(",", ":"))
-        script = (
-            "$ErrorActionPreference='Stop';"
-            f"$names=ConvertFrom-Json '{names_json}';"
-            "$items=@();"
-            "foreach($name in $names){"
-            f"$task=Get-ScheduledTask -TaskPath '{TASK_PATH}' -TaskName $name;"
-            "$action=@($task.Actions)[0];"
-            "$items += [pscustomobject]@{"
-            "Name=$task.TaskName;Path=$task.TaskPath;"
-            "RunLevel=[string]$task.Principal.RunLevel;"
-            "LogonType=[string]$task.Principal.LogonType;"
-            "MultipleInstances=[string]$task.Settings.MultipleInstances;"
-            "RestartCount=[int]$task.Settings.RestartCount;"
-            "Execute=[string]$action.Execute;Arguments=[string]$action.Arguments;"
-            "WorkingDirectory=[string]$action.WorkingDirectory;"
-            "TriggerCount=@($task.Triggers).Count}};"
-            "$items | ConvertTo-Json -Compress"
-        )
+            return None
         try:
             completed = subprocess.run(
                 [
@@ -275,49 +424,140 @@ class AutonomyService:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=30,
             )
-            payload = (
-                json.loads(completed.stdout) if completed.returncode == 0 else None
-            )
+            if completed.returncode != 0:
+                return None
+            return json.loads(completed.stdout)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _verify_windows_task_set(expected_watchdog_start_boundary: str) -> bool:
+        """Independently re-query and prove the complete scheduler contract."""
+
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "function Get-Seconds($value){"
+            "if([string]::IsNullOrWhiteSpace([string]$value)){return 0};"
+            "try{return [int64][Xml.XmlConvert]::ToTimeSpan([string]$value).TotalSeconds}"
+            "catch{return -1}};"
+            f"$tasks=@(Get-ScheduledTask -TaskPath '{TASK_PATH}' -ErrorAction Stop);"
+            "$items=@();"
+            "foreach($task in $tasks){"
+            "$actions=@($task.Actions);$triggers=@();"
+            "foreach($trigger in @($task.Triggers)){"
+            "$triggers += [pscustomobject]@{"
+            "Type=[string]$trigger.CimClass.CimClassName;"
+            "Enabled=[bool]$trigger.Enabled;"
+            "StartBoundary=[string]$trigger.StartBoundary;"
+            "DaysInterval=[int]$trigger.DaysInterval;"
+            "DaysOfWeek=[int]$trigger.DaysOfWeek;"
+            "WeeksInterval=[int]$trigger.WeeksInterval;"
+            "DelaySeconds=(Get-Seconds $trigger.Delay);"
+            "RandomDelaySeconds=(Get-Seconds $trigger.RandomDelay);"
+            "RepetitionIntervalSeconds=(Get-Seconds $trigger.Repetition.Interval);"
+            "RepetitionDurationSeconds=(Get-Seconds $trigger.Repetition.Duration);"
+            "StopAtDurationEnd=[bool]$trigger.Repetition.StopAtDurationEnd}};"
+            "$action=if($actions.Count -eq 1){$actions[0]}else{$null};"
+            "$items += [pscustomobject]@{"
+            "Name=[string]$task.TaskName;Path=[string]$task.TaskPath;"
+            "Description=[string]$task.Description;State=[string]$task.State;"
+            "UserId=[string]$task.Principal.UserId;"
+            "RunLevel=[string]$task.Principal.RunLevel;"
+            "LogonType=[string]$task.Principal.LogonType;"
+            "Enabled=[bool]$task.Settings.Enabled;"
+            "MultipleInstances=[string]$task.Settings.MultipleInstances;"
+            "RestartCount=[int]$task.Settings.RestartCount;"
+            "RestartIntervalSeconds=(Get-Seconds $task.Settings.RestartInterval);"
+            "ExecutionTimeLimitSeconds=(Get-Seconds $task.Settings.ExecutionTimeLimit);"
+            "StartWhenAvailable=[bool]$task.Settings.StartWhenAvailable;"
+            "WakeToRun=[bool]$task.Settings.WakeToRun;"
+            "DisallowStartIfOnBatteries=[bool]$task.Settings.DisallowStartIfOnBatteries;"
+            "StopIfGoingOnBatteries=[bool]$task.Settings.StopIfGoingOnBatteries;"
+            "ActionCount=$actions.Count;Execute=[string]$action.Execute;"
+            "Arguments=[string]$action.Arguments;"
+            "WorkingDirectory=[string]$action.WorkingDirectory;"
+            "Triggers=@($triggers)};"
+            "};"
+            "$payload=[pscustomobject]@{"
+            "CurrentUser=[Security.Principal.WindowsIdentity]::GetCurrent().Name;"
+            "Tasks=@($items)};"
+            "$payload | ConvertTo-Json -Depth 8 -Compress"
+        )
+        payload = AutonomyService._run_windows_json_query(script)
+        try:
+            return _validate_windows_task_payload(
+                payload,
+                repository_root=REPOSITORY_ROOT,
+                system_root=Path(os.environ.get("SystemRoot", r"C:\Windows")),
+                expected_watchdog_start_boundary=expected_watchdog_start_boundary,
+            )
+        except (TypeError, ValueError, OSError):
             return False
-        items = payload if isinstance(payload, list) else [payload]
-        if len(items) != len(REQUIRED_TASK_NAMES) or any(
-            not isinstance(item, Mapping) for item in items
-        ):
-            return False
-        by_name = {str(item.get("Name")): item for item in items}
-        expected_wrappers = {
-            "Premarket": "run_premarket.ps1",
-            "Session": "run_session.ps1",
-            "SessionEnd": "run_session_end.ps1",
-            "Nightly": "run_nightly_autonomy.ps1",
-            "Weekly": "run_weekly_autonomy.ps1",
-            "Watchdog": "run_watchdog.ps1",
-        }
-        for name in REQUIRED_TASK_NAMES:
-            item = by_name.get(name)
-            if item is None:
-                return False
-            args = str(item.get("Arguments", ""))
-            if (
-                item.get("Path") != TASK_PATH
-                or str(item.get("RunLevel", "")).lower() != "limited"
-                or str(item.get("LogonType", "")).lower() != "s4u"
-                or str(item.get("MultipleInstances", "")).lower() != "ignorenew"
-                or int(item.get("RestartCount", 0)) != 3
-                or int(item.get("TriggerCount", 0)) < 1
-                or "powershell.exe" not in str(item.get("Execute", "")).lower()
-                or "-NoProfile" not in args
-                or "-NonInteractive" not in args
-                or "ops\\autonomy\\" not in args
-                or expected_wrappers[name].lower() not in args.lower()
-                or Path(str(item.get("WorkingDirectory", ""))).resolve()
-                != REPOSITORY_ROOT.resolve()
-            ):
-                return False
-        return True
+
+    @staticmethod
+    def _verify_windows_task_set_absent() -> bool:
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$tasks=@(Get-ScheduledTask -TaskPath '{TASK_PATH}' "
+            "-ErrorAction SilentlyContinue);"
+            "[pscustomobject]@{Absent=($tasks.Count -eq 0)} | "
+            "ConvertTo-Json -Compress"
+        )
+        payload = AutonomyService._run_windows_json_query(script)
+        return isinstance(payload, Mapping) and payload.get("Absent") is True
+
+    def _verify_private_acl_contract(self) -> bool:
+        targets_json = json.dumps(
+            [
+                str(self.paths.state_root),
+                str(self.paths.autonomy_root),
+                str(self.paths.scheduler_database),
+                str(REPOSITORY_ROOT / ".env"),
+            ],
+            separators=(",", ":"),
+        )
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$baseTargets=ConvertFrom-Json '{targets_json}';"
+            "$currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+            "$allowed=@($currentSid,'S-1-5-18','S-1-5-32-544');"
+            "$targets=@();"
+            "foreach($path in $baseTargets){"
+            "if(-not (Test-Path -LiteralPath $path)){"
+            "[pscustomobject]@{Valid=$false}|ConvertTo-Json -Compress;exit 0};"
+            "$targets += Get-Item -LiteralPath $path -Force};"
+            "$targets += @(Get-ChildItem -LiteralPath $baseTargets[0] -Force -Recurse);"
+            "$valid=$true;"
+            "foreach($target in $targets){"
+            "if(($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
+            "$valid=$false;break};"
+            "$acl=Get-Acl -LiteralPath $target.FullName;"
+            "try{$ownerSid=([Security.Principal.NTAccount]::new($acl.Owner))."
+            "Translate([Security.Principal.SecurityIdentifier]).Value}"
+            "catch{try{$ownerSid=([Security.Principal.SecurityIdentifier]::new("
+            "$acl.Owner)).Value}catch{$ownerSid=''}};"
+            "if(-not $acl.AreAccessRulesProtected "
+            "-or $allowed -notcontains $ownerSid){$valid=$false;break};"
+            "$rules=@($acl.GetAccessRules($true,$true,"
+            "[Security.Principal.SecurityIdentifier]));"
+            "$seen=@{};"
+            "foreach($rule in $rules){"
+            "$sid=$rule.IdentityReference.Value;"
+            "if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow "
+            "-or $allowed -notcontains $sid "
+            "-or (($rule.FileSystemRights -band "
+            "[Security.AccessControl.FileSystemRights]::FullControl) -ne "
+            "[Security.AccessControl.FileSystemRights]::FullControl)){"
+            "$valid=$false;break};$seen[$sid]=$true};"
+            "if(-not $valid){break};"
+            "foreach($sid in $allowed){if(-not $seen.ContainsKey($sid)){"
+            "$valid=$false;break}};if(-not $valid){break}};"
+            "[pscustomobject]@{Valid=$valid}|ConvertTo-Json -Compress"
+        )
+        payload = self._run_windows_json_query(script)
+        return isinstance(payload, Mapping) and payload.get("Valid") is True
 
     def _now_utc(self) -> datetime:
         value = self._now()
@@ -340,21 +580,35 @@ class AutonomyService:
             material = {
                 key: value for key, value in document.items() if key != "receipt_sha256"
             }
+            task_names = material.get("task_names")
+            acl_principals = material.get("acl_principals")
             valid = (
                 _HEX_64.fullmatch(claimed) is not None
                 and _sha256(material) == claimed
                 and material.get("schema_version") == 1
                 and material.get("task_set_id") == TASK_SET_ID
                 and material.get("task_path") == TASK_PATH
-                and tuple(material.get("task_names", ())) == REQUIRED_TASK_NAMES
+                and isinstance(task_names, list)
+                and tuple(task_names) == REQUIRED_TASK_NAMES
                 and material.get("run_level") == "LIMITED"
                 and material.get("logon_type") == "S4U"
                 and material.get("multiple_instances") == "IGNORE_NEW"
+                and material.get("principal_current_user") is True
+                and material.get("tasks_enabled") is True
+                and material.get("exact_action_trigger_settings") is True
+                and material.get("restart_count") == 3
+                and material.get("restart_interval_seconds") == 60
+                and material.get("execution_time_limit_seconds") == 28800
+                and isinstance(acl_principals, list)
+                and tuple(acl_principals) == PRIVATE_ACL_PRINCIPALS
+                and material.get("runtime_parent_acl_applied") is True
                 and material.get("private_state_acl_applied") is True
                 and material.get("private_credential_acl_applied") is True
                 and material.get("paper_only") is True
                 and material.get("live_endpoint_absent") is True
                 and material.get("loopback_dashboard") is True
+                and isinstance(material.get("watchdog_repeat_start_boundary"), str)
+                and bool(str(material.get("watchdog_repeat_start_boundary", "")))
                 and material.get("status") in {"INSTALLED", "NOT_INSTALLED"}
             )
         except AutonomyServiceError:
@@ -367,17 +621,37 @@ class AutonomyService:
                 "task_count": 0,
             }
         installed = material.get("status") == "INSTALLED"
-        if installed and not self._task_verifier():
+        task_contract_valid = False
+        acl_contract_valid = False
+        if installed:
+            task_contract_valid = self._task_verifier(
+                str(material["watchdog_repeat_start_boundary"])
+            )
+            acl_contract_valid = self._private_acl_verifier()
+        else:
+            task_contract_valid = self._task_absence_verifier()
+            acl_contract_valid = True
+        if not task_contract_valid or not acl_contract_valid:
             return {
-                "status": "INSTALLATION_NOT_REPROVED",
+                "status": (
+                    "INSTALLATION_NOT_REPROVED"
+                    if installed
+                    else "REMOVAL_NOT_REPROVED"
+                ),
                 "receipt_valid": True,
                 "task_count": 0,
+                "task_contract_valid": task_contract_valid,
+                "private_acl_contract_valid": acl_contract_valid,
             }
         return {
             "status": "INSTALLED" if installed else "NOT_INSTALLED",
             "receipt_valid": True,
             "task_count": len(REQUIRED_TASK_NAMES) if installed else 0,
             "receipt_sha256": str(document["receipt_sha256"]),
+            "task_contract_valid": task_contract_valid,
+            "private_acl_contract_valid": acl_contract_valid,
+            "principal_current_user": installed,
+            "tasks_enabled": installed,
         }
 
     def _heartbeat_status(self) -> dict[str, object]:
@@ -765,7 +1039,7 @@ class AutonomyService:
             "orders_submitted": latest.get("orders_submitted", 0),
             "sanitized": True,
         }
-        serialized = dict(_jsonable(payload))  # type: ignore[arg-type]
+        serialized = cast(dict[str, object], _jsonable(payload))
         self._persist_latest_status(serialized)
         return serialized
 
@@ -782,6 +1056,14 @@ class AutonomyService:
             "run_level": "LIMITED",
             "logon_type": "S4U",
             "multiple_instances": "IGNORE_NEW",
+            "principal_current_user": True,
+            "tasks_enabled": True,
+            "exact_action_trigger_settings": True,
+            "restart_count": 3,
+            "restart_interval_seconds": 60,
+            "execution_time_limit_seconds": 28800,
+            "acl_principals": list(PRIVATE_ACL_PRINCIPALS),
+            "runtime_parent_acl_applied": True,
             "private_state_acl_applied": True,
             "private_credential_acl_applied": True,
             "paper_only": True,
@@ -791,9 +1073,20 @@ class AutonomyService:
         for key, value in expected.items():
             if manifest.get(key) != value:
                 raise AutonomyServiceError(f"task installation evidence failed: {key}")
-        if not self._task_verifier():
+        watchdog_start = str(manifest.get("watchdog_repeat_start_boundary", ""))
+        if not watchdog_start or _trigger_local_time(
+            {"StartBoundary": watchdog_start}
+        ) is None:
+            raise AutonomyServiceError(
+                "task installation evidence failed: watchdog_repeat_start_boundary"
+            )
+        if not self._task_verifier(watchdog_start):
             raise AutonomyServiceError(
                 "the exact Windows task set could not be independently re-verified"
+            )
+        if not self._private_acl_verifier():
+            raise AutonomyServiceError(
+                "the exact private Windows ACL contract could not be independently re-verified"
             )
         installed_at = _parse_utc(
             str(manifest.get("installed_at_utc")), "installed_at_utc"
@@ -801,6 +1094,7 @@ class AutonomyService:
         material = {
             **expected,
             "status": "INSTALLED",
+            "watchdog_repeat_start_boundary": watchdog_start,
             "installed_at_utc": installed_at,
             "recorded_at_utc": self._now_utc(),
         }
@@ -808,7 +1102,7 @@ class AutonomyService:
         _atomic_json(self.paths.task_receipt, document)
         return self._task_receipt_status()
 
-    def record_tasks_uninstalled(self) -> dict[str, object]:
+    def prepare_tasks_uninstall(self) -> dict[str, object]:
         state = self.controller.status().state
         if state not in {
             AutonomyState.BOOTSTRAP_REQUIRED,
@@ -824,6 +1118,19 @@ class AutonomyService:
                     "windows_automation_enabled": False,
                 },
             )
+        return {
+            "status": "TASK_REMOVAL_PREPARED_FAIL_CLOSED",
+            "new_entries_disabled": True,
+            "credentials_read": False,
+            "orders_submitted": 0,
+        }
+
+    def record_tasks_uninstalled(self) -> dict[str, object]:
+        self.prepare_tasks_uninstall()
+        if not self._task_absence_verifier():
+            raise AutonomyServiceError(
+                "the Windows task set is still present; removal was not recorded"
+            )
         material = {
             "schema_version": 1,
             "task_set_id": TASK_SET_ID,
@@ -832,12 +1139,21 @@ class AutonomyService:
             "run_level": "LIMITED",
             "logon_type": "S4U",
             "multiple_instances": "IGNORE_NEW",
+            "principal_current_user": True,
+            "tasks_enabled": True,
+            "exact_action_trigger_settings": True,
+            "restart_count": 3,
+            "restart_interval_seconds": 60,
+            "execution_time_limit_seconds": 28800,
+            "acl_principals": list(PRIVATE_ACL_PRINCIPALS),
+            "runtime_parent_acl_applied": True,
             "private_state_acl_applied": True,
             "private_credential_acl_applied": True,
             "paper_only": True,
             "live_endpoint_absent": True,
             "loopback_dashboard": True,
             "status": "NOT_INSTALLED",
+            "watchdog_repeat_start_boundary": "NOT_INSTALLED",
             "installed_at_utc": None,
             "recorded_at_utc": self._now_utc(),
         }
@@ -898,6 +1214,48 @@ class AutonomyService:
         )
         return True
 
+    def _require_current_windows_runtime_contract(self) -> None:
+        """Re-prove the installed task and private ACL boundary before work.
+
+        The content-addressed receipt is historical evidence, not a perpetual
+        capability.  Every scheduled invocation must independently prove that
+        the exact six tasks and the private runtime/credential ACL still match
+        before a trusted workflow can read credentials or construct a client.
+        """
+
+        tasks = self._task_receipt_status()
+        if (
+            tasks.get("status") == "INSTALLED"
+            and tasks.get("receipt_valid") is True
+            and tasks.get("task_contract_valid") is True
+            and tasks.get("private_acl_contract_valid") is True
+        ):
+            return
+
+        current = self.controller.status()
+        if current.state not in {
+            AutonomyState.BOOTSTRAP_REQUIRED,
+            AutonomyState.NO_NEW_ENTRIES,
+            AutonomyState.RECONCILE,
+            AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            AutonomyState.SAFE_DISABLED_STATE,
+        }:
+            self.controller.trip_safety(
+                reason_code="WINDOWS_RUNTIME_CONTRACT_FAILED",
+                facts={
+                    "safety_failure_detected": True,
+                    "windows_task_contract_valid": (
+                        tasks.get("task_contract_valid") is True
+                    ),
+                    "private_acl_contract_valid": (
+                        tasks.get("private_acl_contract_valid") is True
+                    ),
+                },
+            )
+        raise AutonomyServiceError(
+            "the current Windows task and private ACL contract did not verify"
+        )
+
     def _integrity_ok(self) -> bool:
         self.controller.verify_event_chain()
         for database in (self.paths.autonomy_database, self.paths.scheduler_database):
@@ -947,6 +1305,7 @@ class AutonomyService:
         def handler(job_id: str) -> Mapping[str, object]:
             if not self._integrity_ok():
                 raise AutonomyServiceError("durable state integrity check failed")
+            self._require_current_windows_runtime_contract()
             bootstrap_advanced = False
             if phase in {"premarket", "watchdog"}:
                 bootstrap_advanced = self._bootstrap_transition_if_ready()
@@ -1133,6 +1492,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     installed.add_argument("--manifest", required=True)
     commands.add_parser(
+        "prepare-tasks-uninstall",
+        help="fail closed before removing the exact Windows task set",
+    )
+    commands.add_parser(
         "record-tasks-uninstalled", help="record removal of the exact task set"
     )
 
@@ -1160,6 +1523,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload = service.record_tasks_installed(
                 _load_local_document(Path(args.manifest), "task installation manifest")
             )
+        elif args.command == "prepare-tasks-uninstall":
+            payload = service.prepare_tasks_uninstall()
         elif args.command == "record-tasks-uninstalled":
             payload = service.record_tasks_uninstalled()
         elif args.command == "run-phase":

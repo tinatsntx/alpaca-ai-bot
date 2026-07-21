@@ -43,6 +43,18 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         self.assertIn("-MultipleInstances IgnoreNew", text)
         self.assertIn("-AtStartup", text)
         self.assertIn("-RestartCount 3", text)
+        self.assertIn("restart_interval_seconds = 60", text)
+        self.assertIn("execution_time_limit_seconds = 28800", text)
+        self.assertIn('SecurityIdentifier]::new("S-1-5-18")', text)
+        self.assertIn('SecurityIdentifier]::new("S-1-5-32-544")', text)
+        self.assertIn("SetAccessRuleProtection($true, $false)", text)
+        self.assertIn("SetOwner($windowsIdentity.User)", text)
+        self.assertIn("AreAccessRulesProtected", text)
+        self.assertIn("owner contract is invalid", text)
+        self.assertIn("Assert-ExactPrivateAcl", text)
+        self.assertIn("watchdog_repeat_start_boundary", text)
+        self.assertIn("principal_current_user = $true", text)
+        self.assertIn("exact_action_trigger_settings = $true", text)
         self.assertIn("record-tasks-installed", text)
         self.assertNotIn("acknowledge-bootstrap", text)
         self.assertNotIn("ENABLE_AUTONOMOUS_ALPACA_PAPER_ORDERS", text)
@@ -58,9 +70,33 @@ class WindowsAutonomyContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("Unregister-ScheduledTask", uninstall)
+        self.assertIn("prepare-tasks-uninstall", uninstall)
         self.assertIn("record-tasks-uninstalled", uninstall)
+        self.assertLess(
+            uninstall.index("prepare-tasks-uninstall"),
+            uninstall.index("Disable-ScheduledTask"),
+        )
+        self.assertLess(
+            uninstall.index("Unregister-ScheduledTask"),
+            uninstall.index("record-tasks-uninstalled"),
+        )
+        self.assertIn("NOT_INSTALLED evidence was not recorded", uninstall)
         self.assertNotIn("Remove-Item", uninstall)
         self.assertNotIn(".env", uninstall)
+
+    def test_status_reports_sanitized_exact_contract_checks(self) -> None:
+        status = (AUTONOMY_OPS / "windows_task_status.ps1").read_text(
+            encoding="utf-8"
+        )
+        for marker in (
+            "exact_task_set",
+            "principal_current_user",
+            "action_contract_valid",
+            "trigger_contract_valid",
+            "settings_contract_valid",
+            "unexpected_task_count",
+        ):
+            self.assertIn(marker, status)
 
     def test_watchdog_dashboard_is_loopback_only_and_hidden(self) -> None:
         text = (AUTONOMY_OPS / "run_watchdog.ps1").read_text(encoding="utf-8")

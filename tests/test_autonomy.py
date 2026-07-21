@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -41,6 +42,34 @@ class AutonomyControllerTests(unittest.TestCase):
             private_credentials_present=True,
             windows_automation_enabled=True,
         )
+
+    def make_pristine_stale_policy(
+        self,
+        database: Path,
+        *,
+        prior_policy_hash: str = "1" * 64,
+    ) -> str:
+        AutonomyController(database, now=lambda: self.now)
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                "SELECT sequence,event_json FROM autonomy_events_v1"
+            ).fetchone()
+            document = json.loads(row[1])
+            document["policy_hash"] = prior_policy_hash
+            encoded = json.dumps(
+                document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
+            event_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            connection.execute(
+                "UPDATE autonomy_state_v1 SET policy_hash=? WHERE singleton=1",
+                (prior_policy_hash,),
+            )
+            connection.execute(
+                "UPDATE autonomy_events_v1 SET event_hash=?,event_json=? WHERE sequence=?",
+                (event_hash, encoded, row[0]),
+            )
+            connection.commit()
+        return event_hash
 
     def test_initial_state_is_fail_closed_and_live_is_structurally_forbidden(self) -> None:
         status = self.controller.status()
@@ -89,6 +118,117 @@ class AutonomyControllerTests(unittest.TestCase):
         second = self.acknowledge()
         self.assertEqual(first.receipt_id, second.receipt_id)
         self.assertTrue(self.controller.status().bootstrap_complete)
+
+    def test_pristine_stale_policy_is_deterministically_rebound_fail_closed(self) -> None:
+        migration_evidence = []
+        for name in ("stale-a.sqlite3", "stale-b.sqlite3"):
+            database = Path(self.temporary.name) / name
+            initialization_hash = self.make_pristine_stale_policy(database)
+
+            migrated = AutonomyController(database, now=lambda: self.now)
+            status = migrated.status()
+            self.assertEqual(AutonomyState.BOOTSTRAP_REQUIRED, status.state)
+            self.assertEqual(0, status.revision)
+            self.assertFalse(status.bootstrap_complete)
+            self.assertEqual("DISABLED", status.paper_order_authority)
+            self.assertEqual(POLICY_HASH, status.policy_hash)
+            self.assertEqual(2, migrated.verify_event_chain())
+
+            with closing(sqlite3.connect(database)) as connection:
+                state = connection.execute(
+                    "SELECT state,revision,policy_hash,last_reason_code "
+                    "FROM autonomy_state_v1 WHERE singleton=1"
+                ).fetchone()
+                events = connection.execute(
+                    "SELECT prior_hash,event_hash,event_json "
+                    "FROM autonomy_events_v1 ORDER BY sequence"
+                ).fetchall()
+                receipt_count = connection.execute(
+                    "SELECT COUNT(*) FROM autonomy_bootstrap_v1"
+                ).fetchone()[0]
+            migration = json.loads(events[1][2])
+            self.assertEqual(initialization_hash, events[0][1])
+            self.assertEqual(initialization_hash, events[1][0])
+            self.assertEqual(
+                "autonomy_policy_migrated_fail_closed", migration["event_type"]
+            )
+            self.assertEqual("1" * 64, migration["prior_policy_hash"])
+            self.assertEqual(POLICY_HASH, migration["policy_hash"])
+            self.assertEqual(0, migration["revision"])
+            self.assertEqual(AutonomyState.BOOTSTRAP_REQUIRED.value, state[0])
+            self.assertEqual(0, state[1])
+            self.assertEqual(POLICY_HASH, state[2])
+            self.assertEqual("INITIALIZED_FAIL_CLOSED", state[3])
+            self.assertEqual(0, receipt_count)
+            self.assertEqual(
+                hashlib.sha256(events[1][2].encode("utf-8")).hexdigest(),
+                events[1][1],
+            )
+            migration_evidence.append((events[1][0], events[1][1], events[1][2]))
+
+        self.assertEqual(migration_evidence[0], migration_evidence[1])
+
+    def test_stale_policy_with_corrupt_initialization_event_is_rejected(self) -> None:
+        database = Path(self.temporary.name) / "corrupt-stale.sqlite3"
+        prior_policy_hash = "2" * 64
+        self.make_pristine_stale_policy(
+            database, prior_policy_hash=prior_policy_hash
+        )
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                "SELECT event_json FROM autonomy_events_v1 WHERE sequence=1"
+            ).fetchone()
+            document = json.loads(row[0])
+            document["event_type"] = "tampered"
+            connection.execute(
+                "UPDATE autonomy_events_v1 SET event_json=? WHERE sequence=1",
+                (json.dumps(document, sort_keys=True, separators=(",", ":")),),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(AutonomyError, "pristine fail-closed"):
+            AutonomyController(database, now=lambda: self.now)
+        with closing(sqlite3.connect(database)) as connection:
+            state_hash = connection.execute(
+                "SELECT policy_hash FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()[0]
+            event_count = connection.execute(
+                "SELECT COUNT(*) FROM autonomy_events_v1"
+            ).fetchone()[0]
+        self.assertEqual(prior_policy_hash, state_hash)
+        self.assertEqual(1, event_count)
+
+    def test_stale_policy_in_authority_capable_state_is_rejected(self) -> None:
+        database = Path(self.temporary.name) / "authority-stale.sqlite3"
+        prior_policy_hash = "3" * 64
+        self.make_pristine_stale_policy(
+            database, prior_policy_hash=prior_policy_hash
+        )
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute(
+                "UPDATE autonomy_state_v1 SET state=?,revision=?,last_reason_code=? "
+                "WHERE singleton=1",
+                (
+                    AutonomyState.DETERMINISTIC_CANARY_ACTIVE.value,
+                    4,
+                    "DETERMINISTIC_CANARY_SESSION_ELIGIBLE",
+                ),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(AutonomyError, "pristine fail-closed"):
+            AutonomyController(database, now=lambda: self.now)
+        with closing(sqlite3.connect(database)) as connection:
+            state = connection.execute(
+                "SELECT state,revision,policy_hash FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()
+            event_count = connection.execute(
+                "SELECT COUNT(*) FROM autonomy_events_v1"
+            ).fetchone()[0]
+        self.assertEqual(AutonomyState.DETERMINISTIC_CANARY_ACTIVE.value, state[0])
+        self.assertEqual(4, state[1])
+        self.assertEqual(prior_policy_hash, state[2])
+        self.assertEqual(1, event_count)
 
     def test_state_sequence_still_requires_current_percentage_risk_receipts(self) -> None:
         self.acknowledge()

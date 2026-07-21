@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from alpaca_bot.autonomy import (
     BOOTSTRAP_ACKNOWLEDGEMENT,
@@ -17,17 +21,106 @@ from alpaca_bot.autonomy import (
 )
 from alpaca_bot.autonomy_runtime import TrustedPhaseResult
 from alpaca_bot.autonomy_service import (
+    PRIVATE_ACL_PRINCIPALS,
     REQUIRED_TASK_NAMES,
     TASK_PATH,
     TASK_SET_ID,
+    TASK_WRAPPERS,
     AutonomyService,
     AutonomyServiceError,
+    _validate_windows_task_payload,
     main,
 )
 from alpaca_bot.percent_equity_risk import paper_standard_policy
 
 
 UTC = timezone.utc
+
+
+def valid_windows_task_payload() -> dict[str, object]:
+    repository_root = Path(r"C:\repo")
+    powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    times = {
+        "Premarket": "2026-07-21T07:45:00",
+        "Session": "2026-07-21T08:31:00",
+        "SessionEnd": "2026-07-21T15:05:00",
+        "Nightly": "2026-07-21T18:00:00",
+        "Weekly": "2026-07-19T18:30:00",
+    }
+    tasks: list[dict[str, object]] = []
+    for name in REQUIRED_TASK_NAMES:
+        wrapper = repository_root / "ops" / "autonomy" / TASK_WRAPPERS[name]
+        if name == "Watchdog":
+            triggers: list[dict[str, object]] = [
+                {
+                    "Type": "MSFT_TaskBootTrigger",
+                    "Enabled": True,
+                    "StartBoundary": "",
+                    "DelaySeconds": 0,
+                    "RandomDelaySeconds": 0,
+                    "RepetitionIntervalSeconds": 0,
+                    "RepetitionDurationSeconds": 0,
+                    "StopAtDurationEnd": False,
+                },
+                {
+                    "Type": "MSFT_TaskTimeTrigger",
+                    "Enabled": True,
+                    "StartBoundary": "2026-07-21T09:01:00",
+                    "DelaySeconds": 0,
+                    "RandomDelaySeconds": 0,
+                    "RepetitionIntervalSeconds": 300,
+                    "RepetitionDurationSeconds": 315360000,
+                    "StopAtDurationEnd": True,
+                },
+            ]
+        else:
+            trigger = {
+                "Type": (
+                    "MSFT_TaskWeeklyTrigger"
+                    if name == "Weekly"
+                    else "MSFT_TaskDailyTrigger"
+                ),
+                "Enabled": True,
+                "StartBoundary": times[name],
+                "DaysInterval": 0 if name == "Weekly" else 1,
+                "DaysOfWeek": 1 if name == "Weekly" else 0,
+                "WeeksInterval": 1 if name == "Weekly" else 0,
+                "DelaySeconds": 0,
+                "RandomDelaySeconds": 0,
+                "RepetitionIntervalSeconds": 0,
+                "RepetitionDurationSeconds": 0,
+                "StopAtDurationEnd": False,
+            }
+            triggers = [trigger]
+        tasks.append(
+            {
+                "Name": name,
+                "Path": TASK_PATH,
+                "Description": f"Alpaca paper-only autonomy: {name}",
+                "State": "Ready",
+                "UserId": r"MACHINE\operator",
+                "RunLevel": "Limited",
+                "LogonType": "S4U",
+                "Enabled": True,
+                "MultipleInstances": "IgnoreNew",
+                "RestartCount": 3,
+                "RestartIntervalSeconds": 60,
+                "ExecutionTimeLimitSeconds": 28800,
+                "StartWhenAvailable": True,
+                "WakeToRun": True,
+                "DisallowStartIfOnBatteries": False,
+                "StopIfGoingOnBatteries": False,
+                "ActionCount": 1,
+                "Execute": powershell,
+                "Arguments": (
+                    "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned "
+                    f'-File "{wrapper}"'
+                ),
+                "WorkingDirectory": str(repository_root),
+                "Triggers": triggers,
+            }
+        )
+    return {"CurrentUser": r"MACHINE\operator", "Tasks": tasks}
 
 
 class FakeTrustedRunner:
@@ -77,7 +170,9 @@ class AutonomyServiceTests(unittest.TestCase):
             self.root,
             now=lambda: self.now,
             phase_runner=self.runner,
-            task_verifier=lambda: True,
+            task_verifier=lambda _watchdog_start: True,
+            task_absence_verifier=lambda: True,
+            private_acl_verifier=lambda: True,
         )
 
     def installation_manifest(self) -> dict[str, object]:
@@ -89,11 +184,20 @@ class AutonomyServiceTests(unittest.TestCase):
             "run_level": "LIMITED",
             "logon_type": "S4U",
             "multiple_instances": "IGNORE_NEW",
+            "principal_current_user": True,
+            "tasks_enabled": True,
+            "exact_action_trigger_settings": True,
+            "restart_count": 3,
+            "restart_interval_seconds": 60,
+            "execution_time_limit_seconds": 28800,
+            "acl_principals": list(PRIVATE_ACL_PRINCIPALS),
+            "runtime_parent_acl_applied": True,
             "private_state_acl_applied": True,
             "private_credential_acl_applied": True,
             "paper_only": True,
             "live_endpoint_absent": True,
             "loopback_dashboard": True,
+            "watchdog_repeat_start_boundary": "2026-07-21T09:01:00",
             "installed_at_utc": self.now.isoformat(),
         }
 
@@ -104,6 +208,117 @@ class AutonomyServiceTests(unittest.TestCase):
             credential_rotation_confirmed=True,
             private_credentials_present=True,
         )
+
+    def test_complete_windows_task_payload_requires_every_exact_contract_field(self) -> None:
+        payload = valid_windows_task_payload()
+        self.assertTrue(
+            _validate_windows_task_payload(
+                payload,
+                repository_root=Path(r"C:\repo"),
+                system_root=Path(r"C:\Windows"),
+                expected_watchdog_start_boundary="2026-07-21T09:01:00",
+            )
+        )
+
+        mutations = [
+            (
+                "wrong principal",
+                lambda value: value["Tasks"][0].__setitem__("UserId", "OTHER\\user"),
+            ),
+            (
+                "disabled",
+                lambda value: value["Tasks"][0].__setitem__("State", "Disabled"),
+            ),
+            (
+                "additional action",
+                lambda value: value["Tasks"][0].__setitem__("ActionCount", 2),
+            ),
+            (
+                "wrong wrapper",
+                lambda value: value["Tasks"][0].__setitem__("Arguments", "wrong"),
+            ),
+            (
+                "wrong restart",
+                lambda value: value["Tasks"][0].__setitem__(
+                    "RestartIntervalSeconds", 120
+                ),
+            ),
+            (
+                "wrong daily time",
+                lambda value: value["Tasks"][1]["Triggers"][0].__setitem__(
+                    "StartBoundary", "2026-07-21T08:32:00"
+                ),
+            ),
+            (
+                "wrong watchdog repetition",
+                lambda value: value["Tasks"][5]["Triggers"][1].__setitem__(
+                    "RepetitionIntervalSeconds", 600
+                ),
+            ),
+            (
+                "extra task",
+                lambda value: value["Tasks"].append(copy.deepcopy(value["Tasks"][0])),
+            ),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                changed = copy.deepcopy(payload)
+                mutate(changed)
+                self.assertFalse(
+                    _validate_windows_task_payload(
+                        changed,
+                        repository_root=Path(r"C:\repo"),
+                        system_root=Path(r"C:\Windows"),
+                        expected_watchdog_start_boundary="2026-07-21T09:01:00",
+                    )
+                )
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell parser is required")
+    def test_generated_windows_verifier_scripts_parse_without_querying_tasks(self) -> None:
+        scripts: list[str] = []
+        with patch.object(
+            AutonomyService,
+            "_run_windows_json_query",
+            side_effect=lambda script: scripts.append(script),
+        ):
+            self.assertFalse(
+                AutonomyService._verify_windows_task_set(
+                    "2026-07-21T09:01:00"
+                )
+            )
+            self.assertFalse(AutonomyService._verify_windows_task_set_absent())
+            self.assertFalse(self.service._verify_private_acl_contract())
+        self.assertEqual(3, len(scripts))
+        self.assertIn("$baseTargets[0]", scripts[2])
+        self.assertIn("AreAccessRulesProtected", scripts[2])
+        self.assertIn("$ownerSid", scripts[2])
+        parser = (
+            "$source=[Console]::In.ReadToEnd();$tokens=$null;$errors=$null;"
+            "[void][Management.Automation.Language.Parser]::ParseInput("
+            "$source,[ref]$tokens,[ref]$errors);"
+            "if($errors.Count){$errors|ForEach-Object{$_.Message};exit 1}"
+        )
+        powershell = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+        for index, script in enumerate(scripts):
+            with self.subTest(script=index):
+                completed = subprocess.run(
+                    [
+                        str(powershell),
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        parser,
+                    ],
+                    input=script,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(0, completed.returncode, completed.stdout)
 
     def test_fresh_status_is_honestly_not_installed_and_content_addressed(self) -> None:
         status = self.service.status()
@@ -181,7 +396,9 @@ class AutonomyServiceTests(unittest.TestCase):
             Path(self.temporary.name) / "unverified",
             now=lambda: self.now,
             phase_runner=FakeTrustedRunner(self.now),
-            task_verifier=lambda: False,
+            task_verifier=lambda _watchdog_start: False,
+            task_absence_verifier=lambda: True,
+            private_acl_verifier=lambda: True,
         )
         with self.assertRaisesRegex(AutonomyServiceError, "independently"):
             unverified.record_tasks_installed(self.installation_manifest())
@@ -199,6 +416,32 @@ class AutonomyServiceTests(unittest.TestCase):
         )
         self.assertEqual("BOOTSTRAP_ACKNOWLEDGED", receipt["status"])
         self.assertNotIn("acknowledgement", receipt)
+
+    def test_installation_requires_acl_reproof_and_removal_requires_absence(self) -> None:
+        acl_failed = AutonomyService(
+            Path(self.temporary.name) / "acl-failed",
+            now=lambda: self.now,
+            phase_runner=FakeTrustedRunner(self.now),
+            task_verifier=lambda _watchdog_start: True,
+            task_absence_verifier=lambda: True,
+            private_acl_verifier=lambda: False,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "ACL contract"):
+            acl_failed.record_tasks_installed(self.installation_manifest())
+
+        residual = AutonomyService(
+            Path(self.temporary.name) / "residual",
+            now=lambda: self.now,
+            phase_runner=FakeTrustedRunner(self.now),
+            task_verifier=lambda _watchdog_start: True,
+            task_absence_verifier=lambda: False,
+            private_acl_verifier=lambda: True,
+        )
+        residual.record_tasks_installed(self.installation_manifest())
+        with self.assertRaisesRegex(AutonomyServiceError, "still present"):
+            residual.record_tasks_uninstalled()
+        receipt = json.loads(residual.paths.task_receipt.read_text(encoding="utf-8"))
+        self.assertEqual("INSTALLED", receipt["status"])
 
     def test_premarket_applies_bootstrap_but_does_not_invent_preflight(self) -> None:
         self.install_and_acknowledge()
@@ -295,6 +538,34 @@ class AutonomyServiceTests(unittest.TestCase):
         receipt["run_level"] = "HIGHEST"
         self.service.paths.task_receipt.write_text(json.dumps(receipt), encoding="utf-8")
         self.assertEqual("TAMPERED_FAIL_CLOSED", self.service.status()["autonomous_scheduler"])
+
+    def test_task_contract_drift_blocks_before_trusted_phase_and_trips_authority(self) -> None:
+        self.install_and_acknowledge()
+        self.service.run_phase("premarket", scheduled_for_utc=self.now)
+        calls_before_drift = self.runner.calls
+        self.service._task_verifier = lambda _watchdog_start: False
+
+        with self.assertRaisesRegex(AutonomyServiceError, "task and private ACL"):
+            self.service.run_phase("session", scheduled_for_utc=self.now)
+
+        self.assertEqual(calls_before_drift, self.runner.calls)
+        status = self.service.controller.status()
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, status.state)
+        self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", status.last_reason_code)
+
+    def test_private_acl_drift_blocks_before_trusted_phase_and_trips_authority(self) -> None:
+        self.install_and_acknowledge()
+        self.service.run_phase("premarket", scheduled_for_utc=self.now)
+        calls_before_drift = self.runner.calls
+        self.service._private_acl_verifier = lambda: False
+
+        with self.assertRaisesRegex(AutonomyServiceError, "task and private ACL"):
+            self.service.run_phase("session", scheduled_for_utc=self.now)
+
+        self.assertEqual(calls_before_drift, self.runner.calls)
+        status = self.service.controller.status()
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, status.state)
+        self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", status.last_reason_code)
 
     def test_active_fenced_session_worker_keeps_control_plane_observable(self) -> None:
         self.service.record_tasks_installed(self.installation_manifest())

@@ -54,6 +54,24 @@ MAX_ENV_BYTES = 64 * 1024
 _ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 OWNER_RECOVERY_CONFIRMATION = "PAPER_EXECUTION_OWNER_RECOVERY_ONLY"
+PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260721T135314Z_09802ddd8d06"
+PRESERVED_PAPER_VALIDATION_BASELINE_ID = (
+    "paper_execution_validated_20260721_pval_09802ddd8d06_sha256_6bae0c231b94"
+)
+_PRESERVED_PAPER_VALIDATION_ARTIFACTS: Mapping[str, str] = {
+    "artifacts/paper-runs/validated.json": (
+        "bb875a708cbb9da6f8fc7d4413f8b3723372994006b93edbc3af47a16d1c5242"
+    ),
+    "artifacts/reconciliation/offline_status.json": (
+        "a30f43a5c272d92ed2ecb49e1bd49a8f9d987c8a6a9a6f8fd720c03182cafc94"
+    ),
+    "artifacts/audits/post_rebuild_paper_lifecycle.json": (
+        "81bb60676f30dbc38731fab52f5d663f600517268b70bcf81943cae899b76616"
+    ),
+    "artifacts/baselines/paper_execution_validated_20260721.json": (
+        "5b299a850c72f5354bef7e196f23d0fae192f866f230967fd86d2f312ce9d8d6"
+    ),
+}
 
 
 class CliBlocked(RuntimeError):
@@ -503,7 +521,9 @@ def _read_fixed_env(path: Path) -> dict[str, str]:
     return values
 
 
-def _require_rotated_credentials(env_path: Path) -> tuple[str, str]:
+def _require_rotated_credentials_and_risk_ceiling(
+    env_path: Path,
+) -> tuple[str, str, Decimal | None]:
     values = _read_fixed_env(env_path)
     if values.get("AAB4_CREDENTIALS_ROTATED") != "true":
         raise CliBlocked(
@@ -522,6 +542,27 @@ def _require_rotated_credentials(env_path: Path) -> tuple[str, str]:
             "ROTATED_ALPACA_CREDENTIALS_MISSING",
             "the fixed local .env does not contain rotated Alpaca paper credentials",
         )
+    ceiling_raw = values.get("AAB4_PAPER_RISK_CAPITAL_CEILING", "")
+    if not ceiling_raw:
+        ceiling = None
+    else:
+        try:
+            ceiling = Decimal(ceiling_raw)
+        except InvalidOperation as exc:
+            raise CliBlocked(
+                "PAPER_RISK_CAPITAL_CEILING_INVALID",
+                "the optional paper risk capital ceiling is invalid",
+            ) from exc
+        if not ceiling.is_finite() or ceiling <= 0:
+            raise CliBlocked(
+                "PAPER_RISK_CAPITAL_CEILING_INVALID",
+                "the optional paper risk capital ceiling is invalid",
+            )
+    return api_key, secret_key, ceiling
+
+
+def _require_rotated_credentials(env_path: Path) -> tuple[str, str]:
+    api_key, secret_key, _ = _require_rotated_credentials_and_risk_ceiling(env_path)
     return api_key, secret_key
 
 
@@ -2220,6 +2261,301 @@ def _command_enroll(args: argparse.Namespace) -> int:
     return 0
 
 
+def _canonical_sha256(value: object) -> str:
+    encoded = json.dumps(
+        _jsonable(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _load_pinned_preserved_validation_artifacts(
+    repository_root: Path = REPOSITORY_ROOT,
+) -> dict[str, object]:
+    """Load only the code-pinned provider validation evidence bundle."""
+
+    root = Path(repository_root).resolve()
+    documents: dict[str, Mapping[str, object]] = {}
+    observed_hashes: dict[str, str] = {}
+    for relative, expected_sha256 in _PRESERVED_PAPER_VALIDATION_ARTIFACTS.items():
+        path = root / Path(relative)
+        if path.is_symlink() or not path.is_file():
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_EVIDENCE_INVALID",
+                "a pinned preserved-validation artifact is unavailable",
+            )
+        raw = path.read_bytes()
+        actual_sha256 = hashlib.sha256(raw).hexdigest()
+        if not secrets.compare_digest(actual_sha256, expected_sha256):
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_EVIDENCE_INVALID",
+                "a pinned preserved-validation artifact changed",
+            )
+        observed_hashes[relative] = actual_sha256
+        documents[relative] = _strict_json(path)
+
+    validated = documents["artifacts/paper-runs/validated.json"]
+    reconciliation = documents["artifacts/reconciliation/offline_status.json"]
+    lifecycle = documents["artifacts/audits/post_rebuild_paper_lifecycle.json"]
+    baseline = documents[
+        "artifacts/baselines/paper_execution_validated_20260721.json"
+    ]
+    expected_states = {
+        "nonmarketable_probe": "canceled",
+        "fillable_entry": "filled",
+        "owned_exit": "filled",
+    }
+    validated_execution = baseline.get("validated_execution")
+    content_address = baseline.get("content_address")
+    lifecycle_intents = lifecycle.get("intent_evidence")
+    lifecycle_roles = (
+        {
+            str(item.get("role")): str(item.get("terminal_state"))
+            for item in lifecycle_intents
+            if isinstance(item, Mapping)
+        }
+        if isinstance(lifecycle_intents, list)
+        else {}
+    )
+    fixed_truth = (
+        validated.get("schema_version") == 1
+        and validated.get("validation_run_id")
+        == PRESERVED_PAPER_VALIDATION_RUN_ID
+        and validated.get("status") == "PAPER_EXECUTION_PATH_VALIDATED"
+        and validated.get("paper_execution_path_validated") is True
+        and validated.get("paper_host") == "https://paper-api.alpaca.markets"
+        and validated.get("flat") is True
+        and validated.get("broker_open_orders") == 0
+        and validated.get("broker_positions") == []
+        and validated.get("local_order_intents") == 3
+        and validated.get("local_terminal_intents") == 3
+        and validated.get("local_owned_open_orders") == 0
+        and str(validated.get("local_owned_position_quantity")) in {"0", "0.0"}
+        and validated.get("intent_states") == expected_states
+        and validated.get("unowned_objects_modified") == 0
+        and validated.get("secret_values_included") is False
+        and reconciliation.get("schema_version") == 1
+        and reconciliation.get("run_id") == PRESERVED_PAPER_VALIDATION_RUN_ID
+        and reconciliation.get("status") == "RECONCILED_FLAT"
+        and reconciliation.get("paper_host") == "https://paper-api.alpaca.markets"
+        and reconciliation.get("account_matches") is True
+        and reconciliation.get("database_integrity") == "PASSED"
+        and reconciliation.get("flat") is True
+        and reconciliation.get("broker_open_orders") == 0
+        and reconciliation.get("broker_positions") == []
+        and reconciliation.get("local_terminal_intents") == 3
+        and reconciliation.get("local_owned_open_orders") == 0
+        and str(reconciliation.get("local_owned_position_quantity"))
+        in {"0", "0.0"}
+        and reconciliation.get("freeze_active") is False
+        and reconciliation.get("unowned_objects_modified") == 0
+        and reconciliation.get("secret_values_included") is False
+        and lifecycle.get("schema_version") == 1
+        and lifecycle.get("run_id") == PRESERVED_PAPER_VALIDATION_RUN_ID
+        and lifecycle.get("status") == "VALIDATED"
+        and lifecycle.get("paper_host") == "https://paper-api.alpaca.markets"
+        and lifecycle.get("flat") is True
+        and lifecycle.get("owned_open_orders") == 0
+        and str(lifecycle.get("owned_position_quantity")) in {"0", "0.0"}
+        and lifecycle.get("unresolved_intents") == 0
+        and lifecycle.get("unowned_objects_modified") == 0
+        and lifecycle_roles == expected_states
+        and len(lifecycle_roles) == 3
+        and lifecycle.get("secret_values_included") is False
+        and baseline.get("schema_version") == 1
+        and baseline.get("baseline_id") == PRESERVED_PAPER_VALIDATION_BASELINE_ID
+        and isinstance(validated_execution, Mapping)
+        and validated_execution.get("validation_run_id")
+        == PRESERVED_PAPER_VALIDATION_RUN_ID
+        and validated_execution.get("paper_execution_path") == "VALIDATED"
+        and validated_execution.get("flat") is True
+        and validated_execution.get("unowned_objects_modified") == 0
+        and isinstance(content_address, Mapping)
+        and content_address.get("sha256")
+        == "6bae0c231b94be1f25f878c3e66ff0e19aeb9e0bffe7489ca7e3f15cb8aa178d"
+        and baseline.get("secret_values_included") is False
+    )
+    if not fixed_truth:
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_EVIDENCE_INVALID",
+            "the pinned preserved-validation facts do not match the approved run",
+        )
+    return {
+        "documents": documents,
+        "artifact_hashes": observed_hashes,
+        "artifact_bundle_sha256": _canonical_sha256(observed_hashes),
+    }
+
+
+def _verify_preserved_validation_local_truth(
+    store: object,
+    lifecycle: Mapping[str, object],
+) -> str:
+    """Match the exact preserved intents to the private local ledger."""
+
+    from .domain import TERMINAL_ORDER_STATES
+
+    binding = store.get_account_binding()
+    intents = tuple(store.list_intents(run_id=PRESERVED_PAPER_VALIDATION_RUN_ID))
+    expected_evidence = lifecycle.get("intent_evidence")
+    if (
+        binding is None
+        or not binding.dedicated
+        or binding.account_hash != lifecycle.get("account_hash")
+        or not isinstance(expected_evidence, list)
+        or len(expected_evidence) != 3
+        or len(intents) != 3
+    ):
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+            "the dedicated local preserved-validation ledger does not match",
+        )
+    expected_by_role = {
+        str(item.get("role")): item
+        for item in expected_evidence
+        if isinstance(item, Mapping)
+    }
+    actual_by_role: dict[str, dict[str, object]] = {}
+    for stored in intents:
+        roles = tuple(
+            reason
+            for reason in stored.candidate.reason_codes
+            if reason in {"nonmarketable_probe", "fillable_entry", "owned_exit"}
+        )
+        if len(roles) != 1 or roles[0] in actual_by_role:
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                "the local preserved-validation intent roles are invalid",
+            )
+        intent = stored.intent
+        broker_identity_sha256 = (
+            None
+            if stored.broker_order_id is None
+            else hashlib.sha256(stored.broker_order_id.encode("utf-8")).hexdigest()
+        )
+        actual_by_role[roles[0]] = {
+            "intent_id": intent.intent_id,
+            "client_order_id": intent.client_order_id,
+            "symbol": intent.symbol,
+            "side": intent.side.value,
+            "purpose": intent.purpose.value,
+            "order_type": intent.order_type.value,
+            "quantity": None if intent.quantity is None else format(intent.quantity, "f"),
+            "notional": None if intent.notional is None else format(intent.notional, "f"),
+            "terminal_state": stored.state.value,
+            "broker_order_identity_sha256": broker_identity_sha256,
+        }
+    if set(actual_by_role) != set(expected_by_role):
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+            "the local preserved-validation intent set is incomplete",
+        )
+    for role, actual in actual_by_role.items():
+        expected = expected_by_role[role]
+        broker_identity = expected.get("broker_order_identity")
+        if not isinstance(broker_identity, Mapping):
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                "the preserved broker identity proof is invalid",
+            )
+        expected_values = {
+            "intent_id": expected.get("intent_id"),
+            "client_order_id": expected.get("client_order_id"),
+            "symbol": expected.get("symbol"),
+            "side": expected.get("side"),
+            "purpose": expected.get("purpose"),
+            "order_type": expected.get("order_type"),
+            "quantity": expected.get("quantity"),
+            "notional": expected.get("notional"),
+            "terminal_state": expected.get("terminal_state"),
+            "broker_order_identity_sha256": broker_identity.get("sha256"),
+        }
+        if actual != expected_values:
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                "a local preserved-validation intent differs from pinned evidence",
+            )
+    unresolved = [item for item in intents if item.state not in TERMINAL_ORDER_STATES]
+    validated_events = tuple(
+        event
+        for event in store.audit_events("paper_execution_path_validated")
+        if event.run_id == PRESERVED_PAPER_VALIDATION_RUN_ID
+    )
+    if (
+        unresolved
+        or store.owned_quantity(PRESERVED_PAPER_VALIDATION_RUN_ID, "SPY") != 0
+        or store.freeze_reason is not None
+        or not store.integrity_check()
+        or not validated_events
+    ):
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+            "the local preserved-validation reconciliation is not terminal and flat",
+        )
+    return _canonical_sha256(
+        {
+            "run_id": PRESERVED_PAPER_VALIDATION_RUN_ID,
+            "account_hash": binding.account_hash,
+            "intent_evidence": actual_by_role,
+            "terminal_intent_count": len(intents),
+            "owned_position_quantity": "0",
+            "freeze_reason": None,
+            "validated_event_sha256": _canonical_sha256(
+                {
+                    "event_id": validated_events[-1].event_id,
+                    "event_type": validated_events[-1].event_type,
+                    "run_id": validated_events[-1].run_id,
+                    "occurred_at_utc": validated_events[-1].occurred_at_utc,
+                    "details": validated_events[-1].details,
+                }
+            ),
+        }
+    )
+
+
+def _command_verify_preserved_validation(args: argparse.Namespace) -> int:
+    from .config import PAPER_TRADING_HOST
+    from .storage import CoreStore
+
+    bundle = _load_pinned_preserved_validation_artifacts()
+    documents = bundle["documents"]
+    lifecycle = documents["artifacts/audits/post_rebuild_paper_lifecycle.json"]
+    database = Path(args.state_root).resolve() / "core.sqlite3"
+    if database.is_symlink() or not database.is_file():
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+            "the private local execution ledger is unavailable",
+        )
+    with CoreStore(database) as store:
+        local_truth_sha256 = _verify_preserved_validation_local_truth(store, lifecycle)
+    _emit(
+        {
+            "schema_version": 1,
+            "status": "PRESERVED_PAPER_EXECUTION_PATH_VERIFIED",
+            "run_id": PRESERVED_PAPER_VALIDATION_RUN_ID,
+            "paper_host": PAPER_TRADING_HOST,
+            "artifact_count": len(_PRESERVED_PAPER_VALIDATION_ARTIFACTS),
+            "artifact_bundle_sha256": bundle["artifact_bundle_sha256"],
+            "local_truth_sha256": local_truth_sha256,
+            "intent_states": lifecycle["intent_states"],
+            "flat": True,
+            "owned_open_orders": 0,
+            "owned_position_quantity": "0",
+            "unresolved_intents": 0,
+            "unowned_objects_modified": 0,
+            "fresh_broker_reconciliation_required": True,
+            "broker_clients_created": 0,
+            "broker_mutations": 0,
+            "orders_submitted": 0,
+            "secret_values_included": False,
+        }
+    )
+    return 0
+
+
 def _gate(name: str, passed: bool, reason_code: str) -> dict[str, object]:
     return {"gate": name, "passed": bool(passed), "reason_code": reason_code}
 
@@ -2238,9 +2574,17 @@ def _preflight_quote_timestamp_is_fresh(
 
 
 def _command_preflight(args: argparse.Namespace) -> int:
-    api_key, secret_key = _require_rotated_credentials(Path(args.env_file))
+    api_key, secret_key, risk_capital_ceiling = (
+        _require_rotated_credentials_and_risk_ceiling(Path(args.env_file))
+    )
     from zoneinfo import ZoneInfo
 
+    from .autonomy import STRATEGY_ID
+    from .autonomy_runtime import (
+        TrustedRuntimeError,
+        _derive_live_endpoint_reachability_from_local_config,
+        load_frozen_strategy_manifest_binding,
+    )
     from .broker import AlpacaPaperPreflightClient, BrokerError
     from .config import PAPER_SYMBOL_UNIVERSE, PAPER_TRADING_HOST
     from .domain import TERMINAL_ORDER_STATES
@@ -2255,10 +2599,34 @@ def _command_preflight(args: argparse.Namespace) -> int:
         AlpacaPaperTradeUpdatesObserver,
         PaperStreamError,
     )
+    from .percent_equity_risk import paper_canary_policy
+    from .production_risk import (
+        ProductionPaperRiskSnapshotSource,
+        ProductionRiskError,
+    )
     from .reconciliation import Reconciler
     from .storage import CoreStore, SQLiteLease
 
-    database = _runtime_store_path(Path(args.state_root))
+    production_proof_required = args.profile in {"canary", "bounded"}
+    manifest_binding = None
+    canary_policy = None
+    live_endpoint_reachable = None
+    if production_proof_required:
+        try:
+            manifest_binding = load_frozen_strategy_manifest_binding(
+                repository_root=REPOSITORY_ROOT
+            )
+            canary_policy = paper_canary_policy()
+            live_endpoint_reachable = (
+                _derive_live_endpoint_reachability_from_local_config()
+            )
+        except TrustedRuntimeError:
+            raise CliBlocked(
+                "PAPER_CANARY_LOCAL_PROOF_INVALID",
+                "the frozen strategy or paper-only runtime proof did not verify",
+            ) from None
+    state_root = Path(args.state_root).resolve()
+    database = _runtime_store_path(state_root)
     gates: list[dict[str, object]] = []
     with CoreStore(database) as store:
         binding = store.get_account_binding()
@@ -2280,6 +2648,7 @@ def _command_preflight(args: argparse.Namespace) -> int:
             )
             return EXIT_BLOCKED
 
+        risk_snapshot = None
         try:
             client = AlpacaPaperPreflightClient(api_key=api_key, secret_key=secret_key)
             account = client.get_account()
@@ -2340,10 +2709,28 @@ def _command_preflight(args: argparse.Namespace) -> int:
             # windows.  Fetch the REST quote afterward so the unchanged
             # five-second freshness gate measures current provider evidence.
             quote = market_data.latest_quote(args.symbol, feed="iex")
+            if (
+                production_proof_required
+                and binding.dedicated
+                and official_open
+                and official_session is not None
+                and canary_policy is not None
+            ):
+                risk_snapshot = ProductionPaperRiskSnapshotSource(
+                    read_client=client,
+                    store=store,
+                    state_root=state_root,
+                    paper_risk_capital_ceiling=risk_capital_ceiling,
+                ).capture_and_persist_startup(official_session, canary_policy)
         except (BrokerError, MarketDataAdapterError, PaperStreamError) as exc:
             raise CliBlocked(
                 "PAPER_READ_ONLY_PREFLIGHT_FAILED",
                 f"a sanitized read-only paper integration check failed ({type(exc).__name__})",
+            ) from None
+        except ProductionRiskError as exc:
+            raise CliBlocked(
+                "PAPER_CANARY_RISK_SNAPSHOT_INVALID",
+                f"the current paper risk snapshot failed closed ({type(exc).__name__})",
             ) from None
 
         asset = assets[args.symbol]
@@ -2353,6 +2740,18 @@ def _command_preflight(args: argparse.Namespace) -> int:
             if stored.state not in TERMINAL_ORDER_STATES
         ]
         dedicated_required = args.profile in {"canary", "bounded"}
+        risk_snapshot_valid = bool(
+            risk_snapshot is not None
+            and canary_policy is not None
+            and risk_snapshot.policy.policy_sha256 == canary_policy.policy_sha256
+            and risk_snapshot.account_reconciled
+            and risk_snapshot.broker_state_consistent
+            and not risk_snapshot.trading_blocked
+            and not risk_snapshot.account_blocked
+            and risk_snapshot.paper_risk_capital_ceiling == risk_capital_ceiling
+            and re.fullmatch(r"[0-9a-f]{64}", risk_snapshot.snapshot_sha256)
+            is not None
+        )
 
         observed_now = datetime.now(UTC)
         all_assets_active = all(
@@ -2409,6 +2808,39 @@ def _command_preflight(args: argparse.Namespace) -> int:
                 _gate("rest_reconciliation", reconciliation.ok, "REST_RECONCILIATION_CLEAR"),
             )
         )
+        if production_proof_required:
+            gates.extend(
+                (
+                    _gate(
+                        "strategy_v1_manifest",
+                        manifest_binding is not None,
+                        "FROZEN_STRATEGY_V1_CONTENT_VERIFIED",
+                    ),
+                    _gate(
+                        "paper_canary_risk_policy",
+                        canary_policy is not None
+                        and risk_snapshot is not None
+                        and canary_policy.policy_sha256
+                        == risk_snapshot.policy.policy_sha256,
+                        "PAPER_CANARY_V8_POLICY_EXACT",
+                    ),
+                    _gate(
+                        "risk_budget_snapshot",
+                        risk_snapshot_valid,
+                        "CURRENT_RECONCILED_RISK_BUDGET_SNAPSHOT",
+                    ),
+                    _gate(
+                        "paper_risk_capital_ceiling",
+                        risk_snapshot_valid,
+                        "CAPITAL_CEILING_VALID_AND_DECREASE_ONLY_BOUND",
+                    ),
+                    _gate(
+                        "live_endpoint_unreachable",
+                        live_endpoint_reachable is False,
+                        "LIVE_HOST_REJECTED_BY_RUNTIME_CONFIG",
+                    ),
+                )
+            )
         passed = all(bool(item["passed"]) for item in gates)
         if passed:
             store.append_audit(
@@ -2422,6 +2854,17 @@ def _command_preflight(args: argparse.Namespace) -> int:
                     "calendar_checksum": calendar.checksum,
                     "iex_endpoint": iex_stream.endpoint,
                     "trade_updates_endpoint": trade_stream.endpoint,
+                    "strategy_specification_sha256": (
+                        None
+                        if manifest_binding is None
+                        else manifest_binding.specification_sha256
+                    ),
+                    "risk_policy_sha256": (
+                        None if canary_policy is None else canary_policy.policy_sha256
+                    ),
+                    "risk_budget_snapshot_sha256": (
+                        None if risk_snapshot is None else risk_snapshot.snapshot_sha256
+                    ),
                     "orders_submitted": 0,
                 },
                 occurred_at_utc=datetime.now(UTC),
@@ -2452,6 +2895,48 @@ def _command_preflight(args: argparse.Namespace) -> int:
                 "event_count": len(trade_stream.events),
             },
             "rest_reconciliation_reason_codes": reconciliation.reason_codes,
+            "strategy_id": STRATEGY_ID,
+            "strategy_specification": (
+                "FROZEN_V1" if manifest_binding is not None else None
+            ),
+            "strategy_specification_sha256": (
+                None
+                if manifest_binding is None
+                else manifest_binding.specification_sha256
+            ),
+            "strategy_manifest_byte_sha256": (
+                None
+                if manifest_binding is None
+                else manifest_binding.manifest_byte_sha256
+            ),
+            "active_risk_stage": (
+                None if canary_policy is None else canary_policy.stage.value
+            ),
+            "risk_policy_sha256": (
+                None if canary_policy is None else canary_policy.policy_sha256
+            ),
+            "risk_budget_snapshot_sha256": (
+                None if risk_snapshot is None else risk_snapshot.snapshot_sha256
+            ),
+            "risk_capital_ceiling_status": (
+                None
+                if not production_proof_required
+                else (
+                    "FULL_ACCOUNT_EQUITY"
+                    if risk_capital_ceiling is None
+                    else "FINITE_DECREASE_ONLY_BOUND"
+                )
+            ),
+            "live_endpoint_reachable": live_endpoint_reachable,
+            "fresh_broker_reconciliation": bool(
+                reconciliation.ok
+                and not open_orders
+                and not positions
+                and not unresolved
+                and binding.dedicated
+            ),
+            "broker_clients_created": 1,
+            "read_only_clients_created": 5,
             "orders_submitted": 0,
             "secret_values_included": False,
         }
@@ -4019,6 +4504,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preflight.add_argument("--env-file", default=str(REPOSITORY_ROOT / ".env"))
     preflight.set_defaults(handler=_command_preflight)
+
+    preserved = subparsers.add_parser(
+        "paper-verify-preserved-validation",
+        help="verify the code-pinned paper lifecycle and private local ledger",
+    )
+    preserved.set_defaults(handler=_command_verify_preserved_validation)
 
     validation = subparsers.add_parser(
         "paper-validate-execution",
