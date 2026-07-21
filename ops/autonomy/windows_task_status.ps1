@@ -26,9 +26,27 @@ $expectedTimes = @{
     Nightly = "18:00"
     Weekly = "18:30"
 }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$identitySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $allTasks = @(Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue)
+
+function Resolve-PrincipalSid {
+    param([string]$Principal)
+    if ([string]::IsNullOrWhiteSpace($Principal)) {
+        return ""
+    }
+    try {
+        return ([Security.Principal.NTAccount]::new($Principal)).Translate(
+            [Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        try {
+            return [Security.Principal.SecurityIdentifier]::new($Principal).Value
+        } catch {
+            return ""
+        }
+    }
+}
 
 function Get-DurationSeconds {
     param($Value)
@@ -138,7 +156,10 @@ $tasks = foreach ($taskName in $taskNames) {
             installed = $true
             state = [string]$task.State
             enabled = [bool]$task.Settings.Enabled -and [string]$task.State -ne "Disabled"
-            principal_current_user = [string]$task.Principal.UserId -ieq $identity
+            principal_current_user = (
+                (Resolve-PrincipalSid -Principal ([string]$task.Principal.UserId)) -eq
+                $identitySid
+            )
             logon_type = [string]$task.Principal.LogonType
             run_level = [string]$task.Principal.RunLevel
             action_count = $actions.Count

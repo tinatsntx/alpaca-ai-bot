@@ -96,6 +96,10 @@ _REGISTERED_DAY_RISK_POLICIES = {
 }
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
+_WINDOWS_SID = re.compile(r"^S-\d+(?:-\d+)+$")
+_WINDOWS_TRIGGER_BOUNDARY = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?$"
+)
 _FORBIDDEN_KEYS = ("secret", "password", "api_key", "token", "private_key")
 
 
@@ -209,6 +213,19 @@ def _trigger_local_time(trigger: Mapping[str, object]) -> tuple[int, int] | None
     return parsed.hour, parsed.minute
 
 
+def _watchdog_start_boundary_is_valid(value: object) -> bool:
+    """Accept the exact registered watchdog instant, including its seconds."""
+
+    raw = str(value)
+    if _WINDOWS_TRIGGER_BOUNDARY.fullmatch(raw) is None:
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.microsecond == 0
+
+
 def _validate_windows_task_payload(
     payload: object,
     *,
@@ -220,9 +237,11 @@ def _validate_windows_task_payload(
 
     if not isinstance(payload, Mapping):
         return False
-    current_user = str(payload.get("CurrentUser", "")).strip()
+    current_user_sid = str(payload.get("CurrentUserSid", "")).strip()
     raw_tasks = payload.get("Tasks")
-    if not current_user or not isinstance(raw_tasks, list):
+    if _WINDOWS_SID.fullmatch(current_user_sid) is None or not isinstance(
+        raw_tasks, list
+    ):
         return False
     if len(raw_tasks) != len(REQUIRED_TASK_NAMES) or any(
         not isinstance(item, Mapping) for item in raw_tasks
@@ -246,7 +265,8 @@ def _validate_windows_task_payload(
         )
         if (
             str(item.get("Path", "")) != TASK_PATH
-            or str(item.get("UserId", "")).casefold() != current_user.casefold()
+            or _WINDOWS_SID.fullmatch(str(item.get("UserSid", ""))) is None
+            or str(item.get("UserSid", "")) != current_user_sid
             or str(item.get("RunLevel", "")).casefold() != "limited"
             or str(item.get("LogonType", "")).casefold() != "s4u"
             or str(item.get("State", "")).casefold() == "disabled"
@@ -294,7 +314,9 @@ def _validate_windows_task_payload(
                 or int(boot.get("RepetitionDurationSeconds", 0)) != 0
                 or str(repeated.get("StartBoundary", ""))
                 != expected_watchdog_start_boundary
-                or _trigger_local_time(repeated) is None
+                or not _watchdog_start_boundary_is_valid(
+                    repeated.get("StartBoundary", "")
+                )
                 or int(repeated.get("DelaySeconds", 0)) != 0
                 or int(repeated.get("RandomDelaySeconds", 0)) != 0
                 or int(repeated.get("RepetitionIntervalSeconds", 0)) != 5 * 60
@@ -442,6 +464,13 @@ class AutonomyService:
             "if([string]::IsNullOrWhiteSpace([string]$value)){return 0};"
             "try{return [int64][Xml.XmlConvert]::ToTimeSpan([string]$value).TotalSeconds}"
             "catch{return -1}};"
+            "function Get-Sid($value){"
+            "if([string]::IsNullOrWhiteSpace([string]$value)){return ''};"
+            "try{return ([Security.Principal.NTAccount]::new([string]$value))."
+            "Translate([Security.Principal.SecurityIdentifier]).Value}"
+            "catch{try{return ([Security.Principal.SecurityIdentifier]::new("
+            "[string]$value)).Value}catch{return ''}}};"
+            "$currentIdentity=[Security.Principal.WindowsIdentity]::GetCurrent();"
             f"$tasks=@(Get-ScheduledTask -TaskPath '{TASK_PATH}' -ErrorAction Stop);"
             "$items=@();"
             "foreach($task in $tasks){"
@@ -464,6 +493,7 @@ class AutonomyService:
             "Name=[string]$task.TaskName;Path=[string]$task.TaskPath;"
             "Description=[string]$task.Description;State=[string]$task.State;"
             "UserId=[string]$task.Principal.UserId;"
+            "UserSid=(Get-Sid $task.Principal.UserId);"
             "RunLevel=[string]$task.Principal.RunLevel;"
             "LogonType=[string]$task.Principal.LogonType;"
             "Enabled=[bool]$task.Settings.Enabled;"
@@ -481,7 +511,8 @@ class AutonomyService:
             "Triggers=@($triggers)};"
             "};"
             "$payload=[pscustomobject]@{"
-            "CurrentUser=[Security.Principal.WindowsIdentity]::GetCurrent().Name;"
+            "CurrentUser=$currentIdentity.Name;"
+            "CurrentUserSid=$currentIdentity.User.Value;"
             "Tasks=@($items)};"
             "$payload | ConvertTo-Json -Depth 8 -Compress"
         )
@@ -509,6 +540,12 @@ class AutonomyService:
         return isinstance(payload, Mapping) and payload.get("Absent") is True
 
     def _verify_private_acl_contract(self) -> bool:
+        security_module = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32/WindowsPowerShell/v1.0/Modules/"
+            "Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1"
+        )
+        security_module_literal = str(security_module).replace("'", "''")
         targets_json = json.dumps(
             [
                 str(self.paths.state_root),
@@ -520,14 +557,17 @@ class AutonomyService:
         )
         script = (
             "$ErrorActionPreference='Stop';"
+            f"Import-Module -Name '{security_module_literal}' -ErrorAction Stop;"
             f"$baseTargets=ConvertFrom-Json '{targets_json}';"
             "$currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
             "$allowed=@($currentSid,'S-1-5-18','S-1-5-32-544');"
-            "$targets=@();"
+            "$targets=@();$protectedTargets=@{};"
             "foreach($path in $baseTargets){"
             "if(-not (Test-Path -LiteralPath $path)){"
             "[pscustomobject]@{Valid=$false}|ConvertTo-Json -Compress;exit 0};"
-            "$targets += Get-Item -LiteralPath $path -Force};"
+            "$item=Get-Item -LiteralPath $path -Force;"
+            "$targets += $item;"
+            "$protectedTargets[$item.FullName.ToLowerInvariant()]=$true};"
             "$targets += @(Get-ChildItem -LiteralPath $baseTargets[0] -Force -Recurse);"
             "$valid=$true;"
             "foreach($target in $targets){"
@@ -538,7 +578,9 @@ class AutonomyService:
             "Translate([Security.Principal.SecurityIdentifier]).Value}"
             "catch{try{$ownerSid=([Security.Principal.SecurityIdentifier]::new("
             "$acl.Owner)).Value}catch{$ownerSid=''}};"
-            "if(-not $acl.AreAccessRulesProtected "
+            "$requiresProtection=$protectedTargets.ContainsKey("
+            "$target.FullName.ToLowerInvariant());"
+            "if(($requiresProtection -and -not $acl.AreAccessRulesProtected) "
             "-or $allowed -notcontains $ownerSid){$valid=$false;break};"
             "$rules=@($acl.GetAccessRules($true,$true,"
             "[Security.Principal.SecurityIdentifier]));"
@@ -1074,9 +1116,7 @@ class AutonomyService:
             if manifest.get(key) != value:
                 raise AutonomyServiceError(f"task installation evidence failed: {key}")
         watchdog_start = str(manifest.get("watchdog_repeat_start_boundary", ""))
-        if not watchdog_start or _trigger_local_time(
-            {"StartBoundary": watchdog_start}
-        ) is None:
+        if not _watchdog_start_boundary_is_valid(watchdog_start):
             raise AutonomyServiceError(
                 "task installation evidence failed: watchdog_repeat_start_boundary"
             )

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from alpaca_bot.autonomy import INITIAL_CANARY_PROFILE_ID, PAPER_HOST, AutonomyState
 from alpaca_bot.autonomy_runtime import (
+    FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
     ProductionPhaseRunner,
     TrustedPhaseResult,
@@ -172,6 +173,51 @@ def preserved_validation() -> dict[str, object]:
         "orders_submitted": 0,
         "secret_values_included": False,
     }
+
+
+class FixedCliWorkflowInvokerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.repository = root / "repository"
+        self.state = root / "runtime"
+        self.repository.mkdir()
+        self.state.mkdir()
+        self.invoker = FixedCliWorkflowInvoker(
+            repository_root=self.repository,
+            state_root=self.state,
+        )
+
+    def test_pretty_printed_single_json_document_is_accepted(self) -> None:
+        payload = {"status": "BLOCKED_SAFELY", "orders_submitted": 0}
+        completed = SimpleNamespace(
+            returncode=3,
+            stdout=(json.dumps(payload, indent=2) + "\n").encode("utf-8"),
+        )
+        with patch(
+            "alpaca_bot.autonomy_runtime.subprocess.run",
+            return_value=completed,
+        ):
+            result = self.invoker.invoke("paper-preflight", ())
+        self.assertEqual(3, result.return_code)
+        self.assertEqual(payload, result.payload)
+
+    def test_extra_text_or_multiple_documents_are_rejected(self) -> None:
+        for stdout in (
+            b"diagnostic\n{\"status\":\"PASSED\"}\n",
+            b"{\"status\":\"PASSED\"}\n{\"extra\":true}\n",
+        ):
+            with self.subTest(stdout=stdout):
+                completed = SimpleNamespace(returncode=0, stdout=stdout)
+                with patch(
+                    "alpaca_bot.autonomy_runtime.subprocess.run",
+                    return_value=completed,
+                ), self.assertRaisesRegex(
+                    TrustedRuntimeError,
+                    "one sanitized JSON object",
+                ):
+                    self.invoker.invoke("paper-preflight", ())
 
 
 class ProductionPhaseRunnerTests(unittest.TestCase):
@@ -478,6 +524,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual("DUE_WORK_PERSISTED", result.status)
         self.assertIsNone(result.target_state)
         self.assertTrue(result.due_job_id.startswith("autowork_"))
+        self.assertTrue(result.credentials_read)
+        self.assertEqual(1, result.broker_clients_created)
+        self.assertEqual(0, result.orders_submitted)
         self.assertEqual(1, runner.status()["due_job_count"])
 
     def test_validation_uses_fresh_preflight_and_preserved_local_evidence_only(

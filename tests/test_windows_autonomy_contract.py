@@ -54,6 +54,8 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         self.assertIn("Assert-ExactPrivateAcl", text)
         self.assertIn("watchdog_repeat_start_boundary", text)
         self.assertIn("principal_current_user = $true", text)
+        self.assertIn("Resolve-PrincipalSid", text)
+        self.assertIn("$installedPrincipalSid", text)
         self.assertIn("exact_action_trigger_settings = $true", text)
         self.assertIn("record-tasks-installed", text)
         self.assertNotIn("acknowledge-bootstrap", text)
@@ -91,6 +93,8 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         for marker in (
             "exact_task_set",
             "principal_current_user",
+            "Resolve-PrincipalSid",
+            "identitySid",
             "action_contract_valid",
             "trigger_contract_valid",
             "settings_contract_valid",

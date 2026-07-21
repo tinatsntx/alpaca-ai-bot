@@ -28,6 +28,22 @@ $privateAclSids = @(
 )
 $stateRoot = Join-Path $RepositoryRoot "runtime"
 $privateRoot = Join-Path $stateRoot "autonomy"
+
+function Resolve-PrincipalSid {
+    param([Parameter(Mandatory = $true)][string]$Principal)
+    try {
+        return ([Security.Principal.NTAccount]::new($Principal)).Translate(
+            [Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        try {
+            return [Security.Principal.SecurityIdentifier]::new($Principal).Value
+        } catch {
+            return ""
+        }
+    }
+}
+
 foreach ($directory in @(
     $stateRoot,
     $privateRoot,
@@ -192,7 +208,10 @@ foreach ($definition in $definitions) {
 $taskNames = @("Premarket", "Session", "SessionEnd", "Nightly", "Weekly", "Watchdog")
 foreach ($taskName in $taskNames) {
     $installed = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction Stop
-    if ($installed.Principal.RunLevel -ne "Limited" -or $installed.Principal.LogonType -ne "S4U") {
+    $installedPrincipalSid = Resolve-PrincipalSid -Principal ([string]$installed.Principal.UserId)
+    if ($installed.Principal.RunLevel -ne "Limited" -or
+        $installed.Principal.LogonType -ne "S4U" -or
+        $installedPrincipalSid -ne $windowsIdentity.User.Value) {
         throw "A registered autonomy task failed the least-privilege verification."
     }
 }

@@ -745,9 +745,8 @@ class FixedCliWorkflowInvoker:
             raise TrustedRuntimeError("workflow returned no bounded machine output")
         try:
             decoded = stdout.decode("utf-8")
-            lines = tuple(line for line in decoded.splitlines() if line.strip())
-            payload = json.loads(lines[-1])
-        except (UnicodeError, json.JSONDecodeError, IndexError) as exc:
+            payload = json.loads(decoded)
+        except (UnicodeError, json.JSONDecodeError) as exc:
             raise TrustedRuntimeError(
                 "workflow output is not one sanitized JSON object"
             ) from exc
@@ -1837,6 +1836,9 @@ class ProductionPhaseRunner:
         work_kind: str,
         reason_code: str,
         now: datetime,
+        credentials_read: bool = False,
+        broker_clients_created: int | None = 0,
+        orders_submitted: int | None = 0,
     ) -> TrustedPhaseResult:
         job_id = self.work.persist_due(
             phase=phase,
@@ -1852,6 +1854,9 @@ class ProductionPhaseRunner:
             observed_at_utc=now,
             source_state=state,
             due_job_id=job_id,
+            credentials_read=credentials_read,
+            broker_clients_created=broker_clients_created,
+            orders_submitted=orders_submitted,
         )
 
     def _run_preflight(
@@ -1899,6 +1904,13 @@ class ProductionPhaseRunner:
                 work_kind="READ_ONLY_PREFLIGHT_NEXT_RTH",
                 reason_code="OFFICIAL_SESSION_CLOSED",
                 now=now,
+                credentials_read=True,
+                broker_clients_created=(
+                    payload.get("broker_clients_created")
+                    if isinstance(payload.get("broker_clients_created"), int)
+                    else None
+                ),
+                orders_submitted=0,
             )
         risk_policy_sha256 = payload.get("risk_policy_sha256")
         risk_snapshot_sha256 = payload.get("risk_budget_snapshot_sha256")

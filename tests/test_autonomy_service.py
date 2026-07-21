@@ -29,6 +29,7 @@ from alpaca_bot.autonomy_service import (
     AutonomyService,
     AutonomyServiceError,
     _validate_windows_task_payload,
+    _watchdog_start_boundary_is_valid,
     main,
 )
 from alpaca_bot.percent_equity_risk import paper_standard_policy
@@ -65,7 +66,7 @@ def valid_windows_task_payload() -> dict[str, object]:
                 {
                     "Type": "MSFT_TaskTimeTrigger",
                     "Enabled": True,
-                    "StartBoundary": "2026-07-21T09:01:00",
+                    "StartBoundary": "2026-07-21T09:01:48-05:00",
                     "DelaySeconds": 0,
                     "RandomDelaySeconds": 0,
                     "RepetitionIntervalSeconds": 300,
@@ -98,7 +99,8 @@ def valid_windows_task_payload() -> dict[str, object]:
                 "Path": TASK_PATH,
                 "Description": f"Alpaca paper-only autonomy: {name}",
                 "State": "Ready",
-                "UserId": r"MACHINE\operator",
+                "UserId": "operator",
+                "UserSid": "S-1-5-21-111-222-333-1001",
                 "RunLevel": "Limited",
                 "LogonType": "S4U",
                 "Enabled": True,
@@ -120,7 +122,11 @@ def valid_windows_task_payload() -> dict[str, object]:
                 "Triggers": triggers,
             }
         )
-    return {"CurrentUser": r"MACHINE\operator", "Tasks": tasks}
+    return {
+        "CurrentUser": r"MACHINE\operator",
+        "CurrentUserSid": "S-1-5-21-111-222-333-1001",
+        "Tasks": tasks,
+    }
 
 
 class FakeTrustedRunner:
@@ -197,7 +203,7 @@ class AutonomyServiceTests(unittest.TestCase):
             "paper_only": True,
             "live_endpoint_absent": True,
             "loopback_dashboard": True,
-            "watchdog_repeat_start_boundary": "2026-07-21T09:01:00",
+            "watchdog_repeat_start_boundary": "2026-07-21T09:01:48-05:00",
             "installed_at_utc": self.now.isoformat(),
         }
 
@@ -216,14 +222,20 @@ class AutonomyServiceTests(unittest.TestCase):
                 payload,
                 repository_root=Path(r"C:\repo"),
                 system_root=Path(r"C:\Windows"),
-                expected_watchdog_start_boundary="2026-07-21T09:01:00",
+                expected_watchdog_start_boundary="2026-07-21T09:01:48-05:00",
             )
         )
 
         mutations = [
             (
                 "wrong principal",
-                lambda value: value["Tasks"][0].__setitem__("UserId", "OTHER\\user"),
+                lambda value: value["Tasks"][0].__setitem__(
+                    "UserSid", "S-1-5-21-111-222-333-1002"
+                ),
+            ),
+            (
+                "unresolved principal",
+                lambda value: value["Tasks"][0].__setitem__("UserSid", ""),
             ),
             (
                 "disabled",
@@ -250,6 +262,18 @@ class AutonomyServiceTests(unittest.TestCase):
                 ),
             ),
             (
+                "daily trigger is not minute aligned",
+                lambda value: value["Tasks"][1]["Triggers"][0].__setitem__(
+                    "StartBoundary", "2026-07-21T08:31:01"
+                ),
+            ),
+            (
+                "wrong watchdog boundary",
+                lambda value: value["Tasks"][5]["Triggers"][1].__setitem__(
+                    "StartBoundary", "2026-07-21T09:01:49-05:00"
+                ),
+            ),
+            (
                 "wrong watchdog repetition",
                 lambda value: value["Tasks"][5]["Triggers"][1].__setitem__(
                     "RepetitionIntervalSeconds", 600
@@ -269,9 +293,27 @@ class AutonomyServiceTests(unittest.TestCase):
                         changed,
                         repository_root=Path(r"C:\repo"),
                         system_root=Path(r"C:\Windows"),
-                        expected_watchdog_start_boundary="2026-07-21T09:01:00",
+                        expected_watchdog_start_boundary="2026-07-21T09:01:48-05:00",
                     )
                 )
+
+    def test_watchdog_boundary_accepts_scheduler_seconds_and_rejects_bad_values(
+        self,
+    ) -> None:
+        self.assertTrue(
+            _watchdog_start_boundary_is_valid("2026-07-21T18:26:48-05:00")
+        )
+        self.assertTrue(_watchdog_start_boundary_is_valid("2026-07-21T23:26:48Z"))
+        self.assertTrue(_watchdog_start_boundary_is_valid("2026-07-21T18:26:48"))
+        for value in (
+            "2026-07-21",
+            "2026-07-21T18:26",
+            "2026-07-21T18:26:48.123-05:00",
+            "not-a-boundary",
+            "",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(_watchdog_start_boundary_is_valid(value))
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell parser is required")
     def test_generated_windows_verifier_scripts_parse_without_querying_tasks(self) -> None:
@@ -283,7 +325,7 @@ class AutonomyServiceTests(unittest.TestCase):
         ):
             self.assertFalse(
                 AutonomyService._verify_windows_task_set(
-                    "2026-07-21T09:01:00"
+                    "2026-07-21T09:01:48-05:00"
                 )
             )
             self.assertFalse(AutonomyService._verify_windows_task_set_absent())
@@ -292,6 +334,9 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertIn("$baseTargets[0]", scripts[2])
         self.assertIn("AreAccessRulesProtected", scripts[2])
         self.assertIn("$ownerSid", scripts[2])
+        self.assertIn("$protectedTargets", scripts[2])
+        self.assertIn("$requiresProtection", scripts[2])
+        self.assertIn("Microsoft.PowerShell.Security.psd1", scripts[2])
         parser = (
             "$source=[Console]::In.ReadToEnd();$tokens=$null;$errors=$null;"
             "[void][Management.Automation.Language.Parser]::ParseInput("
