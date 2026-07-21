@@ -17,7 +17,6 @@ from .domain import (
     TERMINAL_ORDER_STATES,
     is_owned_client_order_id,
     stable_digest,
-    utc_now,
 )
 from .execution import InvalidOrderTransition, OrderStateMachine, OwnershipViolation
 from .storage import CoreStore, StorageError, StoredIntent

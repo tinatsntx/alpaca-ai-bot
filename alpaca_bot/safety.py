@@ -31,10 +31,11 @@ from .domain import (
     stable_digest,
     utc_now,
 )
-from .storage import CoreStore, SQLiteLease, token_digest
+from .storage import CoreStore, SQLiteLease
 
 
 _PROCESS_NONCE = "process_" + secrets.token_hex(16)
+AUTONOMOUS_SESSION_RENEWAL_WINDOW = timedelta(minutes=5)
 
 
 class SafetyError(RuntimeError):
@@ -273,6 +274,98 @@ class ArmTokenService:
         )
         return token
 
+    def renew_autonomous_session(
+        self,
+        current_token: PaperArmToken,
+        config: RuntimeConfig,
+        *,
+        run_id: str,
+        observed_account_id: str,
+        lease: SQLiteLease,
+        startup_reconciled: bool,
+        no_unexplained_orders: bool,
+        owned_exposure_verified: bool,
+        official_session_open: bool,
+        official_session_close_utc: datetime,
+    ) -> PaperArmToken:
+        """Rotate a near-expiry canary token inside one verified RTH session.
+
+        Manual and plumbing-validation arms keep the existing maximum TTL and
+        flat-start rule.  This separate path only renews an already valid
+        CANARY capability for the same run/account/profile while the sole
+        writer lease and exact owner reconciliation remain current.
+        """
+
+        if config.mode is not RuntimeMode.PAPER_ARMED:
+            raise ArmError("autonomous renewal requires paper_armed mode")
+        if config.profile is not RiskProfileName.CANARY:
+            raise ArmError("autonomous renewal is limited to the initial canary profile")
+        validate_paper_host(config.trading_host)
+        if config.expected_account_id is None or not hmac.compare_digest(
+            config.expected_account_id, observed_account_id
+        ):
+            raise ArmError("autonomous renewal account binding differs")
+        binding = self.enrollment.require_binding(
+            observed_account_id,
+            dedicated_required=True,
+        )
+        lease.require_held()
+        if self.store.is_frozen:
+            raise ArmError("execution is frozen")
+        if (
+            not startup_reconciled
+            or not no_unexplained_orders
+            or not owned_exposure_verified
+        ):
+            raise ArmError("autonomous renewal requires exact owned reconciliation")
+        if not official_session_open:
+            raise ArmError("autonomous renewal requires the official regular session")
+        now = require_utc(self.clock(), "clock")
+        session_close = require_utc(
+            official_session_close_utc, "official_session_close_utc"
+        )
+        if now >= session_close:
+            raise ArmError("autonomous renewal cannot cross official session close")
+        if (
+            current_token.run_id != run_id
+            or current_token.profile is not config.profile
+            or current_token.account_hash != binding.account_hash
+            or not self.validate(
+                current_token,
+                run_id=run_id,
+                account_id=observed_account_id,
+                profile=config.profile,
+                now_utc=now,
+            )
+        ):
+            raise ArmError("current autonomous session capability is invalid")
+        remaining = current_token.expires_at_utc - now
+        if remaining > AUTONOMOUS_SESSION_RENEWAL_WINDOW:
+            raise ArmError("autonomous renewal is not yet due")
+        expires = min(now + min(config.arm_ttl, MAX_ARM_TTL), session_close)
+        if expires <= now:
+            raise ArmError("autonomous renewal has no remaining session window")
+        raw_token = secrets.token_urlsafe(32)
+        token = PaperArmToken(
+            value=raw_token,
+            run_id=run_id,
+            account_hash=binding.account_hash,
+            profile=config.profile,
+            issued_at_utc=now,
+            expires_at_utc=expires,
+        )
+        self.store.rotate_arm_token(
+            current_token.value,
+            raw_token,
+            run_id=run_id,
+            account_hash=binding.account_hash,
+            profile=config.profile.value,
+            rotated_at_utc=now,
+            expires_at_utc=expires,
+            official_session_close_utc=session_close,
+        )
+        return token
+
     def validate(
         self,
         token: PaperArmToken | str | None,
@@ -447,6 +540,8 @@ class FixedRiskEngine:
         candidate: TradeCandidate,
         context: RiskContext,
         arm_token: PaperArmToken | str | None,
+        *,
+        _record_audit: bool = True,
     ) -> RiskDecision:
         reasons: list[RiskReason] = []
         profile = get_risk_profile(self.config.profile)
@@ -611,7 +706,13 @@ class FixedRiskEngine:
             reasons.append(RiskReason.DAILY_LOSS_LIMIT)
 
         if requested_notional is not None:
-            order_cap = profile.max_order_notional
+            # Entry caps must never fragment an exact-owner risk-reducing exit.
+            # Ownership and quantity checks remain mandatory above.
+            order_cap = (
+                profile.max_order_notional
+                if candidate.purpose is OrderPurpose.ENTRY
+                else requested_notional
+            )
             gross_remaining = (
                 profile.max_gross_notional - context.current_gross_notional
                 if candidate.purpose is OrderPurpose.ENTRY
@@ -703,19 +804,65 @@ class FixedRiskEngine:
             approved_notional=approved_notional if approved else None,
             approved_quantity=approved_quantity if approved else None,
         )
-        self.store.append_audit(
-            "risk_decision",
-            context.run_id,
-            {
-                "decision_id": decision.decision_id,
-                "candidate_id": candidate.stable_id,
-                "approved": decision.approved,
-                "reason_codes": decision.reason_codes,
-                "profile": decision.profile.value,
-            },
-            occurred_at_utc=context.now_utc,
-        )
+        if _record_audit:
+            self.store.append_audit(
+                "risk_decision",
+                context.run_id,
+                {
+                    "decision_id": decision.decision_id,
+                    "candidate_id": candidate.stable_id,
+                    "approved": decision.approved,
+                    "reason_codes": decision.reason_codes,
+                    "profile": decision.profile.value,
+                },
+                occurred_at_utc=context.now_utc,
+            )
         return decision
+
+    def percentage_execution_invariant_reasons(
+        self,
+        candidate: TradeCandidate,
+        context: RiskContext,
+        arm_token: PaperArmToken | str | None,
+    ) -> tuple[str, ...]:
+        """Reuse every legacy gate except the superseded absolute sizing gates.
+
+        A separately persisted V8 decision owns quantity, portfolio heat,
+        daily-loss, buying-power, and exposure calculations.  This method
+        deliberately retains endpoint, account, capability, time, market,
+        data, ownership, and model/config gates from the validated executor.
+        """
+
+        decision = self.evaluate(
+            candidate,
+            context,
+            arm_token,
+            _record_audit=False,
+        )
+        superseded = {
+            RiskReason.APPROVED.value,
+            RiskReason.APPROVED_REDUCED.value,
+            RiskReason.SIZE_MISSING.value,
+            RiskReason.SIZE_INVALID.value,
+            RiskReason.POSITION_LIMIT.value,
+            RiskReason.SUBMISSION_LIMIT.value,
+            RiskReason.ROUND_TRIP_LIMIT.value,
+            RiskReason.DAILY_LOSS_LIMIT.value,
+            RiskReason.ORDER_NOTIONAL_LIMIT.value,
+            RiskReason.GROSS_NOTIONAL_LIMIT.value,
+            RiskReason.CASH_LIMIT.value,
+        }
+        reasons = tuple(
+            reason for reason in decision.reason_codes if reason not in superseded
+        )
+        if (
+            candidate.base_quantity is not None
+            and not context.asset_fractionable
+            and candidate.base_quantity
+            != candidate.base_quantity.to_integral_value()
+        ):
+            reasons = (*reasons, RiskReason.ASSET_NOT_FRACTIONABLE.value)
+        return tuple(dict.fromkeys(reasons))
 
 
 class PaperSafetyGuard:

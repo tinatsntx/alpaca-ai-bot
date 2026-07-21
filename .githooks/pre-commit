@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+run_preflight() {
+    if command -v py >/dev/null 2>&1; then
+        py -3.12 tools/repository_preflight.py --root . "$@"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 tools/repository_preflight.py --root . "$@"
+    elif command -v python >/dev/null 2>&1; then
+        python tools/repository_preflight.py --root . "$@"
+    else
+        echo "pre-commit: Python 3 is required for the secret-safe repository scan" >&2
+        return 1
+    fi
+}
+
+run_preflight
+run_preflight --staged
+git diff --cached --check

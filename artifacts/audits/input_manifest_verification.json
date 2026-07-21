@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "verified_at_utc": "2026-07-20T19:31:06Z",
+  "status": "ALL_INPUT_HASHES_MATCH",
+  "files": {
+    "README_ALPACA_ADAPTIVE_V4.md": "93a2267a567dfbf5f927af25d1ba7b2a86a20c1ae924a0a53bac89489649f9c9",
+    "ALPACA_BOT_DEVILS_ADVOCATE_AUDIT_V4.md": "f4721e8a054641f0d3ed722a33c2af4e88c882463dac8b2b28eff36432da972d",
+    "ALPACA_ADAPTIVE_PAPER_TRADING_BLUEPRINT_V4.md": "aa9132d4d49edc27fa0fd1cbd54831c274b79d37b9f33262f2222ac4c0db732d",
+    "CODEX_MASTER_PROMPT_ALPACA_ADAPTIVE_PAPER_BOT_V4.md": "4de00beff18aaa040080d7bb5c3559ee9451fb06deafca9517a4499f45d361d4"
+  },
+  "secret_values_included": false
+}

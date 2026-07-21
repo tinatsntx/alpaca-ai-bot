@@ -34,6 +34,20 @@ class StaticGuardTests(unittest.TestCase):
         self.assertIn("SG009", codes)
         self.assertIn("SG010", codes)
 
+    def test_rejects_every_v8_deprecated_pdt_or_dtbp_field(self) -> None:
+        for identifier in (
+            "pattern_day_trader",
+            "daytrade_count",
+            "last_daytrade_count",
+            "daytrading_buying_power",
+            "last_daytrading_buying_power",
+            "pdt_check",
+            "dtbp_check",
+        ):
+            with self.subTest(identifier=identifier):
+                path = self._source(f"{identifier}.py", f"value = account.{identifier}\n")
+                self.assertIn("SG009", {item.code for item in scan_file(path)})
+
     def test_rejects_sentiment_authority_import(self) -> None:
         package = self.root / "alpaca_bot"
         package.mkdir()

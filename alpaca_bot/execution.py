@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+import hashlib
 from typing import Any, Callable, Mapping, Protocol
 
 from .broker import (
@@ -25,12 +26,19 @@ from .domain import (
     TERMINAL_ORDER_STATES,
     TradeCandidate,
     build_order_intent,
+    canonical_json,
     is_owned_client_order_id,
     require_utc,
     stable_digest,
     utc_now,
 )
 from .safety import FixedRiskEngine, PaperArmToken, RiskContext, RiskReason
+from .percent_equity_risk import (
+    PercentEquityRiskDecision,
+    RiskEntryAction,
+    paper_canary_policy,
+    paper_standard_policy,
+)
 from .storage import (
     CoreStore,
     SQLiteLease,
@@ -390,7 +398,9 @@ class OrderStateMachine:
                     "broker_client_order_id": broker_order.client_order_id,
                 },
             )
-            raise OwnershipViolation("broker order does not match persisted intent identity")
+            raise OwnershipViolation(
+                "broker order does not match persisted intent identity"
+            )
         return self.transition(
             intent_id,
             broker_state_to_local(broker_order.state),
@@ -482,7 +492,9 @@ class OrderExecutor:
     ) -> None:
         self.store = store
         self.broker = (
-            broker if isinstance(broker, EndpointGuardedBroker) else EndpointGuardedBroker(broker)
+            broker
+            if isinstance(broker, EndpointGuardedBroker)
+            else EndpointGuardedBroker(broker)
         )
         self.lease = lease
         self.risk_engine = risk_engine
@@ -512,7 +524,9 @@ class OrderExecutor:
             order_type=order_type,
             limit_price=limit_price,
         )
-        raw_token = arm_token.value if isinstance(arm_token, PaperArmToken) else arm_token
+        raw_token = (
+            arm_token.value if isinstance(arm_token, PaperArmToken) else arm_token
+        )
         token_record = (
             None
             if not isinstance(raw_token, str) or not raw_token
@@ -531,6 +545,204 @@ class OrderExecutor:
             approval_expires_at_utc=approval_expires_at_utc,
             approval_snapshot=_risk_context_snapshot(context),
             now_utc=context.now_utc,
+        )
+        return decision, intent
+
+    def approve_percentage_and_persist(
+        self,
+        candidate: TradeCandidate,
+        context: RiskContext,
+        arm_token: PaperArmToken | str,
+        *,
+        percentage_decision: PercentEquityRiskDecision,
+        percentage_authority: Mapping[str, Any],
+    ) -> tuple[RiskDecision, OrderIntent | None]:
+        """Persist an exact V8-sized entry while retaining every non-size gate."""
+
+        if not isinstance(percentage_decision, PercentEquityRiskDecision):
+            raise TypeError("percentage_decision must be a typed V8 decision")
+        authority_id = percentage_authority.get("authority_id")
+        if not isinstance(authority_id, str) or not authority_id:
+            raise ExecutionError("percentage execution authority ID is invalid")
+        sized_sha256 = hashlib.sha256(
+            canonical_json(candidate.to_dict()).encode("utf-8")
+        ).hexdigest()
+        registered_policies = {
+            policy.policy_sha256: policy
+            for policy in (paper_canary_policy(), paper_standard_policy())
+        }
+        selected_policy = registered_policies.get(percentage_decision.policy_sha256)
+        try:
+            valid = bool(
+                selected_policy is not None
+                and percentage_decision.action is RiskEntryAction.APPROVED
+                and percentage_decision.approved
+                and candidate.purpose is OrderPurpose.ENTRY
+                and candidate.side.value == "buy"
+                and candidate.base_notional is None
+                and candidate.base_quantity == percentage_decision.approved_quantity
+                and percentage_authority.get("sized_candidate_sha256") == sized_sha256
+                and percentage_authority.get("policy_sha256")
+                == percentage_decision.policy_sha256
+                == selected_policy.policy_sha256
+                and percentage_authority.get("snapshot_sha256")
+                == percentage_decision.snapshot_sha256
+                and percentage_authority.get("request_sha256")
+                == percentage_decision.request_sha256
+                and percentage_authority.get("decision_sha256")
+                == percentage_decision.decision_sha256
+                and Decimal(str(percentage_authority.get("approved_quantity")))
+                == percentage_decision.approved_quantity
+                and Decimal(str(percentage_authority.get("approved_notional")))
+                == percentage_decision.approved_notional
+                and Decimal(str(percentage_authority.get("approved_stop_risk")))
+                == percentage_decision.approved_stop_risk
+                and Decimal(str(percentage_authority.get("risk_per_trade_pct")))
+                == selected_policy.risk_per_trade_pct
+                and Decimal(str(percentage_authority.get("drawdown_multiplier")))
+                == percentage_decision.drawdown_multiplier
+                and Decimal(str(percentage_authority.get("max_position_notional_pct")))
+                == selected_policy.max_position_notional_pct
+                and Decimal(
+                    str(percentage_authority.get("buying_power_reserve_factor"))
+                )
+                == selected_policy.buying_power_reserve_factor
+                and Decimal(str(percentage_authority.get("leverage_cap")))
+                == selected_policy.leverage_cap
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ExecutionError(
+                "percentage execution authority differs from its decision"
+            )
+        registered = self.store.percentage_execution_authority(authority_id)
+        if registered is None or registered.get(
+            "authority_sha256"
+        ) != percentage_authority.get("authority_sha256"):
+            raise ExecutionError("percentage execution authority is not durable")
+        reasons = self.risk_engine.percentage_execution_invariant_reasons(
+            candidate,
+            context,
+            arm_token,
+        )
+        if reasons:
+            decision = RiskDecision(
+                decision_id="risk_pct_reject_"
+                + stable_digest(
+                    {
+                        "authority_id": authority_id,
+                        "candidate_id": candidate.stable_id,
+                        "reason_codes": reasons,
+                        "at": context.now_utc,
+                    },
+                    24,
+                ),
+                candidate_id=candidate.stable_id,
+                approved=False,
+                reason_codes=reasons,
+                profile=context.profile,
+                policy_hash=percentage_decision.policy_sha256,
+                decided_at_utc=context.now_utc,
+            )
+            self.store.append_audit(
+                "percentage_execution_non_sizing_rejected",
+                candidate.run_id,
+                {
+                    "authority_id": authority_id,
+                    "decision_sha256": percentage_decision.decision_sha256,
+                    "reason_codes": reasons,
+                    "broker_mutations": 0,
+                },
+                occurred_at_utc=context.now_utc,
+            )
+            return decision, None
+        decision = RiskDecision(
+            decision_id="risk_pct_"
+            + stable_digest(
+                {
+                    "authority_id": authority_id,
+                    "percentage_decision_sha256": percentage_decision.decision_sha256,
+                    "candidate_sha256": sized_sha256,
+                },
+                24,
+            ),
+            candidate_id=candidate.stable_id,
+            approved=True,
+            reason_codes=("percentage_equity_approved",),
+            profile=context.profile,
+            policy_hash=percentage_decision.policy_sha256,
+            decided_at_utc=context.now_utc,
+            approved_quantity=percentage_decision.approved_quantity,
+        )
+        intent = build_order_intent(
+            candidate,
+            decision,
+            created_at_utc=context.now_utc,
+            order_type=OrderType.MARKET,
+        )
+        raw_token = (
+            arm_token.value if isinstance(arm_token, PaperArmToken) else arm_token
+        )
+        token_record = self.store.get_arm_token_record(raw_token)
+        if token_record is None:
+            raise ExecutionError(
+                "percentage-approved intent has no durable arm authority"
+            )
+        expires_value = percentage_authority.get("expires_at_utc")
+        try:
+            authority_expires = require_utc(
+                expires_value
+                if isinstance(expires_value, datetime)
+                else datetime.fromisoformat(str(expires_value)),
+                "percentage authority expiry",
+            )
+        except (TypeError, ValueError):
+            raise ExecutionError(
+                "percentage execution authority expiry is invalid"
+            ) from None
+        approval_expires_at_utc = min(
+            context.run_deadline_at_utc,
+            token_record["expires_at_utc"],
+            authority_expires,
+        )
+        snapshot = dict(_risk_context_snapshot(context))
+        snapshot["percentage_execution_authority"] = {
+            name: percentage_authority[name]
+            for name in (
+                "authority_id",
+                "authority_sha256",
+                "source_candidate_sha256",
+                "sized_candidate_sha256",
+                "candidate_proof_sha256",
+                "policy_sha256",
+                "snapshot_sha256",
+                "request_sha256",
+                "decision_sha256",
+            )
+        }
+        self.store.persist_intent(
+            intent,
+            decision,
+            candidate,
+            approval_expires_at_utc=approval_expires_at_utc,
+            approval_snapshot=snapshot,
+            percentage_authority_id=authority_id,
+            now_utc=context.now_utc,
+        )
+        self.store.append_audit(
+            "percentage_execution_intent_persisted",
+            candidate.run_id,
+            {
+                "authority_id": authority_id,
+                "intent_id": intent.intent_id,
+                "policy_sha256": percentage_decision.policy_sha256,
+                "snapshot_sha256": percentage_decision.snapshot_sha256,
+                "request_sha256": percentage_decision.request_sha256,
+                "decision_sha256": percentage_decision.decision_sha256,
+                "approved_quantity": percentage_decision.approved_quantity,
+            },
+            occurred_at_utc=context.now_utc,
         )
         return decision, intent
 
@@ -719,15 +931,21 @@ class OrderExecutor:
             allow_retry_after_confirmed_absent=True,
         )
 
-    def cancel_owned_order(self, client_order_id: str, *, run_id: str | None = None) -> BrokerOrder:
+    def cancel_owned_order(
+        self, client_order_id: str, *, run_id: str | None = None
+    ) -> BrokerOrder:
         # Exact ledger-owned cancellation is a risk-reducing cleanup action and
         # must remain available while the entry authority is frozen.
         self._require_cleanup_writer()
         if not is_owned_client_order_id(client_order_id):
-            raise OwnershipViolation("cannot cancel an order outside the AAB4 namespace")
+            raise OwnershipViolation(
+                "cannot cancel an order outside the AAB4 namespace"
+            )
         stored = self.store.get_intent_by_client_order_id(client_order_id)
         if stored is None:
-            raise OwnershipViolation("cannot cancel an order absent from the ownership ledger")
+            raise OwnershipViolation(
+                "cannot cancel an order absent from the ownership ledger"
+            )
         if run_id is not None and stored.intent.run_id != run_id:
             raise OwnershipViolation("order belongs to a different run")
         if stored.state in TERMINAL_ORDER_STATES:
@@ -763,7 +981,10 @@ class OrderExecutor:
             self.store.append_audit(
                 "cancel_outcome_unknown",
                 stored.intent.run_id,
-                {"intent_id": stored.intent.intent_id, "client_order_id": client_order_id},
+                {
+                    "intent_id": stored.intent.intent_id,
+                    "client_order_id": client_order_id,
+                },
             )
             raise
         self.state_machine.apply_broker_order(
@@ -975,9 +1196,7 @@ class OrderExecutor:
             {
                 "decision_id": decision.decision_id,
                 "candidate_id": candidate.stable_id,
-                "bypassed_reason_codes": tuple(
-                    sorted(set(baseline.reason_codes))
-                ),
+                "bypassed_reason_codes": tuple(sorted(set(baseline.reason_codes))),
                 "cleanup_deadline_at_utc": deadline,
                 "quantity": candidate.base_quantity,
             },
@@ -1028,9 +1247,7 @@ class OrderExecutor:
                 observed_future_tolerance=self.risk_engine.config.max_quote_age,
             )
             durable_submissions = self.store.submissions_today(now_utc=actual_now)
-            durable_unique = self.store.dispatch_uniqueness_ok(
-                stored.intent.intent_id
-            )
+            durable_unique = self.store.dispatch_uniqueness_ok(stored.intent.intent_id)
         except StorageError:
             self._freeze_dispatch(
                 stored,
@@ -1040,12 +1257,8 @@ class OrderExecutor:
             )
         mark_exposure = Decimal("0")
         if context.quote_ask is not None:
-            mark_exposure = (
-                abs(ledger_metrics["owned_quantity"]) * context.quote_ask
-            )
-        durable_exposure = max(
-            ledger_metrics["current_gross_notional"], mark_exposure
-        )
+            mark_exposure = abs(ledger_metrics["owned_quantity"]) * context.quote_ask
+        durable_exposure = max(ledger_metrics["current_gross_notional"], mark_exposure)
         unrealized_loss = Decimal("0")
         if context.quote_bid is not None:
             unrealized_loss = max(
@@ -1076,9 +1289,7 @@ class OrderExecutor:
                 context.current_positions,
                 ledger_metrics["current_positions"],
             ),
-            submissions_today=max(
-                context.submissions_today, durable_submissions
-            ),
+            submissions_today=max(context.submissions_today, durable_submissions),
             round_trips_today=max(
                 context.round_trips_today,
                 ledger_metrics["round_trips_today"],
@@ -1086,40 +1297,53 @@ class OrderExecutor:
             daily_loss=max(context.daily_loss, durable_daily_loss),
             owned_quantity=ledger_metrics["owned_quantity"],
         )
-        fresh_decision = self.risk_engine.evaluate(
-            stored.candidate, effective_context, arm_token
+        percentage_binding = stored.approval_snapshot.get(
+            "percentage_execution_authority"
         )
-        if not fresh_decision.approved:
-            self._freeze_dispatch(
+        if isinstance(percentage_binding, Mapping):
+            fresh_decision_id = self._revalidate_percentage_dispatch(
                 stored,
-                "dispatch_risk_rejected",
-                {"reason_codes": fresh_decision.reason_codes},
-                occurred_at_utc=actual_now,
+                effective_context,
+                arm_token,
+                percentage_binding,
+                actual_now,
             )
-        if (
-            fresh_decision.policy_hash != stored.risk_decision.policy_hash
-            or fresh_decision.approved_notional != stored.intent.notional
-            or fresh_decision.approved_quantity != stored.intent.quantity
-        ):
-            self._freeze_dispatch(
-                stored,
-                "dispatch_approval_changed",
-                {
-                    "fresh_policy_hash": fresh_decision.policy_hash,
-                    "persisted_policy_hash": stored.risk_decision.policy_hash,
-                    "fresh_notional": fresh_decision.approved_notional,
-                    "persisted_notional": stored.intent.notional,
-                    "fresh_quantity": fresh_decision.approved_quantity,
-                    "persisted_quantity": stored.intent.quantity,
-                },
-                occurred_at_utc=actual_now,
+        else:
+            fresh_decision = self.risk_engine.evaluate(
+                stored.candidate, effective_context, arm_token
             )
+            if not fresh_decision.approved:
+                self._freeze_dispatch(
+                    stored,
+                    "dispatch_risk_rejected",
+                    {"reason_codes": fresh_decision.reason_codes},
+                    occurred_at_utc=actual_now,
+                )
+            if (
+                fresh_decision.policy_hash != stored.risk_decision.policy_hash
+                or fresh_decision.approved_notional != stored.intent.notional
+                or fresh_decision.approved_quantity != stored.intent.quantity
+            ):
+                self._freeze_dispatch(
+                    stored,
+                    "dispatch_approval_changed",
+                    {
+                        "fresh_policy_hash": fresh_decision.policy_hash,
+                        "persisted_policy_hash": stored.risk_decision.policy_hash,
+                        "fresh_notional": fresh_decision.approved_notional,
+                        "persisted_notional": stored.intent.notional,
+                        "fresh_quantity": fresh_decision.approved_quantity,
+                        "persisted_quantity": stored.intent.quantity,
+                    },
+                    occurred_at_utc=actual_now,
+                )
+            fresh_decision_id = fresh_decision.decision_id
         self.store.append_audit(
             "dispatch_risk_revalidated",
             stored.intent.run_id,
             {
                 "intent_id": stored.intent.intent_id,
-                "fresh_decision_id": fresh_decision.decision_id,
+                "fresh_decision_id": fresh_decision_id,
                 "approval_expires_at_utc": stored.approval_expires_at_utc,
                 "durable_submissions_today": durable_submissions,
                 "durable_current_positions": ledger_metrics["current_positions"],
@@ -1129,6 +1353,86 @@ class OrderExecutor:
             },
             occurred_at_utc=actual_now,
         )
+
+    def _revalidate_percentage_dispatch(
+        self,
+        stored: StoredIntent,
+        context: RiskContext,
+        arm_token: PaperArmToken | str,
+        binding: Mapping[str, Any],
+        now_utc: datetime,
+    ) -> str:
+        """Re-prove one consumed immutable V8 authority before transport."""
+
+        authority_id = binding.get("authority_id")
+        authority = (
+            self.store.percentage_execution_authority(authority_id)
+            if isinstance(authority_id, str)
+            else None
+        )
+        sized_sha256 = hashlib.sha256(
+            canonical_json(stored.candidate.to_dict()).encode("utf-8")
+        ).hexdigest()
+        bound_names = (
+            "authority_sha256",
+            "source_candidate_sha256",
+            "sized_candidate_sha256",
+            "candidate_proof_sha256",
+            "policy_sha256",
+            "snapshot_sha256",
+            "request_sha256",
+            "decision_sha256",
+        )
+        try:
+            valid = bool(
+                authority is not None
+                and authority.get("consumed_by_intent_id") == stored.intent.intent_id
+                and all(
+                    binding.get(name) == authority.get(name) for name in bound_names
+                )
+                and authority.get("sized_candidate_sha256") == sized_sha256
+                and authority.get("policy_sha256") == stored.risk_decision.policy_hash
+                and Decimal(str(authority.get("approved_quantity")))
+                == stored.intent.quantity
+                and stored.risk_decision.approved_quantity == stored.intent.quantity
+                and require_utc(
+                    datetime.fromisoformat(str(authority.get("expires_at_utc"))),
+                    "percentage authority expiry",
+                )
+                > now_utc
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_percentage_authority_invalid",
+                {"authority_id": authority_id},
+                occurred_at_utc=now_utc,
+            )
+        reasons = self.risk_engine.percentage_execution_invariant_reasons(
+            stored.candidate,
+            context,
+            arm_token,
+        )
+        if reasons:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_risk_rejected",
+                {"reason_codes": reasons, "authority_id": authority_id},
+                occurred_at_utc=now_utc,
+            )
+        self.store.append_audit(
+            "percentage_execution_authority_revalidated",
+            stored.intent.run_id,
+            {
+                "intent_id": stored.intent.intent_id,
+                "authority_id": authority_id,
+                "decision_sha256": authority["decision_sha256"],  # type: ignore[index]
+            },
+            occurred_at_utc=now_utc,
+        )
+        return "percentage_" + str(authority["decision_sha256"])[:24]  # type: ignore[index]
 
     def _freeze_dispatch(
         self,
@@ -1170,23 +1474,16 @@ class OrderExecutor:
             )
         quote_time = context.quote_observed_at_utc
         max_age = self.risk_engine.config.max_quote_age
-        if (
-            quote_time is None
-            or quote_time > now
-            or now - quote_time >= max_age
-        ):
+        if quote_time is None or quote_time > now or now - quote_time >= max_age:
             self._freeze_dispatch(
                 stored,
                 "dispatch_risk_rejected",
                 {"reason_codes": ("quote_stale",)},
                 occurred_at_utc=now,
             )
-        if (
-            not context.market_open
-            or (
-                get_risk_profile(self.risk_engine.config.profile).regular_hours_only
-                and not context.regular_hours
-            )
+        if not context.market_open or (
+            get_risk_profile(self.risk_engine.config.profile).regular_hours_only
+            and not context.regular_hours
         ):
             self._freeze_dispatch(
                 stored,
@@ -1234,10 +1531,10 @@ class OrderExecutor:
             open_orders = self.broker.list_open_orders()
             positions = self.broker.list_positions()
         except BrokerError:
-            self.store.freeze(
-                "pre_submit_broker_read_failed", now_utc=read_started_at
-            )
-            raise ExecutionFrozen("pre-submit broker truth could not be established") from None
+            self.store.freeze("pre_submit_broker_read_failed", now_utc=read_started_at)
+            raise ExecutionFrozen(
+                "pre-submit broker truth could not be established"
+            ) from None
         now = require_utc(self.clock(), "clock")
         max_age = self.risk_engine.config.max_quote_age
         strict_snapshot_times = (
@@ -1279,15 +1576,12 @@ class OrderExecutor:
         elif account.status.lower() != "active":
             safe = False
             reason = "pre_submit_account_inactive"
-        elif (
-            not emergency_cleanup
-            and not self.risk_engine.arm_tokens.validate(
-                arm_token,
-                run_id=stored.intent.run_id,
-                account_id=account.account_id,
-                profile=self.risk_engine.config.profile,
-                now_utc=now,
-            )
+        elif not emergency_cleanup and not self.risk_engine.arm_tokens.validate(
+            arm_token,
+            run_id=stored.intent.run_id,
+            account_id=account.account_id,
+            profile=self.risk_engine.config.profile,
+            now_utc=now,
         ):
             safe = False
             reason = "pre_submit_arm_invalid"
@@ -1303,23 +1597,92 @@ class OrderExecutor:
             safe = False
             reason = "pre_submit_asset_invalid"
         elif stored.intent.purpose is OrderPurpose.ENTRY:
-            entry_notional = stored.intent.notional
-            if entry_notional is None and stored.intent.quantity is not None:
-                if context.quote_ask is not None:
-                    entry_notional = stored.intent.quantity * context.quote_ask
-            cash_cap = account.cash * self.risk_engine.config.max_order_fraction_of_cash
-            if (
-                entry_notional is None
-                or account.cash <= 0
-                or entry_notional > cash_cap
-            ):
-                safe = False
-                reason = "pre_submit_cash_invalid"
+            percentage_binding = stored.approval_snapshot.get(
+                "percentage_execution_authority"
+            )
+            if isinstance(percentage_binding, Mapping):
+                authority_id = percentage_binding.get("authority_id")
+                authority = (
+                    self.store.percentage_execution_authority(authority_id)
+                    if isinstance(authority_id, str)
+                    else None
+                )
+                try:
+                    quantity = Decimal(str(stored.intent.quantity))
+                    current_ask = Decimal(str(context.quote_ask))
+                    original_worst_price = Decimal(
+                        str(authority["worst_case_entry_price"])  # type: ignore[index]
+                    )
+                    original_risk_per_share = Decimal(
+                        str(authority["risk_per_share"])  # type: ignore[index]
+                    )
+                    original_risk_equity = Decimal(
+                        str(authority["risk_equity"])  # type: ignore[index]
+                    )
+                    risk_per_trade_pct = Decimal(
+                        str(authority["risk_per_trade_pct"])  # type: ignore[index]
+                    )
+                    drawdown_multiplier = Decimal(
+                        str(authority["drawdown_multiplier"])  # type: ignore[index]
+                    )
+                    position_pct = Decimal(
+                        str(authority["max_position_notional_pct"])  # type: ignore[index]
+                    )
+                    reserve_factor = Decimal(
+                        str(authority["buying_power_reserve_factor"])  # type: ignore[index]
+                    )
+                    leverage_cap = Decimal(
+                        str(authority["leverage_cap"])  # type: ignore[index]
+                    )
+                    risk_equity = min(
+                        original_risk_equity,
+                        account.equity,
+                        account.last_equity,
+                    )
+                    worst_price = max(original_worst_price, current_ask)
+                    entry_notional = quantity * worst_price
+                    adverse_price_delta = max(
+                        Decimal("0"), current_ask - original_worst_price
+                    )
+                    current_stop_risk = quantity * (
+                        original_risk_per_share + adverse_price_delta
+                    )
+                    percentage_safe = bool(
+                        authority is not None
+                        and account.order_entry_eligible
+                        and quantity > 0
+                        and risk_equity > 0
+                        and reserve_factor == Decimal("0.90")
+                        and leverage_cap == Decimal("1.0")
+                        and entry_notional <= risk_equity * position_pct
+                        and entry_notional <= risk_equity * leverage_cap
+                        and entry_notional <= account.buying_power * reserve_factor
+                        and current_stop_risk
+                        <= risk_equity * risk_per_trade_pct * drawdown_multiplier
+                    )
+                except (ArithmeticError, KeyError, TypeError, ValueError):
+                    percentage_safe = False
+                if not percentage_safe:
+                    safe = False
+                    reason = "pre_submit_percentage_risk_invalid"
+            else:
+                entry_notional = stored.intent.notional
+                if entry_notional is None and stored.intent.quantity is not None:
+                    if context.quote_ask is not None:
+                        entry_notional = stored.intent.quantity * context.quote_ask
+                cash_cap = (
+                    account.cash * self.risk_engine.config.max_order_fraction_of_cash
+                )
+                if (
+                    entry_notional is None
+                    or account.cash <= 0
+                    or entry_notional > cash_cap
+                ):
+                    safe = False
+                    reason = "pre_submit_cash_invalid"
         if safe:
             for order in open_orders:
-                local = self.store.get_intent_by_client_order_id(
-                    order.client_order_id
-                )
+                local = self.store.get_intent_by_client_order_id(order.client_order_id)
                 if (
                     not is_owned_client_order_id(order.client_order_id)
                     or local is None
@@ -1330,8 +1693,7 @@ class OrderExecutor:
                         and order.broker_order_id != local.broker_order_id
                     )
                     or (
-                        order.run_id is not None
-                        and order.run_id != local.intent.run_id
+                        order.run_id is not None and order.run_id != local.intent.run_id
                     )
                 ):
                     safe = False
@@ -1378,7 +1740,9 @@ class OrderExecutor:
 
     def _require_owned_intent(self, intent_id: str) -> StoredIntent:
         stored = self.store.get_intent(intent_id)
-        if stored is None or not is_owned_client_order_id(stored.intent.client_order_id):
+        if stored is None or not is_owned_client_order_id(
+            stored.intent.client_order_id
+        ):
             raise OwnershipViolation("intent is not present in the ownership ledger")
         return stored
 

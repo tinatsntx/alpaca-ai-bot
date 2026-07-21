@@ -1,0 +1,359 @@
+{
+  "schema_version": 1,
+  "audit_id": "percentage_equity_risk_v8_preimplementation_20260721T183012Z",
+  "observed_at_utc": "2026-07-21T18:30:12.8145838Z",
+  "sanitized": true,
+  "scope": {
+    "repository_source_only": true,
+    "provider_calls": 0,
+    "broker_clients_constructed": 0,
+    "credentials_read": false,
+    "credentials_modified": false,
+    "broker_mutations": 0,
+    "git_repository_present": false
+  },
+  "authorities": {
+    "v8_amendment_sha256": "8251023f55b236659aa9503d4ad315e2567e33b7e93005f4bb426947f255c183",
+    "baseline_source_inventory_sha256": "4fa42146ff8f0b7c4467a8c3b8b71b0d08982d00028ef87da5e19ae6d79dc5a9",
+    "validated_broker_lifecycle_run_id": "pval_20260721T135314Z_09802ddd8d06"
+  },
+  "snapshot_file_hashes": {
+    "alpaca_bot/strategy.py": "8e5087fdefc07a34741ccb60fcd974fe7ddbd5b1cb57cf6099c670d46db870eb",
+    "alpaca_bot/config.py": "590d4a92c2b53c2caf60f324a62f46236e2e7858c699d50ddb8c9b0cbb61c97f",
+    "alpaca_bot/safety.py": "fde119d3115e7b0cce7f458fba78514d74781d9e5c0e4276bcdb66ee9494ac64",
+    "alpaca_bot/domain.py": "0e1357532d9c7b8068cfa3239a7ccee54abd9edb84513f95ec12a716983ff9ba",
+    "alpaca_bot/broker.py": "bae4b7150c154e1e3e9e02ee11d8d76f13050503edb49cbc70f9bd05f8d58964",
+    "alpaca_bot/storage.py": "e4ee76f3727241d9cec3b7808c77dd37d15a3eeddf604ba0dc94af22512f06c0",
+    "alpaca_bot/execution.py": "564520daef754ff8f19ffad1fe5aafec9f78f2546b78b5deb8860877bf68156e",
+    "alpaca_bot/autonomy.py": "f7379c62e856d676dcede8352868a6618ca4ada809dc3f9713c78fdfdab38587",
+    "alpaca_bot/autonomous_canary.py": "0e30dc715fe70c8521c2e0ab4f4636f64ec9650c69f722d8e0a25cd15e035c55",
+    "alpaca_bot/autonomous_session.py": "e1fde0328f77526b62ec01f1dc4c61365f9bda6b25e30a846fe997848ba0541d",
+    "alpaca_bot/adaptive_governance.py": "6eb3611cdbf1de70f126484e00a20a3358bc2de20f2f8c80c5d1ea359470084e",
+    "alpaca_bot/paper_execution_validation.py": "2b6b4dd3168e7ea76c8955fe665f45b7bcde1b2ff4fffbbfb410bfaf4070b63e",
+    "alpaca_bot/cli.py": "999857ed528de77bb84d315fd25c88df01bcbddb0a86f38e6d86919fc55be1c7",
+    "alpaca_bot/percent_equity_risk.py": "44056cdefaf715e32c44b94e061f904fba45f6366f11074bdb4c38f4c742a7bc",
+    "legacy_grok_baseline/source/config.py.txt": "79ab878b4a256c33d59798d4e7556d594e7f078026b40f6ee2e87f9488ee2706",
+    "legacy_grok_baseline/source/execution.py.txt": "6609c2ac29e1332b6cc6c1bea41b00e15861c38a84064b03e5662e77b3387f37",
+    "agent.py": "d22491e5f9527ca5d549f4c684ef808ec8b835a64efd5c15681724570d51a2dc",
+    "execution.py": "bcbb35854ea7ab98b45b16f62ee95d8378e3fa14da8918905d2078c9c5799513"
+  },
+  "pre_change_findings": [
+    {
+      "id": "LEGACY_CONFIDENCE_AND_TARGET_QUANTITY",
+      "classification": "ARCHIVED_NON_PRODUCTION",
+      "finding": "The recovered Grok-era executor accepted model-provided quantity and confidence and rejected below a confidence threshold.",
+      "evidence": [
+        {"path": "legacy_grok_baseline/source/config.py.txt", "lines": "14-18"},
+        {"path": "legacy_grok_baseline/source/execution.py.txt", "lines": "57-67"},
+        {"path": "legacy_grok_baseline/source/execution.py.txt", "lines": "96-116"}
+      ]
+    },
+    {
+      "id": "LEGACY_BUYING_POWER_CASH_SYMBOL_CAP",
+      "classification": "ARCHIVED_NON_PRODUCTION",
+      "finding": "The recovered Grok-era buy path bounded a requested share count by per-symbol portfolio value, buying power, and cash, without stop-risk or portfolio-heat budgeting.",
+      "evidence": [
+        {"path": "legacy_grok_baseline/source/execution.py.txt", "lines": "149-175"}
+      ]
+    },
+    {
+      "id": "LEGACY_INTERFACE_NOW_DISABLED",
+      "classification": "CURRENT_FAIL_CLOSED_COMPATIBILITY",
+      "finding": "Current top-level compatibility interfaces always hold or reject and cannot restore legacy model sizing authority.",
+      "evidence": [
+        {"path": "agent.py", "lines": "12-21"},
+        {"path": "execution.py", "lines": "8-28"}
+      ]
+    }
+  ],
+  "current_findings": [
+    {
+      "id": "STATIC_NOTIONAL_CANDIDATE",
+      "severity": "BLOCKING_V8",
+      "finding": "Frozen Strategy V1 still emits a fixed 100-dollar base notional. The stop exists before candidate emission but does not determine size.",
+      "evidence": [
+        {"path": "alpaca_bot/strategy.py", "lines": "231-235"},
+        {"path": "alpaca_bot/strategy.py", "lines": "298-313"},
+        {"path": "alpaca_bot/strategy.py", "lines": "755-784"}
+      ]
+    },
+    {
+      "id": "WIRED_FIXED_RISK_ENGINE",
+      "severity": "BLOCKING_V8",
+      "finding": "The production session calls FixedRiskEngine, which sizes by absolute order/gross caps and a cash fraction rather than equity and stop risk.",
+      "evidence": [
+        {"path": "alpaca_bot/config.py", "lines": "70-84"},
+        {"path": "alpaca_bot/config.py", "lines": "150-176"},
+        {"path": "alpaca_bot/config.py", "lines": "187-202"},
+        {"path": "alpaca_bot/safety.py", "lines": "670-724"},
+        {"path": "alpaca_bot/safety.py", "lines": "744-762"},
+        {"path": "alpaca_bot/autonomous_session.py", "lines": "1518-1555"}
+      ]
+    },
+    {
+      "id": "AUTONOMOUS_STRATEGY_CANARY_FIXED_25",
+      "severity": "BLOCKING_V8",
+      "finding": "The autonomous strategy path independently requires fixed 25-dollar order/gross caps. This is not the isolated broker-plumbing command and must be superseded for ordinary strategy sizing.",
+      "evidence": [
+        {"path": "alpaca_bot/autonomy.py", "lines": "34-59"},
+        {"path": "alpaca_bot/autonomous_canary.py", "lines": "73-77"},
+        {"path": "alpaca_bot/autonomous_canary.py", "lines": "627-659"},
+        {"path": "alpaca_bot/autonomous_canary.py", "lines": "1399-1418"},
+        {"path": "alpaca_bot/autonomous_canary.py", "lines": "1612-1629"},
+        {"path": "alpaca_bot/autonomous_session.py", "lines": "1920-1931"}
+      ]
+    },
+    {
+      "id": "ACCOUNT_SNAPSHOT_INCOMPLETE",
+      "severity": "BLOCKING_V8",
+      "finding": "AccountSnapshot and the Alpaca parser omit equity, last equity, trading/account block flags, and session risk-budget state.",
+      "evidence": [
+        {"path": "alpaca_bot/domain.py", "lines": "643-666"},
+        {"path": "alpaca_bot/broker.py", "lines": "510-520"},
+        {"path": "alpaca_bot/autonomous_session.py", "lines": "1575-1643"}
+      ]
+    },
+    {
+      "id": "PORTFOLIO_HEAT_AND_PENDING_RISK_MISSING",
+      "severity": "BLOCKING_V8",
+      "finding": "The durable ledger derives owned fill cost exposure and realized loss, but no pending-entry risk, protective-stop risk, cluster heat, execution reserve, or post-trade portfolio heat.",
+      "evidence": [
+        {"path": "alpaca_bot/storage.py", "lines": "1825-1934"},
+        {"path": "alpaca_bot/execution.py", "lines": "1219-1267"},
+        {"path": "alpaca_bot/execution.py", "lines": "1305-1353"}
+      ]
+    },
+    {
+      "id": "BUYING_POWER_NOT_UNSAFE_BUT_REQUIRED_CAP_MISSING",
+      "severity": "BLOCKING_V8",
+      "finding": "Current rebuilt production sizing does not use buying power as a risk budget, which is safe, but it also lacks the required final 0.90 buying-power availability cap.",
+      "evidence": [
+        {"path": "alpaca_bot/safety.py", "lines": "439-441"},
+        {"path": "alpaca_bot/safety.py", "lines": "713-724"}
+      ]
+    },
+    {
+      "id": "NO_CURRENT_CONFIDENCE_BASED_SIZE_INCREASE",
+      "severity": "INFORMATIONAL",
+      "finding": "No rebuilt production path sizes upward from AI confidence. The governed adaptive overlay can only preserve, veto, or reduce, and paper use is separately authority-gated.",
+      "evidence": [
+        {"path": "alpaca_bot/adaptive_governance.py", "lines": "1758-1785"},
+        {"path": "alpaca_bot/adaptive_governance.py", "lines": "1811-1833"}
+      ]
+    },
+    {
+      "id": "ADAPTIVE_ENVELOPE_STILL_FIXED_NOTIONAL",
+      "severity": "BLOCKING_V8_INTEGRATION",
+      "finding": "The adaptive envelope currently accepts a fixed notional no greater than 25 dollars, so it must consume an already percentage-risk-sized deterministic intent rather than establish a dollar base itself.",
+      "evidence": [
+        {"path": "alpaca_bot/adaptive_governance.py", "lines": "1715-1747"}
+      ]
+    },
+    {
+      "id": "PERCENT_ENGINE_NOT_WIRED_OR_COMPLETE",
+      "severity": "BLOCKING_V8",
+      "finding": "A pure percentage-risk module exists, but no production module imports it. Its observed implementation reports missing values and omits required V8 inputs and caps.",
+      "production_import_count": 0,
+      "test_import_count": 1,
+      "evidence": [
+        {"path": "alpaca_bot/percent_equity_risk.py", "lines": "1-11"},
+        {"path": "alpaca_bot/percent_equity_risk.py", "lines": "23-27"},
+        {"path": "alpaca_bot/percent_equity_risk.py", "lines": "159-179"},
+        {"path": "alpaca_bot/percent_equity_risk.py", "lines": "261-289"},
+        {"path": "alpaca_bot/percent_equity_risk.py", "lines": "292-395"}
+      ],
+      "missing_or_incorrect_against_v8": [
+        "risk_equity_min_current_start_ceiling",
+        "paper_risk_capital_ceiling",
+        "worst_case_entry_price",
+        "spread_slippage_and_fee_buffer",
+        "buying_power_reserve_factor_0_90",
+        "liquidity_quantity_cap",
+        "cluster_notional_capacity",
+        "soft_and_hard_daily_loss_separation",
+        "projected_daily_loss_execution_reserve",
+        "risk_stage_and_drawdown_multiplier",
+        "high_water_and_drawdown_state",
+        "fresh_account_block_flags",
+        "replacement_and_partial_fill_reservations",
+        "required_cluster_id_US_EQUITY_INDEX"
+      ]
+    }
+  ],
+  "broker_lifecycle_isolation": {
+    "status": "ISOLATED_TEST_ONLY_PATH_CONFIRMED",
+    "maximum_notional_usd": "25",
+    "confirmation": "PAPER_EXECUTION_PATH_VALIDATION_ONLY",
+    "model_id": "PAPER_EXECUTION_TEST_ONLY",
+    "strategy_id": "paper_execution_validation",
+    "not_production_strategy_sizing": true,
+    "evidence": [
+      {"path": "alpaca_bot/paper_execution_validation.py", "lines": "63-71"},
+      {"path": "alpaca_bot/paper_execution_validation.py", "lines": "160-201"},
+      {"path": "alpaca_bot/paper_execution_validation.py", "lines": "393-402"},
+      {"path": "alpaca_bot/paper_execution_validation.py", "lines": "638-665"},
+      {"path": "alpaca_bot/cli.py", "lines": "4000-4029"}
+    ]
+  },
+  "deprecated_account_field_audit": {
+    "searched_identifiers": [
+      "pattern_day_trader",
+      "daytrade_count",
+      "last_daytrade_count",
+      "daytrading_buying_power",
+      "last_daytrading_buying_power",
+      "pdt_check",
+      "dtbp_check"
+    ],
+    "production_decision_logic_reference_count": 0,
+    "production_source_occurrences": [
+      {
+        "path": "alpaca_bot/static_guard.py",
+        "lines": "37-42",
+        "classification": "DENYLIST_LITERAL_NOT_DECISION_DEPENDENCE"
+      }
+    ],
+    "guarded_exact_or_generic_names": [
+      "daytrade_count",
+      "pattern_day_trader",
+      "daytrading_buying_power",
+      "dtbp"
+    ],
+    "missing_exact_guard_names": [
+      "last_daytrade_count",
+      "last_daytrading_buying_power",
+      "pdt_check",
+      "dtbp_check"
+    ],
+    "status": "NO_PRODUCTION_DEPENDENCE_FOUND_GUARD_ENUMERATION_INCOMPLETE"
+  },
+  "v8_registered_targets": {
+    "risk_denominator": "min(current_equity,start_of_day_equity,paper_risk_capital_ceiling_if_configured)",
+    "buying_power_reserve_factor": "0.90",
+    "day_orb_v1_standard": {
+      "risk_per_trade_pct": "0.0025",
+      "max_position_notional_pct": "0.05",
+      "max_total_gross_exposure_pct": "0.10",
+      "max_total_open_risk_pct": "0.0050",
+      "max_equity_index_cluster_notional_pct": "0.10",
+      "max_equity_index_cluster_open_risk_pct": "0.0050",
+      "soft_daily_loss_pct": "0.0075",
+      "hard_daily_loss_pct": "0.0100",
+      "max_concurrent_positions": 2,
+      "leverage_cap": "1.0"
+    },
+    "paper_canary": {
+      "risk_per_trade_pct": "0.0010",
+      "max_position_notional_pct": "0.02",
+      "max_total_gross_exposure_pct": "0.02",
+      "max_total_open_risk_pct": "0.0010",
+      "hard_daily_loss_pct": "0.0025",
+      "soft_daily_loss_pct": "UNSPECIFIED_FOR_CANARY_DO_NOT_INVENT",
+      "max_concurrent_positions": 1
+    },
+    "swing_v1_execution_authority": "DISABLED_RESEARCH_ONLY"
+  },
+  "completion_truth_at_snapshot": {
+    "broker_lifecycle_validation_cap": "$25 TEST-ONLY",
+    "production_position_sizing_method": "LEGACY_FIXED_NOTIONAL_WITH_CASH_FRACTION; V8 NOT WIRED",
+    "risk_denominator": "NONE_IN_WIRED_STRATEGY_PATH; TARGET_ACCOUNT_EQUITY_NOT_BUYING_POWER",
+    "risk_per_trade_pct": "NOT_ACTIVE; TARGET_PAPER_CANARY_0.0010_DAY_STANDARD_0.0025",
+    "max_position_notional_pct": "NOT_ACTIVE; TARGET_PAPER_CANARY_0.02_DAY_STANDARD_0.05",
+    "max_total_gross_exposure_pct": "NOT_ACTIVE; TARGET_PAPER_CANARY_0.02_DAY_STANDARD_0.10",
+    "max_total_open_risk_pct": "NOT_ACTIVE; TARGET_PAPER_CANARY_0.0010_DAY_STANDARD_0.0050",
+    "soft_daily_loss_pct": "NOT_ACTIVE; DAY_STANDARD_TARGET_0.0075_CANARY_UNSPECIFIED",
+    "hard_daily_loss_pct": "NOT_ACTIVE; TARGET_PAPER_CANARY_0.0025_DAY_STANDARD_0.0100",
+    "active_risk_stage": "NONE; AUTONOMY_BOOTSTRAP_REQUIRED",
+    "swing_execution_authority": "NO_EXECUTION_PATH_FOUND; TARGET_DISABLED_RESEARCH_ONLY",
+    "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+    "edge_claim": "NO_EDGE_CLAIM"
+  },
+  "disposition": "IMPLEMENTATION_REQUIRED_DO_NOT_CLAIM_FIXED_FRACTIONAL_STOP_RISK_IS_WIRED",
+  "post_implementation_verification": {
+    "verified_at_utc": "2026-07-21T20:35:06.5888081Z",
+    "preimplementation_snapshot_preserved": true,
+    "strategy_specification_sha256": "3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b",
+    "scope": {
+      "offline": true,
+      "network_calls": 0,
+      "provider_broker_clients_constructed": 0,
+      "broker_mutations": 0,
+      "credential_files_read": false,
+      "credential_files_modified": false
+    },
+    "implementation": {
+      "production_position_sizing_method": "FIXED_FRACTIONAL_STOP_RISK",
+      "risk_denominator": "ACCOUNT_EQUITY_NOT_BUYING_POWER",
+      "broker_lifecycle_validation_cap": "$25_TEST_ONLY",
+      "initial_risk_stage": "PAPER_CANARY",
+      "runtime_risk_stage": "NOT_ACTIVE_BOOTSTRAP_REQUIRED",
+      "paper_order_authority": "ENABLED_ONLY_AFTER_EXISTING_PAPER_VALIDATION_AND_ONE_TIME_BOOTSTRAP_GATES",
+      "swing_execution_authority": "DISABLED_RESEARCH_ONLY",
+      "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+      "edge_claim": "NO_EDGE_CLAIM",
+      "paper_canary": {
+        "risk_per_trade_pct": "0.0010",
+        "max_position_notional_pct": "0.02",
+        "max_total_gross_exposure_pct": "0.02",
+        "max_total_open_risk_pct": "0.0010",
+        "soft_daily_loss_pct": null,
+        "hard_daily_loss_pct": "0.0025",
+        "max_concurrent_positions": 1,
+        "buying_power_reserve_factor": "0.90",
+        "leverage_cap": "1.0"
+      },
+      "paper_standard": {
+        "risk_per_trade_pct": "0.0025",
+        "max_position_notional_pct": "0.05",
+        "max_total_gross_exposure_pct": "0.10",
+        "max_total_open_risk_pct": "0.0050",
+        "soft_daily_loss_pct": "0.0075",
+        "hard_daily_loss_pct": "0.0100",
+        "max_concurrent_positions": 2,
+        "effective_frozen_session_entry_limit": 1,
+        "buying_power_reserve_factor": "0.90",
+        "leverage_cap": "1.0"
+      },
+      "portfolio_truth": [
+        "current_broker_market_value",
+        "signed_realized_session_pnl",
+        "signed_unrealized_intraday_pnl",
+        "actual_fill_to_stop_risk",
+        "pending_entry_notional_and_risk",
+        "partial_fill_reconstruction",
+        "execution_cost_reserve",
+        "single_writer_snapshot_to_submit_fence",
+        "filled_plus_remaining_authority_enforcement",
+        "adverse_fill_execution_reserve_consumption",
+        "reconciled_post_state_cap_enforcement",
+        "generation_bound_drawdown_recovery_promotion"
+      ]
+    },
+    "verification": {
+      "offline_tests_passed": 559,
+      "offline_tests_failed": 0,
+      "ruff_version": "0.15.22",
+      "ruff_status": "PASSED",
+      "pyright_version": "1.1.411",
+      "pyright_errors": 0,
+      "static_guard": "STATIC_GUARD_PASSED",
+      "dependency_lock": "DIRECT_DEPENDENCY_LOCK_CONSISTENT",
+      "pip_check": "PASSED",
+      "repository_preflight": {
+        "status": "PASSED",
+        "candidate_files_scanned": 179,
+        "findings": 0,
+        "secret_values_included": false
+      },
+      "deterministic_replay": {
+        "status": "PASSED",
+        "network_calls": 0,
+        "fixture_sha256": "588d3abce4f1bd522618c168efecf67ec43344fbdc2b8cdd2e0e4096125bd06e",
+        "journal_sha256": "2299b6381eae1d1e65093eaadf3d907a7075b0aa8bb6f237e380509d9d0b8b98",
+        "order_sequence_sha256": "1784107581b2ee3740d00e8d3e36cdc409a7b43e95f626f3d777f0051240e3f2",
+        "result_sha256": "171373f9cd517b5fd23046e55e82efb230d01add594d3737a4be52975474da03"
+      }
+    },
+    "disposition": "V8_FIXED_FRACTIONAL_EQUITY_RISK_WIRED_AND_OFFLINE_VERIFIED_RUNTIME_INACTIVE_NO_NEW_BROKER_LIFECYCLE"
+  }
+}

@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version as package_version
 import json
+import os
+import secrets
 import ssl
 from typing import Mapping, Protocol, runtime_checkable
 import urllib.error
@@ -107,6 +109,15 @@ def _require_credentials_rotated(confirmation: str) -> None:
 
 _ADAPTER_CONSTRUCTION_TOKEN = object()
 ALPACA_PAPER_EXECUTION_SDK_VERSION = "0.43.5"
+
+
+def _require_credentialed_clients_enabled() -> None:
+    """Make credentialed broker construction impossible in offline CI."""
+
+    if os.environ.get("AAB4_CI_OFFLINE") == "true":
+        raise ConfigurationError(
+            "credentialed Alpaca clients are disabled in offline CI"
+        )
 
 
 def _require_supported_alpaca_sdk() -> None:
@@ -452,6 +463,19 @@ class EndpointGuardedBroker:
             client_order_id, dispatch_proof=dispatch_proof
         )
 
+    def rotate_autonomous_session_arm(
+        self,
+        current_token: PaperArmToken,
+        new_token: PaperArmToken,
+    ) -> None:
+        """Adopt one already-durable same-session capability rotation."""
+
+        self._assert_safe_transport()
+        rotate = getattr(self._delegate, "rotate_autonomous_session_arm", None)
+        if not callable(rotate):
+            raise BrokerError("paper adapter does not support bounded session rotation")
+        rotate(current_token, new_token)
+
 
 class AlpacaPaperPreflightClient:
     """Lazy, fixed-origin, read-only Alpaca paper REST client.
@@ -470,6 +494,7 @@ class AlpacaPaperPreflightClient:
         secret_key: str,
         timeout_seconds: float = 10.0,
     ) -> None:
+        _require_credentialed_clients_enabled()
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("paper API key is required")
         if not isinstance(secret_key, str) or not secret_key:
@@ -497,13 +522,24 @@ class AlpacaPaperPreflightClient:
         payload = self._read_json("/v2/account")
         if not isinstance(payload, dict):
             raise BrokerError("paper broker returned an invalid account response")
-        return AccountSnapshot(
-            account_id=self._required_text(payload, "id"),
-            status=self._required_text(payload, "status").upper(),
-            buying_power=self._decimal(payload.get("buying_power"), "buying_power", zero=True),
-            cash=self._decimal(payload.get("cash"), "cash", zero=True),
-            observed_at_utc=utc_now(),
-        )
+        try:
+            return AccountSnapshot(
+                account_id=self._required_text(payload, "id"),
+                status=self._required_text(payload, "status").upper(),
+                equity=self._decimal(payload.get("equity"), "equity", zero=True),
+                last_equity=self._decimal(
+                    payload.get("last_equity"), "last_equity", zero=True
+                ),
+                buying_power=self._decimal(
+                    payload.get("buying_power"), "buying_power", zero=True
+                ),
+                cash=self._decimal(payload.get("cash"), "cash", zero=True),
+                trading_blocked=self._required_bool(payload, "trading_blocked"),
+                account_blocked=self._optional_bool(payload, "account_blocked"),
+                observed_at_utc=utc_now(),
+            )
+        except (TypeError, ValueError):
+            raise BrokerError("paper broker returned inconsistent account state") from None
 
     def get_clock(self) -> BrokerClock:
         payload = self._read_json("/v2/clock")
@@ -584,6 +620,13 @@ class AlpacaPaperPreflightClient:
                     symbol=self._required_text(item, "symbol"),
                     quantity=self._decimal(item.get("qty"), "qty"),
                     observed_at_utc=observed,
+                    market_value=self._decimal(
+                        item.get("market_value"), "market_value", zero=True
+                    ),
+                    unrealized_intraday_pnl=self._signed_decimal(
+                        item.get("unrealized_intraday_pl"),
+                        "unrealized_intraday_pl",
+                    ),
                 )
             )
         return tuple(positions)
@@ -702,11 +745,34 @@ class AlpacaPaperPreflightClient:
         return value.strip()
 
     @staticmethod
+    def _required_bool(payload: dict[str, object], key: str) -> bool:
+        value = payload.get(key)
+        if not isinstance(value, bool):
+            raise BrokerError(f"paper broker response is missing valid {key}")
+        return value
+
+    @staticmethod
+    def _optional_bool(payload: dict[str, object], key: str) -> bool | None:
+        if key not in payload or payload[key] is None:
+            return None
+        value = payload[key]
+        if not isinstance(value, bool):
+            raise BrokerError(f"paper broker returned invalid {key}")
+        return value
+
+    @staticmethod
     def _decimal(value: object, name: str, *, zero: bool = False) -> Decimal:
         try:
             return finite_decimal(
                 value, name, nonnegative=zero, positive=not zero  # type: ignore[arg-type]
             )
+        except (TypeError, ValueError):
+            raise BrokerError(f"paper broker returned invalid {name}") from None
+
+    @staticmethod
+    def _signed_decimal(value: object, name: str) -> Decimal:
+        try:
+            return finite_decimal(value, name)  # type: ignore[arg-type]
         except (TypeError, ValueError):
             raise BrokerError(f"paper broker returned invalid {name}") from None
 
@@ -743,6 +809,7 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
         timeout_seconds: float,
         _construction_token: object,
     ) -> None:
+        _require_credentialed_clients_enabled()
         if _construction_token is not _ADAPTER_CONSTRUCTION_TOKEN:
             raise ConfigurationError(
                 "paper execution adapter must be created by the armed factory"
@@ -782,6 +849,46 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
 
     def __repr__(self) -> str:
         return "AlpacaPaperExecutionAdapter(host='https://paper-api.alpaca.markets', credentials='[REDACTED]')"
+
+    def rotate_autonomous_session_arm(
+        self,
+        current_token: PaperArmToken,
+        new_token: PaperArmToken,
+    ) -> None:
+        """Adopt a storage-atomic, same-run paper capability rotation."""
+
+        self._lease.require_held()
+        if self._safety_guard.store.is_frozen:
+            raise BrokerError("paper execution is frozen")
+        if not secrets.compare_digest(
+            self._arm_token.value, current_token.value
+        ):
+            raise BrokerError("current paper capability differs from adapter authority")
+        config = self._safety_guard.config
+        account_id = config.expected_account_id
+        now = self._safety_guard.arm_tokens.clock()
+        current_record = self._safety_guard.store.get_arm_token_record(
+            current_token.value
+        )
+        if (
+            account_id is None
+            or current_record is None
+            or current_record["revoked_at_utc"] != new_token.issued_at_utc
+            or new_token.run_id != current_token.run_id
+            or new_token.account_hash != current_token.account_hash
+            or new_token.profile is not current_token.profile
+            or new_token.expires_at_utc - new_token.issued_at_utc
+            > timedelta(minutes=30)
+            or not self._safety_guard.arm_tokens.validate(
+                new_token,
+                run_id=current_token.run_id,
+                account_id=account_id,
+                profile=config.profile,
+                now_utc=now,
+            )
+        ):
+            raise BrokerError("rotated paper capability binding is invalid")
+        self._arm_token = new_token
 
     def get_order_by_client_order_id(self, client_order_id: str) -> BrokerOrder | None:
         if not isinstance(client_order_id, str) or not client_order_id:
@@ -947,6 +1054,7 @@ def create_armed_paper_broker(
 ) -> EndpointGuardedBroker:
     """Create the sole credentialed mutation transport after all capabilities pass."""
 
+    _require_credentialed_clients_enabled()
     _require_credentials_rotated(credentials_rotated)
     if safety_guard.config.mode is not RuntimeMode.PAPER_ARMED:
         raise ConfigurationError("credentialed mutation requires paper_armed mode")
@@ -1007,20 +1115,38 @@ class FakeBroker:
         self,
         *,
         account_id: str = "paper-test-account",
+        equity: Decimal = Decimal("100000"),
+        last_equity: Decimal | None = None,
         buying_power: Decimal = Decimal("100000"),
         cash: Decimal = Decimal("100000"),
+        trading_blocked: bool = False,
+        account_blocked: bool | None = False,
         clock=utc_now,
     ) -> None:
         if not isinstance(account_id, str) or not account_id:
             raise ValueError("account_id cannot be blank")
         self._account_id = account_id
+        self._equity = finite_decimal(equity, "equity", nonnegative=True)
+        self._last_equity = finite_decimal(
+            equity if last_equity is None else last_equity,
+            "last_equity",
+            nonnegative=True,
+        )
         self._buying_power = finite_decimal(
             buying_power, "buying_power", nonnegative=True
         )
         self._cash = finite_decimal(cash, "cash", nonnegative=True)
+        if not isinstance(trading_blocked, bool):
+            raise TypeError("trading_blocked must be a boolean")
+        if account_blocked is not None and not isinstance(account_blocked, bool):
+            raise TypeError("account_blocked must be a boolean when present")
+        self.trading_blocked = trading_blocked
+        self.account_blocked = account_blocked
         self._clock = clock
         self._orders: dict[str, BrokerOrder] = {}
         self._positions: dict[str, Decimal] = {}
+        self._position_marks: dict[str, Decimal] = {}
+        self._position_unrealized_intraday_pnl: dict[str, Decimal] = {}
         self._unknown_after_accept_once: set[str] = set()
         self._unknown_before_accept_once: set[str] = set()
         self._unknown_fired: set[str] = set()
@@ -1063,8 +1189,12 @@ class FakeBroker:
         return AccountSnapshot(
             account_id=self._account_id,
             status=self.account_status,
+            equity=self._equity,
+            last_equity=self._last_equity,
             buying_power=self._buying_power,
             cash=self._cash,
+            trading_blocked=self.trading_blocked,
+            account_blocked=self.account_blocked,
             observed_at_utc=self._clock(),
         )
 
@@ -1125,7 +1255,16 @@ class FakeBroker:
     def list_positions(self) -> tuple[PositionSnapshot, ...]:
         now = self._clock()
         return tuple(
-            PositionSnapshot(symbol, quantity, now)
+            PositionSnapshot(
+                symbol,
+                quantity,
+                now,
+                market_value=quantity
+                * self._position_marks.get(symbol, Decimal("100")),
+                unrealized_intraday_pnl=self._position_unrealized_intraday_pnl.get(
+                    symbol, Decimal("0")
+                ),
+            )
             for symbol, quantity in sorted(self._positions.items())
             if quantity != 0
         )
@@ -1210,6 +1349,8 @@ class FakeBroker:
         self._positions[current.symbol] = self._positions.get(
             current.symbol, Decimal("0")
         ) + direction
+        self._position_marks[current.symbol] = price
+        self._position_unrealized_intraday_pnl.setdefault(current.symbol, Decimal("0"))
         updated = replace(
             current,
             state=OrderState.FILLED if final else OrderState.PARTIALLY_FILLED,
@@ -1245,4 +1386,7 @@ class FakeBroker:
         return order
 
     def inject_external_position(self, symbol: str, quantity: Decimal) -> None:
-        self._positions[require_symbol(symbol)] = finite_decimal(quantity, "quantity")
+        normalized = require_symbol(symbol)
+        self._positions[normalized] = finite_decimal(quantity, "quantity")
+        self._position_marks.setdefault(normalized, Decimal("100"))
+        self._position_unrealized_intraday_pnl.setdefault(normalized, Decimal("0"))

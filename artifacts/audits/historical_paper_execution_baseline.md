@@ -13,7 +13,7 @@ The first label is corroborated by an unchanged local decision journal, the orig
 
 ## Startup and execution path
 
-The user instructed Grok to run the bot once. Grok launched one bounded cycle from `C:\Users\mstin\code\alpaca_ai_bot` using the functional equivalent of:
+The user instructed Grok to run the bot once. Grok launched one bounded cycle from the repository root using the functional equivalent of:
 
 ```text
 python -c "from main import run_agent_cycle; run_agent_cycle()"

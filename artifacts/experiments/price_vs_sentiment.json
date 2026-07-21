@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "status": "IMPLEMENTED_AWAITING_HISTORICAL_DATASET",
+  "trial_count": 0,
+  "failed_trial_count": 0,
+  "price_only_result": null,
+  "sentiment_incremental_result": null,
+  "paper_fills_used_as_alpha_labels": false,
+  "edge_claim": "NO_EDGE_CLAIM",
+  "champion": "NO_TRADE",
+  "reason_codes": [
+    "NO_HISTORICAL_SESSION_FIXTURES_CAPTURED",
+    "MINIMUM_60_OUT_OF_SAMPLE_SESSIONS_NOT_MET",
+    "SENTIMENT_EVIDENCE_NOT_SUPPLIED"
+  ]
+}

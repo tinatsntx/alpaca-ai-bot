@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import inspect
+import textwrap
 import unittest
+from unittest.mock import patch
 
 import alpaca_bot.broker as broker_module
 from alpaca_bot.broker import (
@@ -1241,6 +1245,67 @@ class _QueueOpener:
 
 
 class ConcreteAdapterContractTests(ExecutionFixture):
+    def setUp(self) -> None:
+        # These contract tests replace the opener before every read.  Keep the
+        # global CI network guard enabled everywhere else while explicitly
+        # admitting this deterministic, network-free fake boundary.
+        offline = patch.dict("os.environ", {"AAB4_CI_OFFLINE": ""})
+        offline.start()
+        self.addCleanup(offline.stop)
+        super().setUp()
+
+    def test_offline_ci_blocks_every_credentialed_client_construction_boundary(self) -> None:
+        secret = "must-never-appear"
+        with patch.dict("os.environ", {"AAB4_CI_OFFLINE": "true"}):
+            constructors = (
+                lambda: AlpacaPaperPreflightClient(
+                    api_key="fake-key", secret_key=secret
+                ),
+                lambda: broker_module.AlpacaPaperExecutionAdapter(
+                    api_key="fake-key",
+                    secret_key=secret,
+                    safety_guard=None,  # type: ignore[arg-type]
+                    lease=None,  # type: ignore[arg-type]
+                    arm_token=None,  # type: ignore[arg-type]
+                    timeout_seconds=1,
+                    _construction_token=object(),
+                ),
+            )
+            for construct in constructors:
+                with self.subTest(boundary=construct), self.assertRaises(
+                    ConfigurationError
+                ) as raised:
+                    construct()
+                self.assertIn("offline CI", str(raised.exception))
+                self.assertNotIn(secret, str(raised.exception))
+
+            with self.assertRaises(ConfigurationError) as factory_guard:
+                broker_module._require_credentialed_clients_enabled()
+            self.assertNotIn(secret, str(factory_guard.exception))
+
+        # Structural proof keeps the mutation factory out of test call sites:
+        # its first executable statement must be the same runtime guard tested
+        # above, before rotation, lease, account, credential, or SDK handling.
+        factory_tree = ast.parse(
+            textwrap.dedent(inspect.getsource(broker_module.create_armed_paper_broker))
+        )
+        factory = factory_tree.body[0]
+        self.assertIsInstance(factory, (ast.FunctionDef, ast.AsyncFunctionDef))
+        statements = factory.body  # type: ignore[union-attr]
+        first = statements[1] if isinstance(statements[0], ast.Expr) else statements[0]
+        self.assertIsInstance(first, ast.Expr)
+        self.assertIsInstance(first.value, ast.Call)  # type: ignore[union-attr]
+        self.assertEqual(
+            "_require_credentialed_clients_enabled",
+            first.value.func.id,  # type: ignore[union-attr]
+        )
+
+        for value in ("TRUE", "1", " true", "true ", ""):
+            with self.subTest(value=value), patch.dict(
+                "os.environ", {"AAB4_CI_OFFLINE": value}
+            ):
+                broker_module._require_credentialed_clients_enabled()
+
     def test_read_only_preflight_truth_is_strict_and_fixed_origin(self) -> None:
         adapter = AlpacaPaperPreflightClient(
             api_key="fake-key", secret_key="fake-secret"
@@ -1251,8 +1316,12 @@ class ConcreteAdapterContractTests(ExecutionFixture):
                 {
                     "id": ACCOUNT_ID,
                     "status": "ACTIVE",
+                    "equity": "100000",
+                    "last_equity": "100000",
                     "buying_power": "100000",
                     "cash": "0",
+                    "trading_blocked": False,
+                    "account_blocked": False,
                 },
             ),
             _FakeResponse(
@@ -1281,7 +1350,10 @@ class ConcreteAdapterContractTests(ExecutionFixture):
         clock = adapter.get_clock()
         asset = adapter.get_asset("SPY")
         self.assertEqual(Decimal("0"), account.cash)
+        self.assertEqual(Decimal("100000"), account.equity)
+        self.assertEqual(Decimal("100000"), account.last_equity)
         self.assertEqual(Decimal("100000"), account.buying_power)
+        self.assertTrue(account.order_entry_eligible)
         self.assertTrue(clock.is_open)
         self.assertEqual("us_equity", asset.asset_class)
         self.assertTrue(asset.tradable)
@@ -1308,14 +1380,71 @@ class ConcreteAdapterContractTests(ExecutionFixture):
                     {
                         "id": ACCOUNT_ID,
                         "status": "ACTIVE",
+                        "equity": "1",
+                        "last_equity": "1",
                         "buying_power": "1",
                         "cash": "1",
+                        "trading_blocked": False,
+                        "account_blocked": False,
                     },
                 )
             ]
         )
         with self.assertRaises(BrokerError):
             adapter.get_account()
+
+    def test_account_risk_fields_fail_closed_when_missing_invalid_or_inconsistent(self) -> None:
+        valid = {
+            "id": ACCOUNT_ID,
+            "status": "ACTIVE",
+            "equity": "100000",
+            "last_equity": "99000",
+            "buying_power": "200000",
+            "cash": "50000",
+            "trading_blocked": False,
+            "account_blocked": False,
+        }
+        malformed = (
+            {key: value for key, value in valid.items() if key != "equity"},
+            {key: value for key, value in valid.items() if key != "last_equity"},
+            {key: value for key, value in valid.items() if key != "trading_blocked"},
+            {**valid, "equity": "NaN"},
+            {**valid, "last_equity": "Infinity"},
+            {**valid, "trading_blocked": "false"},
+            {**valid, "account_blocked": "false"},
+            {**valid, "account_blocked": True, "trading_blocked": False},
+            {**valid, "equity": "0", "cash": "1", "buying_power": "1"},
+        )
+        for payload in malformed:
+            with self.subTest(payload_keys=sorted(payload)):
+                adapter = AlpacaPaperPreflightClient(
+                    api_key="fake-key", secret_key="fake-secret"
+                )
+                adapter._opener = _QueueOpener(  # type: ignore[attr-defined]
+                    [_FakeResponse(PAPER_TRADING_HOST + "/v2/account", payload)]
+                )
+                with self.assertRaises(BrokerError):
+                    adapter.get_account()
+
+    def test_optional_account_blocked_field_remains_typed_and_fail_closed(self) -> None:
+        payload = {
+            "id": ACCOUNT_ID,
+            "status": "ACTIVE",
+            "equity": "100000",
+            "last_equity": "99000",
+            "buying_power": "200000",
+            "cash": "50000",
+            "trading_blocked": False,
+        }
+        adapter = AlpacaPaperPreflightClient(
+            api_key="fake-key", secret_key="fake-secret"
+        )
+        adapter._opener = _QueueOpener(  # type: ignore[attr-defined]
+            [_FakeResponse(PAPER_TRADING_HOST + "/v2/account", payload)]
+        )
+        account = adapter.get_account()
+        self.assertIsNone(account.account_blocked)
+        self.assertTrue(account.order_entry_eligible)
 
     def test_asset_response_must_bind_requested_symbol_and_equity_class(self) -> None:
         malformed = (
@@ -1447,6 +1576,8 @@ class ConcreteAdapterContractTests(ExecutionFixture):
         )
         account = broker.get_account()
         self.assertEqual(Decimal("0"), account.cash)
+        self.assertEqual(Decimal("100000"), account.equity)
+        self.assertEqual(Decimal("100000"), account.last_equity)
         self.assertEqual(Decimal("100000"), account.buying_power)
         self.assertTrue(broker.get_clock().is_open)
         self.assertTrue(broker.get_asset("SPY").fractionable)

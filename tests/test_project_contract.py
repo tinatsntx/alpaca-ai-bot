@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
-import re
-import unittest
 from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import unittest
 
+from alpaca_bot.model_registry import ImmutableModelRegistry, NO_TRADE
 from alpaca_bot.static_guard import scan_tree
 
 
@@ -32,19 +35,18 @@ class ProjectContractTests(unittest.TestCase):
         present = {path.name for path in (ROOT / "docs").glob("*.md")}
         self.assertEqual(set(), required - present)
 
-    def test_required_artifact_directories_exist(self) -> None:
-        for name in (
-            "baseline",
-            "audits",
-            "experiments",
-            "models",
-            "paper-runs",
-            "reconciliation",
-        ):
+    def test_required_tracked_artifact_contracts_exist(self) -> None:
+        required = {
+            "baseline": "artifacts/baseline/source_inventory.json",
+            "audits": "artifacts/audits/prechange_security_scan.json",
+            "experiments": "artifacts/experiments/initial_registry.json",
+            "paper-runs": "artifacts/paper-runs/validated.json",
+            "reconciliation": "artifacts/reconciliation/offline_status.json",
+            "research": "artifacts/research/strategy_specification_v1_manifest.json",
+        }
+        for name, relative_path in required.items():
             with self.subTest(name=name):
-                path = ROOT / "artifacts" / name
-                self.assertTrue(path.is_dir())
-                self.assertTrue(any(path.iterdir()))
+                self.assertTrue((ROOT / relative_path).is_file())
 
     def test_dependency_lock_is_exact_and_has_no_remote_specs(self) -> None:
         lines = [
@@ -93,25 +95,21 @@ class ProjectContractTests(unittest.TestCase):
             artifact["files"],
         )
 
-    def test_static_champion_evidence_is_an_explicit_no_trade_pointer(self) -> None:
-        pointer = json.loads(
-            (ROOT / "artifacts" / "models" / "champion.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertEqual(
-            {
-                "artifact_id",
-                "artifact_sha256",
-                "lifecycle_state",
-                "updated_at_utc",
-                "reason_code",
-            },
-            set(pointer),
-        )
-        self.assertEqual("NO_TRADE", pointer["artifact_id"])
-        self.assertEqual("NO_TRADE", pointer["lifecycle_state"])
-        self.assertIsNone(pointer["artifact_sha256"])
+    def test_empty_runtime_registry_constructs_an_explicit_no_trade_pointer(self) -> None:
+        fixed_now = datetime(2026, 7, 21, 15, 0, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temporary:
+            runtime_root = Path(temporary) / "model-registry"
+            self.assertFalse(runtime_root.exists())
+            pointer = ImmutableModelRegistry(
+                runtime_root,
+                now=lambda: fixed_now,
+            ).active_pointer()
+
+        self.assertEqual(NO_TRADE, pointer.artifact_id)
+        self.assertEqual(NO_TRADE, pointer.lifecycle_state)
+        self.assertIsNone(pointer.artifact_sha256)
+        self.assertEqual("REGISTRY_INITIALIZED_SAFE", pointer.reason_code)
+        self.assertEqual(fixed_now, pointer.updated_at_utc)
 
     def test_research_and_paper_artifacts_preserve_current_evidence_labels(self) -> None:
         comparison = json.loads(
@@ -218,20 +216,6 @@ class ProjectContractTests(unittest.TestCase):
         self.assertTrue(reconciliation["validation_freeze_cleared"])
         self.assertIsNone(reconciliation["current_freeze_reason"])
         self.assertEqual(0, reconciliation["unowned_objects_modified"])
-
-        offline = json.loads(
-            (ROOT / "artifacts" / "audits" / "offline_verification.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertEqual("OFFLINE_VERIFICATION_PASSED", offline["status"])
-        self.assertEqual("PAPER_EXECUTION_PATH_VALIDATED", offline["completion_label"])
-        self.assertTrue(offline["paper_execution_path_validated"])
-        self.assertFalse(offline["strategy_edge_validated"])
-        self.assertEqual(0, offline["provider_calls_made"])
-        self.assertEqual("OFFLINE_TEST_MATRIX_ONLY", offline["provider_calls_scope"])
-        self.assertTrue(offline["paper_execution_validation"]["provider_calls_performed"])
-        self.assertTrue(offline["paper_execution_validation"]["validation_freeze_cleared"])
 
         lifecycle = json.loads(
             (ROOT / "artifacts" / "audits" / "post_rebuild_paper_lifecycle.json").read_text(

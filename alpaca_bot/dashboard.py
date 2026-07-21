@@ -1,0 +1,1250 @@
+"""Loopback-only, read-only operator dashboard.
+
+The dashboard turns sanitized runtime and research artifacts into a compact
+operator view.  It deliberately has no order-entry route.  The existing local
+kill-switch endpoint remains opt-in for callers that explicitly enable it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import secrets
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
+
+
+_SENSITIVE_PARTS = ("secret", "token", "credential", "api_key", "account_id")
+_SAFE_DISCLOSURE_FLAGS = frozenset(
+    {"secret_values_included", "credential_values_included"}
+)
+_UNKNOWN = "UNKNOWN"
+_NOT_RUN = "NOT_RUN"
+_NOT_ACTIVE = "NOT_ACTIVE"
+_RESEARCH_METRIC_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "sessions": ("sessions", "session_count", "oos_sessions"),
+    "closed_trades": ("closed_trades", "closed_trade_count", "round_trips"),
+    "unclosed_trades": ("unclosed_trades", "unclosed_trade_count", "open_trades"),
+    "net_pnl": ("net_pnl", "net_profit", "pnl"),
+    "return_proxy": ("return_proxy", "net_return", "return"),
+    "win_rate": ("win_rate", "winning_trade_rate"),
+    "max_drawdown": ("max_drawdown", "max_drawdown_pct"),
+    "fill_rate": ("fill_rate", "simulated_fill_rate"),
+    "sentiment_delta": (
+        "sentiment_delta",
+        "incremental_delta",
+        "incremental_return_delta",
+        "pnl_delta",
+    ),
+    "sentiment_coverage": ("sentiment_coverage", "coverage", "coverage_rate"),
+}
+
+
+def redact(value: object, key: str = "") -> object:
+    lowered = key.lower()
+    if lowered in _SAFE_DISCLOSURE_FLAGS and isinstance(value, bool):
+        return value
+    if any(part in lowered for part in _SENSITIVE_PARTS):
+        if value in (None, ""):
+            return value
+        digest = hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:10]
+        return f"[REDACTED:{digest}]"
+    if isinstance(value, Mapping):
+        return {str(k): redact(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(item) for item in value]
+    return value
+
+
+def _mapping(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _items(value: object) -> Sequence[object]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return value
+    return ()
+
+
+def _first(*values: object, default: object = None) -> object:
+    for value in values:
+        if value is not None and value != "":
+            return value
+    return default
+
+
+def _count(*values: object) -> int | None:
+    value = _first(*values)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _status(value: object, fallback: str = _UNKNOWN) -> str:
+    if value is None or value == "":
+        return fallback
+    return str(value).strip().upper().replace(" ", "_")
+
+
+def _lookup(
+    sources: Sequence[Mapping[str, object]],
+    names: Sequence[str],
+    *,
+    missing: object = _UNKNOWN,
+    explicit_none: object = _UNKNOWN,
+) -> object:
+    """Return the first explicitly recorded value without fabricating evidence."""
+
+    for source in sources:
+        for name in names:
+            if name not in source:
+                continue
+            value = source[name]
+            return explicit_none if value is None or value == "" else value
+    return missing
+
+
+def _decimal_product(left: object, right: object) -> object:
+    """Derive a display-only dollar limit from two persisted numeric facts."""
+
+    if left in (None, "", _UNKNOWN, _NOT_ACTIVE) or right in (
+        None,
+        "",
+        _UNKNOWN,
+        _NOT_ACTIVE,
+    ):
+        return _UNKNOWN if _UNKNOWN in (left, right) else _NOT_ACTIVE
+    if isinstance(left, bool) or isinstance(right, bool):
+        return _UNKNOWN
+    try:
+        product = Decimal(str(left)) * Decimal(str(right))
+    except (InvalidOperation, ValueError):
+        return _UNKNOWN
+    if not product.is_finite():
+        return _UNKNOWN
+    return format(product, "f")
+
+
+def _normalize_champion(snapshot: Mapping[str, object]) -> dict[str, object]:
+    models = _mapping(snapshot.get("models"))
+    champion = _first(snapshot.get("champion"), models.get("champion"))
+    if isinstance(champion, Mapping):
+        return {
+            "artifact_id": _first(champion.get("artifact_id"), champion.get("id"), default=_UNKNOWN),
+            "lifecycle_state": _status(
+                _first(champion.get("lifecycle_state"), champion.get("state")),
+                _UNKNOWN,
+            ),
+            "reason_code": _first(champion.get("reason_code"), champion.get("reason")),
+            "artifact_sha256": champion.get("artifact_sha256"),
+            "updated_at_utc": champion.get("updated_at_utc"),
+            "source": _first(snapshot.get("champion_source"), champion.get("source"), default=_UNKNOWN),
+        }
+    label = _first(champion, default="NO_TRADE")
+    return {
+        "artifact_id": label,
+        "lifecycle_state": _status(label, "NO_TRADE"),
+        "reason_code": None,
+        "artifact_sha256": None,
+        "updated_at_utc": None,
+        "source": _first(snapshot.get("champion_source"), default=_UNKNOWN),
+    }
+
+
+def _normalize_challengers(snapshot: Mapping[str, object]) -> list[dict[str, object]]:
+    models = _mapping(snapshot.get("models"))
+    raw = _first(snapshot.get("challengers"), models.get("challengers"), default=[])
+    challengers: list[dict[str, object]] = []
+    for item in _items(raw):
+        if isinstance(item, Mapping):
+            challengers.append(
+                {
+                    "artifact_id": _first(item.get("artifact_id"), item.get("id"), default=_UNKNOWN),
+                    "lifecycle_state": _status(
+                        _first(item.get("lifecycle_state"), item.get("state")),
+                        _UNKNOWN,
+                    ),
+                    "score": _first(
+                        item.get("score"), item.get("utility"), item.get("oos_utility")
+                    ),
+                    "reason_code": _first(item.get("reason_code"), item.get("reason")),
+                }
+            )
+        else:
+            challengers.append(
+                {
+                    "artifact_id": str(item),
+                    "lifecycle_state": _UNKNOWN,
+                    "score": None,
+                    "reason_code": None,
+                }
+            )
+    return challengers
+
+
+def _failed_gates(snapshot: Mapping[str, object]) -> list[str]:
+    models = _mapping(snapshot.get("models"))
+    promotion = _mapping(snapshot.get("promotion"))
+    raw = _first(
+        snapshot.get("gates"),
+        snapshot.get("gate_failures"),
+        models.get("gates"),
+        promotion.get("gates"),
+        default=[],
+    )
+    failed: list[str] = []
+    for gate in _items(raw):
+        if isinstance(gate, Mapping):
+            if gate.get("passed") is True:
+                continue
+            label = _first(
+                gate.get("reason_code"), gate.get("gate"), gate.get("name"), gate.get("status")
+            )
+            if label is not None:
+                failed.append(str(label))
+        elif gate not in (None, ""):
+            failed.append(str(gate))
+    return list(dict.fromkeys(failed))
+
+
+def _metric_result(value: object, *, sessions: object = None) -> dict[str, object]:
+    canonical: dict[str, object] = {name: None for name in _RESEARCH_METRIC_ALIASES}
+    if sessions is not None:
+        canonical["sessions"] = sessions
+    if value is None:
+        return {"status": _NOT_RUN, "metrics": canonical}
+    if isinstance(value, Mapping):
+        explicit_metrics = _mapping(value.get("metrics"))
+        summary = _mapping(value.get("summary"))
+        combined = {**summary, **explicit_metrics, **value}
+        for name, aliases in _RESEARCH_METRIC_ALIASES.items():
+            canonical[name] = _first(*(combined.get(alias) for alias in aliases))
+        if canonical["sessions"] is None and sessions is not None:
+            canonical["sessions"] = sessions
+        extras = {
+            str(key): item
+            for key, item in combined.items()
+            if key not in {"status", "result", "reason_codes", "metrics", "summary"}
+            and not any(key in aliases for aliases in _RESEARCH_METRIC_ALIASES.values())
+            and not isinstance(item, (Mapping, list, tuple))
+        }
+        return {
+            "status": _status(_first(value.get("status"), value.get("result")), "AVAILABLE"),
+            "metrics": {**canonical, **extras},
+            "reason_codes": list(_items(value.get("reason_codes"))),
+        }
+    return {"status": _status(value, "AVAILABLE"), "metrics": canonical}
+
+
+def _normalize_scenarios(
+    research: Mapping[str, object],
+    comparison: Mapping[str, object],
+    price_value: object,
+    sentiment_value: object,
+) -> list[dict[str, object]]:
+    raw_direct = _first(
+        research.get("scenarios"), comparison.get("scenarios"), default={}
+    )
+    if _items(raw_direct):
+        rows: list[dict[str, object]] = []
+        for item in _items(raw_direct):
+            row = _mapping(item)
+            name = row.get("scenario")
+            if name is None:
+                continue
+            rows.append(
+                {
+                    "scenario": str(name),
+                    "price_only": _metric_result(
+                        _first(
+                            row.get("price_only"),
+                            row.get("aggregate"),
+                            row.get("baseline"),
+                        )
+                    ),
+                    "sentiment_incremental": _metric_result(
+                        _first(
+                            row.get("sentiment_incremental"),
+                            row.get("sentiment"),
+                        )
+                    ),
+                }
+            )
+        return rows
+    direct = _mapping(raw_direct)
+    price_scenarios = _mapping(_mapping(price_value).get("scenarios"))
+    sentiment_scenarios = _mapping(_mapping(sentiment_value).get("scenarios"))
+    names = list(dict.fromkeys([*direct.keys(), *price_scenarios.keys(), *sentiment_scenarios.keys()]))
+    rows: list[dict[str, object]] = []
+    for name in names:
+        combined = _mapping(direct.get(name))
+        price = _first(
+            combined.get("price_only"), combined.get("baseline"), price_scenarios.get(name)
+        )
+        sentiment = _first(
+            combined.get("sentiment_incremental"),
+            combined.get("sentiment"),
+            sentiment_scenarios.get(name),
+        )
+        rows.append(
+            {
+                "scenario": str(name),
+                "price_only": _metric_result(price),
+                "sentiment_incremental": _metric_result(sentiment),
+            }
+        )
+    return rows
+
+
+def _normalize_research(snapshot: Mapping[str, object]) -> dict[str, object]:
+    research = _mapping(snapshot.get("research"))
+    evidence = _mapping(research.get("evidence"))
+    runtime_report_available = bool(
+        research.get("report_sha256")
+        or research.get("result_sha256")
+        or research.get("trial_id")
+    )
+    experiments = _mapping(
+        _first(snapshot.get("experiments"), research.get("experiments"), default={})
+    )
+    comparison = _mapping(
+        _first(
+            snapshot.get("price_vs_sentiment"),
+            research.get("price_vs_sentiment"),
+            research.get("comparison"),
+            default={},
+        )
+    )
+    trial_rows = _items(experiments.get("trials"))
+    total = _count(
+        research.get("trial_count"),
+        1 if runtime_report_available and research.get("trial_id") else None,
+        experiments.get("trial_count"),
+        len(trial_rows) if trial_rows else None,
+    )
+    failures = _count(
+        research.get("failed_trial_count"), experiments.get("failed_trial_count")
+    )
+    status = _status(
+        _first(
+            research.get("status") if runtime_report_available else None,
+            comparison.get("status"),
+            research.get("status"),
+            experiments.get("result"),
+        ),
+        _NOT_RUN,
+    )
+    raw_sessions = _first(
+        research.get("session_count"),
+        research.get("sessions"),
+        evidence.get("observed_sessions"),
+        len(_items(research.get("fixtures"))) or None,
+        comparison.get("session_count"),
+        comparison.get("sessions"),
+    )
+    sessions = len(raw_sessions) if _items(raw_sessions) else raw_sessions
+    base_aggregate: object = None
+    for scenario in _items(research.get("scenarios")):
+        row = _mapping(scenario)
+        if str(row.get("scenario", "")).lower() == "base":
+            base_aggregate = row.get("aggregate")
+            break
+    price_value = _first(
+        research.get("price_only"),
+        base_aggregate,
+        comparison.get("price_only_result"),
+        comparison.get("price_only"),
+    )
+    sentiment_value = _first(
+        research.get("sentiment_incremental"),
+        comparison.get("sentiment_incremental_result"),
+        comparison.get("sentiment"),
+    )
+    generic_scalars = {
+        str(key): value
+        for key, value in research.items()
+        if isinstance(value, (str, int, float, bool)) or value is None
+    }
+    return {
+        "status": status,
+        "report_status": _status(
+            _first(
+                research.get("report_status"),
+                research.get("status") if runtime_report_available else None,
+                comparison.get("report_status"),
+                status,
+            ),
+            _NOT_RUN,
+        ),
+        "report_sha256": _first(
+            research.get("report_sha256"),
+            research.get("result_sha256"),
+            comparison.get("report_sha256"),
+            comparison.get("result_sha256"),
+        ),
+        "sessions": sessions,
+        "trial_count": total,
+        "failed_trial_count": failures,
+        "price_only": _metric_result(price_value, sessions=sessions),
+        "sentiment_incremental": _metric_result(sentiment_value, sessions=sessions),
+        "scenarios": _normalize_scenarios(
+            research, comparison, price_value, sentiment_value
+        ),
+        "scalar_metrics": generic_scalars,
+        "edge_claim": _first(
+            evidence.get("edge_claim"),
+            research.get("edge_claim"),
+            comparison.get("edge_claim"),
+            default=_UNKNOWN,
+        ),
+        "paper_fills_used_as_alpha_labels": _first(
+            research.get("paper_fills_used_as_alpha_labels"),
+            comparison.get("paper_fills_used_as_alpha_labels"),
+            default=_UNKNOWN,
+        ),
+        "reason_codes": list(
+            _items(
+                _first(
+                    evidence.get("reason_codes") if runtime_report_available else None,
+                    research.get("reason_codes"),
+                    comparison.get("reason_codes"),
+                    default=[],
+                )
+            )
+        ),
+    }
+
+
+def _normalize_meta_training(snapshot: Mapping[str, object]) -> dict[str, object]:
+    source = _mapping(snapshot.get("meta_training"))
+    dataset = _mapping(snapshot.get("meta_dataset"))
+    evidence = _mapping(source.get("evidence"))
+    test_metrics = _mapping(source.get("test_metrics"))
+    test_overall = _mapping(test_metrics.get("overall"))
+    baseline_metrics = _mapping(source.get("baseline_test_metrics"))
+    baseline_overall = _mapping(baseline_metrics.get("overall"))
+    return {
+        "status": _status(source.get("status"), _NOT_RUN),
+        "artifact_id": source.get("artifact_id"),
+        "artifact_sha256": source.get("artifact_sha256"),
+        "authority": _first(source.get("authority"), default=_UNKNOWN),
+        "evidence_eligible": evidence.get("eligible"),
+        "reason_codes": list(_items(evidence.get("reason_codes"))),
+        "test_count": _count(test_overall.get("count")),
+        "test_log_loss": test_overall.get("log_loss"),
+        "test_utility": test_overall.get("utility"),
+        "baseline_log_loss": baseline_overall.get("log_loss"),
+        "baseline_utility": baseline_overall.get("utility"),
+        "automatic_promotion": source.get("automatic_promotion"),
+        "dataset_status": _status(dataset.get("status"), _NOT_RUN),
+        "dataset_observations": _count(dataset.get("observation_count")),
+        "dataset_no_candidate_sessions": _count(
+            dataset.get("no_candidate_session_count")
+        ),
+        "dataset_sha256": dataset.get("dataset_sha256"),
+        "label_source": dataset.get("label_source"),
+        "paper_fills_used_as_labels": dataset.get("paper_fills_used_as_labels"),
+    }
+
+
+def _normalize_historical_capture(snapshot: Mapping[str, object]) -> dict[str, object]:
+    source = _mapping(snapshot.get("historical_capture"))
+    session = _mapping(source.get("session"))
+    fixture = _mapping(source.get("fixture"))
+    counts = _mapping(source.get("source_counts"))
+    return {
+        "status": _status(source.get("status"), _NOT_RUN),
+        "classification": _first(source.get("classification"), default=_UNKNOWN),
+        "session_date": _first(session.get("date"), source.get("session_date")),
+        "symbol": source.get("symbol"),
+        "feed": source.get("feed"),
+        "is_early_close": session.get("is_early_close"),
+        "bars": _count(counts.get("bars")),
+        "quotes": _count(counts.get("quotes")),
+        "selected_quotes": _count(counts.get("selected_quotes")),
+        "fixture_events": _count(fixture.get("event_count")),
+        "fixture_sha256": fixture.get("sha256"),
+    }
+
+
+def _normalize_pipeline(snapshot: Mapping[str, object]) -> dict[str, object]:
+    pipeline = _mapping(snapshot.get("pipeline"))
+    replay = _mapping(snapshot.get("replay"))
+    source = pipeline or replay or snapshot
+    counts = {
+        "candidates": _count(source.get("candidate_count"), source.get("candidates")),
+        "risk_decisions": _count(
+            source.get("risk_decision_count"), source.get("risk_decisions")
+        ),
+        "intents": _count(source.get("intent_count"), source.get("intents")),
+        "executions": _count(source.get("execution_count"), source.get("executions")),
+    }
+    available = any(value is not None for value in counts.values())
+    return {
+        "status": _status(source.get("status"), "AVAILABLE" if available else _NOT_RUN),
+        **counts,
+        "determinism_verified": source.get("determinism_verified"),
+        "scenario": source.get("scenario"),
+        "result_sha256": source.get("result_sha256"),
+    }
+
+
+def _normalize_market(snapshot: Mapping[str, object]) -> dict[str, object]:
+    market = _mapping(snapshot.get("market"))
+    clock = _mapping(_first(snapshot.get("market_clock"), market.get("clock"), default={}))
+    freshness = _mapping(
+        _first(snapshot.get("data_freshness"), market.get("data_freshness"), default={})
+    )
+    feed = _first(snapshot.get("feed"), market.get("feed"))
+    if isinstance(feed, Mapping):
+        feed_name = _first(feed.get("name"), feed.get("feed"), feed.get("provider"))
+        feed_status = _status(feed.get("status"), _UNKNOWN)
+    else:
+        feed_name = feed
+        feed_status = _status(market.get("feed_status"), _UNKNOWN)
+    session_status: object = _first(clock.get("status"), market.get("session"))
+    if session_status is None and isinstance(clock.get("is_open"), bool):
+        session_status = "OPEN" if clock["is_open"] else "CLOSED"
+    return {
+        "feed": _first(feed_name, default=_UNKNOWN),
+        "feed_status": feed_status,
+        "session": _status(session_status, _UNKNOWN),
+        "next_open_utc": _first(clock.get("next_open_utc"), clock.get("next_open")),
+        "next_close_utc": _first(clock.get("next_close_utc"), clock.get("next_close")),
+        "freshness_status": _status(freshness.get("status"), _UNKNOWN),
+        "age_seconds": _first(freshness.get("age_seconds"), freshness.get("lag_seconds")),
+        "observed_at_utc": _first(
+            freshness.get("observed_at_utc"), freshness.get("as_of_utc")
+        ),
+    }
+
+
+def _normalize_scheduler(snapshot: Mapping[str, object]) -> dict[str, object]:
+    scheduler = _mapping(snapshot.get("scheduler"))
+    raw_jobs = _first(scheduler.get("jobs"), snapshot.get("scheduler_jobs"), default=[])
+    jobs: list[dict[str, object]] = []
+    for item in _items(raw_jobs):
+        if not isinstance(item, Mapping):
+            continue
+        result = _mapping(item.get("result"))
+        jobs.append(
+            {
+                "job_name": _first(item.get("job_name"), item.get("name"), default=_UNKNOWN),
+                "status": _status(_first(item.get("status"), result.get("status")), _UNKNOWN),
+                "scheduled_for_utc": _first(
+                    item.get("scheduled_for_utc"), item.get("scheduled_for")
+                ),
+                "finished_at_utc": item.get("finished_at_utc"),
+                "reused": item.get("reused"),
+                "trial_count": _count(result.get("trial_count")),
+                "failed_trial_count": _count(result.get("failed_trial_count")),
+                "labels_finalized": _count(result.get("labels_finalized")),
+            }
+        )
+    explicit_status = _first(scheduler.get("status"), snapshot.get("scheduler_status"))
+    latest_status = jobs[-1]["status"] if jobs else None
+    return {
+        "status": _status(_first(explicit_status, latest_status), _NOT_RUN),
+        "job_count": len(jobs),
+        "jobs": jobs,
+    }
+
+
+def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
+    source = _mapping(snapshot.get("autonomy"))
+    control = _mapping(source.get("control_plane"))
+    full = _mapping(source.get("full_autonomy"))
+    work = _mapping(source.get("phase_work"))
+    receipt = _mapping(work.get("latest_receipt"))
+    return {
+        "status": _status(source.get("status"), _NOT_RUN),
+        "state": _status(source.get("state"), "BOOTSTRAP_REQUIRED"),
+        "strategy_specification": _first(
+            source.get("strategy_specification"), default="FROZEN_V1"
+        ),
+        "paper_execution_path": _status(
+            source.get("paper_execution_path"), _UNKNOWN
+        ),
+        "deterministic_canary": _status(
+            source.get("deterministic_canary"), "BOOTSTRAP_REQUIRED"
+        ),
+        "adaptive_shadow": _status(source.get("adaptive_shadow"), "NOT_ACTIVE"),
+        "adaptive_champion": _status(
+            source.get("adaptive_champion"), "SHADOW_ONLY"
+        ),
+        "autonomous_scheduler": _status(
+            source.get("autonomous_scheduler"), "NOT_INSTALLED"
+        ),
+        "paper_order_authority": _status(
+            source.get("paper_order_authority"), "DISABLED"
+        ),
+        "live_money_authority": _status(
+            source.get("live_money_authority"), "STRUCTURALLY_FORBIDDEN"
+        ),
+        "edge_claim": _status(source.get("edge_claim"), "NO_EDGE_CLAIM"),
+        "control_plane": _status(control.get("status"), "NOT_ACTIVE"),
+        "full_autonomy": _status(full.get("status"), "NOT_PROVEN"),
+        "full_autonomy_reason": _first(full.get("reason_code")),
+        "due_job_count": _count(work.get("due_job_count")),
+        "latest_phase": _first(receipt.get("phase")),
+        "latest_reason": _first(receipt.get("reason_code")),
+    }
+
+
+def _normalize_reconciliation(snapshot: Mapping[str, object]) -> dict[str, object]:
+    source = _mapping(snapshot.get("reconciliation"))
+    exposure = _mapping(_first(snapshot.get("owned_exposure"), source.get("owned_exposure"), default={}))
+    return {
+        "status": _status(source.get("status"), _NOT_RUN),
+        "runtime_ledger_created": source.get("runtime_ledger_created"),
+        "broker_truth_queried": source.get("broker_truth_queried"),
+        "owned_open_orders": _first(
+            source.get("local_owned_open_orders"),
+            source.get("owned_open_orders"),
+            exposure.get("open_orders"),
+        ),
+        "owned_positions": _first(
+            source.get("local_owned_positions"),
+            source.get("owned_positions"),
+            exposure.get("positions"),
+        ),
+        "owned_quantity": _first(source.get("owned_quantity"), exposure.get("quantity")),
+        "owned_gross_exposure": _first(
+            source.get("owned_gross_exposure"), exposure.get("gross_exposure")
+        ),
+        "cleanup_attempted": source.get("cleanup_attempted"),
+        "reason_code": source.get("reason_code"),
+    }
+
+
+def _normalize_risk_budget(snapshot: Mapping[str, object]) -> dict[str, object]:
+    """Build a sanitized, read-only V8 risk-budget evidence view.
+
+    The view accepts the persisted ``RiskBudgetSnapshot`` and
+    ``PercentEquityRiskDecision`` shapes, plus their common envelope names. It
+    never exposes account identity and never treats configured policy as proof
+    that a risk budget is active.
+    """
+
+    risk = _mapping(snapshot.get("risk"))
+
+    budget: Mapping[str, object] = {}
+    for candidate in (
+        risk.get("risk_budget_snapshot"),
+        risk.get("risk_budget"),
+        snapshot.get("risk_budget_snapshot"),
+        snapshot.get("risk_budget"),
+    ):
+        mapped = _mapping(candidate)
+        if mapped:
+            budget = mapped
+            break
+    if not budget and any(
+        key in risk
+        for key in (
+            "start_of_day_equity",
+            "current_equity",
+            "risk_equity",
+            "active_risk_stage",
+            "total_account_open_risk",
+        )
+    ):
+        budget = risk
+
+    policy: Mapping[str, object] = {}
+    for candidate in (
+        budget.get("risk_policy"),
+        risk.get("risk_policy"),
+        risk.get("policy"),
+        snapshot.get("risk_policy"),
+    ):
+        mapped = _mapping(candidate)
+        if mapped:
+            policy = mapped
+            break
+
+    decision: Mapping[str, object] = {}
+    for candidate in (
+        risk.get("percentage_risk_decision"),
+        risk.get("risk_decision"),
+        risk.get("decision"),
+        snapshot.get("percentage_risk_decision"),
+        snapshot.get("risk_decision"),
+        budget.get("decision"),
+    ):
+        mapped = _mapping(candidate)
+        if mapped:
+            decision = mapped
+            break
+
+    has_budget_evidence = bool(budget)
+    if has_budget_evidence:
+        status = _status(
+            _lookup((budget, risk), ("status", "risk_budget_status")),
+            "AVAILABLE",
+        )
+        if status == _UNKNOWN:
+            status = "AVAILABLE"
+    else:
+        status = _NOT_ACTIVE
+
+    budget_sources = (budget, risk)
+    policy_sources = (policy, budget, risk)
+    decision_sources = (decision, risk)
+
+    current_equity = _lookup(budget_sources, ("current_equity",))
+    start_equity = _lookup(
+        budget_sources,
+        ("start_of_day_equity", "start_equity", "starting_equity"),
+    )
+    effective_equity = _lookup(
+        budget_sources,
+        ("risk_equity", "effective_risk_equity", "effective_equity"),
+    )
+    paper_ceiling = _lookup(
+        budget_sources,
+        ("paper_risk_capital_ceiling", "paper_capital_ceiling"),
+        explicit_none=_NOT_ACTIVE,
+    )
+    risk_per_trade_pct = _lookup(
+        policy_sources,
+        ("risk_per_trade_pct",),
+    )
+    risk_per_trade_amount = _lookup(
+        decision_sources,
+        ("trade_risk_budget", "risk_per_trade_amount", "risk_per_trade_dollars"),
+    )
+    max_position_pct = _lookup(
+        policy_sources,
+        ("max_position_notional_pct", "max_position_pct"),
+    )
+    max_position_amount = _lookup(
+        decision_sources + budget_sources,
+        ("max_position_notional", "max_position_amount", "max_position_dollars"),
+    )
+    if max_position_amount == _UNKNOWN:
+        max_position_amount = _decimal_product(effective_equity, max_position_pct)
+
+    soft_daily_loss_pct = _lookup(
+        policy_sources,
+        ("soft_daily_loss_pct",),
+        explicit_none=_NOT_ACTIVE,
+    )
+    hard_daily_loss_pct = _lookup(policy_sources, ("hard_daily_loss_pct",))
+    soft_daily_loss_amount = _lookup(
+        decision_sources + budget_sources,
+        ("soft_daily_loss_amount", "soft_daily_loss_dollars"),
+        explicit_none=_NOT_ACTIVE,
+    )
+    if soft_daily_loss_amount == _UNKNOWN and soft_daily_loss_pct != _UNKNOWN:
+        soft_daily_loss_amount = _decimal_product(
+            effective_equity, soft_daily_loss_pct
+        )
+    hard_daily_loss_amount = _lookup(
+        decision_sources + budget_sources,
+        ("hard_daily_loss_amount", "hard_daily_loss_dollars"),
+    )
+    if hard_daily_loss_amount == _UNKNOWN:
+        hard_daily_loss_amount = _decimal_product(
+            effective_equity, hard_daily_loss_pct
+        )
+
+    active_stage = _lookup(
+        budget_sources,
+        ("active_risk_stage", "active_stage", "risk_stage"),
+        missing=_NOT_ACTIVE,
+    )
+    if active_stage == _NOT_ACTIVE and has_budget_evidence:
+        active_stage = _lookup((policy,), ("stage",), missing=_UNKNOWN)
+    if status in {_NOT_ACTIVE, "DISABLED"}:
+        active_stage = _NOT_ACTIVE
+
+    rejection_reasons = _lookup(
+        decision_sources,
+        ("reason_codes", "rejection_reasons", "risk_rejection_reasons"),
+        missing=_UNKNOWN if has_budget_evidence else _NOT_ACTIVE,
+    )
+    binding_caps = _lookup(
+        decision_sources,
+        ("binding_caps", "binding_cap"),
+        missing=_UNKNOWN if has_budget_evidence else _NOT_ACTIVE,
+    )
+    if isinstance(binding_caps, str) and binding_caps not in {
+        _UNKNOWN,
+        _NOT_ACTIVE,
+    }:
+        binding_cap: object = binding_caps
+    elif _items(binding_caps):
+        binding_cap = ", ".join(str(item) for item in _items(binding_caps))
+    else:
+        binding_cap = binding_caps
+
+    return {
+        "status": status,
+        "observed_at_utc": _lookup(budget_sources, ("observed_at_utc", "as_of_utc")),
+        "current_equity": current_equity,
+        "start_of_day_equity": start_equity,
+        "effective_risk_equity": effective_equity,
+        "paper_risk_capital_ceiling": paper_ceiling,
+        "buying_power": _lookup(budget_sources, ("buying_power",)),
+        "buying_power_role": "FINAL_BROKER_AVAILABILITY_CONSTRAINT_ONLY_NOT_INTENDED_DEPLOYMENT",
+        "active_risk_stage": active_stage,
+        "risk_per_trade_pct": risk_per_trade_pct,
+        "risk_per_trade_amount": risk_per_trade_amount,
+        "max_position_notional_pct": max_position_pct,
+        "max_position_notional_amount": max_position_amount,
+        "symbol_gross_exposure": _lookup(
+            budget_sources, ("symbol_gross_exposure",)
+        ),
+        "cluster_gross_exposure": _lookup(
+            budget_sources, ("cluster_gross_exposure",)
+        ),
+        "total_gross_exposure": _lookup(
+            budget_sources,
+            ("total_account_gross_exposure", "total_gross_exposure"),
+        ),
+        "symbol_open_risk": _lookup(budget_sources, ("symbol_open_risk",)),
+        "cluster_open_risk": _lookup(budget_sources, ("cluster_open_risk",)),
+        "total_open_risk": _lookup(
+            budget_sources,
+            ("total_account_open_risk", "total_open_risk"),
+        ),
+        "pending_order_risk": _lookup(
+            budget_sources, ("pending_order_risk", "pending_risk")
+        ),
+        "realized_session_pnl": _lookup(
+            budget_sources, ("realized_session_pnl", "realized_daily_pnl")
+        ),
+        "unrealized_session_pnl": _lookup(
+            budget_sources, ("unrealized_session_pnl", "unrealized_daily_pnl")
+        ),
+        "soft_daily_loss_pct": soft_daily_loss_pct,
+        "soft_daily_loss_amount": soft_daily_loss_amount,
+        "hard_daily_loss_pct": hard_daily_loss_pct,
+        "hard_daily_loss_amount": hard_daily_loss_amount,
+        "high_water_equity": _lookup(budget_sources, ("high_water_equity",)),
+        "current_drawdown": _lookup(
+            budget_sources, ("current_drawdown", "drawdown")
+        ),
+        "decision_action": _status(
+            _lookup(
+                decision_sources,
+                ("action", "decision_action"),
+                missing=_UNKNOWN if has_budget_evidence else _NOT_ACTIVE,
+            ),
+            _UNKNOWN if has_budget_evidence else _NOT_ACTIVE,
+        ),
+        "rejection_reasons": rejection_reasons,
+        "binding_caps": binding_caps,
+        "binding_cap": binding_cap,
+    }
+
+
+def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict[str, object]:
+    """Normalize heterogeneous persisted artifacts into one stable UI contract."""
+
+    paper = _mapping(
+        _first(snapshot.get("paper_validation"), snapshot.get("paper_safety"), default={})
+    )
+    risk = _mapping(snapshot.get("risk"))
+    blockers = list(_items(paper.get("blocked_preconditions")))
+    safety = {
+        "status": _status(
+            _first(snapshot.get("completion_label"), paper.get("status")), _UNKNOWN
+        ),
+        "mode": _first(snapshot.get("mode"), default="OFFLINE_BACKTEST"),
+        "paper_only": _first(snapshot.get("paper_only"), default=True),
+        "live_order_routing": _first(snapshot.get("live_order_routing"), default=False),
+        "kill_switch": killed,
+        "orders_submitted": _count(paper.get("orders_submitted")),
+        "paper_fills_observed": _count(paper.get("paper_fills_observed")),
+        "blocked_preconditions": blockers,
+        "risk_status": _status(risk.get("status"), _UNKNOWN),
+    }
+    failed_gates = _failed_gates(snapshot)
+    models = {
+        "champion": _normalize_champion(snapshot),
+        "challengers": _normalize_challengers(snapshot),
+        "gate_status": "FAILED" if failed_gates else _NOT_RUN,
+        "failed_gates": failed_gates,
+    }
+    return {
+        "safety": safety,
+        "models": models,
+        "research": _normalize_research(snapshot),
+        "historical_capture": _normalize_historical_capture(snapshot),
+        "meta_training": _normalize_meta_training(snapshot),
+        "pipeline": _normalize_pipeline(snapshot),
+        "market": _normalize_market(snapshot),
+        "scheduler": _normalize_scheduler(snapshot),
+        "autonomy": _normalize_autonomy(snapshot),
+        "reconciliation": _normalize_reconciliation(snapshot),
+        "risk_budget": _normalize_risk_budget(snapshot),
+    }
+
+
+@dataclass(slots=True)
+class DashboardState:
+    snapshot: dict[str, object] = field(default_factory=dict)
+    killed: bool = False
+
+    def sanitized(self) -> dict[str, object]:
+        # Keep the supplied sanitized artifacts at the top level for existing
+        # machine consumers, and add a stable normalized operator view for the
+        # UI and newer clients.
+        payload = redact(dict(self.snapshot))
+        if not isinstance(payload, dict):  # pragma: no cover - defensive typing guard
+            payload = {}
+        payload.setdefault("schema_version", 1)
+        payload.setdefault("cleanup", {"scope": "owner_only", "status": "not_required"})
+        payload["operator_view"] = build_operator_view(payload, killed=self.killed)
+        risk = dict(_mapping(payload.get("risk")))
+        risk["kill_switch"] = self.killed
+        payload["risk"] = risk
+        return payload
+
+
+def validate_bind(host: str) -> str:
+    if host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("dashboard must bind to loopback")
+    return "127.0.0.1"
+
+
+def _display(value: object, *, unknown: str = "Unknown") -> str:
+    if value is None or value == _UNKNOWN:
+        return unknown
+    if value == _NOT_RUN:
+        return "Not run"
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    return str(value)
+
+
+def _safe(value: object, *, unknown: str = "Unknown") -> str:
+    return html.escape(_display(value, unknown=unknown), quote=True)
+
+
+def _status_class(value: object) -> str:
+    label = _status(value)
+    if any(part in label for part in ("PASS", "ACTIVE", "OPEN", "CLEAR", "AVAILABLE")):
+        return "good"
+    if any(part in label for part in ("BLOCK", "FAIL", "ERROR", "FROZEN", "REJECT")):
+        return "bad"
+    if any(part in label for part in ("NO_TRADE", "NOT_RUN", "UNKNOWN", "OFFLINE")):
+        return "neutral"
+    return "warn"
+
+
+def _pill(value: object) -> str:
+    return f"<span class='pill {_status_class(value)}'>{_safe(value)}</span>"
+
+
+def _kv(label: str, value: object) -> str:
+    return f"<div class='kv'><span>{html.escape(label)}</span><strong>{_safe(value)}</strong></div>"
+
+
+def _list(values: Iterable[object], *, empty: str) -> str:
+    rendered = [f"<li>{_safe(item)}</li>" for item in values]
+    return "<ul>" + "".join(rendered) + "</ul>" if rendered else f"<p class='muted'>{html.escape(empty)}</p>"
+
+
+def _risk_value(value: object, *, kind: str = "plain") -> str:
+    if value is None or value == _UNKNOWN:
+        return _UNKNOWN
+    if value == _NOT_ACTIVE:
+        return _NOT_ACTIVE
+    if kind == "percent":
+        if isinstance(value, bool):
+            return _UNKNOWN
+        try:
+            numeric = Decimal(str(value)) * Decimal("100")
+        except (InvalidOperation, ValueError):
+            return str(value)
+        if not numeric.is_finite():
+            return _UNKNOWN
+        return f"{format(numeric, 'f')}%"
+    if kind == "money":
+        if isinstance(value, bool):
+            return _UNKNOWN
+        try:
+            numeric = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return str(value)
+        if not numeric.is_finite():
+            return _UNKNOWN
+        rendered = format(numeric, "f")
+        return f"-${rendered[1:]}" if rendered.startswith("-") else f"${rendered}"
+    return str(value)
+
+
+def _risk_kv(label: str, value: object, *, kind: str = "plain") -> str:
+    rendered = html.escape(_risk_value(value, kind=kind), quote=True)
+    return (
+        f"<div class='kv'><span>{html.escape(label)}</span>"
+        f"<strong>{rendered}</strong></div>"
+    )
+
+
+def _risk_evidence_list(value: object, *, empty: str) -> str:
+    if value in (_UNKNOWN, _NOT_ACTIVE, None):
+        return f"<p class='muted'>{html.escape(_risk_value(value))}</p>"
+    items = _items(value)
+    if not items:
+        return f"<p class='muted'>{html.escape(empty)}</p>"
+    return "<ul>" + "".join(f"<li>{_safe(item)}</li>" for item in items) + "</ul>"
+
+
+def _metrics_table(left: Mapping[str, object], right: Mapping[str, object]) -> str:
+    # Only documented trading summaries are rendered. Unknown research fields
+    # remain available in sanitized JSON without becoming arbitrary HTML.
+    keys = tuple(_RESEARCH_METRIC_ALIASES)
+    rows = "".join(
+        "<tr><th>" + html.escape(str(key)) + "</th><td>" + _safe(left.get(key))
+        + "</td><td>" + _safe(right.get(key)) + "</td></tr>"
+        for key in keys
+    )
+    return (
+        "<div class='scroll'><table><thead><tr><th>Metric</th><th>Price only</th>"
+        "<th>Sentiment incremental</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+    )
+
+
+def _scenario_table(rows: Sequence[object]) -> str:
+    if not rows:
+        return "<p class='muted'>No cost or execution scenarios have been recorded.</p>"
+    rendered: list[str] = []
+    for row in rows:
+        item = _mapping(row)
+        for strategy_key, strategy_label in (
+            ("price_only", "Price only"),
+            ("sentiment_incremental", "Sentiment incremental"),
+        ):
+            result = _mapping(item.get(strategy_key))
+            metrics = _mapping(result.get("metrics"))
+            rendered.append(
+                "<tr><td>" + _safe(item.get("scenario")) + "</td><td>" + strategy_label
+                + "</td><td>" + _safe(result.get("status")) + "</td><td>"
+                + _safe(metrics.get("net_pnl")) + "</td><td>"
+                + _safe(metrics.get("return_proxy")) + "</td><td>"
+                + _safe(metrics.get("max_drawdown")) + "</td><td>"
+                + _safe(metrics.get("fill_rate")) + "</td></tr>"
+            )
+    return (
+        "<div class='scroll'><table><thead><tr><th>Scenario</th><th>Strategy</th>"
+        "<th>Status</th><th>Net P&amp;L</th><th>Return proxy</th>"
+        "<th>Max drawdown</th><th>Fill rate</th></tr></thead><tbody>"
+        + "".join(rendered) + "</tbody></table></div>"
+    )
+
+
+def render_dashboard(payload: Mapping[str, object]) -> bytes:
+    view = _mapping(payload.get("operator_view"))
+    safety = _mapping(view.get("safety"))
+    models = _mapping(view.get("models"))
+    champion = _mapping(models.get("champion"))
+    research = _mapping(view.get("research"))
+    historical_capture = _mapping(view.get("historical_capture"))
+    meta_training = _mapping(view.get("meta_training"))
+    price = _mapping(research.get("price_only"))
+    sentiment = _mapping(research.get("sentiment_incremental"))
+    pipeline = _mapping(view.get("pipeline"))
+    market = _mapping(view.get("market"))
+    scheduler = _mapping(view.get("scheduler"))
+    autonomy = _mapping(view.get("autonomy"))
+    reconciliation = _mapping(view.get("reconciliation"))
+    risk_budget = _mapping(view.get("risk_budget"))
+
+    challenger_rows = "".join(
+        "<tr><td>" + _safe(_mapping(row).get("artifact_id")) + "</td><td>"
+        + _pill(_mapping(row).get("lifecycle_state")) + "</td><td>"
+        + _safe(_mapping(row).get("score")) + "</td><td>"
+        + _safe(_mapping(row).get("reason_code")) + "</td></tr>"
+        for row in _items(models.get("challengers"))
+    )
+    challengers = (
+        "<div class='scroll'><table><thead><tr><th>Challenger</th><th>State</th>"
+        "<th>Score</th><th>Reason</th></tr></thead><tbody>" + challenger_rows
+        + "</tbody></table></div>"
+        if challenger_rows
+        else "<p class='muted'>No challengers registered.</p>"
+    )
+
+    job_rows = "".join(
+        "<tr><td>" + _safe(_mapping(job).get("job_name")) + "</td><td>"
+        + _pill(_mapping(job).get("status")) + "</td><td>"
+        + _safe(_mapping(job).get("scheduled_for_utc")) + "</td><td>"
+        + _safe(_mapping(job).get("trial_count")) + "</td><td>"
+        + _safe(_mapping(job).get("labels_finalized")) + "</td></tr>"
+        for job in _items(scheduler.get("jobs"))
+    )
+    jobs = (
+        "<div class='scroll'><table><thead><tr><th>Job</th><th>Status</th>"
+        "<th>Scheduled</th><th>Trials</th><th>Labels</th></tr></thead><tbody>"
+        + job_rows + "</tbody></table></div>"
+        if job_rows
+        else "<p class='muted'>No scheduler run has been recorded.</p>"
+    )
+
+    body = f"""<!doctype html>
+<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Alpaca Adaptive V4</title>
+<style>
+:root{{--bg:#0a1020;--panel:#121b2f;--line:#263451;--text:#edf3ff;--muted:#9eacc6;--accent:#6da8ff;--good:#2fd49b;--warn:#ffc857;--bad:#ff6b75}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}}
+main{{max-width:1180px;margin:auto;padding:26px 18px 50px}}header{{display:flex;gap:18px;align-items:flex-start;justify-content:space-between;margin-bottom:20px}}
+h1{{font-size:24px;margin:0 0 4px}}h2{{font-size:16px;margin:0 0 13px}}h3{{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin:18px 0 8px}}
+p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}}.card{{grid-column:span 6;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}}.wide{{grid-column:span 12}}.third{{grid-column:span 4}}
+.pill{{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:12px;font-weight:700}}.pill.good{{color:var(--good)}}.pill.warn{{color:var(--warn)}}.pill.bad{{color:var(--bad)}}.pill.neutral{{color:var(--muted)}}
+.kv{{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding:7px 0}}.kv span{{color:var(--muted)}}.kv strong{{text-align:right;overflow-wrap:anywhere}}ul{{margin:7px 0 0;padding-left:20px}}li{{margin:3px 0}}
+.funnel{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}.number{{background:#0d1628;border:1px solid var(--line);border-radius:9px;padding:12px;text-align:center}}.number strong{{display:block;font-size:23px;color:var(--accent)}}
+.scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;border-bottom:1px solid var(--line);padding:8px;white-space:nowrap}}th{{color:var(--muted);font-size:12px}}details{{margin-top:14px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#070c16;padding:14px;border-radius:8px;color:#b9c7df}}
+@media(max-width:760px){{.card,.third{{grid-column:span 12}}header{{display:block}}.funnel{{grid-template-columns:repeat(2,1fr)}}}}
+</style></head><body><main>
+<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry</p></div>{_pill(safety.get('status'))}</header>
+<div class='grid'>
+<section class='card'><h2>Safety &amp; runtime</h2>
+{_kv('Mode', safety.get('mode'))}{_kv('Paper only', safety.get('paper_only'))}{_kv('Live routing', safety.get('live_order_routing'))}{_kv('Kill switch', safety.get('kill_switch'))}
+{_kv('Orders submitted', safety.get('orders_submitted'))}{_kv('Paper fills', safety.get('paper_fills_observed'))}
+<h3>Blocking conditions</h3>{_list(_items(safety.get('blocked_preconditions')), empty='No blocking condition was supplied.')}</section>
+<section class='card'><h2>Model registry</h2>
+{_kv('Champion', champion.get('artifact_id'))}{_kv('Lifecycle', champion.get('lifecycle_state'))}{_kv('Source', champion.get('source'))}{_kv('Reason', champion.get('reason_code'))}
+<h3>Failed promotion gates</h3>{_list(_items(models.get('failed_gates')), empty='Gate evaluation not run or no failures supplied.')}
+<h3>Challengers</h3>{challengers}</section>
+<section class='card wide'><h2>V8 percentage-equity risk budget</h2>
+<p class='muted'>Read-only causal evidence. Buying power is a final broker-availability constraint, not intended deployment.</p>
+<div class='grid'><div class='third'>
+{_risk_kv('Budget status', risk_budget.get('status'))}{_risk_kv('Observed at', risk_budget.get('observed_at_utc'))}{_risk_kv('Active risk stage', risk_budget.get('active_risk_stage'))}
+{_risk_kv('Current equity', risk_budget.get('current_equity'), kind='money')}{_risk_kv('Start-of-day equity', risk_budget.get('start_of_day_equity'), kind='money')}{_risk_kv('Effective risk equity', risk_budget.get('effective_risk_equity'), kind='money')}{_risk_kv('Paper risk-capital ceiling', risk_budget.get('paper_risk_capital_ceiling'), kind='money')}
+{_risk_kv('High-water equity', risk_budget.get('high_water_equity'), kind='money')}{_risk_kv('Current drawdown', risk_budget.get('current_drawdown'), kind='percent')}</div>
+<div class='third'>
+{_risk_kv('Risk per trade', risk_budget.get('risk_per_trade_pct'), kind='percent')}{_risk_kv('Risk per trade ($)', risk_budget.get('risk_per_trade_amount'), kind='money')}
+{_risk_kv('Max position notional', risk_budget.get('max_position_notional_pct'), kind='percent')}{_risk_kv('Max position notional ($)', risk_budget.get('max_position_notional_amount'), kind='money')}
+{_risk_kv('Buying power (final constraint only)', risk_budget.get('buying_power'), kind='money')}
+{_risk_kv('Soft daily-loss threshold', risk_budget.get('soft_daily_loss_pct'), kind='percent')}{_risk_kv('Soft daily-loss threshold ($)', risk_budget.get('soft_daily_loss_amount'), kind='money')}
+{_risk_kv('Hard daily-loss threshold', risk_budget.get('hard_daily_loss_pct'), kind='percent')}{_risk_kv('Hard daily-loss threshold ($)', risk_budget.get('hard_daily_loss_amount'), kind='money')}</div>
+<div class='third'>
+{_risk_kv('Symbol gross exposure', risk_budget.get('symbol_gross_exposure'), kind='money')}{_risk_kv('Cluster gross exposure', risk_budget.get('cluster_gross_exposure'), kind='money')}{_risk_kv('Total gross exposure', risk_budget.get('total_gross_exposure'), kind='money')}
+{_risk_kv('Symbol open risk', risk_budget.get('symbol_open_risk'), kind='money')}{_risk_kv('Cluster open risk', risk_budget.get('cluster_open_risk'), kind='money')}{_risk_kv('Total open risk', risk_budget.get('total_open_risk'), kind='money')}
+{_risk_kv('Pending-order risk', risk_budget.get('pending_order_risk'), kind='money')}{_risk_kv('Realized daily P&L', risk_budget.get('realized_session_pnl'), kind='money')}{_risk_kv('Unrealized daily P&L', risk_budget.get('unrealized_session_pnl'), kind='money')}{_risk_kv('Latest risk decision', risk_budget.get('decision_action'))}</div></div>
+<div class='grid'><div class='card third'><h3>Risk rejection reasons</h3>{_risk_evidence_list(risk_budget.get('rejection_reasons'), empty='No rejection reason was recorded.')}</div>
+<div class='card third'><h3>Binding cap</h3>{_risk_evidence_list(risk_budget.get('binding_caps'), empty='No binding cap was recorded.')}</div>
+<div class='card third'><h3>Buying-power role</h3><p>{_safe(risk_budget.get('buying_power_role'))}</p></div></div></section>
+<section class='card wide'><h2>Research: price-only vs sentiment</h2>
+<div class='grid'><div class='third'>{_kv('Research state', research.get('status'))}{_kv('Report state', research.get('report_status'))}{_kv('Report hash', research.get('report_sha256'))}</div>
+<div class='third'>{_kv('Price-only', price.get('status'))}{_kv('Sentiment incremental', sentiment.get('status'))}</div>
+<div class='third'>{_kv('Sessions', research.get('sessions'))}{_kv('Trials', research.get('trial_count'))}{_kv('Failed trials', research.get('failed_trial_count'))}{_kv('Edge claim', research.get('edge_claim'))}{_kv('Paper fills used as labels', research.get('paper_fills_used_as_alpha_labels'))}</div></div>
+{_metrics_table(_mapping(price.get('metrics')), _mapping(sentiment.get('metrics')))}
+<h3>Cost &amp; execution scenarios</h3>{_scenario_table(_items(research.get('scenarios')))}
+<h3>Research blockers</h3>{_list(_items(research.get('reason_codes')), empty='No research blocker was supplied.')}</section>
+<section class='card'><h2>Historical research capture</h2>
+{_kv('Status', historical_capture.get('status'))}{_kv('Classification', historical_capture.get('classification'))}{_kv('Session', historical_capture.get('session_date'))}{_kv('Symbol', historical_capture.get('symbol'))}{_kv('Feed', historical_capture.get('feed'))}{_kv('Early close', historical_capture.get('is_early_close'))}
+{_kv('One-minute bars', historical_capture.get('bars'))}{_kv('Source quotes', historical_capture.get('quotes'))}{_kv('Selected quotes', historical_capture.get('selected_quotes'))}{_kv('Fixture events', historical_capture.get('fixture_events'))}{_kv('Fixture hash', historical_capture.get('fixture_sha256'))}</section>
+<section class='card'><h2>Adaptive meta-labeler</h2>
+{_kv('Dataset state', meta_training.get('dataset_status'))}{_kv('Mature observations', meta_training.get('dataset_observations'))}{_kv('No-candidate sessions', meta_training.get('dataset_no_candidate_sessions'))}{_kv('Label source', meta_training.get('label_source'))}{_kv('Paper fills used as labels', meta_training.get('paper_fills_used_as_labels'))}
+{_kv('Training state', meta_training.get('status'))}{_kv('Artifact', meta_training.get('artifact_id'))}{_kv('Authority', meta_training.get('authority'))}{_kv('Evidence eligible', meta_training.get('evidence_eligible'))}{_kv('Automatic promotion', meta_training.get('automatic_promotion'))}
+{_kv('Sealed-test rows', meta_training.get('test_count'))}{_kv('Test log loss', meta_training.get('test_log_loss'))}{_kv('Baseline log loss', meta_training.get('baseline_log_loss'))}{_kv('Test utility', meta_training.get('test_utility'))}{_kv('Baseline utility', meta_training.get('baseline_utility'))}
+<h3>Training gates</h3>{_list(_items(meta_training.get('reason_codes')), empty='No meta-training blocker was supplied.')}</section>
+<section class='card'><h2>Decision funnel</h2><p class='muted'>{_safe(pipeline.get('status'))}</p>
+<div class='funnel'><div class='number'><strong>{_safe(pipeline.get('candidates'))}</strong>Candidates</div><div class='number'><strong>{_safe(pipeline.get('risk_decisions'))}</strong>Risk decisions</div><div class='number'><strong>{_safe(pipeline.get('intents'))}</strong>Intents</div><div class='number'><strong>{_safe(pipeline.get('executions'))}</strong>Executions</div></div>
+{_kv('Scenario', pipeline.get('scenario'))}{_kv('Deterministic replay', pipeline.get('determinism_verified'))}</section>
+  <section class='card'><h2>Market &amp; data</h2>
+  {_kv('Feed', market.get('feed'))}{_kv('Feed health', market.get('feed_status'))}{_kv('Session', market.get('session'))}{_kv('Freshness', market.get('freshness_status'))}{_kv('Data age (seconds)', market.get('age_seconds'))}{_kv('Observed at', market.get('observed_at_utc'))}</section>
+  <section class='card wide'><h2>Autonomous paper operation</h2><div class='grid'>
+  <div class='third'>{_kv('Strategy specification', autonomy.get('strategy_specification'))}{_kv('Durable state', autonomy.get('state'))}{_kv('Paper execution path', autonomy.get('paper_execution_path'))}{_kv('Deterministic canary', autonomy.get('deterministic_canary'))}</div>
+  <div class='third'>{_kv('Adaptive shadow', autonomy.get('adaptive_shadow'))}{_kv('Adaptive champion', autonomy.get('adaptive_champion'))}{_kv('Scheduler', autonomy.get('autonomous_scheduler'))}{_kv('Control plane', autonomy.get('control_plane'))}</div>
+  <div class='third'>{_kv('Paper order authority', autonomy.get('paper_order_authority'))}{_kv('Live-money authority', autonomy.get('live_money_authority'))}{_kv('Edge claim', autonomy.get('edge_claim'))}{_kv('Full autonomy proof', autonomy.get('full_autonomy'))}</div></div>
+  {_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
+  <section class='card'><h2>Scheduler</h2>{_kv('Status', scheduler.get('status'))}{_kv('Recorded jobs', scheduler.get('job_count'))}{jobs}</section>
+<section class='card'><h2>Reconciliation &amp; owned exposure</h2>
+{_kv('Status', reconciliation.get('status'))}{_kv('Runtime ledger', reconciliation.get('runtime_ledger_created'))}{_kv('Broker truth queried', reconciliation.get('broker_truth_queried'))}{_kv('Owned open orders', reconciliation.get('owned_open_orders'))}{_kv('Owned positions', reconciliation.get('owned_positions'))}{_kv('Owned quantity', reconciliation.get('owned_quantity'))}{_kv('Owned gross exposure', reconciliation.get('owned_gross_exposure'))}{_kv('Reason', reconciliation.get('reason_code'))}</section>
+</div></main></body></html>"""
+    return body.encode("utf-8")
+
+
+def build_server(
+    state: DashboardState,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    allow_controls: bool = False,
+    auth_token: str | None = None,
+    csrf_token: str | None = None,
+    on_kill: Callable[[], None] | None = None,
+) -> tuple[ThreadingHTTPServer, str, str]:
+    bind_host = validate_bind(host)
+    if not 0 <= port <= 65535:
+        raise ValueError("invalid dashboard port")
+    auth = auth_token or secrets.token_urlsafe(32)
+    csrf = csrf_token or secrets.token_urlsafe(32)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "AAB4Dashboard/2"
+
+        def log_message(self, format: str, *args: object) -> None:
+            # Avoid request headers, tokens, and untrusted content in logs.
+            return
+
+        def _send_json(self, status: HTTPStatus, payload: Mapping[str, object]) -> None:
+            body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/api/status":
+                self._send_json(HTTPStatus.OK, state.sanitized())
+                return
+            if path != "/":
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            page = render_dashboard(state.sanitized())
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(page)
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            if path != "/api/kill-switch":
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            if not allow_controls:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "read_only"})
+                return
+            supplied_auth = self.headers.get("Authorization", "")
+            supplied_csrf = self.headers.get("X-CSRF-Token", "")
+            auth_ok = secrets.compare_digest(supplied_auth, f"Bearer {auth}")
+            csrf_ok = secrets.compare_digest(supplied_csrf, csrf)
+            if not auth_ok or not csrf_ok:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "unauthorized"})
+                return
+            state.killed = True
+            if on_kill is not None:
+                on_kill()
+            self._send_json(HTTPStatus.OK, {"status": "kill_switch_engaged"})
+
+    return ThreadingHTTPServer((bind_host, port), Handler), auth, csrf

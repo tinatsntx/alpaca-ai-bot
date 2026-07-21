@@ -2,9 +2,10 @@
 
 Offline commands are deterministic and network-free. Credentialed commands
 must pass the fixed local rotation acknowledgement before a broker or market
-data client is even imported. Autonomous strategy paper commands remain
-blocked; the separate signed validation command can exercise broker plumbing
-only after a fresh machine-readable preflight proves every integration gate.
+data client is even imported. The scheduled autonomous paper path remains
+disabled until its one-time bootstrap and trusted machine gates pass; the
+separate signed validation command can exercise broker plumbing only after a
+fresh machine-readable preflight proves every integration gate.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from .dashboard import DashboardState, build_server
 from .fixture_io import load_replay_fixture
@@ -245,6 +246,102 @@ def _optional_strict_json(path: Path) -> Mapping[str, object] | None:
     return _strict_json(path)
 
 
+def _static_no_trade_champion(path: Path) -> Mapping[str, object]:
+    """Load optional local model evidence or return the safe repository default.
+
+    ``artifacts/models`` is deliberately excluded from source control because
+    runtime model artifacts belong to private local state.  A clean checkout
+    therefore has no champion pointer.  Absence means NO_TRADE; a present but
+    malformed, non-regular, or linked artifact still fails closed through the
+    strict loader.
+    """
+
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return {
+            "artifact_id": "NO_TRADE",
+            "artifact_sha256": None,
+            "lifecycle_state": "NO_TRADE",
+            "updated_at_utc": None,
+            "reason_code": "NO_VALIDATED_CHALLENGER",
+        }
+    return _strict_json(path)
+
+
+def _autonomy_status_snapshot(state_root: Path) -> Mapping[str, object]:
+    """Read the service-produced status without creating runtime state.
+
+    ``AutonomyService.status`` is intentionally stateful: it verifies its
+    databases and publishes this content-addressed snapshot.  The ordinary
+    dashboard must stay read-only, so it consumes only that already-published
+    artifact and fails closed when the artifact is malformed or altered.
+    """
+
+    path = state_root / "autonomy" / "latest_status.json"
+    if not path.exists():
+        return {
+            "status": "NOT_INITIALIZED",
+            "state": "BOOTSTRAP_REQUIRED",
+            "strategy_specification": "FROZEN_V1",
+            "paper_execution_path": "VALIDATED_BASELINE_PRESERVED",
+            "deterministic_canary": "BOOTSTRAP_REQUIRED",
+            "adaptive_shadow": "NOT_ACTIVE",
+            "adaptive_champion": "SHADOW_ONLY",
+            "autonomous_scheduler": "NOT_INSTALLED",
+            "paper_order_authority": "DISABLED",
+            "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+            "edge_claim": "NO_EDGE_CLAIM",
+            "control_plane": {"status": "NOT_ACTIVE"},
+            "full_autonomy": {
+                "status": "NOT_PROVEN",
+                "proven": False,
+                "reason_code": "BOOTSTRAP_AND_RUNTIME_EVIDENCE_ABSENT",
+            },
+            "phase_work": {"due_job_count": 0, "latest_receipt": None},
+            "sanitized": True,
+        }
+    try:
+        document = dict(_strict_json(path))
+        claimed = document.pop("status_sha256", None)
+        encoded = json.dumps(
+            document,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        actual = hashlib.sha256(encoded).hexdigest()
+        if not isinstance(claimed, str) or not secrets.compare_digest(claimed, actual):
+            raise ValueError("autonomy status content hash differs")
+        if document.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN":
+            raise ValueError("autonomy status lost the live-money prohibition")
+        if document.get("sanitized") is not True:
+            raise ValueError("autonomy status is not marked sanitized")
+        return {**document, "status_sha256": claimed}
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return {
+            "status": "TAMPERED_FAIL_CLOSED",
+            "state": "SAFE_DISABLED_STATE",
+            "strategy_specification": "FROZEN_V1",
+            "paper_execution_path": "UNKNOWN_FAIL_CLOSED",
+            "deterministic_canary": "NOT_ACTIVE",
+            "adaptive_shadow": "NOT_ACTIVE",
+            "adaptive_champion": "SHADOW_ONLY",
+            "autonomous_scheduler": "TAMPERED_FAIL_CLOSED",
+            "paper_order_authority": "DISABLED",
+            "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+            "edge_claim": "NO_EDGE_CLAIM",
+            "control_plane": {"status": "NOT_ACTIVE"},
+            "full_autonomy": {
+                "status": "NOT_PROVEN",
+                "proven": False,
+                "reason_code": "AUTONOMY_STATUS_INTEGRITY_FAILED",
+            },
+            "phase_work": {"due_job_count": None, "latest_receipt": None},
+            "sanitized": True,
+        }
+
+
 def _parse_utc(value: str | None) -> datetime:
     if value is None:
         return datetime.now(UTC)
@@ -443,7 +540,7 @@ def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
         }
         champion_source = "runtime_registry"
     else:
-        champion = _strict_json(
+        champion = _static_no_trade_champion(
             REPOSITORY_ROOT / "artifacts" / "models" / "champion.json"
         )
         champion_source = "static_no_trade_baseline"
@@ -471,6 +568,7 @@ def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
     )
     replay = _optional_strict_json(state_root / "replay" / "latest.json")
     live_shadow = _optional_strict_json(state_root / "live-shadow" / "latest_status.json")
+    autonomy = _autonomy_status_snapshot(state_root)
     scheduler_database = state_root / "scheduler.sqlite3"
     scheduler: Mapping[str, object]
     if scheduler_database.is_file() and not scheduler_database.is_symlink():
@@ -517,6 +615,7 @@ def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
         },
         "replay": replay or {"status": "NOT_RUN"},
         "scheduler": scheduler,
+        "autonomy": autonomy,
         "paper_validation": paper,
         "reconciliation": reconciliation,
     }
@@ -540,9 +639,12 @@ def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
             "scenario": "live_shadow_counterfactual",
             "candidate_count": live_shadow.get("candidate_count"),
             "risk_decision_count": risk_count,
-            "intent_count": live_shadow.get("counterfactual_intents"),
+            "intent_count": 0,
+            "counterfactual_order_plan_count": live_shadow.get(
+                "counterfactual_order_plans"
+            ),
             "execution_count": 0,
-            "active_order_authority": "NO_TRADE",
+            **_shadow_authority_status(),
         }
     return payload
 
@@ -1236,6 +1338,32 @@ def _shadow_clock() -> datetime:
     return datetime.now(UTC)
 
 
+def _shadow_zero_authority_counts() -> dict[str, int]:
+    """Machine-readable proof that shadow owns no broker mutation objects."""
+
+    return {
+        "broker_clients_constructed": 0,
+        "order_intents_created": 0,
+        "client_order_ids_created": 0,
+        "order_submissions": 0,
+        "order_cancellations": 0,
+        "order_replacements": 0,
+        "broker_position_mutations": 0,
+    }
+
+
+def _shadow_authority_status() -> dict[str, str]:
+    """Separate deterministic policy from adaptive and broker authority."""
+
+    return {
+        "deterministic_execution_policy": "ORB_30M_EXPIRY_5M_V1",
+        "adaptive_model_authority": "SHADOW_ONLY",
+        "strategy_edge_claim": "NONE",
+        "active_order_authority": "NO_TRADE",
+        "live_money_execution": "FORBIDDEN",
+    }
+
+
 def _inactive_live_shadow_payload(
     args: argparse.Namespace,
     *,
@@ -1249,9 +1377,13 @@ def _inactive_live_shadow_payload(
         "requested_operation": "shadow",
         "run_label": "live_data_shadow",
         "shadow_only": True,
-        "active_order_authority": "NO_TRADE",
+        **_shadow_authority_status(),
         "orders_submitted": 0,
-        "counterfactual_intents": 0,
+        "counterfactual_order_plans": 0,
+        **_shadow_zero_authority_counts(),
+        "decision_count": 0,
+        "no_trade_decision_count": 0,
+        "decision_snapshots": [],
         "counterfactual_production_risk_evaluation": True,
         "symbol": args.symbol,
         "feed": args.feed,
@@ -1299,6 +1431,7 @@ def _run_live_shadow_after_rotation(
     )
     from .replay import ReplayRiskSnapshot
     from .safety import AccountEnrollmentManager, ArmTokenService, FixedRiskEngine
+    from .shadow_evidence import ShadowDecisionJournal, ShadowEventCheckpoint
     from .storage import CoreStore
     from .strategy import (
         OpeningRangeConfig,
@@ -1371,19 +1504,27 @@ def _run_live_shadow_after_rotation(
             terminal_reason="outside_official_regular_session",
         )
 
-    deadline = min(requested_deadline, session.close_utc)
+    collection_deadline = min(requested_deadline, session.close_utc)
+    # A shadow run is scoped to one official symbol/feed/session. Individual
+    # invocations are bounded collection slices, while a restart replays the
+    # same cumulative event checkpoint through the session close.
+    deadline = session.close_utc
     strategy_config = OpeningRangeConfig(
         expected_feed=args.feed,
         universe=(args.symbol,),
     )
+    shadow_model_id = "CONTEXT_GATED_ORB_FROZEN_V1"
     snapshot = ReplayRiskSnapshot(allowlisted_symbol=args.symbol)
     runtime_config = snapshot.runtime_config(args.feed)
     run_material = {
-        "started_at_utc": started_at,
-        "deadline_at_utc": deadline,
+        "session_checksum": session.checksum,
+        "session_date": session.session_date,
         "symbol": args.symbol,
         "feed": args.feed,
         "calendar_checksum": calendar.checksum,
+        "strategy_config_hash": canonical_sha256(strategy_config),
+        "risk_configuration_hash": runtime_config.configuration_hash,
+        "model_id": shadow_model_id,
     }
     run_id = "shadow_" + canonical_sha256(run_material)[:32]
     event_context = AlpacaEventContext(
@@ -1401,7 +1542,21 @@ def _run_live_shadow_after_rotation(
             }
         ),
         strategy_id=strategy_config.strategy_id,
-        model_id="PRICE_ONLY_CONTROL_V1",
+        model_id=shadow_model_id,
+    )
+    evidence_root = (
+        Path(args.state_root).resolve() / "live-shadow" / "runs" / run_id
+    )
+    event_checkpoint = ShadowEventCheckpoint(
+        evidence_root / "events.checkpoint.json",
+        run_id=run_id,
+        session_id=event_context.session_id,
+        symbol=args.symbol,
+        feed=args.feed,
+        max_events=args.max_events,
+    )
+    decision_journal = ShadowDecisionJournal(
+        evidence_root / "decisions.json", run_id=run_id
     )
 
     data_adapter = AlpacaMarketDataRest(
@@ -1420,8 +1575,9 @@ def _run_live_shadow_after_rotation(
         context=event_context,
         symbol=args.symbol,
         feed=args.feed,
-        deadline_at_utc=deadline,
+        deadline_at_utc=collection_deadline,
         max_events=args.max_events,
+        checkpoint=event_checkpoint,
     )
 
     # Counterfactual production-risk parity lives only in this in-memory store.
@@ -1432,14 +1588,14 @@ def _run_live_shadow_after_rotation(
             snapshot.account_id,
             dedicated=True,
             enrollment_process_nonce="live_shadow_enrollment",
-            enrolled_at_utc=started_at,
+            enrolled_at_utc=session.open_utc,
         )
         store.store_arm_token(
             arm_token,
             run_id=run_id,
             account_hash=binding.account_hash,
             profile=snapshot.profile.value,
-            issued_at_utc=started_at,
+            issued_at_utc=session.open_utc,
             expires_at_utc=deadline,
         )
         enrollment = AccountEnrollmentManager(
@@ -1463,7 +1619,7 @@ def _run_live_shadow_after_rotation(
                 regular_hours=session.contains(now),
                 current_gross_notional=state.current_gross_notional,
                 current_positions=state.current_positions,
-                submissions_today=state.submissions_today,
+                submissions_today=state.counterfactual_order_plans_today,
             )
             return replace(base, owned_quantity=state.owned_quantity)
 
@@ -1472,7 +1628,7 @@ def _run_live_shadow_after_rotation(
             strategy_context=StrategyContext(
                 run_id,
                 "correlation_" + canonical_sha256(run_material)[:24],
-                "PRICE_ONLY_CONTROL_V1",
+                shadow_model_id,
             ),
             risk_engine=risk_engine,
             risk_context_factory=risk_context_factory,
@@ -1484,11 +1640,13 @@ def _run_live_shadow_after_rotation(
             # Provider and availability timestamps remain untouched. Fixing the
             # processing clock keeps post-capture CPU time from changing output.
             clock=lambda: started_at,
+            event_checkpoint=event_checkpoint,
+            decision_journal=decision_journal,
         ).run(capture.events)
 
     if result.active_order_authority != "NO_TRADE":
         raise RuntimeError("live shadow authority invariant failed")
-    if result.would_submit_count != len(result.counterfactual_intents):
+    if result.counterfactual_order_plan_count != len(result.counterfactual_orders):
         raise RuntimeError("live shadow counterfactual count invariant failed")
 
     freshness_status = (
@@ -1513,9 +1671,13 @@ def _run_live_shadow_after_rotation(
         "symbol": result.symbol,
         "feed": args.feed,
         "selected_research_model_id": result.selected_research_model_id,
-        "active_order_authority": "NO_TRADE",
+        **_shadow_authority_status(),
         "orders_submitted": 0,
-        "counterfactual_intents": result.would_submit_count,
+        "counterfactual_order_plans": result.counterfactual_order_plan_count,
+        **_shadow_zero_authority_counts(),
+        "decision_count": result.decision_count,
+        "no_trade_decision_count": result.no_trade_decision_count,
+        "decision_snapshots": [item.to_dict() for item in result.decision_snapshots],
         "counterfactual_production_risk_evaluation": True,
         "counterfactual_realized_pnl": result.realized_pnl,
         "counterfactual_open_position": result.open_position is not None,
@@ -1537,6 +1699,9 @@ def _run_live_shadow_after_rotation(
             "terminal_reason": capture.terminal_reason,
             "polls": capture.polls,
             "duplicate_quotes_suppressed": capture.duplicate_quotes_suppressed,
+            "duplicate_events_suppressed": getattr(
+                capture, "duplicate_events_suppressed", 0
+            ),
             "events_captured": len(capture.events),
             "events_evaluated": result.events_seen,
             "bar_events": result.bar_events,
@@ -1544,12 +1709,22 @@ def _run_live_shadow_after_rotation(
         },
         "bounds": {
             "duration_seconds": args.duration_seconds,
-            "effective_deadline_at_utc": deadline,
+            "effective_collection_deadline_at_utc": collection_deadline,
+            "shadow_session_deadline_at_utc": deadline,
             "max_polls": args.max_polls,
             "poll_seconds": args.poll_seconds,
             "max_events": args.max_events,
         },
         "journal_sha256": result.journal_hash,
+        "decision_evidence": {
+            "schema_version": "live-shadow-decision-journal-v1",
+            "event_checkpoint": str(event_checkpoint.path),
+            "event_checkpoint_sha256": event_checkpoint.checksum,
+            "decision_journal": str(decision_journal.path),
+            "decision_journal_sha256": decision_journal.checksum,
+            "restart_replay_enabled": True,
+            "exact_input_records_retained": True,
+        },
         "invariant_checks": result.invariant_checks,
         "fixed_alpaca_get_adapters_only": True,
         "provider_writes": 0,
@@ -1557,7 +1732,163 @@ def _run_live_shadow_after_rotation(
         "provider_response_payloads_included": False,
         "note": (
             "read-only live Alpaca observations with counterfactual strategy, risk, "
-            "intent, and lifecycle evaluation; no broker or executor is present"
+            "order-plan, and lifecycle evaluation; no broker or executor is present"
+        ),
+    }
+
+
+def _run_fixture_shadow(args: argparse.Namespace) -> dict[str, object]:
+    """Run an immutable fixture through the broker-neutral shadow path only.
+
+    Loading a fixture may construct the replay configuration container, but this
+    function never calls ``ReplayEngine.run`` and therefore never creates an
+    execution-domain intent or client-order identifier.
+    """
+
+    from dataclasses import replace
+
+    from .data import canonical_sha256
+    from .live_shadow import LiveShadowSession
+    from .safety import AccountEnrollmentManager, ArmTokenService, FixedRiskEngine
+    from .shadow_evidence import ShadowDecisionJournal, ShadowEventCheckpoint
+    from .storage import CoreStore
+    from .strategy import StrategyContext
+
+    loaded = load_replay_fixture(Path(args.fixture))
+    events = tuple(
+        event for event in loaded.events if event.event_type in {"bar", "quote"}
+    )
+    if not events:
+        raise ValueError("fixture shadow requires bar or quote events")
+    symbols = {event.symbol for event in events}
+    if None in symbols or len(symbols) != 1:
+        raise ValueError("fixture shadow requires one exact symbol")
+    symbol = next(iter(symbols))
+    assert symbol is not None
+    providers = {event.provider for event in events}
+    if len(providers) != 1:
+        raise ValueError("fixture shadow cannot mix providers")
+    provider = next(iter(providers))
+    strategy = loaded.engine.strategy
+    session = strategy.calendar.require_open(events[0].available_at)
+    started_at = min(event.available_at for event in events) - timedelta(
+        microseconds=1
+    )
+    model_id = "CONTEXT_GATED_ORB_FROZEN_V1"
+    context = StrategyContext(
+        loaded.context.run_id,
+        loaded.context.correlation_id,
+        model_id,
+    )
+    snapshot = loaded.engine.risk_snapshot
+    runtime_config = snapshot.runtime_config(strategy.config.expected_feed)
+    arm_token = "counterfactual_fixture_shadow_" + canonical_sha256(
+        {
+            "fixture_sha256": loaded.fixture_sha256,
+            "run_id": context.run_id,
+            "model_id": model_id,
+        }
+    )
+    evidence_root = (
+        Path(args.state_root).resolve() / "live-shadow" / "runs" / context.run_id
+    )
+    checkpoint = ShadowEventCheckpoint(
+        evidence_root / "events.checkpoint.json",
+        run_id=context.run_id,
+        session_id=events[0].session_id,
+        symbol=symbol,
+        feed=events[0].feed,
+        max_events=max(args.max_events, len(events)),
+    )
+    decision_journal = ShadowDecisionJournal(
+        evidence_root / "decisions.json", run_id=context.run_id
+    )
+    with CoreStore(":memory:") as store:
+        binding = store.enroll_account(
+            snapshot.account_id,
+            dedicated=True,
+            enrollment_process_nonce="fixture_shadow_enrollment",
+            enrolled_at_utc=started_at,
+        )
+        store.store_arm_token(
+            arm_token,
+            run_id=context.run_id,
+            account_hash=binding.account_hash,
+            profile=snapshot.profile.value,
+            issued_at_utc=started_at,
+            expires_at_utc=session.close_utc,
+        )
+        enrollment = AccountEnrollmentManager(
+            store, process_nonce="fixture_shadow_counterfactual_runtime"
+        )
+        risk_engine = FixedRiskEngine(
+            runtime_config,
+            store,
+            ArmTokenService(store, enrollment, clock=lambda: started_at),
+            enrollment,
+        )
+
+        def risk_context_factory(candidate, quote, now, run_deadline, state):
+            base = snapshot.risk_context(
+                config=runtime_config,
+                run_id=context.run_id,
+                now_utc=now,
+                run_deadline_at_utc=run_deadline,
+                quote=quote,
+                market_open=session.contains(now),
+                regular_hours=session.contains(now),
+                current_gross_notional=state.current_gross_notional,
+                current_positions=state.current_positions,
+                submissions_today=state.counterfactual_order_plans_today,
+            )
+            return replace(base, owned_quantity=state.owned_quantity)
+
+        result = LiveShadowSession(
+            strategy=strategy,
+            strategy_context=context,
+            risk_engine=risk_engine,
+            risk_context_factory=risk_context_factory,
+            arm_token=arm_token,
+            symbol=symbol,
+            expected_feed=events[0].feed,
+            expected_provider=provider,
+            deadline_at_utc=session.close_utc,
+            max_events=max(args.max_events, len(events)),
+            clock=lambda: started_at,
+            event_checkpoint=checkpoint,
+            decision_journal=decision_journal,
+        ).run(events)
+
+    return {
+        "schema_version": 1,
+        "status": result.status.value.upper(),
+        "terminal_reason": result.terminal_reason,
+        "requested_operation": "shadow",
+        "run_label": "historical_fixture_shadow",
+        "shadow_only": True,
+        **_shadow_authority_status(),
+        "selected_research_model_id": model_id,
+        "symbol": symbol,
+        "feed": events[0].feed.value,
+        "fixture_sha256": loaded.fixture_sha256,
+        "decision_count": result.decision_count,
+        "no_trade_decision_count": result.no_trade_decision_count,
+        "decision_snapshots": [item.to_dict() for item in result.decision_snapshots],
+        "candidate_count": result.candidate_count,
+        "approved_risk_count": result.approved_risk_count,
+        "rejected_risk_count": result.rejected_risk_count,
+        "counterfactual_order_plans": result.counterfactual_order_plan_count,
+        "orders_submitted": 0,
+        **_shadow_zero_authority_counts(),
+        "provider_writes": 0,
+        "network_calls": 0,
+        "secret_values_included": False,
+        "provider_response_payloads_included": False,
+        "journal_sha256": result.journal_hash,
+        "invariant_checks": result.invariant_checks,
+        "note": (
+            "fixture-backed broker-neutral shadow; no ReplayEngine execution, "
+            "order intent, client-order identifier, or live-data claim"
         ),
     }
 
@@ -1579,9 +1910,13 @@ def _command_shadow(args: argparse.Namespace) -> int:
                 "requested_operation": "shadow",
                 "run_label": "live_data_shadow",
                 "shadow_only": True,
-                "active_order_authority": "NO_TRADE",
+                **_shadow_authority_status(),
                 "orders_submitted": 0,
-                "counterfactual_intents": 0,
+                "counterfactual_order_plans": 0,
+                **_shadow_zero_authority_counts(),
+                "decision_count": 0,
+                "no_trade_decision_count": 0,
+                "decision_snapshots": [],
                 "counterfactual_production_risk_evaluation": True,
                 "symbol": args.symbol,
                 "feed": args.feed,
@@ -1600,16 +1935,7 @@ def _command_shadow(args: argparse.Namespace) -> int:
         payload["runtime_report"] = str(report)
         _emit(payload)
         return exit_code
-    payload = _replay_payload(Path(args.fixture), verify_determinism=True)
-    payload.update(
-        {
-            "requested_operation": "shadow",
-            "run_label": "historical_replay",
-            "shadow_only": True,
-            "orders_submitted": 0,
-            "note": "fixture-backed shadow simulation; not a live-data-shadow claim",
-        }
-    )
+    payload = _run_fixture_shadow(args)
     report = _write_runtime_json(
         Path(args.state_root), Path("live-shadow") / "latest_status.json", payload
     )

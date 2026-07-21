@@ -63,29 +63,42 @@ artifacts/reconciliation/*.jsonl
 artifacts/experiments/staging/
 artifacts/models/staging/
 
-# Raw data, captures, and runtime/research products stay local. Sanitized,
-# deliberately reviewed artifacts below are narrow source-control exceptions.
+# Raw data, captures, and runtime/research products stay local. Only the exact,
+# individually reviewed artifacts below are source-control exceptions.
 data/
 datasets/
 raw_data/
 captures/
 artifacts/**
 !artifacts/audits/
-!artifacts/audits/*.json
-!artifacts/audits/*.md
+!artifacts/audits/historical_paper_execution_baseline.json
+!artifacts/audits/historical_paper_execution_baseline.md
+!artifacts/audits/input_manifest_verification.json
+!artifacts/audits/percentage_equity_risk_audit.json
+!artifacts/audits/percentage_equity_risk_audit.md
+!artifacts/audits/post_rebuild_paper_lifecycle.json
+!artifacts/audits/post_rebuild_paper_lifecycle.md
+!artifacts/audits/prechange_security_scan.json
 !artifacts/baseline/
-!artifacts/baseline/*.json
+!artifacts/baseline/environment.json
+!artifacts/baseline/source_inventory.json
 !artifacts/baselines/
-!artifacts/baselines/*.json
+!artifacts/baselines/paper_execution_validated_20260721.json
+!artifacts/baselines/paper_execution_validated_20260721_manifest_errata.json
+!artifacts/baselines/paper_execution_validated_20260721_source_archive.json
 !artifacts/experiments/
-!artifacts/experiments/*.json
+!artifacts/experiments/initial_registry.json
+!artifacts/experiments/price_vs_sentiment.json
 !artifacts/paper-runs/
-!artifacts/paper-runs/*.json
+!artifacts/paper-runs/blocked_safely.json
+!artifacts/paper-runs/validated.json
 !artifacts/reconciliation/
-!artifacts/reconciliation/*.json
+!artifacts/reconciliation/offline_status.json
 !artifacts/research/
-!artifacts/research/*.json
+!artifacts/research/percentage_equity_risk_policy_v8_manifest.json
+!artifacts/research/strategy_edge_preregistration_v1.json
 !artifacts/research/strategy_experiment_ledger.jsonl
+!artifacts/research/strategy_specification_v1_manifest.json
 reports/private/
 models/runtime/
 

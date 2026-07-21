@@ -1,0 +1,525 @@
+{
+  "schema_version": "strategy-specification-manifest-v1",
+  "manifest_id": "alpaca-adaptive-strategy-specification-v1",
+  "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+  "specification_status": "FROZEN_V1",
+  "research_status": "PRE_REGISTERED_EXPERIMENT",
+  "edge_status": "NO_EDGE_CLAIM",
+  "strategy_edge_claim": "NONE",
+  "registration": {
+    "origin": "HUMAN_PRE_REGISTERED",
+    "registered_at_utc": "2026-07-21T17:35:19.018904Z",
+    "new_qualifying_performance_results_used_to_select_parameters": false,
+    "historical_grok_nvda_evidence_classification": "NON_INDEPENDENT_OPERATIONAL_EVIDENCE_NOT_STRATEGY_VALIDATION",
+    "paper_lifecycle_evidence_classification": "BROKER_PLUMBING_ONLY_NOT_ALPHA_EVIDENCE"
+  },
+  "source_revision": {
+    "git_repository": true,
+    "git_baseline_commit": "25e2dfc12b3b18067d4ebcf08ad52b607859458e",
+    "git_baseline_tree": "5f139ae969a297f99d196055c7388a157a663cb5",
+    "git_feature_branch": "feat/percent-equity-risk-v8",
+    "git_status_at_freeze": "FEATURE_CONTENT_BOUND_BY_FILE_HASH_SET",
+    "validated_executor_baseline_id": "paper_execution_validated_20260721_pval_09802ddd8d06_sha256_6bae0c231b94",
+    "validated_executor_run_id": "pval_20260721T135314Z_09802ddd8d06",
+    "validated_executor_content_set_sha256": "6bae0c231b94be1f25f878c3e66ff0e19aeb9e0bffe7489ca7e3f15cb8aa178d",
+    "validated_executor_manifest_path": "artifacts/baselines/paper_execution_validated_20260721.json",
+    "validated_executor_manifest_original_sha256": "ca642aa77d545c3e855f83161e12e07bb5b6a12a388dd70ec435a0c17d891eae",
+    "validated_executor_manifest_current_sanitized_sha256": "5b299a850c72f5354bef7e196f23d0fae192f866f230967fd86d2f312ce9d8d6",
+    "research_revision_identity": "BASELINE_COMMIT_PLUS_BOUND_FILE_HASH_SET_IN_THIS_MANIFEST"
+  },
+  "authority": {
+    "deterministic_execution_policy": "ORB_30M_EXPIRY_5M_V1",
+    "deterministic_execution_policy_status": "REGISTERED_NOT_ACTIVE",
+    "adaptive_model_authority": "SHADOW_ONLY",
+    "fixed_machine_gate_progression": true,
+    "one_time_credential_bootstrap_enablement_required": true,
+    "broker_writes_during_replay_or_shadow": "DISABLED",
+    "autonomous_strategy_orders_during_replay_or_shadow": "DISABLED",
+    "paper_order_authorized_by_registration": false,
+    "canary_scheduler_status": "NOT_ACTIVE_NOT_EVIDENCED",
+    "broker_lifecycle_validation_cap": "$25_TEST_ONLY_SEPARATE_AUTHORITY",
+    "production_position_sizing_method": "FIXED_FRACTIONAL_STOP_RISK",
+    "risk_denominator": "ACCOUNT_EQUITY_NOT_BUYING_POWER",
+    "risk_policy_manifest_path": "artifacts/research/percentage_equity_risk_policy_v8_manifest.json",
+    "risk_policy_content_sha256": "6c190fa370aa0ea135d966477691ac2e9c5a6550344309d8f838a8ff1fcd6ddb",
+    "risk_policy_manifest_byte_sha256": "f9366c98bf099f125609f908aa2006eca0d330f1f32201f8ef64a33edf2069ca",
+    "initial_paper_canary_limits": {
+      "risk_per_trade_pct": "0.0010",
+      "max_position_notional_pct": "0.02",
+      "max_total_gross_exposure_pct": "0.02",
+      "max_total_open_risk_pct": "0.0010",
+      "max_cluster_notional_pct": "0.02",
+      "max_cluster_open_risk_pct": "0.0010",
+      "hard_daily_loss_pct": "0.0025",
+      "soft_daily_loss_pct": null,
+      "maximum_positions": 1,
+      "buying_power_reserve_factor": "0.90",
+      "leverage_cap": "1.0"
+    },
+    "live_money_execution": "FORBIDDEN",
+    "live_money_route_required_state": "STRUCTURALLY_ABSENT_OR_UNREACHABLE"
+  },
+  "fixed_parameters": {
+    "identity": {
+      "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+      "strategy_version": "FROZEN_V1",
+      "implementation_model_id": "CONTEXT_GATED_ORB_FROZEN_V1",
+      "direction": "LONG_ONLY",
+      "instrument_type": "UNLEVERAGED_US_EQUITY_ETF",
+      "context_gates_enabled": true
+    },
+    "universe": {
+      "symbols": [
+        "SPY",
+        "QQQ",
+        "IWM",
+        "DIA"
+      ],
+      "maximum_candidates_per_symbol_session": 1,
+      "point_in_time_active_required": true,
+      "point_in_time_tradable_required": true,
+      "point_in_time_fractionable_required": true,
+      "leveraged_inverse_options_crypto_shorts": "EXCLUDED"
+    },
+    "session": {
+      "calendar_source": "VERSIONED_OFFICIAL_EXCHANGE_CALENDAR",
+      "session_timezone": "America/New_York",
+      "stored_instant_timezone": "UTC",
+      "regular_session_only": true,
+      "early_closes": "USE_OFFICIAL_SESSION_CLOSE",
+      "local_machine_time_for_session_boundaries": "FORBIDDEN",
+      "extended_hours": "FORBIDDEN",
+      "overnight_positions": "FORBIDDEN"
+    },
+    "bars_and_opening_range": {
+      "bar_interval_seconds": 60,
+      "bar_must_be_fully_closed": true,
+      "opening_range_start": "official_regular_session_open",
+      "opening_range_duration_minutes": 30,
+      "opening_range_end": "official_regular_session_open_plus_30_minutes",
+      "source_bar_membership": "bar_interval_start_gte_opening_range_start_and_lt_opening_range_end",
+      "opening_range_contiguity_required": true,
+      "opening_range_high": "maximum_high_of_member_bars",
+      "opening_range_low": "minimum_low_of_member_bars",
+      "incomplete_or_gapped_range_result": "NO_TRADE"
+    },
+    "signal": {
+      "breakout_side": "UPSIDE",
+      "breakout_buffer_bps": "2",
+      "breakout_test": "fully_closed_bar_close_gt_opening_high_times_1.0002",
+      "first_candidate_bar": "first_fully_closed_post_range_bar_passing_breakout_and_own_causal_volume_and_regime_gates",
+      "signal_created_at": "causal_close_timestamp_of_first_qualifying_bar",
+      "signal_expiry_minutes": 5,
+      "signal_expires_at": "signal_created_at_plus_5_market_event_minutes",
+      "valid_interval": "[signal_created_at,signal_expires_at)",
+      "exact_expiry_is_eligible": false,
+      "clock_source": "MARKET_EVENT_TIMESTAMPS",
+      "process_runtime_or_wall_clock_may_extend_expiry": false,
+      "decision_availability_must_precede_expiry": true,
+      "entry_requires_positive_official_session_exit_window": true
+    },
+    "candidate_immutability": {
+      "candidate_identity_owner": "FIRST_QUALIFYING_POST_RANGE_BAR",
+      "replacement_by_later_bar": "FORBIDDEN",
+      "retrospective_entry_price_improvement": "FORBIDDEN",
+      "expiry_clock_restart": "FORBIDDEN",
+      "failed_quote_liquidity_or_spread_observation_erasure": "FORBIDDEN",
+      "second_opportunity_same_symbol_session": "FORBIDDEN",
+      "later_quotes_may_complete_original_candidate": true,
+      "later_quotes_must_be_causal_and_before_fixed_expiry": true,
+      "earlier_failed_quote_observations_must_remain_journaled": true
+    },
+    "context_features": {
+      "relative_volume_formula": "anchor_bar_volume_divided_by_mean_prior_5_closed_bar_volumes",
+      "relative_volume_lookback_prior_bars": 5,
+      "minimum_relative_volume": "1.25",
+      "regime_formula": "anchor_close_vs_close_5_intervals_earlier",
+      "regime_lookback_intervals": 5,
+      "risk_on_threshold_bps": "5",
+      "eligible_regimes": [
+        "risk_on"
+      ],
+      "maximum_feature_age_seconds_at_decision": 300,
+      "feature_source_prefix_ends_no_later_than_anchor": true,
+      "feature_availability_required_by_decision": true,
+      "missing_stale_low_volume_or_blocked_regime_result": "NO_TRADE"
+    },
+    "decision_quote": {
+      "must_match_symbol_and_selected_feed": true,
+      "availability": "at_or_after_signal_creation_and_strictly_before_expiry",
+      "same_timestamp_rule": "eligible_only_if_independent_ordering_proves_anchor_and_features_already_usable_otherwise_fail_closed",
+      "maximum_age_seconds": 5,
+      "maximum_spread_bps": "20",
+      "crossed_invalid_stale_wide_or_mixed_feed_result": "NO_TRADE",
+      "first_decision_grade_quote_wins": true,
+      "entry_reference": "ASK"
+    },
+    "intended_order_and_risk": {
+      "order_type": "MARKETABLE_MARKET_COUNTERFACTUAL",
+      "side": "BUY",
+      "research_normalization_notional_usd": "100",
+      "research_normalization_has_production_authority": false,
+      "production_sizing_method": "FIXED_FRACTIONAL_STOP_RISK",
+      "risk_denominator": "min_current_equity_start_of_day_equity_optional_paper_capital_ceiling",
+      "protective_stop_selected_before_size": true,
+      "quantity_formula": "minimum_of_trade_risk_position_notional_total_gross_cluster_buying_power_and_liquidity_caps",
+      "fractional_quantity_rounding": "ROUND_DOWN",
+      "fractional_share_increment": "0.000001",
+      "maximum_concurrent_positions": 1,
+      "initial_risk_per_trade_pct": "0.0010",
+      "initial_max_position_notional_pct": "0.02",
+      "initial_max_total_gross_exposure_pct": "0.02",
+      "initial_max_total_open_risk_pct": "0.0010",
+      "risk_cluster": "US_EQUITY_INDEX",
+      "maximum_leverage": "1.0",
+      "buying_power_is_final_availability_constraint_only": true,
+      "buying_power_reserve_factor": "0.90",
+      "risk_layer_may_reduce_or_reject": true,
+      "risk_layer_may_increase": false
+    },
+    "exit": {
+      "stop_loss_bps_below_modeled_entry": "40",
+      "take_profit_bps_above_modeled_entry": "80",
+      "maximum_holding_minutes": 60,
+      "scheduled_exit": "earlier_of_decision_plus_60_minutes_or_official_close",
+      "same_bar_stop_and_target_precedence": "STOP_FIRST",
+      "exit_reference": "BID_ON_LATER_CAUSAL_EVENT",
+      "partial_entry_fill_exit_quantity": "FILLED_FRACTION_ONLY",
+      "rejected_canceled_or_unfilled_entry_exposure": "ZERO",
+      "overnight": "FORBIDDEN"
+    },
+    "confidence_and_overlays": {
+      "deterministic_confidence_numeric": null,
+      "deterministic_confidence_status": "UNSCORED_RULE_BASED",
+      "terminal_actions": [
+        "ELIGIBLE_CANDIDATE",
+        "NO_TRADE"
+      ],
+      "sentiment_in_initial_hypothesis": false,
+      "adaptive_model_authority": "SHADOW_ONLY",
+      "meta_labeler_default_action": "ABSTAIN",
+      "meta_labeler_default_factor": "1.0",
+      "meta_labeler_may_originate_reverse_or_enlarge": false
+    }
+  },
+  "data_feed_assumptions": {
+    "historical": {
+      "provider": "ALPACA_READ_ONLY_MARKET_DATA",
+      "feed": "IEX",
+      "bar_adjustment": "RAW",
+      "availability_classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+      "bar_availability_assumption_ms_after_bar_end": 250,
+      "quote_availability_assumption_ms_after_exchange_event": 100,
+      "quote_sampling": "FIRST_QUOTE_PER_FIXED_5_SECOND_BUCKET",
+      "quote_horizon": "FULL_OFFICIAL_REGULAR_SESSION",
+      "assumptions_are_observations": false
+    },
+    "live_shadow": {
+      "provider": "ALPACA_READ_ONLY_MARKET_DATA",
+      "feed": "IEX_OR_EXPLICITLY_ENTITLED_SIP_SELECTED_PER_RUN",
+      "bars_and_quotes_same_feed_required": true,
+      "mixed_feeds": "FAIL_SESSION",
+      "availability": "LATER_OF_PROVIDER_EVENT_AND_LOCAL_RECEIPT_WHERE_OBSERVED",
+      "provider_writes": 0,
+      "broker_clients": 0,
+      "order_intents": 0,
+      "client_order_ids": 0,
+      "submissions": 0,
+      "cancellations": 0,
+      "replacements": 0,
+      "position_mutations": 0
+    },
+    "integrity": {
+      "corrections_require_new_version_lineage": true,
+      "conflicting_duplicates": "FAIL_AFFECTED_SESSION",
+      "semantic_duplicates": "COLLAPSE_WITH_VERSIONED_DEDUPLICATION_KEY",
+      "out_of_order_availability_or_sequence_gap": "FAIL_AFFECTED_SESSION",
+      "future_or_unavailable_inputs": "FORBIDDEN"
+    }
+  },
+  "cost_model_assumptions": {
+    "fee_schedule_id": "research_conservative_equity_v1",
+    "fee_values_are_model_assumptions_not_broker_claims": true,
+    "spread_rule": "OBSERVED_ADVERSE_SIDE",
+    "partial_fill_exits_only_filled_quantity": true,
+    "fractional_share_increment": "0.000001",
+    "scenarios": [
+      {
+        "id": "optimistic",
+        "slippage_bps_per_side": "0",
+        "latency_events": 1,
+        "latency_floor_ms": 100,
+        "modeled_fill_fraction": "1.00",
+        "rejection_probability": "0",
+        "cancellation_probability": "0",
+        "fees_bps_round_trip": "0.10"
+      },
+      {
+        "id": "base",
+        "slippage_bps_per_side": "1",
+        "latency_events": 1,
+        "latency_floor_ms": 250,
+        "modeled_fill_fraction": "0.95",
+        "rejection_probability": "0.005",
+        "cancellation_probability": "0.005",
+        "fees_bps_round_trip": "0.15"
+      },
+      {
+        "id": "stressed",
+        "slippage_bps_per_side": "3",
+        "latency_events": 2,
+        "latency_floor_ms": 1000,
+        "modeled_fill_fraction": "0.80",
+        "rejection_probability": "0.02",
+        "cancellation_probability": "0.02",
+        "fees_bps_round_trip": "0.20"
+      },
+      {
+        "id": "severe",
+        "slippage_bps_per_side": "5",
+        "latency_events": 3,
+        "latency_floor_ms": 2500,
+        "modeled_fill_fraction": "0.60",
+        "rejection_probability": "0.05",
+        "cancellation_probability": "0.05",
+        "fees_bps_round_trip": "0.30"
+      }
+    ]
+  },
+  "experiment_policy": {
+    "ledger_path": "artifacts/research/strategy_experiment_ledger.jsonl",
+    "ledger_scope": "LIFETIME_GLOBAL",
+    "post_result_silent_tuning": "FORBIDDEN",
+    "new_trial_required_for_any_parameter_change": true,
+    "explicit_new_trial_examples": [
+      "5_minute_opening_range",
+      "15_minute_opening_range",
+      "different_30_minute_opening_range_semantics",
+      "different_signal_expiry",
+      "different_filter",
+      "different_threshold",
+      "different_exit_or_risk_rule"
+    ],
+    "failed_and_abandoned_trial_retention": "REQUIRED",
+    "sensitivity_result_may_replace_center_parameter": false,
+    "fixed_machine_gate_progression": true,
+    "recurring_human_gate_approval_required": false,
+    "one_time_credential_bootstrap_enablement_required": true
+  },
+  "known_limitations": [
+    "No strategy edge has been established; this is a preregistered experiment.",
+    "The older aggregate offline research engine still uses the price-only parent and is not qualifying evidence for this context-gated strategy.",
+    "Point-in-time historical universe, asset eligibility, and halt or LULD evidence are incomplete.",
+    "Historical bar and quote availability are reconstructed assumptions rather than observed delivery times.",
+    "The complete planned-session denominator, outcome ledger, and all required baseline generators are not yet complete.",
+    "The effective-dated fee policy remains a modeled conservative research schedule, not a broker fee claim.",
+    "No qualifying observed provider shadow session or strategy-edge outcome dataset is bound here.",
+    "The exact validated archive cannot be represented by a secret-safe Git tree because its decision journal is intentionally excluded; the sanitized baseline commit and bound file-hash set provide the research revision identity.",
+    "Historical Grok and NVDA evidence is preserved as non-independent operational evidence only.",
+    "Canary and scheduler activation are not active and not evidenced by this registration."
+  ],
+  "document_bindings": [
+    {
+      "path": "docs/STRATEGY_SPECIFICATION.md",
+      "length_bytes": 21810,
+      "sha256": "686f01e7cf92492baa919d0f83924b0bc17e809e6983a0270fa7ab97d44c3276",
+      "role": "authoritative_frozen_strategy_contract"
+    },
+    {
+      "path": "docs/ADVANCEMENT_CRITERIA.md",
+      "length_bytes": 15311,
+      "sha256": "082f385aaa2e6422c9d2236cad5ece52aca3f62c5420897f20498795347edabc",
+      "role": "fixed_machine_gate_criteria"
+    },
+    {
+      "path": "docs/LEAKAGE_TIMESTAMP_AUDIT.md",
+      "length_bytes": 18542,
+      "sha256": "e3cff1082d62ca9c57e01a30e30e00233b60871752fab887be539bc11d9d6280",
+      "role": "causal_availability_and_leakage_contract"
+    },
+    {
+      "path": "docs/EVALUATION_DATASET_SCHEMA.md",
+      "length_bytes": 14630,
+      "sha256": "79323caaca719069e3733aafe00ccce937a368d43ca44409b1aebb36b379959e",
+      "role": "evaluation_ledger_schema"
+    },
+    {
+      "path": "docs/STRATEGY_RESEARCH_IMPLEMENTATION_PLAN.md",
+      "length_bytes": 16036,
+      "sha256": "fbc31397697810a80f469b55fcdbe9c6cb1fff671572e3b4fd1571449ebad188",
+      "role": "implementation_and_evidence_plan"
+    }
+  ],
+  "source_bindings": [
+    {
+      "path": "alpaca_bot/strategy.py",
+      "length_bytes": 32234,
+      "sha256": "8e5087fdefc07a34741ccb60fcd974fe7ddbd5b1cb57cf6099c670d46db870eb",
+      "role": "frozen_strategy_and_causal_feature_rules"
+    },
+    {
+      "path": "alpaca_bot/fixture_io.py",
+      "length_bytes": 12289,
+      "sha256": "aa027a3f0488cedaec47423646baa6e7b78c4a7ce8cf13eb9bef91771d1040e0",
+      "role": "fixture_schema_and_frozen_config_loader"
+    },
+    {
+      "path": "alpaca_bot/replay.py",
+      "length_bytes": 33022,
+      "sha256": "7223b8d0983d62a48e823690796f286736527db57e3b14fd6622b5f9a4834dc9",
+      "role": "deterministic_replay_engine"
+    },
+    {
+      "path": "alpaca_bot/live_shadow.py",
+      "length_bytes": 52211,
+      "sha256": "a4aea463d6a25b0a5489e77aef0fe5846d5ee96b250b18fe48da11791b93c509",
+      "role": "read_only_shadow_ingestion"
+    },
+    {
+      "path": "alpaca_bot/shadow_evidence.py",
+      "length_bytes": 56604,
+      "sha256": "636a4a3db72b28215079dbe3281e72b4c54f41f7ef58aaa5f25c83c0eb09d61f",
+      "role": "shadow_journal_and_conservative_scorer"
+    },
+    {
+      "path": "alpaca_bot/market_calendar.py",
+      "length_bytes": 8041,
+      "sha256": "dc332375fa564e0111bd1acc115edb0b83c2f3a5fd96f10520501f484ba51a0e",
+      "role": "official_session_boundary_authority"
+    },
+    {
+      "path": "alpaca_bot/cli.py",
+      "length_bytes": 163497,
+      "sha256": "d788b23aed13c3ca54b79fa0810e217eb4f70cb6442e661fcff07ddbfc0e6eb5",
+      "role": "replay_and_shadow_composition"
+    },
+    {
+      "path": "alpaca_bot/strategy_edge.py",
+      "length_bytes": 51624,
+      "sha256": "55f9398b0d14b546a0ee0c8df328ed8c4b65a471cd78c49d3446ed4061443c32",
+      "role": "preregistration_and_evaluation_contract"
+    },
+    {
+      "path": "alpaca_bot/historical_capture.py",
+      "length_bytes": 32862,
+      "sha256": "f48bfc13565d220fd4d5da6b3ba737bce815d0c693270777d9bafe0f185734ed",
+      "role": "full_session_point_in_time_historical_capture"
+    },
+    {
+      "path": "alpaca_bot/percent_equity_risk.py",
+      "length_bytes": 50188,
+      "sha256": "7d18a3a8e05abe9e05ded308759024211d4edfc347e0cd5b9777c43cddea4794",
+      "role": "human_preregistered_v8_fixed_fractional_stop_risk"
+    },
+    {
+      "path": "alpaca_bot/production_risk.py",
+      "length_bytes": 79720,
+      "sha256": "5c26a2502847f046c46556ee7fdb4b0062616be8832f66ad42e76c2cfb53931c",
+      "role": "causal_get_only_account_and_portfolio_risk_snapshot"
+    },
+    {
+      "path": "alpaca_bot/autonomous_session.py",
+      "length_bytes": 129435,
+      "sha256": "2979757b1df1430e384f5ea60ef1c9084d9576802487256ced96fb299c8ac90d",
+      "role": "strategy_v1_to_v8_session_integration"
+    },
+    {
+      "path": "artifacts/research/percentage_equity_risk_policy_v8_manifest.json",
+      "length_bytes": 4680,
+      "sha256": "f9366c98bf099f125609f908aa2006eca0d330f1f32201f8ef64a33edf2069ca",
+      "role": "content_addressed_v8_risk_policy"
+    }
+  ],
+  "test_and_fixture_bindings": [
+    {
+      "path": "tests/test_replay_strategy.py",
+      "length_bytes": 26042,
+      "sha256": "99ef3c69cc20e3eb599882e23f839b206a198dd8da914413e967267cd9c0ebe7"
+    },
+    {
+      "path": "tests/test_fixture_io.py",
+      "length_bytes": 2778,
+      "sha256": "7b1fbb548258f1253f3a6d9058fc451011de0f92113cc611f163d27092382265"
+    },
+    {
+      "path": "tests/test_replay_determinism.py",
+      "length_bytes": 4861,
+      "sha256": "032926c4f37e09e51dd8eff421b58e44e7735873d8a2a4ac4f40aaeac367de1f"
+    },
+    {
+      "path": "tests/test_replay_risk_parity.py",
+      "length_bytes": 5204,
+      "sha256": "740b5a5799501cfb9343ff30ba320d99d0052173b639cdd6581d58e2b488abe6"
+    },
+    {
+      "path": "tests/test_live_shadow.py",
+      "length_bytes": 9344,
+      "sha256": "88bfd27f35c01b3e69a758811a8b2925e12101353ffd4eb40bd9a21654fc0899"
+    },
+    {
+      "path": "tests/test_shadow_validation.py",
+      "length_bytes": 28123,
+      "sha256": "75f00fb0ec1af4dc0f178a2ddeb76731b314ff5c20c252f24a04ba764ab95930"
+    },
+    {
+      "path": "tests/test_strategy_edge.py",
+      "length_bytes": 19025,
+      "sha256": "797756f93a02fa8f8e0b4c93393b215f7730e280ba721317e67fe754d40f07a2"
+    },
+    {
+      "path": "tests/test_cli.py",
+      "length_bytes": 49103,
+      "sha256": "afa2f45ce2497f97a567f490598e0acc95e7be2307f112130f3361b93e9336ab"
+    },
+    {
+      "path": "tests/test_data_calendar_dataset.py",
+      "length_bytes": 7450,
+      "sha256": "41201b98a17429aaae7f55d4a1c97f54b09cd28bb69bc4c053acd3450015f791"
+    },
+    {
+      "path": "tests/test_historical_capture.py",
+      "length_bytes": 21014,
+      "sha256": "242e45c2e4f594552a844842f5f4820c0722f80db325bf6ee6f70377726945c7"
+    },
+    {
+      "path": "tests/fixtures/replay_session.json",
+      "length_bytes": 15467,
+      "sha256": "588d3abce4f1bd522618c168efecf67ec43344fbdc2b8cdd2e0e4096125bd06e"
+    },
+    {
+      "path": "tests/test_percent_equity_risk.py",
+      "length_bytes": 24919,
+      "sha256": "5a587059a91781535cf24895f8920b671f2d50d475fd3c13f67160cd2803429e"
+    },
+    {
+      "path": "tests/test_production_risk.py",
+      "length_bytes": 40866,
+      "sha256": "375b16719f750416f95fbe740c39359d9e695e42dd82f8803a4f366e373a610f"
+    },
+    {
+      "path": "tests/test_autonomous_session.py",
+      "length_bytes": 53918,
+      "sha256": "1f73a8f3a424e31967ec91f214ca5a8941dd5f14e92b911f713e70a5da3f9775"
+    },
+    {
+      "path": "tests/test_strategy_manifest.py",
+      "length_bytes": 2574,
+      "sha256": "d04f3fcc690fa539f0c7d69885b5816640b55fccc7a37ff56b7b74cac8905cfa"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed_for_this_manifest": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "specification_sha256": "3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b",
+    "content_address": "sha256:3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b"
+  }
+}

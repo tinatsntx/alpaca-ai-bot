@@ -36,8 +36,12 @@ _FORBIDDEN_CALLS = {
 
 _DEPRECATED_IDENTIFIERS = {
     "daytrade_count",
+    "last_daytrade_count",
     "pattern_day_trader",
     "daytrading_buying_power",
+    "last_daytrading_buying_power",
+    "pdt_check",
+    "dtbp_check",
     "dtbp",
 }
 
@@ -279,13 +283,14 @@ def scan_file(path: Path) -> tuple[StaticViolation, ...]:
             if called == "create_armed_paper_broker" and path.name not in {
                 "broker.py",
                 "cli.py",
+                "autonomy_runtime.py",
             }:
                 findings.append(
                     _violation(
                         path,
                         node,
                         "SG022",
-                        "paper mutation factory calls are restricted to the CLI composition root",
+                        "paper mutation factory calls are restricted to approved composition roots",
                     )
                 )
             if called == "AlpacaPaperExecutionAdapter" and path.name != "broker.py":
@@ -403,13 +408,13 @@ def scan_file(path: Path) -> tuple[StaticViolation, ...]:
             if node.arg.lower() in _GENERIC_ENDPOINT_KEYS and not fixed_sdk_override_disabled:
                 findings.append(_violation(path, node, "SG012", "generic trading endpoint configuration is forbidden"))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            value = node.value.strip().lower()
+            literal_value = node.value.strip().lower()
             # Build the live hostname so this guard does not self-match when it
             # scans source files outside the normal exclusion set.
             live_hostname = "api" + ".alpaca.markets"
-            if live_hostname in value and "paper-api.alpaca.markets" not in value:
+            if live_hostname in literal_value and "paper-api.alpaca.markets" not in literal_value:
                 findings.append(_violation(path, node, "SG011", "live Alpaca trading hostname is forbidden"))
-            if value == "npx" or value.startswith("npx "):
+            if literal_value == "npx" or literal_value.startswith("npx "):
                 findings.append(_violation(path, node, "SG013", "runtime dependency acquisition is forbidden"))
 
     # Deduplicate AST nodes such as Attribute + nested Name reports.
