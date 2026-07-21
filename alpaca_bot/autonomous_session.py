@@ -41,10 +41,10 @@ from .autonomy import (
     LIVE_MONEY_AUTHORITY,
     PAPER_HOST,
     POLICY_HASH,
-    PRODUCTION_PAPER_RISK_PROFILE,
     STRATEGY_ID,
     AutonomyController,
     AutonomyState,
+    active_production_paper_risk_profile,
 )
 from .data import Feed, MarketBar, MarketQuote, canonical_json, canonical_sha256
 from .domain import (
@@ -375,6 +375,10 @@ class RiskSnapshotSource(Protocol):
         observed_not_before_utc: datetime,
     ) -> RiskBudgetSnapshot: ...
 
+    def capture_flat_drawdown_recovery_observation(
+        self,
+    ) -> Mapping[str, object]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class PercentageEntryOutcome:
@@ -704,6 +708,50 @@ class SessionStateStore:
         ):
             raise SessionEngineError("persisted session differs from official calendar")
         return record
+
+    def demote_unstarted_session_to_canary(
+        self,
+        record: SessionRecord,
+    ) -> SessionRecord:
+        """Persist a Standard-to-Canary demotion before any candidate exists."""
+
+        canary = paper_canary_policy()
+        standard = paper_standard_policy()
+        if (
+            record.risk_policy_sha256 == canary.policy_sha256
+            and record.active_risk_stage == canary.stage.value
+        ):
+            return record
+        if (
+            record.risk_policy_sha256 != standard.policy_sha256
+            or record.active_risk_stage != standard.stage.value
+            or record.selected_symbol is not None
+            or record.risk_decision_sha256 is not None
+            or record.approved_quantity is not None
+        ):
+            raise SessionEngineError(
+                "only an unstarted Standard session may demote to Canary"
+            )
+        with self._connection() as connection:
+            changed = connection.execute(
+                """
+                UPDATE autonomous_sessions_v1 SET
+                    risk_policy_sha256=?,active_risk_stage=?,revision=revision+1
+                WHERE session_date=? AND revision=? AND selected_symbol IS NULL
+                    AND risk_decision_sha256 IS NULL AND approved_quantity IS NULL
+                """,
+                (
+                    canary.policy_sha256,
+                    canary.stage.value,
+                    record.session_date,
+                    record.revision,
+                ),
+            ).rowcount
+        if changed != 1:
+            raise SessionEngineError("concurrent session policy demotion rejected")
+        updated = self.get(record.session_date)
+        assert updated is not None
+        return updated
 
     def lock_candidate(
         self,
@@ -1048,7 +1096,10 @@ class ScheduledSessionResult:
             "active_risk_stage": self.active_risk_stage,
             "execution_profile": INITIAL_CANARY_PROFILE_ID,
             "risk_policy_sha256": self.risk_policy_sha256,
-            "production_paper_risk_profile": dict(PRODUCTION_PAPER_RISK_PROFILE),
+            "production_paper_risk_profile": active_production_paper_risk_profile(
+                active_risk_stage=self.active_risk_stage,
+                risk_policy_sha256=self.risk_policy_sha256,
+            ),
             "sizing_authority": (
                 "CURRENT_SNAPSHOT_AND_PERCENT_DECISION_APPROVED"
                 if self.percentage_risk_authority
@@ -1162,6 +1213,24 @@ class ScheduledPaperSessionEngine:
     def _clock(self) -> datetime:
         return require_utc(self._now(), "session engine clock")
 
+    def _restore_session_risk_policy(
+        self, record: SessionRecord
+    ) -> PercentEquityRiskPolicy:
+        """Restore the exact policy frozen when this durable session began."""
+
+        session_policies = {
+            item.policy_sha256: item
+            for item in (paper_canary_policy(), paper_standard_policy())
+        }
+        persisted_policy = session_policies.get(record.risk_policy_sha256)
+        if (
+            persisted_policy is None
+            or persisted_policy.stage.value != record.active_risk_stage
+        ):
+            raise SessionEngineError("persisted session risk policy is invalid")
+        self.risk_policy = persisted_policy
+        return persisted_policy
+
     def _calendar(self, now: datetime) -> OfficialSessionCalendar:
         local_date = now.astimezone(NEW_YORK).date()
         deadline = now + timedelta(seconds=20)
@@ -1200,6 +1269,141 @@ class ScheduledPaperSessionEngine:
                 )
                 return next_session.open_utc
         raise SessionEngineError("no next official session in calendar coverage")
+
+    def _enter_verified_flat_drawdown_recovery(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: Sequence[str],
+        reason: str,
+    ) -> ScheduledSessionResult:
+        """Enter SAFE_DISABLED from a fresh GET-only, verified-flat proof."""
+
+        hashes = list(evidence_hashes)
+        try:
+            observation = (
+                self.risk_snapshot_source.capture_flat_drawdown_recovery_observation()
+            )
+            counts = tuple(
+                observation.get(name)
+                for name in ("broker_positions", "open_orders", "unresolved_intents")
+            )
+            if (
+                observation.get("schema_version")
+                != "flat_drawdown_recovery_observation_v1"
+                or not _SHA256.fullmatch(str(observation.get("state_sha256", "")))
+                or observation.get("drawdown_lock_active") is not True
+                or observation.get("reconciled_flat") is not True
+                or observation.get("executor_lease_active") is not False
+                or observation.get("paper_host") != PAPER_HOST
+                or observation.get("broker_write_authority") != "NONE"
+                or any(
+                    isinstance(value, bool) or not isinstance(value, int) or value != 0
+                    for value in counts
+                )
+            ):
+                raise SessionEngineError(
+                    "flat drawdown recovery observation is invalid"
+                )
+            hashes.append(
+                self.evidence.append(
+                    "drawdown_recovery_observation",
+                    {
+                        "run_id": record.run_id,
+                        "session_date": record.session_date,
+                        "observation": observation,
+                    },
+                )
+            )
+            status = self.controller.status()
+            failure_states = {
+                AutonomyState.NO_NEW_ENTRIES,
+                AutonomyState.RECONCILE,
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                AutonomyState.SAFE_DISABLED_STATE,
+            }
+            if status.state not in failure_states:
+                status = self.controller.trip_safety(
+                    reason_code="V8_PERCENTAGE_RISK_DRAWDOWN_LOCK",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+            if status.state is AutonomyState.NO_NEW_ENTRIES:
+                status = self.controller.transition(
+                    AutonomyState.RECONCILE,
+                    facts={
+                        "new_entries_disabled": True,
+                        "reconciliation_started": True,
+                    },
+                    reason_code="V8_DRAWDOWN_FLAT_RECONCILE",
+                )
+            if status.state is AutonomyState.RECONCILE:
+                status = self.controller.transition(
+                    AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                    facts={
+                        "broker_state_observed": True,
+                        "local_state_observed": True,
+                        "ownership_classified": True,
+                        "account_wide_cleanup_forbidden": True,
+                    },
+                    reason_code="V8_DRAWDOWN_FLAT_OWNERSHIP_VERIFIED",
+                )
+            if status.state is AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED:
+                status = self.controller.transition(
+                    AutonomyState.SAFE_DISABLED_STATE,
+                    facts={
+                        "owned_orders_terminal_or_absent": True,
+                        "owned_positions_flat_or_quarantined": True,
+                        "zero_unowned_mutations": True,
+                        "executor_lease_released": True,
+                    },
+                    reason_code="V8_DRAWDOWN_FLAT_SAFE_DISABLED",
+                )
+            if status.state is not AutonomyState.SAFE_DISABLED_STATE:
+                raise SessionEngineError(
+                    "drawdown recovery did not reach SAFE_DISABLED"
+                )
+        except Exception:
+            try:
+                if self.controller.status().state not in {
+                    AutonomyState.NO_NEW_ENTRIES,
+                    AutonomyState.RECONCILE,
+                    AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                    AutonomyState.SAFE_DISABLED_STATE,
+                }:
+                    self.controller.trip_safety(
+                        reason_code="V8_PERCENTAGE_RISK_DRAWDOWN_LOCK",
+                        facts={
+                            "safety_failure_detected": True,
+                            "new_entries_disabled": True,
+                        },
+                    )
+            except Exception:
+                pass
+            return self._blocked_receipt(
+                record,
+                session,
+                hashes,
+                "DRAWDOWN_FLAT_RECOVERY_PROOF_UNAVAILABLE",
+            )
+
+        record = self.sessions.update(
+            record,
+            state="SAFE_DISABLED",
+            next_run_at_utc=min(self._clock() + self.poll_interval, session.close_utc),
+            terminal_reason=reason,
+        )
+        return self._receipt_result(
+            record,
+            session,
+            hashes,
+            SessionStatus.SAFE_DISABLED,
+            (reason, "VERIFIED_FLAT_SAFE_DISABLED"),
+            0,
+        )
 
     def run(self, *, max_iterations: int | None = None) -> ScheduledSessionResult:
         """Run until terminal, next-session due, or an injected iteration bound.
@@ -1284,26 +1488,29 @@ class ScheduledPaperSessionEngine:
             )
         session = next_session
         record = self.sessions.ensure(session, calendar.checksum, self.risk_policy)
-        session_policies = {
-            item.policy_sha256: item
-            for item in (paper_canary_policy(), paper_standard_policy())
-        }
-        persisted_policy = session_policies.get(record.risk_policy_sha256)
-        if (
-            persisted_policy is None
-            or persisted_policy.stage.value != record.active_risk_stage
-        ):
-            raise SessionEngineError("persisted session risk policy is invalid")
         # The policy is fixed at the session's first durable creation. A later
         # process restart must resume management/recovery under that exact
         # binding even if the lifetime controller has since demoted the next
         # session to PAPER_CANARY.
-        self.risk_policy = persisted_policy
+        self._restore_session_risk_policy(record)
         try:
             startup_anchor = self.risk_snapshot_source.capture_and_persist_startup(
                 session,
                 self.risk_policy,
             )
+            if startup_anchor.policy.policy_sha256 != self.risk_policy.policy_sha256:
+                if (
+                    self.risk_policy.policy_sha256
+                    != paper_standard_policy().policy_sha256
+                    or startup_anchor.policy.policy_sha256
+                    != paper_canary_policy().policy_sha256
+                    or startup_anchor.current_drawdown < Decimal("0.03")
+                ):
+                    raise SessionEngineError(
+                        "startup risk anchor changed policy without drawdown demotion"
+                    )
+                record = self.sessions.demote_unstarted_session_to_canary(record)
+                self.risk_policy = paper_canary_policy()
             startup_capture_complete = self._clock()
             if (
                 startup_anchor.session_date != session.session_date
@@ -1329,6 +1536,21 @@ class ScheduledPaperSessionEngine:
                 session,
                 (),
                 "STARTUP_RISK_BUDGET_SNAPSHOT_UNAVAILABLE",
+            )
+        startup_controls = evaluate_percent_equity_controls(startup_anchor)
+        if "DRAWDOWN_AT_OR_ABOVE_FIVE_PERCENT" in startup_controls.reason_codes:
+            return self._enter_verified_flat_drawdown_recovery(
+                record=record,
+                session=session,
+                evidence_hashes=(startup_evidence_sha256,),
+                reason="PERCENTAGE_RISK_FIVE_PERCENT_SAFE_DISABLED",
+            )
+        if "DRAWDOWN_AT_OR_ABOVE_THREE_PERCENT" in startup_controls.reason_codes:
+            return self._enter_verified_flat_drawdown_recovery(
+                record=record,
+                session=session,
+                evidence_hashes=(startup_evidence_sha256,),
+                reason="PERCENTAGE_RISK_DRAWDOWN_LOCK",
             )
         strategy = OpeningRangeMomentumStrategy(
             OpeningRangeConfig(expected_feed=Feed.IEX),
@@ -1371,6 +1593,12 @@ class ScheduledPaperSessionEngine:
         RTH it composes cleanup-only authority for the exact prior run and
         delegates every mutation to the existing owner-scoped canary recovery.
         """
+
+        # A pending prior run is selected before the current session is
+        # created, so restore its frozen policy before *any* due/blocked return
+        # or immutable receipt.  Current governance may already have demoted
+        # future sessions to Canary; it cannot rewrite the older run as Canary.
+        self._restore_session_risk_policy(record)
 
         if not recovery_session.contains(now):
             self.sessions.persist_next_due(
@@ -1919,25 +2147,54 @@ class ScheduledPaperSessionEngine:
                         )
                     )
                     if not preview_decision.approved:
-                        if preview_decision.action in {
+                        drawdown_lock_required = (
+                            preview_decision.action
+                            is RiskEntryAction.BLOCK_NEW_ENTRIES
+                            and "DRAWDOWN_AT_OR_ABOVE_THREE_PERCENT"
+                            in preview_decision.reason_codes
+                        )
+                        if drawdown_lock_required or preview_decision.action in {
                             RiskEntryAction.HARD_STOP_OWNER_SCOPED_EXIT,
                             RiskEntryAction.SAFE_DISABLED_RESEARCH_ONLY,
                         }:
+                            recovery_reason = (
+                                "PERCENTAGE_RISK_DRAWDOWN_LOCK"
+                                if drawdown_lock_required
+                                else "PERCENTAGE_RISK_HARD_BLOCK"
+                            )
                             try:
                                 self.controller.trip_safety(
-                                    reason_code="V8_PERCENTAGE_RISK_HARD_BLOCK",
+                                    reason_code=(
+                                        "V8_PERCENTAGE_RISK_DRAWDOWN_LOCK"
+                                        if drawdown_lock_required
+                                        else "V8_PERCENTAGE_RISK_HARD_BLOCK"
+                                    ),
                                     facts={
                                         "safety_failure_detected": True,
                                         "new_entries_disabled": True,
                                     },
                                 )
                             except Exception:
-                                pass
-                            return self._blocked_receipt(
-                                record,
-                                session,
-                                evidence_hashes,
-                                "PERCENTAGE_RISK_HARD_BLOCK",
+                                return self._blocked_receipt(
+                                    record,
+                                    session,
+                                    evidence_hashes,
+                                    recovery_reason,
+                                )
+                            # A durable drawdown lock must enter the same exact-owner
+                            # failure sequence as every other hard risk stop.  With
+                            # no entry yet, recovery performs GET-only reconciliation
+                            # and reaches SAFE_DISABLED while flat; with owned state,
+                            # it remains constrained to that run's ledger.
+                            return self._recover_and_receipt(
+                                stack=stack,
+                                record=record,
+                                session=session,
+                                candidate=candidate,
+                                quote=quote,
+                                evidence_hashes=evidence_hashes,
+                                broker_mutations=broker_mutations,
+                                reason=recovery_reason,
                             )
                         return self._terminal_no_trade(
                             record,
@@ -2776,7 +3033,10 @@ class ScheduledPaperSessionEngine:
             "active_risk_stage": self.risk_policy.stage.value,
             "execution_profile": INITIAL_CANARY_PROFILE_ID,
             "risk_policy_sha256": self.risk_policy.policy_sha256,
-            "production_paper_risk_profile": PRODUCTION_PAPER_RISK_PROFILE,
+            "production_paper_risk_profile": active_production_paper_risk_profile(
+                active_risk_stage=record.active_risk_stage,
+                risk_policy_sha256=record.risk_policy_sha256,
+            ),
             "percentage_risk_authority": percentage_authority,
             "risk_budget_snapshot_sha256": record.risk_snapshot_sha256,
             "percentage_risk_request_sha256": record.risk_request_sha256,

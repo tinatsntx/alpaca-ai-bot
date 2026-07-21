@@ -389,8 +389,8 @@
     },
     {
       "path": "alpaca_bot/cli.py",
-      "length_bytes": 162668,
-      "sha256": "18d63667c38b47c7c515d8ae314831664ffb78f14a9313ed891ac62b6986ce37",
+      "length_bytes": 163497,
+      "sha256": "d788b23aed13c3ca54b79fa0810e217eb4f70cb6442e661fcff07ddbfc0e6eb5",
       "role": "replay_and_shadow_composition"
     },
     {
@@ -407,20 +407,20 @@
     },
     {
       "path": "alpaca_bot/percent_equity_risk.py",
-      "length_bytes": 47655,
-      "sha256": "f4d138c8b59d687c6b2c3319752d9cb40df46b35c2eca1a6b7746c1258d1ed9a",
+      "length_bytes": 50188,
+      "sha256": "7d18a3a8e05abe9e05ded308759024211d4edfc347e0cd5b9777c43cddea4794",
       "role": "human_preregistered_v8_fixed_fractional_stop_risk"
     },
     {
       "path": "alpaca_bot/production_risk.py",
-      "length_bytes": 71968,
-      "sha256": "a42bf5730c022850521f39b14b1fdb7d1919131eea1fcbfbb9d104b63da9bb6a",
+      "length_bytes": 79720,
+      "sha256": "5c26a2502847f046c46556ee7fdb4b0062616be8832f66ad42e76c2cfb53931c",
       "role": "causal_get_only_account_and_portfolio_risk_snapshot"
     },
     {
       "path": "alpaca_bot/autonomous_session.py",
-      "length_bytes": 117808,
-      "sha256": "6e68853187524fbcb75e9d39dd866b143a9c5520e743c05d02186ffb3314ed34",
+      "length_bytes": 129435,
+      "sha256": "2979757b1df1430e384f5ea60ef1c9084d9576802487256ced96fb299c8ac90d",
       "role": "strategy_v1_to_v8_session_integration"
     },
     {
@@ -468,8 +468,8 @@
     },
     {
       "path": "tests/test_cli.py",
-      "length_bytes": 48259,
-      "sha256": "0a2036dcad2ed74e3a29af1420c59b4a9310d6d66be0389dc247fa1e0dec0070"
+      "length_bytes": 49103,
+      "sha256": "afa2f45ce2497f97a567f490598e0acc95e7be2307f112130f3361b93e9336ab"
     },
     {
       "path": "tests/test_data_calendar_dataset.py",
@@ -488,18 +488,18 @@
     },
     {
       "path": "tests/test_percent_equity_risk.py",
-      "length_bytes": 20356,
-      "sha256": "0e62af7b2a29c762a379ad77d622e7dea7a2a7a2b569c5cd5f7920b0d8ad6461"
+      "length_bytes": 24919,
+      "sha256": "5a587059a91781535cf24895f8920b671f2d50d475fd3c13f67160cd2803429e"
     },
     {
       "path": "tests/test_production_risk.py",
-      "length_bytes": 36195,
-      "sha256": "40c3e36c7bcd4f5f86ead026168a9a9eee6c1ed1f4c1f0e6a64412f8b9694fe2"
+      "length_bytes": 40866,
+      "sha256": "375b16719f750416f95fbe740c39359d9e695e42dd82f8803a4f366e373a610f"
     },
     {
       "path": "tests/test_autonomous_session.py",
-      "length_bytes": 44549,
-      "sha256": "f1fc0bbcaffba7cb514b0c9071fb91bf2793ded52f6320037752bb0d3013d66c"
+      "length_bytes": 53918,
+      "sha256": "1f73a8f3a424e31967ec91f214ca5a8941dd5f14e92b911f713e70a5da3f9775"
     },
     {
       "path": "tests/test_strategy_manifest.py",
@@ -519,7 +519,7 @@
     "algorithm": "sha256",
     "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
     "scope": "canonical_json_excluding_top_level_integrity",
-    "specification_sha256": "3be2b32211b8d1fbb8149bdb560736dcd71ab05365fb850c6c640b847ce920ed",
-    "content_address": "sha256:3be2b32211b8d1fbb8149bdb560736dcd71ab05365fb850c6c640b847ce920ed"
+    "specification_sha256": "3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b",
+    "content_address": "sha256:3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b"
   }
 }

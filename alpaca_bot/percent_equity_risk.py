@@ -690,6 +690,68 @@ class PercentEquityControlAssessment:
         }
 
 
+def _post_state_limit_breaches(snapshot: RiskBudgetSnapshot) -> tuple[str, ...]:
+    """Return breached V8 portfolio invariants for reconciled current state."""
+
+    policy = snapshot.policy
+    risk_equity = snapshot.risk_equity
+    symbol_notional = (
+        snapshot.symbol_gross_exposure + snapshot.pending_symbol_notional
+    )
+    total_notional = (
+        snapshot.total_account_gross_exposure + snapshot.pending_entry_notional
+    )
+    cluster_notional = (
+        snapshot.cluster_gross_exposure + snapshot.pending_cluster_notional
+    )
+    total_open_risk = (
+        snapshot.total_account_open_risk
+        + snapshot.pending_order_risk
+        + snapshot.execution_cost_reserve
+    )
+    cluster_open_risk = (
+        snapshot.cluster_open_risk
+        + snapshot.pending_cluster_risk
+        + snapshot.execution_cost_reserve
+    )
+    checks = (
+        (
+            symbol_notional,
+            risk_equity * policy.max_position_notional_pct,
+            "POSITION_NOTIONAL_LIMIT_BREACH",
+        ),
+        (
+            total_notional,
+            risk_equity * policy.max_total_gross_exposure_pct,
+            "TOTAL_GROSS_EXPOSURE_LIMIT_BREACH",
+        ),
+        (
+            cluster_notional,
+            risk_equity * policy.max_cluster_notional_pct,
+            "CLUSTER_GROSS_EXPOSURE_LIMIT_BREACH",
+        ),
+        (
+            total_notional,
+            risk_equity * policy.leverage_cap,
+            "LEVERAGE_LIMIT_BREACH",
+        ),
+        (
+            total_open_risk,
+            risk_equity * policy.max_total_open_risk_pct,
+            "TOTAL_OPEN_RISK_LIMIT_BREACH",
+        ),
+        (
+            cluster_open_risk,
+            risk_equity * policy.max_cluster_open_risk_pct,
+            "CLUSTER_OPEN_RISK_LIMIT_BREACH",
+        ),
+    )
+    breaches = tuple(code for actual, limit, code in checks if actual > limit)
+    if snapshot.current_positions > policy.max_concurrent_positions:
+        breaches += ("CONCURRENT_POSITION_LIMIT_BREACH",)
+    return breaches
+
+
 def evaluate_percent_equity_controls(
     snapshot: RiskBudgetSnapshot,
 ) -> PercentEquityControlAssessment:
@@ -718,6 +780,16 @@ def evaluate_percent_equity_controls(
         return PercentEquityControlAssessment(
             RiskEntryAction.BLOCK_NEW_ENTRIES,
             ("DRAWDOWN_AT_OR_ABOVE_THREE_PERCENT",),
+            Decimal("0"),
+            projected,
+            soft_daily_limit,
+            hard_daily_limit,
+        )
+    post_state_breaches = _post_state_limit_breaches(snapshot)
+    if post_state_breaches:
+        return PercentEquityControlAssessment(
+            RiskEntryAction.HARD_STOP_OWNER_SCOPED_EXIT,
+            post_state_breaches,
             Decimal("0"),
             projected,
             soft_daily_limit,
@@ -1147,6 +1219,9 @@ class CanaryStageEvidence:
     separate_paper_and_stressed_shadow_results: bool
     live_endpoint_reachable: bool
     paper_lifecycle_validated: bool
+    promotion_evidence_generation: int = 0
+    promotion_evidence_eligible_after_utc: datetime | None = None
+    promotion_governance_state_sha256: str | None = None
 
 
 def can_promote_canary_to_standard(evidence: CanaryStageEvidence) -> bool:

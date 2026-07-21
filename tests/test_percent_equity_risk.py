@@ -120,6 +120,128 @@ class PercentEquityRiskTests(unittest.TestCase):
         self.assertTrue(assessment.owner_scoped_safe_exit_required)
         self.assertEqual(Decimal("1000"), assessment.projected_daily_loss)
 
+    def test_management_control_hard_stops_on_every_post_state_cap_breach(
+        self,
+    ) -> None:
+        scenarios = (
+            (
+                {
+                    "pending_entry_notional": Decimal("5001"),
+                    "pending_symbol_notional": Decimal("5001"),
+                    "pending_cluster_notional": Decimal("5001"),
+                },
+                "POSITION_NOTIONAL_LIMIT_BREACH",
+            ),
+            (
+                {
+                    "owned_gross_exposure": Decimal("10001"),
+                    "total_account_gross_exposure": Decimal("10001"),
+                    "cluster_gross_exposure": Decimal("10001"),
+                },
+                "TOTAL_GROSS_EXPOSURE_LIMIT_BREACH",
+            ),
+            (
+                {
+                    "owned_gross_exposure": Decimal("10001"),
+                    "total_account_gross_exposure": Decimal("10001"),
+                    "cluster_gross_exposure": Decimal("10001"),
+                },
+                "CLUSTER_GROSS_EXPOSURE_LIMIT_BREACH",
+            ),
+            (
+                {
+                    "owned_gross_exposure": Decimal("100001"),
+                    "total_account_gross_exposure": Decimal("100001"),
+                    "cluster_gross_exposure": Decimal("100001"),
+                },
+                "LEVERAGE_LIMIT_BREACH",
+            ),
+            (
+                {
+                    "pending_order_risk": Decimal("501"),
+                    "pending_cluster_risk": Decimal("501"),
+                },
+                "TOTAL_OPEN_RISK_LIMIT_BREACH",
+            ),
+            (
+                {
+                    "pending_order_risk": Decimal("501"),
+                    "pending_cluster_risk": Decimal("501"),
+                },
+                "CLUSTER_OPEN_RISK_LIMIT_BREACH",
+            ),
+            (
+                {"current_positions": 3},
+                "CONCURRENT_POSITION_LIMIT_BREACH",
+            ),
+        )
+        for overrides, expected_reason in scenarios:
+            with self.subTest(expected_reason=expected_reason):
+                assessment = evaluate_percent_equity_controls(
+                    risk_snapshot(stage=RiskStage.PAPER_STANDARD, **overrides)
+                )
+                self.assertEqual(
+                    RiskEntryAction.HARD_STOP_OWNER_SCOPED_EXIT,
+                    assessment.action,
+                )
+                self.assertIn(expected_reason, assessment.reason_codes)
+                self.assertTrue(assessment.owner_scoped_safe_exit_required)
+
+    def test_management_control_allows_values_exactly_at_post_state_caps(
+        self,
+    ) -> None:
+        assessment = evaluate_percent_equity_controls(
+            risk_snapshot(
+                stage=RiskStage.PAPER_STANDARD,
+                owned_gross_exposure=Decimal("10000"),
+                total_account_gross_exposure=Decimal("10000"),
+                symbol_gross_exposure=Decimal("5000"),
+                cluster_gross_exposure=Decimal("10000"),
+                owned_open_risk=Decimal("500"),
+                total_account_open_risk=Decimal("500"),
+                symbol_open_risk=Decimal("250"),
+                cluster_open_risk=Decimal("500"),
+                current_positions=2,
+            )
+        )
+        self.assertEqual(RiskEntryAction.APPROVED, assessment.action)
+
+    def test_drawdown_states_take_precedence_over_post_state_cap_breaches(
+        self,
+    ) -> None:
+        cap_breach = {
+            "owned_gross_exposure": Decimal("10001"),
+            "total_account_gross_exposure": Decimal("10001"),
+            "cluster_gross_exposure": Decimal("10001"),
+        }
+        locked = evaluate_percent_equity_controls(
+            risk_snapshot(
+                stage=RiskStage.PAPER_STANDARD,
+                current_equity=Decimal("97000"),
+                **cap_breach,
+            )
+        )
+        self.assertEqual(RiskEntryAction.BLOCK_NEW_ENTRIES, locked.action)
+        self.assertEqual(
+            ("DRAWDOWN_AT_OR_ABOVE_THREE_PERCENT",),
+            locked.reason_codes,
+        )
+        disabled = evaluate_percent_equity_controls(
+            risk_snapshot(
+                stage=RiskStage.PAPER_STANDARD,
+                current_equity=Decimal("95000"),
+                **cap_breach,
+            )
+        )
+        self.assertEqual(
+            RiskEntryAction.SAFE_DISABLED_RESEARCH_ONLY,
+            disabled.action,
+        )
+        self.assertEqual(
+            ("DRAWDOWN_AT_OR_ABOVE_FIVE_PERCENT",),
+            disabled.reason_codes,
+        )
+
     def test_v8_manifest_matches_exact_code_policies_and_content_hash(self) -> None:
         path = (
             Path(__file__).resolve().parents[1]

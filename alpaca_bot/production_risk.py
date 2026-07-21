@@ -447,6 +447,23 @@ class ProductionPaperRiskSnapshotSource:
             "drawdown_lock_active"
         ):
             raise ProductionRiskError("safe-disabled governance lost its entry lock")
+        generation = state.get("promotion_evidence_generation", 0)
+        if (
+            isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation < 0
+        ):
+            raise ProductionRiskError("promotion evidence generation is invalid")
+        eligible_after = state.get("promotion_evidence_eligible_after_utc")
+        if generation == 0:
+            if eligible_after is not None:
+                raise ProductionRiskError(
+                    "initial promotion evidence generation has an invalid cutoff"
+                )
+        elif eligible_after is None:
+            raise ProductionRiskError("promotion evidence cutoff is unavailable")
+        else:
+            _parse_utc(eligible_after, "promotion evidence cutoff")
         _parse_utc(state.get("updated_at_utc"), "governance updated_at_utc")
         del high_water
 
@@ -502,6 +519,8 @@ class ProductionPaperRiskSnapshotSource:
             "last_completed_clean_session": None,
             "safe_disabled_research_only": safe_disabled,
             "promotion_evidence_sha256": None,
+            "promotion_evidence_generation": 0,
+            "promotion_evidence_eligible_after_utc": None,
             "updated_at_utc": truth.completed_at_utc,
             "update_reason": (
                 "INITIAL_FIVE_PERCENT_SAFE_DISABLED"
@@ -639,9 +658,24 @@ class ProductionPaperRiskSnapshotSource:
                 canonical_policy.policy_sha256,
                 str(state.get("risk_policy_sha256")),
             ):
-                raise ProductionRiskError(
-                    "requested policy is not the active durable risk stage"
+                # A fresh account observation may atomically demote Standard
+                # to Canary by activating the immutable drawdown lock.  Return
+                # that safer policy to the session caller instead of turning
+                # the successful de-risking transition into an opaque startup
+                # failure.  Every other requested-policy mismatch remains a
+                # fail-closed error.
+                drawdown_demoted_standard = bool(
+                    state.get("drawdown_lock_active")
+                    and canonical_policy.stage is RiskStage.PAPER_STANDARD
+                    and state.get("active_risk_stage")
+                    == RiskStage.PAPER_CANARY.value
+                    and state.get("risk_policy_sha256")
+                    == paper_canary_policy().policy_sha256
                 )
+                if not drawdown_demoted_standard:
+                    raise ProductionRiskError(
+                        "requested policy is not the active durable risk stage"
+                    )
         return state, digest
 
     @staticmethod
@@ -696,6 +730,17 @@ class ProductionPaperRiskSnapshotSource:
             "safe_disabled_signal": (
                 "SAFE_DISABLED_RESEARCH_ONLY" if safe_disabled else "NONE"
             ),
+            "promotion_evidence_generation": state.get(
+                "promotion_evidence_generation", 0
+            ),
+            "promotion_evidence_eligible_after_utc": (
+                None
+                if state.get("promotion_evidence_eligible_after_utc") is None
+                else _parse_utc(
+                    state["promotion_evidence_eligible_after_utc"],
+                    "promotion evidence cutoff",
+                )
+            ),
             "live_money_authority": "STRUCTURALLY_FORBIDDEN",
         }
 
@@ -704,6 +749,46 @@ class ProductionPaperRiskSnapshotSource:
 
         state, digest = self._load_governance()
         return self._governance_status(state, digest)
+
+    def capture_flat_drawdown_recovery_observation(self) -> Mapping[str, object]:
+        """Prove GET-only flatness before the controller enters recovery.
+
+        This deliberately exposes no mutation capability.  It binds a fresh
+        broker/ledger reconciliation to the content-addressed drawdown state
+        and the sole-writer lease so a session with no candidate can still
+        reach SAFE_DISABLED without inventing cleanup evidence.
+        """
+
+        state, digest = self._load_governance()
+        truth = self._read_and_reconcile()
+        lease = self.store.get_lease("order_writer")
+        lease_active = bool(
+            lease is not None and lease.expires_at_utc > truth.completed_at_utc
+        )
+        return {
+            "schema_version": "flat_drawdown_recovery_observation_v1",
+            "state_sha256": digest,
+            "account_identity_fingerprint": state[
+                "account_identity_fingerprint"
+            ],
+            "observed_at_utc": truth.completed_at_utc,
+            "drawdown_lock_active": bool(state["drawdown_lock_active"]),
+            "safe_disabled_research_only": bool(
+                state["safe_disabled_research_only"]
+            ),
+            "broker_positions": len(truth.positions),
+            "open_orders": len(truth.open_orders),
+            "unresolved_intents": len(truth.unresolved_intents),
+            "executor_lease_active": lease_active,
+            "reconciled_flat": bool(
+                not truth.positions
+                and not truth.open_orders
+                and not truth.unresolved_intents
+                and not lease_active
+            ),
+            "paper_host": PAPER_TRADING_HOST,
+            "broker_write_authority": "NONE",
+        }
 
     def active_policy(
         self,
@@ -740,6 +825,20 @@ class ProductionPaperRiskSnapshotSource:
             )
         if not can_promote_canary_to_standard(evidence):
             return current
+        generation = state.get("promotion_evidence_generation", 0)
+        eligible_after_raw = state.get("promotion_evidence_eligible_after_utc")
+        eligible_after = (
+            None
+            if eligible_after_raw is None
+            else _parse_utc(eligible_after_raw, "promotion evidence cutoff")
+        )
+        if generation:
+            if (
+                evidence.promotion_evidence_generation != generation
+                or evidence.promotion_evidence_eligible_after_utc != eligible_after
+                or evidence.promotion_governance_state_sha256 != digest
+            ):
+                return current
         promoted = paper_standard_policy()
         state, _ = self._transition_governance(
             state,
@@ -1034,6 +1133,37 @@ class ProductionPaperRiskSnapshotSource:
             unrealized_session_pnl += position.unrealized_intraday_pnl
         open_risk_by_symbol = {item: Decimal("0") for item in V8_UNIVERSE}
         execution_cost_reserve = Decimal("0")
+        authority_risk_used: dict[str, Decimal] = {}
+        authority_risk_limit: dict[str, Decimal] = {}
+
+        def record_authority_risk(
+            authority: Mapping[str, object],
+            risk_amount: Decimal,
+        ) -> None:
+            authority_id = authority.get("authority_id")
+            if not isinstance(authority_id, str) or not authority_id:
+                raise ProductionRiskError(
+                    "percentage risk authority identity is invalid"
+                )
+            approved_stop_risk = _decimal(
+                authority.get("approved_stop_risk"),
+                "authority approved_stop_risk",
+                positive=True,
+            )
+            prior_limit = authority_risk_limit.setdefault(
+                authority_id, approved_stop_risk
+            )
+            if prior_limit != approved_stop_risk:
+                raise ProductionRiskError(
+                    "percentage risk authority limit is inconsistent"
+                )
+            used = authority_risk_used.get(authority_id, Decimal("0")) + risk_amount
+            if used > approved_stop_risk:
+                raise ProductionRiskError(
+                    "filled plus remaining risk exceeds approved stop-risk authority"
+                )
+            authority_risk_used[authority_id] = used
+
         for (run_id, owned_symbol), _quantity in local_by_run_symbol.items():
             entries = tuple(
                 stored
@@ -1083,8 +1213,21 @@ class ProductionPaperRiskSnapshotSource:
                 max(worst_case_entry_price, actual_entry_price)
                 - stored.candidate.stop_price
             )
-            open_risk_by_symbol[owned_symbol] += _quantity * actual_stop_distance
-            execution_cost_reserve += _quantity * execution_buffer_per_share
+            adverse_entry_delta = max(
+                Decimal("0"), actual_entry_price - worst_case_entry_price
+            )
+            remaining_execution_buffer = max(
+                Decimal("0"),
+                execution_buffer_per_share - adverse_entry_delta,
+            )
+            actual_stop_risk = _quantity * actual_stop_distance
+            filled_execution_reserve = _quantity * remaining_execution_buffer
+            record_authority_risk(
+                authority,
+                actual_stop_risk + filled_execution_reserve,
+            )
+            open_risk_by_symbol[owned_symbol] += actual_stop_risk
+            execution_cost_reserve += filled_execution_reserve
 
         pending_by_symbol = {item: Decimal("0") for item in V8_UNIVERSE}
         pending_risk_by_symbol = {item: Decimal("0") for item in V8_UNIVERSE}
@@ -1136,8 +1279,14 @@ class ProductionPaperRiskSnapshotSource:
             pending_by_symbol[stored.intent.symbol] += (
                 remaining * worst_case_entry_price
             )
-            pending_risk_by_symbol[stored.intent.symbol] += remaining * stop_distance
-            execution_cost_reserve += remaining * execution_buffer_per_share
+            remaining_stop_risk = remaining * stop_distance
+            remaining_execution_reserve = remaining * execution_buffer_per_share
+            record_authority_risk(
+                authority,
+                remaining_stop_risk + remaining_execution_reserve,
+            )
+            pending_risk_by_symbol[stored.intent.symbol] += remaining_stop_risk
+            execution_cost_reserve += remaining_execution_reserve
 
         probe = self._ledger_metrics(
             run_id=_LEDGER_PROBE_RUN_ID,
@@ -1499,6 +1648,14 @@ class ProductionPaperRiskSnapshotSource:
             )
         if not session.contains(truth.completed_at_utc):
             raise ProductionRiskError("startup risk capture is outside official RTH")
+        effective_policy = self._policy_for_hash(governance["risk_policy_sha256"])
+        if (
+            effective_policy.policy_sha256 != canonical_policy.policy_sha256
+            and not bool(governance["drawdown_lock_active"])
+        ):
+            raise ProductionRiskError(
+                "requested policy is not the active durable risk stage"
+            )
         snapshot = self._risk_snapshot(
             truth=truth,
             governance=governance,
@@ -1506,7 +1663,7 @@ class ProductionPaperRiskSnapshotSource:
             observed_at_utc=truth.completed_at_utc,
             start_of_day_equity=truth.account.last_equity,
             symbol=V8_UNIVERSE[0],
-            policy=canonical_policy,
+            policy=effective_policy,
         )
         return self._persist_anchor(session, snapshot)
 
@@ -1653,11 +1810,23 @@ class ProductionPaperRiskSnapshotSource:
             changes["clean_recovery_sessions"] = clean_sessions
             if len(clean_sessions) >= _CLEAN_RECOVERY_SESSIONS:
                 canary = paper_canary_policy()
+                prior_generation = state.get("promotion_evidence_generation", 0)
+                if (
+                    isinstance(prior_generation, bool)
+                    or not isinstance(prior_generation, int)
+                    or prior_generation < 0
+                ):
+                    raise ProductionRiskError(
+                        "promotion evidence generation is invalid"
+                    )
                 changes.update(
                     {
                         "drawdown_lock_active": False,
                         "active_risk_stage": canary.stage.value,
                         "risk_policy_sha256": canary.policy_sha256,
+                        "promotion_evidence_sha256": None,
+                        "promotion_evidence_generation": prior_generation + 1,
+                        "promotion_evidence_eligible_after_utc": self._clock(),
                     }
                 )
                 reason = "FIVE_CLEAN_SESSIONS_REENTRY_AT_PAPER_CANARY"

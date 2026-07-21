@@ -59,6 +59,21 @@ class CliTests(unittest.TestCase):
             {"static_no_trade_baseline", "runtime_registry"},
         )
 
+    def test_missing_private_champion_artifact_defaults_to_no_trade(self) -> None:
+        missing = Path(self.temp.name) / "clean-checkout" / "champion.json"
+        champion = cli._static_no_trade_champion(missing)
+        self.assertEqual("NO_TRADE", champion["artifact_id"])
+        self.assertEqual("NO_TRADE", champion["lifecycle_state"])
+        self.assertEqual("NO_VALIDATED_CHALLENGER", champion["reason_code"])
+        self.assertIsNone(champion["artifact_sha256"])
+        self.assertFalse(missing.exists())
+
+    def test_present_invalid_champion_artifact_still_fails_closed(self) -> None:
+        path = Path(self.temp.name) / "invalid-champion.json"
+        path.write_text('{"artifact_id":"PAPER_CHAMPION"', encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            cli._static_no_trade_champion(path)
+
     def test_replay_is_deterministic_and_network_free(self) -> None:
         code, payload = self.run_cli(
             "replay",

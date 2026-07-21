@@ -24,6 +24,7 @@ from alpaca_bot.autonomy_service import (
     AutonomyServiceError,
     main,
 )
+from alpaca_bot.percent_equity_risk import paper_standard_policy
 
 
 UTC = timezone.utc
@@ -141,6 +142,33 @@ class AutonomyServiceTests(unittest.TestCase):
         claimed = document.pop("status_sha256")
         canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
         self.assertEqual(hashlib.sha256(canonical.encode()).hexdigest(), claimed)
+
+    def test_status_keeps_initial_canary_separate_from_current_standard(self) -> None:
+        standard = paper_standard_policy()
+        self.runner.latest = TrustedPhaseResult(
+            phase="session",
+            status="TRUSTED_SESSION_NO_TRADE",
+            reason_code="PREREGISTERED_NO_TRADE",
+            observed_at_utc=self.now,
+            source_state=AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            effective_risk_stage=standard.stage.value,
+            risk_policy_sha256=standard.policy_sha256,
+        ).receipt
+
+        status = self.service.status()
+
+        profiles = status["execution_profiles"]
+        initial = profiles["initial_deterministic_canary"]
+        current = profiles["production_paper"]
+        self.assertEqual("PAPER_CANARY", initial["limits"]["effective_stage"])
+        self.assertEqual("0.0010", initial["limits"]["risk_per_trade_pct"])
+        self.assertEqual("PAPER_CANARY", current["initial_stage"])
+        self.assertEqual("PAPER_STANDARD", current["current_stage"])
+        self.assertEqual("PAPER_STANDARD", current["active_risk_stage"])
+        self.assertEqual("0.0025", current["risk_per_trade_pct"])
+        self.assertEqual("0.05", current["max_position_notional_pct"])
+        self.assertEqual("0.0100", current["hard_daily_loss_pct"])
+        self.assertEqual(standard.policy_sha256, current["risk_policy_sha256"])
 
     def test_bootstrap_requires_real_task_verification_and_exact_acknowledgement(self) -> None:
         with self.assertRaisesRegex(AutonomyServiceError, "installation"):

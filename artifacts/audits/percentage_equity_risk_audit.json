@@ -270,9 +270,9 @@
   },
   "disposition": "IMPLEMENTATION_REQUIRED_DO_NOT_CLAIM_FIXED_FRACTIONAL_STOP_RISK_IS_WIRED",
   "post_implementation_verification": {
-    "verified_at_utc": "2026-07-21T20:00:05.9761019Z",
+    "verified_at_utc": "2026-07-21T20:35:06.5888081Z",
     "preimplementation_snapshot_preserved": true,
-    "strategy_specification_sha256": "3be2b32211b8d1fbb8149bdb560736dcd71ab05365fb850c6c640b847ce920ed",
+    "strategy_specification_sha256": "3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b",
     "scope": {
       "offline": true,
       "network_calls": 0,
@@ -322,11 +322,15 @@
         "pending_entry_notional_and_risk",
         "partial_fill_reconstruction",
         "execution_cost_reserve",
-        "single_writer_snapshot_to_submit_fence"
+        "single_writer_snapshot_to_submit_fence",
+        "filled_plus_remaining_authority_enforcement",
+        "adverse_fill_execution_reserve_consumption",
+        "reconciled_post_state_cap_enforcement",
+        "generation_bound_drawdown_recovery_promotion"
       ]
     },
     "verification": {
-      "offline_tests_passed": 543,
+      "offline_tests_passed": 559,
       "offline_tests_failed": 0,
       "ruff_version": "0.15.22",
       "ruff_status": "PASSED",

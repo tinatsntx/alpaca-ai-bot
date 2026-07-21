@@ -20,7 +20,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
 
-from .percent_equity_risk import paper_canary_policy
+from .percent_equity_risk import paper_canary_policy, paper_standard_policy
 
 
 UTC = timezone.utc
@@ -297,6 +297,55 @@ def _sha256(value: object) -> str:
 
 
 PAPER_CANARY_RISK_POLICY_HASH = paper_canary_policy().policy_sha256
+
+
+def active_production_paper_risk_profile(
+    *,
+    active_risk_stage: str,
+    risk_policy_sha256: str,
+) -> dict[str, object]:
+    """Return the exact registered limits for the current session stage.
+
+    ``PRODUCTION_PAPER_RISK_PROFILE`` remains the explicitly named initial
+    Canary profile used by bootstrap and historical compatibility surfaces.
+    Runtime/session evidence must use this helper so a promoted Standard
+    session never pairs a Standard stage/hash with Canary percentages.
+    """
+
+    registered = {
+        policy.stage.value: policy
+        for policy in (paper_canary_policy(), paper_standard_policy())
+    }
+    selected = registered.get(active_risk_stage)
+    if selected is None or selected.policy_sha256 != risk_policy_sha256:
+        raise AutonomyError(
+            "active production risk stage and policy hash are not registered"
+        )
+    current_profile_id = (
+        INITIAL_CANARY_PROFILE_ID
+        if selected.stage.value == "PAPER_CANARY"
+        else "PAPER_STANDARD_V8_FIXED_FRACTIONAL_STOP_RISK"
+    )
+    return {
+        **PRODUCTION_PAPER_RISK_PROFILE,
+        "initial_stage": "PAPER_CANARY",
+        "current_stage": selected.stage.value,
+        "effective_stage": selected.stage.value,
+        "initial_execution_profile_id": INITIAL_CANARY_PROFILE_ID,
+        "current_risk_profile_id": current_profile_id,
+        "risk_per_trade_pct": selected.risk_per_trade_pct,
+        "max_position_notional_pct": selected.max_position_notional_pct,
+        "max_total_gross_exposure_pct": selected.max_total_gross_exposure_pct,
+        "max_total_open_risk_pct": selected.max_total_open_risk_pct,
+        "max_cluster_notional_pct": selected.max_cluster_notional_pct,
+        "max_cluster_open_risk_pct": selected.max_cluster_open_risk_pct,
+        "soft_daily_loss_pct": selected.soft_daily_loss_pct,
+        "hard_daily_loss_pct": selected.hard_daily_loss_pct,
+        "max_concurrent_positions": selected.max_concurrent_positions,
+        "buying_power_reserve_factor": selected.buying_power_reserve_factor,
+        "leverage_cap": selected.leverage_cap,
+        "risk_policy_sha256": selected.policy_sha256,
+    }
 
 
 POLICY_HASH = _sha256(
@@ -796,6 +845,7 @@ __all__ = [
     "PAPER_CANARY_RISK_POLICY_HASH",
     "POLICY_HASH",
     "PRODUCTION_PAPER_RISK_PROFILE",
+    "active_production_paper_risk_profile",
     "STRATEGY_EDGE_CLAIM",
     "STRATEGY_ID",
 ]

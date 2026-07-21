@@ -37,10 +37,10 @@ from .autonomy import (
     PAPER_HOST,
     PAPER_CANARY_RISK_POLICY_HASH,
     POLICY_HASH,
-    PRODUCTION_PAPER_RISK_PROFILE,
     STRATEGY_ID,
     AutonomyController,
     AutonomyState,
+    active_production_paper_risk_profile,
 )
 from .paper_execution_validation import VALIDATION_CONFIRMATION
 from .percent_equity_risk import (
@@ -283,13 +283,80 @@ def _require_private_paper_credentials(path: Path) -> tuple[str, str, Decimal | 
     return api_key, secret_key, ceiling
 
 
+def _derive_live_endpoint_reachability_from_local_config() -> bool:
+    """Verify the offline config boundary and derive live reachability from it.
+
+    This does not construct a client, inspect credentials, or contact Alpaca.
+    It verifies that the one accepted trading origin is the exact paper host
+    and that the corresponding live origin is rejected by the same runtime
+    validator used by every order-capable configuration.
+    """
+
+    from .config import ConfigurationError, PAPER_TRADING_HOST, validate_paper_host
+
+    try:
+        selected = validate_paper_host(PAPER_HOST)
+    except ConfigurationError as exc:
+        raise TrustedRuntimeError(
+            "local paper endpoint invariant did not verify"
+        ) from exc
+    if selected != PAPER_HOST or selected != PAPER_TRADING_HOST:
+        raise TrustedRuntimeError("local paper endpoint constants diverged")
+
+    live_candidate = PAPER_HOST.replace("paper-api", "api")
+    try:
+        validate_paper_host(live_candidate)
+    except ConfigurationError:
+        live_endpoint_reachable = selected == live_candidate
+    else:
+        live_endpoint_reachable = True
+    if live_endpoint_reachable:
+        raise TrustedRuntimeError(
+            "local runtime configuration can reach the live trading endpoint"
+        )
+    return live_endpoint_reachable
+
+
 def _derive_canary_stage_evidence(
     *,
     state_root: Path,
     specification_sha256: str,
     controller: AutonomyController,
+    promotion_evidence_generation: int = 0,
+    promotion_evidence_eligible_after_utc: datetime | None = None,
+    promotion_governance_state_sha256: str | None = None,
 ) -> CanaryStageEvidence:
     """Derive promotion facts only from retained, content-addressed evidence."""
+
+    if (
+        isinstance(promotion_evidence_generation, bool)
+        or not isinstance(promotion_evidence_generation, int)
+        or promotion_evidence_generation < 0
+    ):
+        raise TrustedRuntimeError("promotion evidence generation is invalid")
+    if promotion_evidence_generation == 0:
+        if (
+            promotion_evidence_eligible_after_utc is not None
+            or promotion_governance_state_sha256 is not None
+        ):
+            raise TrustedRuntimeError(
+                "initial promotion evidence generation cannot have a cutoff binding"
+            )
+        eligible_after = None
+    else:
+        if (
+            promotion_evidence_eligible_after_utc is None
+            or not isinstance(promotion_governance_state_sha256, str)
+            or re.fullmatch(
+                r"[0-9a-f]{64}", promotion_governance_state_sha256
+            )
+            is None
+        ):
+            raise TrustedRuntimeError("promotion evidence cutoff binding is invalid")
+        eligible_after = _require_utc(
+            promotion_evidence_eligible_after_utc,
+            "promotion evidence cutoff",
+        )
 
     evidence_root = Path(state_root) / "autonomy" / "session_evidence"
     inbox = evidence_root / "nightly_inbox"
@@ -349,6 +416,42 @@ def _derive_canary_stage_evidence(
                     or any(not isinstance(value, str) for value in reasons)
                 ):
                     raise TrustedRuntimeError("session receipt fields are invalid")
+                recorded_at_raw = receipt.get("recorded_at_utc")
+                if not isinstance(recorded_at_raw, str):
+                    raise TrustedRuntimeError(
+                        "session receipt recorded timestamp is invalid"
+                    )
+                try:
+                    recorded_at = _require_utc(
+                        datetime.fromisoformat(
+                            recorded_at_raw.replace("Z", "+00:00")
+                        ),
+                        "session receipt recorded timestamp",
+                    )
+                except (TypeError, ValueError):
+                    raise TrustedRuntimeError(
+                        "session receipt recorded timestamp is invalid"
+                    ) from None
+                receipt_stage = receipt.get("active_risk_stage")
+                receipt_policy_sha256 = receipt.get("risk_policy_sha256")
+                registered_policy_sha256 = (
+                    _REGISTERED_DAY_RISK_POLICIES.get(receipt_stage)
+                    if isinstance(receipt_stage, str)
+                    else None
+                )
+                if (
+                    registered_policy_sha256 is None
+                    or receipt_policy_sha256 != registered_policy_sha256
+                ):
+                    raise TrustedRuntimeError(
+                        "session receipt risk stage binding is invalid"
+                    )
+                if (
+                    receipt_stage != "PAPER_CANARY"
+                    or receipt_policy_sha256 != PAPER_CANARY_RISK_POLICY_HASH
+                    or (eligible_after is not None and recorded_at <= eligible_after)
+                ):
+                    continue
                 if "HARD_DAILY_LOSS_LIMIT" in reasons:
                     hard_breaches += 1
                 if receipt.get("specification_sha256") != specification_sha256:
@@ -418,8 +521,13 @@ def _derive_canary_stage_evidence(
         separate_paper_and_stressed_shadow_results=(
             bool(terminals) and stressed_shadow_retained
         ),
-        live_endpoint_reachable=False,
+        live_endpoint_reachable=(
+            _derive_live_endpoint_reachability_from_local_config()
+        ),
         paper_lifecycle_validated=controller.status().state in validated_states,
+        promotion_evidence_generation=promotion_evidence_generation,
+        promotion_evidence_eligible_after_utc=eligible_after,
+        promotion_governance_state_sha256=promotion_governance_state_sha256,
     )
 
 
@@ -632,7 +740,10 @@ class TrustedPhaseResult:
             "risk_budget_snapshot_sha256": self.risk_budget_snapshot_sha256,
             "percentage_risk_decision_sha256": self.percentage_risk_decision_sha256,
             "percentage_risk_authority": self.percentage_risk_authority,
-            "production_paper_risk_profile": PRODUCTION_PAPER_RISK_PROFILE,
+            "production_paper_risk_profile": active_production_paper_risk_profile(
+                active_risk_stage=self.effective_risk_stage,
+                risk_policy_sha256=self.risk_policy_sha256,
+            ),
             "github_runtime_authority": GITHUB_RUNTIME_AUTHORITY,
             "automatic_git_pull": False,
             "automatic_source_mutation": False,
@@ -1322,6 +1433,16 @@ class ProductionPhaseRunner:
             if isinstance(effective_risk_stage, str)
             else None
         )
+        registered_profile = (
+            active_production_paper_risk_profile(
+                active_risk_stage=str(effective_risk_stage),
+                risk_policy_sha256=risk_policy_sha256,
+            )
+            if registered_policy_hash is not None
+            and isinstance(risk_policy_sha256, str)
+            and risk_policy_sha256 == registered_policy_hash
+            else None
+        )
         if (
             value.get("paper_host") != PAPER_HOST
             or value.get("live_money_authority") != LIVE_MONEY_AUTHORITY
@@ -1329,6 +1450,7 @@ class ProductionPhaseRunner:
             or value.get("execution_profile") != INITIAL_CANARY_PROFILE_ID
             or registered_policy_hash is None
             or risk_policy_sha256 != registered_policy_hash
+            or value.get("production_paper_risk_profile") != registered_profile
             or value.get("production_position_sizing_method")
             != "FIXED_FRACTIONAL_STOP_RISK"
             or value.get("github_runtime_authority") != GITHUB_RUNTIME_AUTHORITY
@@ -1483,14 +1605,41 @@ class ProductionPhaseRunner:
             paper_risk_capital_ceiling=risk_cap,
         )
         try:
-            risk_source.governance_status()
+            governance_status = risk_source.governance_status()
         except FileNotFoundError:
             promotion_evidence = None
         else:
+            promotion_generation = governance_status[
+                "promotion_evidence_generation"
+            ]
+            promotion_cutoff = governance_status[
+                "promotion_evidence_eligible_after_utc"
+            ]
+            governance_state_sha256 = governance_status["state_sha256"]
+            if (
+                isinstance(promotion_generation, bool)
+                or not isinstance(promotion_generation, int)
+                or promotion_generation < 0
+                or (
+                    promotion_cutoff is not None
+                    and not isinstance(promotion_cutoff, datetime)
+                )
+                or not isinstance(governance_state_sha256, str)
+            ):
+                raise TrustedRuntimeError(
+                    "risk governance promotion evidence binding is invalid"
+                )
             promotion_evidence = _derive_canary_stage_evidence(
                 state_root=self.state_root,
                 specification_sha256=manifest.specification_sha256,
                 controller=self.controller,
+                promotion_evidence_generation=promotion_generation,
+                promotion_evidence_eligible_after_utc=promotion_cutoff,
+                promotion_governance_state_sha256=(
+                    governance_state_sha256
+                    if promotion_generation > 0
+                    else None
+                ),
             )
         session_risk_policy = risk_source.active_policy(promotion_evidence)
         data_source = AlpacaRestSessionDataSource(

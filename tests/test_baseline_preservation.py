@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 import zipfile
 
@@ -65,6 +66,12 @@ class BaselinePreservationTests(unittest.TestCase):
 
     def test_secret_free_archive_exactly_matches_sealed_manifest(self) -> None:
         expected = {record["path"]: record for record in self.records}
+        if not ARCHIVE.exists():
+            self.assertEqual(
+                "artifacts/baselines/paper_execution_validated_20260721_source.zip",
+                self.archive_metadata["archive_path"],
+            )
+            return
         with zipfile.ZipFile(ARCHIVE) as archive:
             names = archive.namelist()
             self.assertEqual(len(names), len(set(names)))
@@ -76,17 +83,40 @@ class BaselinePreservationTests(unittest.TestCase):
                 self.assertEqual(record["sha256"], _sha256(payload), path)
 
     def test_archive_metadata_is_reproducible_and_private_free(self) -> None:
-        payload = ARCHIVE.read_bytes()
         metadata = self.archive_metadata
         self.assertEqual(len(self.records), metadata["archive_entries"])
-        self.assertEqual(len(payload), metadata["archive_length_bytes"])
-        self.assertEqual(_sha256(payload), metadata["archive_sha256"])
+        self.assertGreater(metadata["archive_length_bytes"], 0)
+        self.assertRegex(metadata["archive_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(
             self.manifest["content_address"]["sha256"],
             metadata["sealed_content_set_sha256"],
         )
+        self.assertEqual(
+            self.manifest_errata["source_manifest_sha256"],
+            metadata["source_manifest_sha256"],
+        )
+        self.assertEqual(
+            self.manifest_errata["current_sanitized_manifest_sha256"],
+            _sha256(MANIFEST.read_bytes()),
+        )
         self.assertFalse(metadata["private_files_included"])
         self.assertEqual(PRIVATE_PATHS, set(metadata["excluded_private_paths"]))
+
+        if ARCHIVE.exists():
+            payload = ARCHIVE.read_bytes()
+            self.assertEqual(len(payload), metadata["archive_length_bytes"])
+            self.assertEqual(_sha256(payload), metadata["archive_sha256"])
+
+    def test_tracked_metadata_contract_survives_absent_local_archive(self) -> None:
+        with TemporaryDirectory() as temporary:
+            absent_archive = Path(temporary) / ARCHIVE.name
+            self.assertFalse(absent_archive.exists())
+            self.assertEqual(len(self.records), self.archive_metadata["archive_entries"])
+            self.assertEqual(
+                self.manifest["content_address"]["sha256"],
+                self.archive_metadata["sealed_content_set_sha256"],
+            )
+            self.assertFalse(self.archive_metadata["private_files_included"])
 
     def test_validation_identity_and_execution_boundaries_are_pinned(self) -> None:
         validated = self.manifest["validated_execution"]

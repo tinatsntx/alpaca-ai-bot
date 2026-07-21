@@ -39,6 +39,7 @@ from .autonomy import (
     AutonomyController,
     AutonomyError,
     AutonomyState,
+    active_production_paper_risk_profile,
 )
 from .percent_equity_risk import paper_canary_policy, paper_standard_policy
 from .scheduler import JobOverlap, LocalScheduler
@@ -657,8 +658,12 @@ class AutonomyService:
         execution_receipt = (
             session_receipt if isinstance(session_receipt, Mapping) else latest
         )
+        active_risk_profile = active_production_paper_risk_profile(
+            active_risk_stage=active_risk_stage,
+            risk_policy_sha256=active_risk_policy_sha256,
+        )
         current_execution_profile = (
-            str(execution_receipt.get("execution_profile"))
+            str(active_risk_profile["current_risk_profile_id"])
             if current_session_active
             and execution_receipt.get("execution_profile") == INITIAL_CANARY_PROFILE_ID
             else "NO_ORDER_AUTHORITY"
@@ -727,13 +732,15 @@ class AutonomyService:
                     "percentage_risk_decision_required": True,
                     "permanent_production_sizing": False,
                     "currently_authorized": (
-                        current_execution_profile == INITIAL_CANARY_PROFILE_ID
+                        current_session_active
+                        and active_risk_stage == "PAPER_CANARY"
                     ),
                 },
                 "production_paper": {
-                    **PRODUCTION_PAPER_RISK_PROFILE,
+                    **active_risk_profile,
                     "active_risk_stage": active_risk_stage,
                     "risk_policy_sha256": active_risk_policy_sha256,
+                    "executor_composition_profile": INITIAL_CANARY_PROFILE_ID,
                 },
             },
             "github_runtime": {

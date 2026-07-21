@@ -246,6 +246,29 @@ def _optional_strict_json(path: Path) -> Mapping[str, object] | None:
     return _strict_json(path)
 
 
+def _static_no_trade_champion(path: Path) -> Mapping[str, object]:
+    """Load optional local model evidence or return the safe repository default.
+
+    ``artifacts/models`` is deliberately excluded from source control because
+    runtime model artifacts belong to private local state.  A clean checkout
+    therefore has no champion pointer.  Absence means NO_TRADE; a present but
+    malformed, non-regular, or linked artifact still fails closed through the
+    strict loader.
+    """
+
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return {
+            "artifact_id": "NO_TRADE",
+            "artifact_sha256": None,
+            "lifecycle_state": "NO_TRADE",
+            "updated_at_utc": None,
+            "reason_code": "NO_VALIDATED_CHALLENGER",
+        }
+    return _strict_json(path)
+
+
 def _autonomy_status_snapshot(state_root: Path) -> Mapping[str, object]:
     """Read the service-produced status without creating runtime state.
 
@@ -517,7 +540,7 @@ def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
         }
         champion_source = "runtime_registry"
     else:
-        champion = _strict_json(
+        champion = _static_no_trade_champion(
             REPOSITORY_ROOT / "artifacts" / "models" / "champion.json"
         )
         champion_source = "static_no_trade_baseline"

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from alpaca_bot.autonomy import INITIAL_CANARY_PROFILE_ID, PAPER_HOST, AutonomyState
 from alpaca_bot.autonomy_runtime import (
@@ -13,10 +15,20 @@ from alpaca_bot.autonomy_runtime import (
     TrustedPhaseResult,
     TrustedRuntimeError,
     WorkflowInvocation,
+    _derive_canary_stage_evidence,
+    _derive_live_endpoint_reachability_from_local_config,
     load_frozen_strategy_manifest_binding,
 )
-from alpaca_bot.autonomous_session import ScheduledSessionResult, SessionStatus
-from alpaca_bot.percent_equity_risk import paper_standard_policy
+from alpaca_bot.autonomous_session import (
+    ImmutableSessionEvidence,
+    ScheduledSessionResult,
+    SessionStatus,
+)
+from alpaca_bot.percent_equity_risk import (
+    can_promote_canary_to_standard,
+    paper_canary_policy,
+    paper_standard_policy,
+)
 
 
 UTC = timezone.utc
@@ -220,6 +232,161 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             binding.path.name,
         )
 
+    def test_canary_evidence_uses_exact_post_reentry_epoch_only(self) -> None:
+        specification_sha256 = "1" * 64
+        cutoff = NOW
+        governance_sha256 = "2" * 64
+        evidence_store = ImmutableSessionEvidence(
+            self.state / "autonomy" / "session_evidence"
+        )
+        canary = paper_canary_policy()
+        standard = paper_standard_policy()
+
+        def append_receipt(
+            *,
+            session_number: int,
+            recorded_at: datetime,
+            stage: str,
+            policy_sha256: str,
+            status: str,
+        ) -> None:
+            session_date = (
+                datetime(2026, 1, 1, tzinfo=UTC)
+                + timedelta(days=session_number)
+            ).date().isoformat()
+            evidence_store.append_receipt(
+                {
+                    "session_date": session_date,
+                    "official_context_session_date": session_date,
+                    "status": status,
+                    "reason_codes": ["PREREGISTERED_TERMINAL"],
+                    "specification_sha256": specification_sha256,
+                    "active_risk_stage": stage,
+                    "risk_policy_sha256": policy_sha256,
+                    "recorded_at_utc": recorded_at.isoformat(),
+                }
+            )
+
+        # These immutable receipts remain retained but are outside the new
+        # Canary evidence era: 30 pre-cutoff Canary and 30 Standard receipts.
+        for index in range(30):
+            append_receipt(
+                session_number=index,
+                recorded_at=cutoff - timedelta(days=31 - index),
+                stage=canary.stage.value,
+                policy_sha256=canary.policy_sha256,
+                status="COMPLETE" if index < 10 else "NO_TRADE",
+            )
+            append_receipt(
+                session_number=100 + index,
+                recorded_at=cutoff + timedelta(minutes=index + 1),
+                stage=standard.stage.value,
+                policy_sha256=standard.policy_sha256,
+                status="COMPLETE" if index < 10 else "NO_TRADE",
+            )
+        append_receipt(
+            session_number=200,
+            recorded_at=cutoff,
+            stage=canary.stage.value,
+            policy_sha256=canary.policy_sha256,
+            status="COMPLETE",
+        )
+
+        research_path = self.state / "research" / "latest_report.json"
+        research_path.parent.mkdir(parents=True, exist_ok=True)
+        research_path.write_text("{}\n", encoding="utf-8")
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.DETERMINISTIC_CANARY_ACTIVE
+            )
+        )
+        report = {
+            "scenarios": [
+                {"scenario": "base"},
+                {"scenario": "stressed"},
+                {"scenario": "severe"},
+            ],
+            "paper_fills_used_as_alpha_labels": False,
+        }
+
+        def derive():  # noqa: ANN202
+            return _derive_canary_stage_evidence(
+                state_root=self.state,
+                specification_sha256=specification_sha256,
+                controller=controller,  # type: ignore[arg-type]
+                promotion_evidence_generation=1,
+                promotion_evidence_eligible_after_utc=cutoff,
+                promotion_governance_state_sha256=governance_sha256,
+            )
+
+        with patch(
+            "alpaca_bot.research.load_research_report",
+            return_value=report,
+        ):
+            old_only = derive()
+            self.assertEqual(0, old_only.clean_regular_sessions)
+            self.assertEqual(0, old_only.closed_owner_scoped_trades)
+            self.assertEqual(0, old_only.retained_no_trade_sessions)
+            self.assertFalse(can_promote_canary_to_standard(old_only))
+
+            for index in range(29):
+                append_receipt(
+                    session_number=300 + index,
+                    recorded_at=cutoff + timedelta(days=index + 1),
+                    stage=canary.stage.value,
+                    policy_sha256=canary.policy_sha256,
+                    status="COMPLETE" if index < 10 else "NO_TRADE",
+                )
+            one_short = derive()
+            self.assertEqual(29, one_short.clean_regular_sessions)
+            self.assertEqual(10, one_short.closed_owner_scoped_trades)
+            self.assertEqual(19, one_short.retained_no_trade_sessions)
+            self.assertFalse(can_promote_canary_to_standard(one_short))
+
+            append_receipt(
+                session_number=329,
+                recorded_at=cutoff + timedelta(days=30),
+                stage=canary.stage.value,
+                policy_sha256=canary.policy_sha256,
+                status="NO_TRADE",
+            )
+            complete = derive()
+
+        self.assertEqual(30, complete.clean_regular_sessions)
+        self.assertEqual(10, complete.closed_owner_scoped_trades)
+        self.assertEqual(20, complete.retained_no_trade_sessions)
+        self.assertEqual(1, complete.promotion_evidence_generation)
+        self.assertEqual(cutoff, complete.promotion_evidence_eligible_after_utc)
+        self.assertEqual(
+            governance_sha256, complete.promotion_governance_state_sha256
+        )
+        self.assertTrue(can_promote_canary_to_standard(complete))
+        self.assertEqual(
+            91,
+            len(
+                tuple(
+                    (self.state / "autonomy" / "session_evidence" / "nightly_inbox").glob(
+                        "*.json"
+                    )
+                )
+            ),
+        )
+
+    def test_promotion_endpoint_fact_comes_from_offline_config_invariant(
+        self,
+    ) -> None:
+        self.assertFalse(
+            _derive_live_endpoint_reachability_from_local_config()
+        )
+        with patch(
+            "alpaca_bot.config.validate_paper_host",
+            side_effect=lambda value: value,
+        ):
+            with self.assertRaisesRegex(
+                TrustedRuntimeError, "live trading endpoint"
+            ):
+                _derive_live_endpoint_reachability_from_local_config()
+
     def test_closed_official_session_persists_due_job_without_advancing(self) -> None:
         payload = passing_preflight()
         payload["status"] = "BLOCKED_SAFELY"
@@ -385,6 +552,50 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(standard.policy_sha256, result.risk_policy_sha256)
         self.assertEqual("PAPER_STANDARD", result.receipt["effective_risk_stage"])
         self.assertEqual(standard.policy_sha256, result.receipt["risk_policy_sha256"])
+        profile = result.receipt["production_paper_risk_profile"]
+        self.assertEqual("PAPER_CANARY", profile["initial_stage"])
+        self.assertEqual("PAPER_STANDARD", profile["current_stage"])
+        self.assertEqual("0.0025", profile["risk_per_trade_pct"])
+        self.assertEqual("0.05", profile["max_position_notional_pct"])
+        self.assertEqual("0.0100", profile["hard_daily_loss_pct"])
+
+    def test_standard_stage_with_nested_canary_percentages_fails_closed(
+        self,
+    ) -> None:
+        standard = paper_standard_policy()
+        base = ScheduledSessionResult(
+            status=SessionStatus.NO_TRADE,
+            reason_codes=("PREREGISTERED_NO_TRADE",),
+            observed_at_utc=NOW,
+            active_risk_stage=standard.stage.value,
+            risk_policy_sha256=standard.policy_sha256,
+        )
+        contradictory = base.to_mapping()
+        contradictory["production_paper_risk_profile"] = (
+            ScheduledSessionResult(
+                status=SessionStatus.NO_TRADE,
+                reason_codes=("PREREGISTERED_NO_TRADE",),
+                observed_at_utc=NOW,
+            ).to_mapping()["production_paper_risk_profile"]
+        )
+        session_result = SimpleNamespace(
+            observed_at_utc=NOW,
+            to_mapping=lambda: contradictory,
+        )
+
+        result = self.runner(
+            FakeInvoker(),
+            session_engine_factory=lambda: FakeSessionEngine(session_result),
+        ).run_phase(
+            "session",
+            state=AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            scheduled_for_utc=NOW,
+        )
+
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertEqual(
+            "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED", result.reason_code
+        )
 
     def test_watchdog_uses_one_bounded_session_tick_and_persists_due_work(self) -> None:
         next_run = NOW.replace(second=1)

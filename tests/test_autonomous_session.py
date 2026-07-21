@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
+import unittest
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
-import unittest
 
 from alpaca_bot.autonomous_canary import (
     AutonomousPaperCanary,
@@ -43,6 +44,7 @@ from alpaca_bot.percent_equity_risk import (
     paper_canary_policy,
     paper_standard_policy,
 )
+from alpaca_bot.production_risk import ProductionPaperRiskSnapshotSource
 from alpaca_bot.reconciliation import Reconciler
 from alpaca_bot.safety import AccountEnrollmentManager, PaperArmToken, PaperSafetyGuard
 from alpaca_bot.storage import CoreStore, SQLiteLease
@@ -241,6 +243,7 @@ class FakeTradeUpdates:
         self.clock = clock
         self.broker = broker
         self.fill_mode = fill_mode
+        self.entry_fill_price = Decimal("100.20")
         self.healthy = True
         self.connected = True
         self.poll_count = 0
@@ -267,14 +270,14 @@ class FakeTradeUpdates:
                         self.broker.fill_order(
                             client_id,
                             filled_quantity=Decimal("0.05"),
-                            fill_price=Decimal("100.20"),
+                            fill_price=self.entry_fill_price,
                             final=False,
                         )
                     elif self.fill_mode == "full":
                         self.broker.fill_order(
                             client_id,
                             filled_quantity=order.quantity or Decimal("0"),
-                            fill_price=Decimal("100.20"),
+                            fill_price=self.entry_fill_price,
                         )
                 elif order.quantity is not None:
                     self.broker.fill_order(
@@ -374,7 +377,38 @@ class FakeRiskSnapshotSource:
                 start_equity=account.last_equity,
                 high_water=max(account.last_equity, account.equity),
             )
+            if (
+                self.anchor.current_drawdown >= Decimal("0.03")
+                and selected.policy_sha256 == paper_standard_policy().policy_sha256
+            ):
+                self.policy = paper_canary_policy()
+                self.anchor = replace(self.anchor, policy=self.policy)
         return self.anchor
+
+    def capture_flat_drawdown_recovery_observation(self) -> dict[str, object]:
+        positions = self.broker.list_positions()
+        orders = self.broker.list_open_orders()
+        return {
+            "schema_version": "flat_drawdown_recovery_observation_v1",
+            "state_sha256": "d" * 64,
+            "account_identity_fingerprint": "a" * 12,
+            "observed_at_utc": self.clock(),
+            "drawdown_lock_active": bool(
+                self.anchor is not None
+                and self.anchor.current_drawdown >= Decimal("0.03")
+            ),
+            "safe_disabled_research_only": bool(
+                self.anchor is not None
+                and self.anchor.current_drawdown >= Decimal("0.05")
+            ),
+            "broker_positions": len(positions),
+            "open_orders": len(orders),
+            "unresolved_intents": 0,
+            "executor_lease_active": False,
+            "reconciled_flat": not positions and not orders,
+            "paper_host": PAPER_TRADING_HOST,
+            "broker_write_authority": "NONE",
+        }
 
     def capture_decision_snapshot(
         self,
@@ -703,7 +737,16 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(SessionStatus.WAITING_FOR_OPEN, result.status)
         self.assertEqual("PAPER_STANDARD", result.active_risk_stage)
         self.assertEqual(policy.policy_sha256, result.risk_policy_sha256)
-        self.assertEqual("PAPER_STANDARD", result.to_mapping()["active_risk_stage"])
+        mapping = result.to_mapping()
+        self.assertEqual("PAPER_STANDARD", mapping["active_risk_stage"])
+        profile = mapping["production_paper_risk_profile"]
+        self.assertEqual("PAPER_CANARY", profile["initial_stage"])
+        self.assertEqual("PAPER_STANDARD", profile["current_stage"])
+        self.assertEqual(Decimal("0.0025"), profile["risk_per_trade_pct"])
+        self.assertEqual(
+            Decimal("0.05"), profile["max_position_notional_pct"]
+        )
+        self.assertEqual(Decimal("0.0100"), profile["hard_daily_loss_pct"])
 
     def test_exact_standard_policy_reaches_percentage_executor_bridge(self) -> None:
         policy = paper_standard_policy()
@@ -724,6 +767,26 @@ class AutonomousSessionTests(unittest.TestCase):
         )
         self.assertIsNotNone(authority)
         self.assertEqual(policy.policy_sha256, authority["policy_sha256"])
+        assert result.receipt_sha256 is not None
+        receipt_path = (
+            self.root
+            / "autonomy"
+            / "session_evidence"
+            / "session_receipt"
+            / result.receipt_sha256[:2]
+            / f"{result.receipt_sha256}.json"
+        )
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))["payload"]
+        profile = receipt["production_paper_risk_profile"]
+        self.assertEqual("PAPER_STANDARD", profile["effective_stage"])
+        self.assertEqual({"$decimal": "0.0025"}, profile["risk_per_trade_pct"])
+        self.assertEqual(
+            {"$decimal": "0.10"}, profile["max_total_gross_exposure_pct"]
+        )
+        self.assertEqual(
+            {"$decimal": "0.0050"}, profile["max_total_open_risk_pct"]
+        )
+        self.assertEqual({"$decimal": "0.0100"}, profile["hard_daily_loss_pct"])
 
     def test_full_entry_fill_target_exit_writes_immutable_receipt(self) -> None:
         result = self.engine().run(max_iterations=12)
@@ -834,6 +897,54 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
         self.assertEqual([], self.broker.submission_history)
 
+    def test_three_percent_drawdown_without_candidate_enters_flat_recovery(self) -> None:
+        # Preserve the prior $100,000 high-water while making the current
+        # account observation 4% lower.  A three-percent drawdown lock is not
+        # an ordinary session NO_TRADE: it must enter the durable recovery
+        # sequence so the GET-only five-clean-session gate can later operate.
+        self.broker._equity = Decimal("96000")
+        for symbol in FROZEN_UNIVERSE:
+            self.data.breakouts[symbol] = None
+
+        result = self.engine().run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.SAFE_DISABLED, result.status)
+        self.assertIn("PERCENTAGE_RISK_DRAWDOWN_LOCK", result.reason_codes)
+        self.assertIn("VERIFIED_FLAT_SAFE_DISABLED", result.reason_codes)
+        self.assertEqual(
+            AutonomyState.SAFE_DISABLED_STATE,
+            self.controller.status().state,
+        )
+        self.assertEqual(0, result.broker_mutations)
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertEqual(0, self.factory.count)
+
+    def test_standard_startup_drawdown_demotes_to_canary_before_recovery(
+        self,
+    ) -> None:
+        self.broker._equity = Decimal("96000")
+        for symbol in FROZEN_UNIVERSE:
+            self.data.breakouts[symbol] = None
+
+        result = self.engine(risk_policy=paper_standard_policy()).run(
+            max_iterations=1
+        )
+
+        self.assertEqual(SessionStatus.SAFE_DISABLED, result.status)
+        self.assertEqual("PAPER_CANARY", result.active_risk_stage)
+        self.assertEqual(paper_canary_policy().policy_sha256, result.risk_policy_sha256)
+        record = self.engine().sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual("PAPER_CANARY", record.active_risk_stage)
+        self.assertEqual(paper_canary_policy().policy_sha256, record.risk_policy_sha256)
+        self.assertEqual(AutonomyState.SAFE_DISABLED_STATE, self.controller.status().state)
+        self.assertEqual(0, result.broker_mutations)
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual([], self.broker.submission_history)
+
     def test_risk_capture_after_expiry_is_no_trade_with_snapshot_evidence(self) -> None:
         self.risk_snapshots.decision_delay = timedelta(minutes=5)
         result = self.engine().run(max_iterations=1)
@@ -863,6 +974,57 @@ class AutonomousSessionTests(unittest.TestCase):
         )
         self.assertEqual(1, len(exits))
         self.assertEqual(Decimal("0.05"), exits[0].intent.quantity)
+
+    def test_adverse_partial_fill_cancels_remaining_entry_before_owner_exit(
+        self,
+    ) -> None:
+        # Use the real production reconstruction against the same fake broker
+        # and transactional ledger as the session executor.  The adverse fill
+        # consumes more than the preregistered execution buffer, so the exact
+        # remainder must be canceled rather than repriced or replaced upward.
+        self.risk_snapshots = ProductionPaperRiskSnapshotSource(
+            read_client=self.broker,
+            store=self.factory.store,
+            state_root=self.root,
+            clock=self.clock,
+            paper_risk_capital_ceiling=Decimal("1000"),
+        )
+        self.trade_updates.fill_mode = "partial"
+        self.trade_updates.entry_fill_price = Decimal("102")
+
+        first = self.engine().run(max_iterations=12)
+
+        self.assertEqual(SessionStatus.RECOVERY_DUE, first.status)
+        self.assertIn("RISK_MANAGEMENT_SNAPSHOT_UNAVAILABLE", first.reason_codes)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        exits = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(exits))
+        self.assertEqual([entries[0].intent.client_order_id], self.broker.cancel_history)
+        self.assertEqual(Decimal("0.05"), exits[0].intent.quantity)
+        self.assertEqual(
+            Decimal("0.05"),
+            self.factory.store.recorded_fill_quantity(
+                entries[0].intent.client_order_id
+            ),
+        )
+        self.assertNotIn(OrderState.REPLACED, {item.state for item in entries})
+        self.assertEqual(2, len(self.broker.submission_history))
+
+        completed = self.engine().run(max_iterations=12)
+
+        self.assertEqual(SessionStatus.SAFE_DISABLED, completed.status)
+        self.assertEqual({}, self.factory.store.owned_positions(completed.run_id))
+        self.assertEqual(2, len(self.broker.submission_history))
+        self.assertEqual(1, len(self.broker.cancel_history))
 
     def test_post_entry_hard_daily_loss_triggers_exact_owner_recovery(self) -> None:
         # The fake risk ceiling is $1,000, so PAPER_CANARY's 0.25% hard
@@ -1048,6 +1210,49 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(
             datetime(2026, 7, 22, 13, 30, tzinfo=UTC), result.next_run_at_utc
         )
+        self.assertEqual(0, self.factory.count)
+
+    def test_prior_standard_recovery_restores_frozen_policy_before_due_return(
+        self,
+    ) -> None:
+        standard = paper_standard_policy()
+        standard_engine = self.engine(risk_policy=standard)
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE + timedelta(days=2),
+            deadline_at_utc=self.clock() + timedelta(seconds=5),
+        )
+        session = calendar.session_on(SESSION_DATE)
+        assert session is not None
+        record = standard_engine.sessions.ensure(
+            session, calendar.checksum, standard
+        )
+        record = standard_engine.sessions.lock_candidate(
+            record,
+            symbol="SPY",
+            signal_event_id="bar-SPY-30",
+            signal_created_at_utc=datetime(2026, 7, 21, 14, 1, tzinfo=UTC),
+            now_utc=self.clock(),
+        )
+        standard_engine.sessions.update(
+            record,
+            state="ENTRY_ACTIVE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="SIMULATED_STANDARD_PROCESS_STOP",
+        )
+
+        # Governance has demoted future sessions back to Canary.  The older
+        # run remains frozen Standard and is encountered before a new session
+        # record can restore its policy through the ordinary path.
+        self.clock.value = datetime(2026, 7, 21, 21, 0, tzinfo=UTC)
+        result = self.engine().run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.RECOVERY_DUE, result.status)
+        self.assertEqual("PAPER_STANDARD", result.active_risk_stage)
+        self.assertEqual(standard.policy_sha256, result.risk_policy_sha256)
+        profile = result.to_mapping()["production_paper_risk_profile"]
+        self.assertEqual("PAPER_STANDARD", profile["current_stage"])
+        self.assertEqual(Decimal("0.0025"), profile["risk_per_trade_pct"])
         self.assertEqual(0, self.factory.count)
 
     def test_early_close_uses_official_boundary_and_never_enters_after_cutoff(

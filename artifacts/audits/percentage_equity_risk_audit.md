@@ -180,13 +180,13 @@ Audit disposition: **IMPLEMENTATION REQUIRED; DO NOT CLAIM FIXED_FRACTIONAL_STOP
 
 ## Verification identity
 
-- Verified at: `2026-07-21T20:00:05.9761019Z`
-- Frozen Strategy Specification V1 SHA-256: `3be2b32211b8d1fbb8149bdb560736dcd71ab05365fb850c6c640b847ce920ed`
+- Verified at: `2026-07-21T20:35:06.5888081Z`
+- Frozen Strategy Specification V1 SHA-256: `3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b`
 - Validation mode: offline and network-free
 - Provider calls: `0`
 - Broker clients constructed against a provider: `0`
 - Broker submissions, cancellations, replacements, and position mutations: `0`
-- Complete offline suite: `543 passed`
+- Complete offline suite: `559 passed`
 - Deterministic replay: `PASSED`, `network_calls = 0`
 
 The pre-implementation findings above remain an immutable record of the state that was audited before V8 was wired. They are superseded for current source truth by this section; they were not rewritten retrospectively.
@@ -195,16 +195,16 @@ The pre-implementation findings above remain an immutable record of the state th
 
 - `alpaca_bot/percent_equity_risk.py:86-277` registers exact, content-addressed `PAPER_CANARY` and `PAPER_STANDARD` policies. Canary has no invented soft limit; Standard uses the registered `0.0075` soft limit.
 - `alpaca_bot/percent_equity_risk.py:279-579` defines the immutable equity-denominated risk snapshot and causal stop-distance request. Risk equity is the minimum of current equity, start equity, and the optional decrease-only paper ceiling; buying power is a final `0.90` availability constraint.
-- `alpaca_bot/percent_equity_risk.py:693-947` applies drawdown, soft/hard daily-loss, trade-risk, symbol-notional, total-gross, cluster, open-risk, execution-reserve, leverage, buying-power, and liquidity caps without upward rounding.
-- `alpaca_bot/production_risk.py:162-789` persists content-addressed high-water, stage, paper-capital-ceiling, promotion, and drawdown-recovery governance. Promotion is evidence-gated; 3% drawdown requires five clean reconciled sessions before automatic re-entry at Canary, and 5% remains research-only.
-- `alpaca_bot/production_risk.py:790-1254` reconstructs broker and local truth, including pending entries, partial fills, actual fill-to-stop risk, current broker market values, signed realized/unrealized session P&L, and execution reserve. Missing, unowned, or inconsistent state fails closed.
-- `alpaca_bot/autonomous_session.py:1810-1959` holds the existing sole-writer lease continuously across the decision snapshot, sizing, durable intent, and dispatch. The executor retains its final fresh broker-state reconciliation for out-of-band changes.
-- `alpaca_bot/autonomous_session.py:879-902` resolves a prior owner-scoped recovery before a new session may scan. Although Standard registers an upper limit of two concurrent positions, frozen Strategy V1 is currently stricter: only one durable opportunity is accepted for the session and no position may carry overnight.
+- `alpaca_bot/percent_equity_risk.py:755-1047` applies drawdown, reconciled post-state hard stops, soft/hard daily-loss, trade-risk, symbol-notional, total-gross, cluster, open-risk, execution-reserve, leverage, buying-power, and liquidity caps without upward rounding.
+- `alpaca_bot/production_risk.py:162-888` persists content-addressed high-water, stage, paper-capital-ceiling, promotion, and drawdown-recovery governance. Promotion is evidence-gated and generation-bound; after a 3% drawdown, pre-drawdown receipts cannot immediately re-promote Standard after the five clean-session recovery at Canary. A 5% drawdown remains research-only.
+- `alpaca_bot/production_risk.py:889-1604` reconstructs broker and local truth, including pending entries, partial fills, actual fill-to-stop risk, current broker market values, signed realized/unrealized session P&L, and execution reserve. Filled plus remaining authority cannot exceed the originally approved stop-risk budget, including adverse fills. Missing, unowned, over-authority, or inconsistent state fails closed.
+- `alpaca_bot/autonomous_session.py:2037-2600` holds the existing sole-writer lease continuously across the decision snapshot, sizing, durable intent, and dispatch. The executor retains its final fresh broker-state reconciliation for out-of-band changes.
+- `alpaca_bot/autonomous_session.py:1581-1795` resolves a prior owner-scoped recovery before a new session may scan. Startup drawdown is evaluated even when no strategy candidate exists, and verified-flat recovery uses GET-only reconciliation before entering the safe-disabled state. Although Standard registers an upper limit of two concurrent positions, frozen Strategy V1 is currently stricter: only one durable opportunity is accepted for the session and no position may carry overnight.
 - `alpaca_bot/paper_execution_validation.py:63-67` retains the separate, explicit maximum-`$25` broker-plumbing authority. It is not imported as Strategy V1 sizing.
 
 ## Verification results
 
-- Offline unit/integration suite: `543/543 passed`.
+- Offline unit/integration suite: `559/559 passed`.
 - Lint: `ruff 0.15.22`, passed.
 - Targeted static typing: `pyright 1.1.411`, zero errors/warnings.
 - Compile checks: passed.

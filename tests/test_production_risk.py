@@ -239,6 +239,43 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
         )
         return intent
 
+    def record_entry_fill(
+        self,
+        intent,  # noqa: ANN001
+        *,
+        stable_suffix: str,
+        quantity: Decimal,
+        price: Decimal,
+        final: bool,
+    ) -> None:
+        broker_order = self.broker.submit_order(
+            intent, dispatch_proof="offline-test-proof"
+        )
+        self.broker.fill_order(
+            intent.client_order_id,
+            filled_quantity=quantity,
+            fill_price=price,
+            final=final,
+        )
+        self.store.record_owned_fill(
+            fill_id=f"production-risk-{stable_suffix}-fill",
+            client_order_id=intent.client_order_id,
+            run_id=intent.run_id,
+            symbol=intent.symbol,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            price=price,
+            occurred_at_utc=self.clock(),
+        )
+        self.store.transition_intent(
+            intent.intent_id,
+            expected_states=(OrderState.PERSISTED,),
+            new_state=(OrderState.FILLED if final else OrderState.PARTIALLY_FILLED),
+            source="offline_test",
+            occurred_at_utc=self.clock(),
+            broker_order_id=broker_order.broker_order_id,
+        )
+
     def test_startup_anchor_is_content_addressed_idempotent_and_read_only(self) -> None:
         first = self.anchor()
         second = self.anchor()
@@ -448,6 +485,47 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
             self.assertEqual(Decimal("100000"), status["high_water_equity"])
             self.assertEqual(index < 5, status["drawdown_lock_active"])
         self.assertEqual("PAPER_CANARY", self.source.active_policy().stage.value)
+        self.assertEqual(1, status["promotion_evidence_generation"])
+        self.assertEqual(
+            self.clock.value,
+            status["promotion_evidence_eligible_after_utc"],
+        )
+
+        reopened = ProductionPaperRiskSnapshotSource(
+            read_client=self.broker,
+            store=self.store,
+            state_root=self.root,
+            clock=self.clock,
+            paper_risk_capital_ceiling=Decimal("50000"),
+        )
+        reopened_status = reopened.governance_status()
+        self.assertEqual(
+            status["promotion_evidence_generation"],
+            reopened_status["promotion_evidence_generation"],
+        )
+        self.assertEqual(
+            status["promotion_evidence_eligible_after_utc"],
+            reopened_status["promotion_evidence_eligible_after_utc"],
+        )
+        # A complete pre-lock evidence aggregate has no authority in the new
+        # Canary era, even after reconstructing the risk source on restart.
+        self.assertEqual(
+            "PAPER_CANARY",
+            reopened.active_policy(self.complete_stage_evidence()).stage.value,
+        )
+        rebound_evidence = replace(
+            self.complete_stage_evidence(),
+            promotion_evidence_generation=reopened_status[
+                "promotion_evidence_generation"
+            ],
+            promotion_evidence_eligible_after_utc=reopened_status[
+                "promotion_evidence_eligible_after_utc"
+            ],
+            promotion_governance_state_sha256=reopened_status["state_sha256"],
+        )
+        self.assertEqual(
+            "PAPER_STANDARD", reopened.active_policy(rebound_evidence).stage.value
+        )
 
         safe_date = date(2026, 7, 29)
         self.set_session_clock(safe_date)
@@ -550,17 +628,20 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
         self.set_session_clock(demotion_date)
         self.broker._equity = Decimal("96000")
         self.broker._last_equity = Decimal("100000")
-        with self.assertRaisesRegex(ProductionRiskError, "active durable risk stage"):
-            self.source.capture_and_persist_startup(
-                self.session_on(demotion_date),
-                paper_standard_policy(),
-            )
-        self.assertEqual("PAPER_CANARY", self.source.active_policy().stage.value)
         demoted = self.source.capture_and_persist_startup(
             self.session_on(demotion_date),
-            paper_canary_policy(),
+            paper_standard_policy(),
         )
+        self.assertEqual("PAPER_CANARY", self.source.active_policy().stage.value)
         self.assertEqual("PAPER_CANARY", demoted.policy.stage.value)
+        observation = self.source.capture_flat_drawdown_recovery_observation()
+        self.assertTrue(observation["drawdown_lock_active"])
+        self.assertTrue(observation["reconciled_flat"])
+        self.assertEqual(0, observation["broker_positions"])
+        self.assertEqual(0, observation["open_orders"])
+        self.assertEqual(0, observation["unresolved_intents"])
+        self.assertFalse(observation["executor_lease_active"])
+        self.assertEqual("NONE", observation["broker_write_authority"])
 
     def test_pending_entry_is_reserved_as_if_filled(self) -> None:
         anchor = self.anchor()
@@ -720,7 +801,7 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
         self.assertEqual(Decimal("-25"), snapshot.unrealized_session_pnl)
         self.assertEqual(Decimal("45"), snapshot.projected_daily_loss_before_entry)
 
-    def test_actual_fill_stop_risk_and_execution_buffer_are_both_reserved(
+    def test_adverse_fill_consumes_execution_buffer_without_exceeding_authority(
         self,
     ) -> None:
         anchor = self.anchor()
@@ -735,7 +816,7 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
         self.broker.fill_order(
             intent.client_order_id,
             filled_quantity=Decimal("10"),
-            fill_price=Decimal("101"),
+            fill_price=Decimal("100.50"),
         )
         self.store.record_owned_fill(
             fill_id="production-risk-adverse-fill",
@@ -744,7 +825,7 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
             symbol=intent.symbol,
             side=OrderSide.BUY,
             quantity=Decimal("10"),
-            price=Decimal("101"),
+            price=Decimal("100.50"),
             occurred_at_utc=self.clock(),
         )
         self.store.transition_intent(
@@ -762,10 +843,52 @@ class ProductionRiskSnapshotTests(unittest.TestCase):
             self.clock(),
         )
 
-        self.assertEqual(Decimal("30"), snapshot.total_account_open_risk)
-        self.assertEqual(Decimal("30"), snapshot.symbol_open_risk)
-        self.assertEqual(Decimal("10"), snapshot.execution_cost_reserve)
-        self.assertEqual(Decimal("40"), snapshot.projected_daily_loss_before_entry)
+        self.assertEqual(Decimal("25.00"), snapshot.total_account_open_risk)
+        self.assertEqual(Decimal("25.00"), snapshot.symbol_open_risk)
+        self.assertEqual(Decimal("5.00"), snapshot.execution_cost_reserve)
+        self.assertEqual(Decimal("30.00"), snapshot.projected_daily_loss_before_entry)
+
+    def test_adverse_fill_beyond_execution_buffer_fails_closed(self) -> None:
+        anchor = self.anchor()
+        intent = self.persist_percentage_entry(
+            stable_suffix="beyond-buffer",
+            risk_per_share=Decimal("3"),
+            stop_distance_per_share=Decimal("2"),
+        )
+        self.record_entry_fill(
+            intent,
+            stable_suffix="beyond-buffer",
+            quantity=Decimal("10"),
+            price=Decimal("101.01"),
+            final=True,
+        )
+
+        with self.assertRaisesRegex(
+            ProductionRiskError,
+            "filled plus remaining risk exceeds approved stop-risk authority",
+        ):
+            self.source.capture_management_snapshot(anchor, "SPY", self.clock())
+
+    def test_partial_fill_plus_remaining_risk_cannot_exceed_authority(self) -> None:
+        anchor = self.anchor()
+        intent = self.persist_percentage_entry(
+            stable_suffix="partial-beyond-buffer",
+            risk_per_share=Decimal("3"),
+            stop_distance_per_share=Decimal("2"),
+        )
+        self.record_entry_fill(
+            intent,
+            stable_suffix="partial-beyond-buffer",
+            quantity=Decimal("4"),
+            price=Decimal("101.50"),
+            final=False,
+        )
+
+        with self.assertRaisesRegex(
+            ProductionRiskError,
+            "filled plus remaining risk exceeds approved stop-risk authority",
+        ):
+            self.source.capture_management_snapshot(anchor, "SPY", self.clock())
 
     def test_missing_position_marks_or_intraday_pnl_fail_closed(self) -> None:
         anchor = self.anchor()
