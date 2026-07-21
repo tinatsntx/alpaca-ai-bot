@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "source_manifest_path": "artifacts/baselines/paper_execution_validated_20260721.json",
+  "source_manifest_sha256": "ca642aa77d545c3e855f83161e12e07bb5b6a12a388dd70ec435a0c17d891eae",
+  "field": "content_address.record_construction",
+  "correction": "Sort records by the case-folded repository-relative POSIX path while retaining the original path bytes; for each record concatenate UTF-8(original path), NUL, lowercase file SHA-256, LF; hash the concatenation with SHA-256.",
+  "reason": "The immutable manifest abbreviated the PowerShell case-insensitive sort as a path sort. Case matters only where uppercase and lowercase path prefixes interleave; the listed file hashes and recorded aggregate digest are unchanged.",
+  "sealed_content_set_sha256": "6bae0c231b94be1f25f878c3e66ff0e19aeb9e0bffe7489ca7e3f15cb8aa178d",
+  "sealed_file_records_changed": false
+}

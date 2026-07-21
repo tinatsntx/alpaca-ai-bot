@@ -1,0 +1,47 @@
+# logger.py
+
+import json
+from datetime import datetime
+import os
+
+LOG_FILE = "logs/decisions.jsonl"
+
+
+def log_decision(
+    decision: dict,
+    account_info: dict,
+    x_sentiment: dict = None,
+    execution: dict = None,
+):
+    """Log the agent's decision with context and execution result"""
+
+    os.makedirs("logs", exist_ok=True)
+
+    log_entry = {
+        "timestamp": datetime.now().isoformat(),
+        "decision": decision,
+        "portfolio_value": account_info.get("portfolio_value"),
+        "cash": account_info.get("cash"),
+        "x_sentiment": x_sentiment or {},
+        "execution": execution or {},
+    }
+
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(log_entry, default=str) + "\n")
+
+    # Console summary
+    print(f"\n[{log_entry['timestamp']}] Decision: {decision.get('action', 'hold').upper()}")
+    if decision.get("symbol"):
+        print(f"  Symbol: {decision['symbol']} | Qty: {decision.get('quantity')}")
+    print(f"  Reasoning: {decision.get('reasoning', 'No reasoning provided')}")
+    print(f"  Confidence: {decision.get('confidence', 0)}")
+    if execution:
+        if execution.get("executed"):
+            print(
+                f"  EXEC: {execution.get('side')} {execution.get('qty')} "
+                f"{execution.get('symbol')} order_id={execution.get('order_id')} "
+                f"status={execution.get('status')}"
+            )
+        else:
+            print(f"  EXEC: skipped — {execution.get('reason')}")
+    print("-" * 60)

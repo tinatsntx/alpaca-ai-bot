@@ -1,0 +1,1387 @@
+"""Write-ahead paper-order execution and validated lifecycle transitions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, Callable, Mapping, Protocol
+
+from .broker import (
+    BrokerError,
+    BrokerSubmissionUnknown,
+    EndpointGuardedBroker,
+    PaperBroker,
+)
+from .config import get_risk_profile
+from .domain import (
+    BrokerClock,
+    BrokerOrder,
+    OrderIntent,
+    OrderPurpose,
+    OrderState,
+    OrderType,
+    RiskDecision,
+    TERMINAL_ORDER_STATES,
+    TradeCandidate,
+    build_order_intent,
+    is_owned_client_order_id,
+    require_utc,
+    stable_digest,
+    utc_now,
+)
+from .safety import FixedRiskEngine, PaperArmToken, RiskContext, RiskReason
+from .storage import (
+    CoreStore,
+    SQLiteLease,
+    StorageError,
+    StoredIntent,
+    StoredTransitionConflict,
+)
+
+
+class ExecutionError(RuntimeError):
+    pass
+
+
+class ExecutionFrozen(ExecutionError):
+    pass
+
+
+class OwnershipViolation(ExecutionError):
+    pass
+
+
+class InvalidOrderTransition(ExecutionError):
+    pass
+
+
+_EMERGENCY_CLEANUP_TTL = timedelta(seconds=15)
+_EMERGENCY_BYPASS_REASONS = frozenset(
+    {
+        RiskReason.CORE_FROZEN.value,
+        RiskReason.ARM_TOKEN_INVALID.value,
+        RiskReason.RUN_TTL_EXPIRED.value,
+        RiskReason.KILL_SWITCH_ACTIVE.value,
+    }
+)
+
+
+class ReconciliationOutcome(Protocol):
+    @property
+    def found(self) -> bool: ...
+
+    @property
+    def confirmed_absent(self) -> bool: ...
+
+
+class IntentReconciler(Protocol):
+    def reconcile_intent(self, intent_id: str) -> ReconciliationOutcome: ...
+
+
+ORDER_TRANSITIONS: dict[OrderState, frozenset[OrderState]] = {
+    OrderState.INTENT_CREATED: frozenset(
+        {OrderState.RISK_REJECTED, OrderState.RISK_APPROVED}
+    ),
+    OrderState.RISK_APPROVED: frozenset({OrderState.PERSISTED}),
+    OrderState.PERSISTED: frozenset(
+        {
+            OrderState.SUBMITTING,
+            # Recovery may discover a broker order after a crash between the
+            # network call and the local state update.
+            OrderState.SUBMITTED,
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.REJECTED,
+        }
+    ),
+    OrderState.SUBMITTING: frozenset(
+        {
+            OrderState.SUBMIT_UNKNOWN,
+            OrderState.SUBMITTED,
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.REJECTED,
+        }
+    ),
+    OrderState.SUBMIT_UNKNOWN: frozenset(
+        {
+            OrderState.SUBMITTING,
+            OrderState.SUBMITTED,
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.CANCELED,
+            OrderState.REJECTED,
+            OrderState.EXPIRED,
+        }
+    ),
+    OrderState.SUBMITTED: frozenset(
+        {
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.REJECTED,
+            OrderState.EXPIRED,
+        }
+    ),
+    OrderState.ACCEPTED: frozenset(
+        {
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.CANCEL_PENDING,
+            OrderState.REPLACE_PENDING,
+            OrderState.REJECTED,
+            OrderState.EXPIRED,
+            OrderState.SUSPENDED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.NEW: frozenset(
+        {
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.CANCEL_PENDING,
+            OrderState.REPLACE_PENDING,
+            OrderState.CANCELED,
+            OrderState.REJECTED,
+            OrderState.EXPIRED,
+            OrderState.DONE_FOR_DAY,
+            OrderState.SUSPENDED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.PARTIALLY_FILLED: frozenset(
+        {
+            OrderState.FILLED,
+            OrderState.CANCEL_PENDING,
+            OrderState.CANCELED,
+            OrderState.REJECTED,
+            OrderState.EXPIRED,
+            OrderState.TRADE_CORRECTED,
+            OrderState.TRADE_BUSTED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.FILLED: frozenset(
+        {
+            OrderState.TRADE_CORRECTED,
+            OrderState.TRADE_BUSTED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.CANCEL_PENDING: frozenset(
+        {
+            OrderState.CANCELED,
+            # A late fill may race the cancel acknowledgment.
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.REJECTED,
+        }
+    ),
+    OrderState.CANCELED: frozenset(
+        {
+            # Broker truth wins if a late fill follows a cancel.
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.REPLACE_PENDING: frozenset(
+        {
+            OrderState.REPLACED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.CANCELED,
+            OrderState.REJECTED,
+        }
+    ),
+    OrderState.REPLACED: frozenset(
+        {
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.FILLED,
+            OrderState.CANCEL_PENDING,
+            OrderState.CANCELED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.REJECTED: frozenset({OrderState.RECONCILED}),
+    OrderState.EXPIRED: frozenset({OrderState.RECONCILED}),
+    OrderState.DONE_FOR_DAY: frozenset({OrderState.RECONCILED}),
+    OrderState.SUSPENDED: frozenset(
+        {
+            OrderState.NEW,
+            OrderState.CANCEL_PENDING,
+            OrderState.CANCELED,
+            OrderState.REJECTED,
+            OrderState.RECONCILED,
+        }
+    ),
+    OrderState.TRADE_CORRECTED: frozenset(
+        {OrderState.FILLED, OrderState.PARTIALLY_FILLED, OrderState.RECONCILED}
+    ),
+    OrderState.TRADE_BUSTED: frozenset(
+        {OrderState.CANCELED, OrderState.REJECTED, OrderState.RECONCILED}
+    ),
+    OrderState.RECONCILED: frozenset(),
+    OrderState.RISK_REJECTED: frozenset(),
+}
+
+
+def broker_state_to_local(state: OrderState) -> OrderState:
+    state = OrderState(state)
+    if state in {
+        OrderState.ACCEPTED,
+        OrderState.NEW,
+        OrderState.PARTIALLY_FILLED,
+        OrderState.FILLED,
+        OrderState.CANCEL_PENDING,
+        OrderState.CANCELED,
+        OrderState.REPLACE_PENDING,
+        OrderState.REPLACED,
+        OrderState.REJECTED,
+        OrderState.EXPIRED,
+        OrderState.DONE_FOR_DAY,
+        OrderState.SUSPENDED,
+        OrderState.TRADE_CORRECTED,
+        OrderState.TRADE_BUSTED,
+    }:
+        return state
+    raise InvalidOrderTransition(f"unsupported broker state: {state.value}")
+
+
+class OrderStateMachine:
+    def __init__(self, store: CoreStore) -> None:
+        self.store = store
+
+    def transition(
+        self,
+        intent_id: str,
+        new_state: OrderState,
+        *,
+        source: str,
+        occurred_at_utc: datetime | None = None,
+        payload: dict[str, object] | None = None,
+        broker_order_id: str | None = None,
+        last_error_code: str | None = None,
+        increment_submission_attempts: bool = False,
+        outbox_status: str | None = None,
+    ) -> bool:
+        stored = self.store.get_intent(intent_id)
+        if stored is None:
+            raise ExecutionError("unknown intent")
+        new_state = OrderState(new_state)
+        # SUBMITTING is a write-ahead dispatch state, not a general lifecycle
+        # state.  Only OrderExecutor may create it through _begin_submission,
+        # which also records the submission attempt before a proof can exist.
+        if new_state is OrderState.SUBMITTING:
+            self._freeze_invalid(intent_id, stored.state, new_state, source)
+        if stored.state is new_state:
+            return False
+        allowed = ORDER_TRANSITIONS.get(stored.state, frozenset())
+        if new_state not in allowed:
+            self._freeze_invalid(intent_id, stored.state, new_state, source)
+        try:
+            return self.store.transition_intent(
+                intent_id,
+                expected_states={stored.state},
+                new_state=new_state,
+                source=source,
+                occurred_at_utc=occurred_at_utc,
+                payload=payload,
+                broker_order_id=broker_order_id,
+                last_error_code=last_error_code,
+                increment_submission_attempts=increment_submission_attempts,
+                outbox_status=outbox_status,
+            )
+        except StoredTransitionConflict as exc:
+            self._freeze_invalid(intent_id, exc.current, new_state, source)
+        return False  # unreachable
+
+    def _begin_submission(
+        self,
+        intent_id: str,
+        *,
+        source: str,
+        occurred_at_utc: datetime | None = None,
+    ) -> bool:
+        """Record the executor-only write-ahead state before dispatch."""
+
+        stored = self.store.get_intent(intent_id)
+        if stored is None:
+            raise ExecutionError("unknown intent")
+        if stored.state not in {OrderState.PERSISTED, OrderState.SUBMIT_UNKNOWN}:
+            self._freeze_invalid(
+                intent_id,
+                stored.state,
+                OrderState.SUBMITTING,
+                source,
+            )
+        try:
+            return self.store._transition_to_submitting(
+                intent_id,
+                expected_state=stored.state,
+                source=source,
+                occurred_at_utc=occurred_at_utc,
+            )
+        except StoredTransitionConflict as exc:
+            self._freeze_invalid(
+                intent_id,
+                exc.current,
+                OrderState.SUBMITTING,
+                source,
+            )
+        return False  # unreachable
+
+    def _freeze_invalid(
+        self,
+        intent_id: str,
+        current: OrderState,
+        requested: OrderState,
+        source: str,
+    ) -> None:
+        self.store.freeze("invalid_order_transition")
+        stored = self.store.get_intent(intent_id)
+        self.store.append_audit(
+            "invalid_order_transition",
+            None if stored is None else stored.intent.run_id,
+            {
+                "intent_id": intent_id,
+                "current_state": current.value,
+                "requested_state": requested.value,
+                "source": source,
+            },
+        )
+        raise InvalidOrderTransition(
+            f"invalid order transition {current.value} -> {requested.value}"
+        )
+
+    def apply_broker_order(
+        self,
+        intent_id: str,
+        broker_order: BrokerOrder,
+        *,
+        source: str = "broker_reconciliation",
+    ) -> bool:
+        stored = self.store.get_intent(intent_id)
+        if stored is None:
+            raise ExecutionError("unknown intent")
+        if (
+            broker_order.client_order_id != stored.intent.client_order_id
+            or broker_order.symbol != stored.intent.symbol
+            or broker_order.side is not stored.intent.side
+        ):
+            self.store.freeze("broker_order_identity_mismatch")
+            self.store.append_audit(
+                "broker_order_identity_mismatch",
+                stored.intent.run_id,
+                {
+                    "intent_id": intent_id,
+                    "local_client_order_id": stored.intent.client_order_id,
+                    "broker_client_order_id": broker_order.client_order_id,
+                },
+            )
+            raise OwnershipViolation("broker order does not match persisted intent identity")
+        return self.transition(
+            intent_id,
+            broker_state_to_local(broker_order.state),
+            source=source,
+            occurred_at_utc=broker_order.updated_at_utc,
+            payload={
+                "broker_order_id": broker_order.broker_order_id,
+                "filled_quantity": broker_order.filled_quantity,
+                "average_fill_price": broker_order.average_fill_price,
+            },
+            broker_order_id=broker_order.broker_order_id,
+            outbox_status="done",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SubmissionResult:
+    stored: StoredIntent
+    broker_order: BrokerOrder | None
+    reconciled: bool
+
+
+def _risk_context_snapshot(context: RiskContext) -> Mapping[str, Any]:
+    """Return the complete, token-free evidence used for an approval.
+
+    The account identifier is reduced to the same bounded hash used by the
+    enrollment record.  The opaque arm capability is deliberately absent.
+    """
+
+    return {
+        "run_id": context.run_id,
+        "account_hash": stable_digest(context.account_id, 12),
+        "now_utc": context.now_utc,
+        "run_deadline_at_utc": context.run_deadline_at_utc,
+        "mode": context.mode.value,
+        "profile": context.profile.value,
+        "trading_host": context.trading_host,
+        "feed": context.feed,
+        "lease_held": context.lease_held,
+        "market_open": context.market_open,
+        "regular_hours": context.regular_hours,
+        "asset_tradable": context.asset_tradable,
+        "asset_fractionable": context.asset_fractionable,
+        "asset_class": context.asset_class,
+        "asset_status": context.asset_status,
+        "asset_is_etf": context.asset_is_etf,
+        "asset_is_leveraged": context.asset_is_leveraged,
+        "quote_bid": context.quote_bid,
+        "quote_ask": context.quote_ask,
+        "quote_observed_at_utc": context.quote_observed_at_utc,
+        "reconciliation_ok": context.reconciliation_ok,
+        "data_gap_free": context.data_gap_free,
+        "duplicate_free": context.duplicate_free,
+        "ownership_conflict_free": context.ownership_conflict_free,
+        "startup_flat": context.startup_flat,
+        "no_unexplained_orders": context.no_unexplained_orders,
+        "dedicated_account": context.dedicated_account,
+        "account_status": context.account_status,
+        "kill_switch_active": context.kill_switch_active,
+        "pending_exit": context.pending_exit,
+        "current_gross_notional": context.current_gross_notional,
+        "current_positions": context.current_positions,
+        "submissions_today": context.submissions_today,
+        "round_trips_today": context.round_trips_today,
+        "daily_loss": context.daily_loss,
+        "buying_power": context.buying_power,
+        "cash_available": context.cash_available,
+        "owned_quantity": context.owned_quantity,
+        "model_hash_approved": context.model_hash_approved,
+        "configuration_hash_approved": context.configuration_hash_approved,
+        "configuration_hash": context.configuration_hash,
+        "allow_size_reduction": context.allow_size_reduction,
+        "quantity_step": context.quantity_step,
+    }
+
+
+class OrderExecutor:
+    """The sole authority allowed to turn a durable intent into a paper order."""
+
+    def __init__(
+        self,
+        *,
+        store: CoreStore,
+        broker: PaperBroker,
+        lease: SQLiteLease,
+        risk_engine: FixedRiskEngine,
+        reconciler: IntentReconciler | None = None,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.store = store
+        self.broker = (
+            broker if isinstance(broker, EndpointGuardedBroker) else EndpointGuardedBroker(broker)
+        )
+        self.lease = lease
+        self.risk_engine = risk_engine
+        self.state_machine = OrderStateMachine(store)
+        self.reconciler = reconciler
+        self.clock = clock
+
+    def attach_reconciler(self, reconciler: IntentReconciler) -> None:
+        self.reconciler = reconciler
+
+    def approve_and_persist(
+        self,
+        candidate: TradeCandidate,
+        context: RiskContext,
+        arm_token: PaperArmToken | str | None,
+        *,
+        order_type: OrderType = OrderType.MARKET,
+        limit_price: Decimal | None = None,
+    ) -> tuple[RiskDecision, OrderIntent | None]:
+        decision = self.risk_engine.evaluate(candidate, context, arm_token)
+        if not decision.approved:
+            return decision, None
+        intent = build_order_intent(
+            candidate,
+            decision,
+            created_at_utc=context.now_utc,
+            order_type=order_type,
+            limit_price=limit_price,
+        )
+        raw_token = arm_token.value if isinstance(arm_token, PaperArmToken) else arm_token
+        token_record = (
+            None
+            if not isinstance(raw_token, str) or not raw_token
+            else self.store.get_arm_token_record(raw_token)
+        )
+        if token_record is None:
+            raise ExecutionError("approved intent has no durable arm-token record")
+        approval_expires_at_utc = min(
+            context.run_deadline_at_utc,
+            token_record["expires_at_utc"],
+        )
+        self.store.persist_intent(
+            intent,
+            decision,
+            candidate,
+            approval_expires_at_utc=approval_expires_at_utc,
+            approval_snapshot=_risk_context_snapshot(context),
+            now_utc=context.now_utc,
+        )
+        return decision, intent
+
+    def submit_next(
+        self,
+        *,
+        dispatch_context: RiskContext,
+        arm_token: PaperArmToken | str,
+    ) -> SubmissionResult | None:
+        self._require_writer()
+        stored = self.store.claim_next_intent(self.lease.owner_id)
+        if stored is None:
+            return None
+        return self.submit_intent(
+            stored.intent.intent_id,
+            dispatch_context=dispatch_context,
+            arm_token=arm_token,
+        )
+
+    def submit_intent(
+        self,
+        intent_id: str,
+        *,
+        dispatch_context: RiskContext,
+        arm_token: PaperArmToken | str,
+        allow_retry_after_confirmed_absent: bool = False,
+    ) -> SubmissionResult:
+        stored = self._require_owned_intent(intent_id)
+        emergency_cleanup = bool(
+            stored.intent.purpose is OrderPurpose.EXIT
+            and stored.approval_snapshot.get("emergency_cleanup") is True
+        )
+        if emergency_cleanup:
+            self._require_cleanup_writer()
+        else:
+            self._require_writer()
+        reconciled = False
+        active_context = dispatch_context
+
+        if stored.state is OrderState.SUBMIT_UNKNOWN:
+            if self.reconciler is None:
+                raise ExecutionError("submit_unknown must be reconciled before retry")
+            outcome = self.reconciler.reconcile_intent(intent_id)
+            reconciled = True
+            stored = self._require_owned_intent(intent_id)
+            if outcome.found:
+                return SubmissionResult(stored, None, True)
+            if not outcome.confirmed_absent or not allow_retry_after_confirmed_absent:
+                return SubmissionResult(stored, None, True)
+            if emergency_cleanup:
+                _, active_context = self._evaluate_emergency_cleanup_exit(
+                    stored.candidate,
+                    dispatch_context,
+                    arm_token,
+                    now_utc=require_utc(self.clock(), "clock"),
+                    cleanup_deadline_utc=stored.approval_expires_at_utc,
+                    intent_id=stored.intent.intent_id,
+                )
+            else:
+                self._revalidate_dispatch(stored, dispatch_context, arm_token)
+            broker_clock = self._pre_submit_broker_truth(
+                stored,
+                active_context,
+                arm_token,
+                emergency_cleanup=emergency_cleanup,
+            )
+            self.store.mark_outbox_ready(intent_id)
+            self.state_machine._begin_submission(
+                intent_id,
+                source="retry_after_confirmed_absent",
+                occurred_at_utc=require_utc(self.clock(), "clock"),
+            )
+        elif stored.state is OrderState.PERSISTED:
+            if emergency_cleanup:
+                _, active_context = self._evaluate_emergency_cleanup_exit(
+                    stored.candidate,
+                    dispatch_context,
+                    arm_token,
+                    now_utc=require_utc(self.clock(), "clock"),
+                    cleanup_deadline_utc=stored.approval_expires_at_utc,
+                    intent_id=stored.intent.intent_id,
+                )
+            else:
+                self._revalidate_dispatch(stored, dispatch_context, arm_token)
+            broker_clock = self._pre_submit_broker_truth(
+                stored,
+                active_context,
+                arm_token,
+                emergency_cleanup=emergency_cleanup,
+            )
+            self.state_machine._begin_submission(
+                intent_id,
+                source="order_executor",
+                occurred_at_utc=require_utc(self.clock(), "clock"),
+            )
+        else:
+            # Idempotent callers get current durable truth; they cannot cause a
+            # second submission from an accepted or terminal state.
+            return SubmissionResult(stored, None, reconciled)
+
+        stored = self._require_owned_intent(intent_id)
+        proof_now = require_utc(self.clock(), "clock")
+        dispatch_valid_until = self._require_final_dispatch_window(
+            stored,
+            active_context,
+            broker_clock=broker_clock,
+            now_utc=proof_now,
+        )
+        dispatch_proof = self.store._issue_dispatch_proof(
+            intent_id,
+            action="submit",
+            now_utc=proof_now,
+            valid_until_utc=dispatch_valid_until,
+        )
+        try:
+            broker_order = self.broker.submit_order(
+                stored.intent,
+                dispatch_proof=dispatch_proof,
+            )
+        except (BrokerSubmissionUnknown, TimeoutError, ConnectionError) as exc:
+            error_code = type(exc).__name__.lower()
+            self.state_machine.transition(
+                intent_id,
+                OrderState.SUBMIT_UNKNOWN,
+                source="broker_submit",
+                last_error_code=error_code,
+                outbox_status="blocked",
+            )
+            self.store.append_audit(
+                "submit_outcome_unknown",
+                stored.intent.run_id,
+                {
+                    "intent_id": intent_id,
+                    "client_order_id": stored.intent.client_order_id,
+                    "error_code": error_code,
+                },
+            )
+            # Reconcile immediately, but never auto-resubmit.  A later explicit
+            # retry still has to reconcile again and prove absence.
+            if self.reconciler is not None:
+                outcome = self.reconciler.reconcile_intent(intent_id)
+                reconciled = True
+                latest = self._require_owned_intent(intent_id)
+                return SubmissionResult(latest, None, reconciled)
+            return SubmissionResult(self._require_owned_intent(intent_id), None, False)
+        except BrokerError:
+            self.store.freeze("broker_submit_error")
+            self.store.append_audit(
+                "broker_submit_error",
+                stored.intent.run_id,
+                {"intent_id": intent_id},
+            )
+            raise
+
+        self.state_machine.apply_broker_order(
+            intent_id, broker_order, source="broker_submit_response"
+        )
+        self.store.append_audit(
+            "paper_order_submitted",
+            stored.intent.run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "broker_order_id": broker_order.broker_order_id,
+                "state": broker_order.state.value,
+            },
+            occurred_at_utc=broker_order.updated_at_utc,
+        )
+        return SubmissionResult(
+            self._require_owned_intent(intent_id), broker_order, reconciled
+        )
+
+    def retry_submit_unknown(
+        self,
+        intent_id: str,
+        *,
+        dispatch_context: RiskContext,
+        arm_token: PaperArmToken | str,
+    ) -> SubmissionResult:
+        """Retry once only after a fresh authoritative absent reconciliation."""
+
+        return self.submit_intent(
+            intent_id,
+            dispatch_context=dispatch_context,
+            arm_token=arm_token,
+            allow_retry_after_confirmed_absent=True,
+        )
+
+    def cancel_owned_order(self, client_order_id: str, *, run_id: str | None = None) -> BrokerOrder:
+        # Exact ledger-owned cancellation is a risk-reducing cleanup action and
+        # must remain available while the entry authority is frozen.
+        self._require_cleanup_writer()
+        if not is_owned_client_order_id(client_order_id):
+            raise OwnershipViolation("cannot cancel an order outside the AAB4 namespace")
+        stored = self.store.get_intent_by_client_order_id(client_order_id)
+        if stored is None:
+            raise OwnershipViolation("cannot cancel an order absent from the ownership ledger")
+        if run_id is not None and stored.intent.run_id != run_id:
+            raise OwnershipViolation("order belongs to a different run")
+        if stored.state in TERMINAL_ORDER_STATES:
+            broker_order = self.broker.get_order_by_client_order_id(client_order_id)
+            if broker_order is None:
+                raise ExecutionError("terminal local order is absent at broker")
+            return broker_order
+        if stored.state not in {
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.REPLACED,
+            OrderState.SUSPENDED,
+        }:
+            raise ExecutionError("order is not in an owner-cancelable state")
+        self.state_machine.transition(
+            stored.intent.intent_id,
+            OrderState.CANCEL_PENDING,
+            source="owner_cancel",
+        )
+        dispatch_proof = self.store._issue_dispatch_proof(
+            stored.intent.intent_id,
+            action="cancel",
+            now_utc=self.clock(),
+        )
+        try:
+            broker_order = self.broker.cancel_order(
+                client_order_id,
+                dispatch_proof=dispatch_proof,
+            )
+        except BrokerError:
+            self.store.freeze("cancel_outcome_unknown")
+            self.store.append_audit(
+                "cancel_outcome_unknown",
+                stored.intent.run_id,
+                {"intent_id": stored.intent.intent_id, "client_order_id": client_order_id},
+            )
+            raise
+        self.state_machine.apply_broker_order(
+            stored.intent.intent_id, broker_order, source="owner_cancel_response"
+        )
+        event_type = (
+            "owned_order_canceled"
+            if broker_order.state is OrderState.CANCELED
+            else "owned_order_cancel_requested"
+        )
+        self.store.append_audit(
+            event_type,
+            stored.intent.run_id,
+            {"intent_id": stored.intent.intent_id, "client_order_id": client_order_id},
+            occurred_at_utc=broker_order.updated_at_utc,
+        )
+        return broker_order
+
+    def cancel_owned_orders(self, *, run_id: str) -> tuple[BrokerOrder, ...]:
+        results: list[BrokerOrder] = []
+        cancelable = {
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.REPLACED,
+            OrderState.SUSPENDED,
+        }
+        for stored in self.store.list_intents(run_id=run_id, states=cancelable):
+            results.append(
+                self.cancel_owned_order(stored.intent.client_order_id, run_id=run_id)
+            )
+        return tuple(results)
+
+    def close_owned_quantity(
+        self,
+        exit_candidate: TradeCandidate,
+        context: RiskContext,
+        arm_token: PaperArmToken | str,
+    ) -> SubmissionResult:
+        """Create and submit only an exit attributable to this run's fill ledger."""
+
+        if exit_candidate.purpose is not OrderPurpose.EXIT:
+            raise OwnershipViolation("close_owned_quantity requires an exit candidate")
+        owned = self.store.owned_quantity(exit_candidate.run_id, exit_candidate.symbol)
+        if (
+            owned <= 0
+            or exit_candidate.base_quantity is None
+            or exit_candidate.base_quantity > owned
+            or context.owned_quantity != owned
+        ):
+            raise OwnershipViolation("requested exit exceeds proven owned quantity")
+        actual_now = require_utc(self.clock(), "clock")
+        emergency_cleanup = (
+            self.store.is_frozen
+            or context.kill_switch_active
+            or actual_now >= context.run_deadline_at_utc
+            or not self.risk_engine.arm_tokens.validate(
+                arm_token,
+                run_id=context.run_id,
+                account_id=context.account_id,
+                profile=context.profile,
+                now_utc=actual_now,
+            )
+        )
+        if emergency_cleanup:
+            self._require_cleanup_writer()
+            cleanup_deadline = actual_now + _EMERGENCY_CLEANUP_TTL
+            decision, cleanup_context = self._evaluate_emergency_cleanup_exit(
+                exit_candidate,
+                context,
+                arm_token,
+                now_utc=actual_now,
+                cleanup_deadline_utc=cleanup_deadline,
+            )
+            intent = build_order_intent(
+                exit_candidate,
+                decision,
+                created_at_utc=actual_now,
+                order_type=OrderType.MARKET,
+            )
+            approval_snapshot = dict(_risk_context_snapshot(cleanup_context))
+            approval_snapshot["emergency_cleanup"] = True
+            approval_snapshot["cleanup_deadline_at_utc"] = cleanup_deadline
+            self.store.persist_intent(
+                intent,
+                decision,
+                exit_candidate,
+                approval_expires_at_utc=cleanup_deadline,
+                approval_snapshot=approval_snapshot,
+                now_utc=actual_now,
+            )
+            self.store.append_audit(
+                "emergency_cleanup_intent_persisted",
+                exit_candidate.run_id,
+                {
+                    "intent_id": intent.intent_id,
+                    "symbol": intent.symbol,
+                    "quantity": intent.quantity,
+                    "cleanup_deadline_at_utc": cleanup_deadline,
+                },
+                occurred_at_utc=actual_now,
+            )
+            return self.submit_intent(
+                intent.intent_id,
+                dispatch_context=cleanup_context,
+                arm_token=arm_token,
+            )
+        decision, intent = self.approve_and_persist(
+            exit_candidate, context, arm_token, order_type=OrderType.MARKET
+        )
+        if intent is None:
+            raise ExecutionError(
+                "owned exit failed risk gates: " + ",".join(decision.reason_codes)
+            )
+        return self.submit_intent(
+            intent.intent_id,
+            dispatch_context=context,
+            arm_token=arm_token,
+        )
+
+    def _evaluate_emergency_cleanup_exit(
+        self,
+        candidate: TradeCandidate,
+        context: RiskContext,
+        arm_token: PaperArmToken | str,
+        *,
+        now_utc: datetime,
+        cleanup_deadline_utc: datetime,
+        intent_id: str | None = None,
+    ) -> tuple[RiskDecision, RiskContext]:
+        """Authorize only a short-lived, ledger-bounded risk-reducing exit."""
+
+        now = require_utc(now_utc, "now_utc")
+        deadline = require_utc(cleanup_deadline_utc, "cleanup_deadline_utc")
+        if (
+            candidate.purpose is not OrderPurpose.EXIT
+            or candidate.side.value != "sell"
+            or candidate.base_quantity is None
+            or deadline <= now
+            or deadline - now > _EMERGENCY_CLEANUP_TTL
+        ):
+            raise OwnershipViolation("invalid emergency cleanup authority")
+        owned = self.store.owned_quantity(candidate.run_id, candidate.symbol)
+        if (
+            owned <= 0
+            or candidate.base_quantity > owned
+            or context.owned_quantity != owned
+        ):
+            raise OwnershipViolation("emergency exit exceeds proven owned quantity")
+        if intent_id is not None and not self.store.dispatch_uniqueness_ok(intent_id):
+            raise OwnershipViolation(
+                "emergency exit lacks an exclusive durable quantity reservation"
+            )
+        lease_held = self.store.lease_is_held(
+            self.lease.name,
+            self.lease.owner_id,
+            now_utc=now,
+        )
+        effective_context = replace(
+            context,
+            now_utc=now,
+            run_deadline_at_utc=deadline,
+            lease_held=lease_held,
+            owned_quantity=owned,
+        )
+        baseline = self.risk_engine.evaluate(
+            candidate,
+            effective_context,
+            arm_token,
+        )
+        unexpected = set(baseline.reason_codes) - _EMERGENCY_BYPASS_REASONS
+        if unexpected:
+            self.store.append_audit(
+                "emergency_cleanup_rejected",
+                candidate.run_id,
+                {
+                    "candidate_id": candidate.stable_id,
+                    "reason_codes": tuple(sorted(unexpected)),
+                },
+                occurred_at_utc=now,
+            )
+            raise ExecutionFrozen(
+                "emergency cleanup failed gates: " + ",".join(sorted(unexpected))
+            )
+        if baseline.approved:
+            return baseline, effective_context
+        decision = RiskDecision(
+            decision_id="risk_"
+            + stable_digest(
+                {
+                    "baseline_decision_id": baseline.decision_id,
+                    "candidate_id": candidate.stable_id,
+                    "cleanup_deadline_at_utc": deadline,
+                    "quantity": candidate.base_quantity,
+                },
+                24,
+            ),
+            candidate_id=candidate.stable_id,
+            approved=True,
+            reason_codes=("emergency_cleanup_approved",),
+            profile=context.profile,
+            policy_hash=baseline.policy_hash,
+            decided_at_utc=now,
+            approved_quantity=candidate.base_quantity,
+        )
+        self.store.append_audit(
+            "emergency_cleanup_approved",
+            candidate.run_id,
+            {
+                "decision_id": decision.decision_id,
+                "candidate_id": candidate.stable_id,
+                "bypassed_reason_codes": tuple(
+                    sorted(set(baseline.reason_codes))
+                ),
+                "cleanup_deadline_at_utc": deadline,
+                "quantity": candidate.base_quantity,
+            },
+            occurred_at_utc=now,
+        )
+        return decision, effective_context
+
+    def _revalidate_dispatch(
+        self,
+        stored: StoredIntent,
+        context: RiskContext,
+        arm_token: PaperArmToken | str,
+    ) -> None:
+        """Re-run every mutable risk gate immediately before transport."""
+
+        if not isinstance(context, RiskContext):
+            raise TypeError("dispatch_context must be a complete RiskContext")
+        actual_now = require_utc(self.clock(), "clock")
+        if abs(context.now_utc - actual_now) > self.risk_engine.config.max_quote_age:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_context_stale",
+                {"context_now_utc": context.now_utc, "clock_now_utc": actual_now},
+                occurred_at_utc=actual_now,
+            )
+        if context.run_id != stored.intent.run_id:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_run_mismatch",
+                {"context_run_id": context.run_id},
+                occurred_at_utc=actual_now,
+            )
+        # The caller-supplied context is evidence, never a time authority.
+        # An old-but-plausible context cannot extend a durable approval.
+        if actual_now >= stored.approval_expires_at_utc:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_approval_expired",
+                {"approval_expires_at_utc": stored.approval_expires_at_utc},
+                occurred_at_utc=actual_now,
+            )
+
+        try:
+            ledger_metrics = self.store.ledger_risk_metrics(
+                run_id=stored.intent.run_id,
+                symbol=stored.intent.symbol,
+                now_utc=actual_now,
+                observed_future_tolerance=self.risk_engine.config.max_quote_age,
+            )
+            durable_submissions = self.store.submissions_today(now_utc=actual_now)
+            durable_unique = self.store.dispatch_uniqueness_ok(
+                stored.intent.intent_id
+            )
+        except StorageError:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_ledger_invalid",
+                {},
+                occurred_at_utc=actual_now,
+            )
+        mark_exposure = Decimal("0")
+        if context.quote_ask is not None:
+            mark_exposure = (
+                abs(ledger_metrics["owned_quantity"]) * context.quote_ask
+            )
+        durable_exposure = max(
+            ledger_metrics["current_gross_notional"], mark_exposure
+        )
+        unrealized_loss = Decimal("0")
+        if context.quote_bid is not None:
+            unrealized_loss = max(
+                Decimal("0"),
+                ledger_metrics["owned_cost_notional"]
+                - abs(ledger_metrics["owned_quantity"]) * context.quote_bid,
+            )
+        durable_daily_loss = ledger_metrics["daily_loss"] + unrealized_loss
+        effective_context = replace(
+            context,
+            # RiskEngine freshness and token checks must share the executor's
+            # authoritative instant.  Otherwise context skew and quote age can
+            # stack into a fail-open freshness window.
+            now_utc=actual_now,
+            lease_held=(
+                context.lease_held
+                and self.store.lease_is_held(
+                    self.lease.name,
+                    self.lease.owner_id,
+                    now_utc=actual_now,
+                )
+            ),
+            duplicate_free=context.duplicate_free and durable_unique,
+            current_gross_notional=max(
+                context.current_gross_notional, durable_exposure
+            ),
+            current_positions=max(
+                context.current_positions,
+                ledger_metrics["current_positions"],
+            ),
+            submissions_today=max(
+                context.submissions_today, durable_submissions
+            ),
+            round_trips_today=max(
+                context.round_trips_today,
+                ledger_metrics["round_trips_today"],
+            ),
+            daily_loss=max(context.daily_loss, durable_daily_loss),
+            owned_quantity=ledger_metrics["owned_quantity"],
+        )
+        fresh_decision = self.risk_engine.evaluate(
+            stored.candidate, effective_context, arm_token
+        )
+        if not fresh_decision.approved:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_risk_rejected",
+                {"reason_codes": fresh_decision.reason_codes},
+                occurred_at_utc=actual_now,
+            )
+        if (
+            fresh_decision.policy_hash != stored.risk_decision.policy_hash
+            or fresh_decision.approved_notional != stored.intent.notional
+            or fresh_decision.approved_quantity != stored.intent.quantity
+        ):
+            self._freeze_dispatch(
+                stored,
+                "dispatch_approval_changed",
+                {
+                    "fresh_policy_hash": fresh_decision.policy_hash,
+                    "persisted_policy_hash": stored.risk_decision.policy_hash,
+                    "fresh_notional": fresh_decision.approved_notional,
+                    "persisted_notional": stored.intent.notional,
+                    "fresh_quantity": fresh_decision.approved_quantity,
+                    "persisted_quantity": stored.intent.quantity,
+                },
+                occurred_at_utc=actual_now,
+            )
+        self.store.append_audit(
+            "dispatch_risk_revalidated",
+            stored.intent.run_id,
+            {
+                "intent_id": stored.intent.intent_id,
+                "fresh_decision_id": fresh_decision.decision_id,
+                "approval_expires_at_utc": stored.approval_expires_at_utc,
+                "durable_submissions_today": durable_submissions,
+                "durable_current_positions": ledger_metrics["current_positions"],
+                "durable_current_gross_notional": durable_exposure,
+                "durable_round_trips_today": ledger_metrics["round_trips_today"],
+                "durable_daily_loss": durable_daily_loss,
+            },
+            occurred_at_utc=actual_now,
+        )
+
+    def _freeze_dispatch(
+        self,
+        stored: StoredIntent,
+        reason: str,
+        details: Mapping[str, Any],
+        *,
+        occurred_at_utc: datetime,
+    ) -> None:
+        self.store.freeze(reason, now_utc=occurred_at_utc)
+        self.store.append_audit(
+            "dispatch_blocked",
+            stored.intent.run_id,
+            {"intent_id": stored.intent.intent_id, "reason": reason, **details},
+            occurred_at_utc=occurred_at_utc,
+        )
+        raise ExecutionFrozen(reason)
+
+    def _require_final_dispatch_window(
+        self,
+        stored: StoredIntent,
+        context: RiskContext,
+        *,
+        broker_clock: BrokerClock,
+        now_utc: datetime,
+    ) -> datetime:
+        """Recheck every time boundary and return the proof's hard cutoff."""
+
+        now = require_utc(now_utc, "now_utc")
+        if now >= stored.approval_expires_at_utc or now >= context.run_deadline_at_utc:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_approval_expired",
+                {
+                    "approval_expires_at_utc": stored.approval_expires_at_utc,
+                    "run_deadline_at_utc": context.run_deadline_at_utc,
+                },
+                occurred_at_utc=now,
+            )
+        quote_time = context.quote_observed_at_utc
+        max_age = self.risk_engine.config.max_quote_age
+        if (
+            quote_time is None
+            or quote_time > now
+            or now - quote_time >= max_age
+        ):
+            self._freeze_dispatch(
+                stored,
+                "dispatch_risk_rejected",
+                {"reason_codes": ("quote_stale",)},
+                occurred_at_utc=now,
+            )
+        if (
+            not context.market_open
+            or (
+                get_risk_profile(self.risk_engine.config.profile).regular_hours_only
+                and not context.regular_hours
+            )
+        ):
+            self._freeze_dispatch(
+                stored,
+                "dispatch_risk_rejected",
+                {"reason_codes": ("market_closed", "outside_regular_hours")},
+                occurred_at_utc=now,
+            )
+        if (
+            not broker_clock.is_open
+            # The broker's authoritative clock can be slightly ahead of the
+            # local host.  Accept only the same bounded skew as the configured
+            # quote-freshness envelope; anything beyond it remains fail-closed.
+            or broker_clock.timestamp_utc - now > max_age
+            or now - broker_clock.timestamp_utc >= max_age
+            or now >= broker_clock.next_close_utc
+        ):
+            self._freeze_dispatch(
+                stored,
+                "pre_submit_clock_invalid",
+                {},
+                occurred_at_utc=now,
+            )
+        return min(
+            stored.approval_expires_at_utc,
+            context.run_deadline_at_utc,
+            quote_time + max_age,
+            broker_clock.next_close_utc,
+        )
+
+    def _pre_submit_broker_truth(
+        self,
+        stored: StoredIntent,
+        context: RiskContext,
+        arm_token: PaperArmToken | str | None,
+        *,
+        emergency_cleanup: bool = False,
+    ) -> BrokerClock:
+        """Recheck time-sensitive broker and capability truth at dispatch."""
+
+        read_started_at = require_utc(self.clock(), "clock")
+        try:
+            account = self.broker.get_account()
+            broker_clock = self.broker.get_clock()
+            asset = self.broker.get_asset(stored.intent.symbol)
+            open_orders = self.broker.list_open_orders()
+            positions = self.broker.list_positions()
+        except BrokerError:
+            self.store.freeze(
+                "pre_submit_broker_read_failed", now_utc=read_started_at
+            )
+            raise ExecutionFrozen("pre-submit broker truth could not be established") from None
+        now = require_utc(self.clock(), "clock")
+        max_age = self.risk_engine.config.max_quote_age
+        strict_snapshot_times = (
+            account.observed_at_utc,
+            asset.observed_at_utc,
+            *(position.observed_at_utc for position in positions),
+        )
+        if (
+            now < read_started_at
+            or now - read_started_at >= max_age
+            or any(
+                observed > now or now - observed >= max_age
+                for observed in strict_snapshot_times
+            )
+            or broker_clock.timestamp_utc - now > max_age
+            or now - broker_clock.timestamp_utc >= max_age
+        ):
+            self._freeze_dispatch(
+                stored,
+                "pre_submit_snapshot_stale",
+                {
+                    "read_started_at_utc": read_started_at,
+                    "read_finished_at_utc": now,
+                },
+                occurred_at_utc=now,
+            )
+        self._require_final_dispatch_window(
+            stored,
+            context,
+            broker_clock=broker_clock,
+            now_utc=now,
+        )
+        expected_account = self.risk_engine.config.expected_account_id
+        safe = True
+        reason = "pre_submit_failed"
+        if expected_account is None or account.account_id != expected_account:
+            safe = False
+            reason = "pre_submit_account_mismatch"
+        elif account.status.lower() != "active":
+            safe = False
+            reason = "pre_submit_account_inactive"
+        elif (
+            not emergency_cleanup
+            and not self.risk_engine.arm_tokens.validate(
+                arm_token,
+                run_id=stored.intent.run_id,
+                account_id=account.account_id,
+                profile=self.risk_engine.config.profile,
+                now_utc=now,
+            )
+        ):
+            safe = False
+            reason = "pre_submit_arm_invalid"
+        elif (
+            asset.symbol != stored.intent.symbol
+            or asset.asset_class != "us_equity"
+            or not asset.is_etf
+            or asset.is_leveraged
+            or asset.status.lower() != "active"
+            or not asset.tradable
+            or (stored.intent.notional is not None and not asset.fractionable)
+        ):
+            safe = False
+            reason = "pre_submit_asset_invalid"
+        elif stored.intent.purpose is OrderPurpose.ENTRY:
+            entry_notional = stored.intent.notional
+            if entry_notional is None and stored.intent.quantity is not None:
+                if context.quote_ask is not None:
+                    entry_notional = stored.intent.quantity * context.quote_ask
+            cash_cap = account.cash * self.risk_engine.config.max_order_fraction_of_cash
+            if (
+                entry_notional is None
+                or account.cash <= 0
+                or entry_notional > cash_cap
+            ):
+                safe = False
+                reason = "pre_submit_cash_invalid"
+        if safe:
+            for order in open_orders:
+                local = self.store.get_intent_by_client_order_id(
+                    order.client_order_id
+                )
+                if (
+                    not is_owned_client_order_id(order.client_order_id)
+                    or local is None
+                    or order.symbol != local.intent.symbol
+                    or order.side is not local.intent.side
+                    or (
+                        local.broker_order_id is not None
+                        and order.broker_order_id != local.broker_order_id
+                    )
+                    or (
+                        order.run_id is not None
+                        and order.run_id != local.intent.run_id
+                    )
+                ):
+                    safe = False
+                    reason = "pre_submit_order_conflict"
+                    break
+        if safe:
+            local_positions = self.store.owned_positions(stored.intent.run_id)
+            position_symbols = [position.symbol for position in positions]
+            if len(position_symbols) != len(set(position_symbols)):
+                safe = False
+                reason = "pre_submit_position_conflict"
+                broker_positions = {}
+            else:
+                broker_positions = {
+                    position.symbol: position.quantity for position in positions
+                }
+            if local_positions != broker_positions:
+                safe = False
+                reason = "pre_submit_position_conflict"
+        if not safe:
+            self.store.freeze(reason, now_utc=now)
+            self.store.append_audit(
+                "pre_submit_blocked",
+                stored.intent.run_id,
+                {"intent_id": stored.intent.intent_id, "reason": reason},
+                occurred_at_utc=now,
+            )
+            raise ExecutionFrozen(reason)
+        return broker_clock
+
+    def _require_writer(self) -> None:
+        if self.store.is_frozen:
+            raise ExecutionFrozen(self.store.freeze_reason or "execution is frozen")
+        self.lease.require_held()
+        # This accesses the guarded property and therefore performs a fresh
+        # endpoint/override check before each write operation.
+        _ = self.broker.trading_host
+
+    def _require_cleanup_writer(self) -> None:
+        """Require the sole writer without blocking exact risk reduction."""
+
+        self.lease.require_held()
+        _ = self.broker.trading_host
+
+    def _require_owned_intent(self, intent_id: str) -> StoredIntent:
+        stored = self.store.get_intent(intent_id)
+        if stored is None or not is_owned_client_order_id(stored.intent.client_order_id):
+            raise OwnershipViolation("intent is not present in the ownership ledger")
+        return stored
+
+
+# Compatibility-friendly name for callers that prefer the generic noun.
+Executor = OrderExecutor

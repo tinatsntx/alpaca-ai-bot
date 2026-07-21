@@ -1,0 +1,1456 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+import unittest
+
+import alpaca_bot.broker as broker_module
+from alpaca_bot.broker import (
+    AlpacaPaperPreflightClient,
+    BrokerError,
+    FakeBroker,
+)
+from alpaca_bot.config import ConfigurationError, PAPER_TRADING_HOST, RuntimeConfig
+from alpaca_bot.domain import (
+    BrokerOrder,
+    OrderPurpose,
+    OrderSide,
+    OrderState,
+    OrderType,
+    PositionSnapshot,
+    RiskProfileName,
+    RuntimeMode,
+    TradeCandidate,
+)
+from alpaca_bot.execution import (
+    ExecutionFrozen,
+    InvalidOrderTransition,
+    OrderExecutor,
+    OwnershipViolation,
+)
+from alpaca_bot.reconciliation import Reconciler, ReconciliationStatus
+from alpaca_bot.safety import AccountEnrollmentManager, PaperSafetyGuard, RiskContext
+from alpaca_bot.storage import (
+    CoreStore,
+    DispatchProofError,
+    IntentCollision,
+    SQLiteLease,
+    StorageError,
+)
+
+
+NOW = datetime(2026, 7, 20, 15, 0, tzinfo=timezone.utc)
+ACCOUNT_ID = "paper-account-1234"
+
+
+class ExecutionFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = NOW
+        self.store = CoreStore(":memory:")
+        AccountEnrollmentManager(
+            self.store, process_nonce="enrollment-process"
+        ).enroll_read_only(
+            observed_account_id=ACCOUNT_ID,
+            trading_host=PAPER_TRADING_HOST,
+            mode=RuntimeMode.CONNECTIVITY,
+            dedicated=True,
+            observed_at_utc=self.now,
+        )
+        self.config = RuntimeConfig(
+            mode=RuntimeMode.PAPER_ARMED,
+            profile=RiskProfileName.SMOKE,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.guard = PaperSafetyGuard(
+            self.config,
+            self.store,
+            clock=lambda: self.now,
+            process_nonce="armed-process",
+        )
+        self.lease = SQLiteLease(
+            self.store, owner_id="writer-1", clock=lambda: self.now
+        )
+        self.assertTrue(self.lease.acquire())
+        self.token = self.guard.arm_tokens.issue(
+            self.config,
+            run_id="run-1",
+            observed_account_id=ACCOUNT_ID,
+            lease=self.lease,
+            startup_reconciled=True,
+            startup_flat=True,
+            no_unexplained_orders=True,
+        )
+        self.broker = FakeBroker(account_id=ACCOUNT_ID, clock=lambda: self.now)
+        self.executor = OrderExecutor(
+            store=self.store,
+            broker=self.broker,
+            lease=self.lease,
+            risk_engine=self.guard.risk,
+            clock=lambda: self.now,
+        )
+        self.reconciler = Reconciler(
+            store=self.store,
+            broker=self.broker,
+            state_machine=self.executor.state_machine,
+        )
+        self.executor.attach_reconciler(self.reconciler)
+
+    def tearDown(self) -> None:
+        self.lease.release()
+        self.store.close()
+
+    def candidate(self, **overrides: object) -> TradeCandidate:
+        values: dict[str, object] = {
+            "stable_id": "candidate-1",
+            "strategy_id": "strategy-1",
+            "strategy_version": "v1",
+            "symbol": "SPY",
+            "side": OrderSide.BUY,
+            "observed_at_utc": self.now,
+            "available_at_utc": self.now,
+            "run_id": "run-1",
+            "correlation_id": "corr-1",
+            "source_event_ids": ("event-1",),
+            "base_notional": Decimal("10"),
+            "model_id": "model-1",
+        }
+        values.update(overrides)
+        return TradeCandidate(**values)  # type: ignore[arg-type]
+
+    def context(self, **overrides: object) -> RiskContext:
+        values: dict[str, object] = {
+            "run_id": "run-1",
+            "account_id": ACCOUNT_ID,
+            "now_utc": self.now,
+            "run_deadline_at_utc": self.now + timedelta(minutes=10),
+            "mode": RuntimeMode.PAPER_ARMED,
+            "profile": RiskProfileName.SMOKE,
+            "trading_host": PAPER_TRADING_HOST,
+            "feed": "iex",
+            "lease_held": True,
+            "market_open": True,
+            "regular_hours": True,
+            "asset_tradable": True,
+            "asset_fractionable": True,
+            "asset_class": "us_equity",
+            "asset_status": "active",
+            "asset_is_etf": True,
+            "asset_is_leveraged": False,
+            "quote_bid": Decimal("99.99"),
+            "quote_ask": Decimal("100"),
+            "quote_observed_at_utc": self.now,
+            "reconciliation_ok": True,
+            "data_gap_free": True,
+            "duplicate_free": True,
+            "ownership_conflict_free": True,
+            "startup_flat": True,
+            "no_unexplained_orders": True,
+            "dedicated_account": True,
+            "account_status": "ACTIVE",
+            "kill_switch_active": False,
+            "current_gross_notional": Decimal("0"),
+            "current_positions": 0,
+            "submissions_today": 0,
+            "round_trips_today": 0,
+            "daily_loss": Decimal("0"),
+            "buying_power": Decimal("100000"),
+            "cash_available": Decimal("10000"),
+            "owned_quantity": Decimal("0"),
+            "model_hash_approved": True,
+            "configuration_hash_approved": True,
+            "configuration_hash": self.config.configuration_hash,
+        }
+        values.update(overrides)
+        return RiskContext(**values)  # type: ignore[arg-type]
+
+    def persist(
+        self,
+        candidate: TradeCandidate | None = None,
+        context: RiskContext | None = None,
+    ):
+        decision, intent = self.executor.approve_and_persist(
+            candidate or self.candidate(), context or self.context(), self.token
+        )
+        self.assertTrue(decision.approved)
+        self.assertIsNotNone(intent)
+        return intent
+
+    def assert_dispatch_risk_rejected(
+        self, expected_reasons: str | tuple[str, ...], **context_overrides: object
+    ) -> None:
+        intent = self.persist()
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(**context_overrides),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+        reason_codes = {
+            reason
+            for event in self.store.audit_events("risk_decision")
+            for reason in event.details["reason_codes"]
+        }
+        expected = (
+            (expected_reasons,)
+            if isinstance(expected_reasons, str)
+            else expected_reasons
+        )
+        for reason in expected:
+            self.assertIn(reason, reason_codes)
+
+
+class ExecutionAndRecoveryTests(ExecutionFixture):
+    def persist_zero_submit_validation_probe(self):  # noqa: ANN201
+        candidate = self.candidate(
+            stable_id="validation-probe-candidate",
+            strategy_id="paper_execution_validation",
+            strategy_version="v1",
+            model_id="PAPER_EXECUTION_TEST_ONLY",
+            source="execution_validation",
+            reason_codes=("nonmarketable_probe", "broker_plumbing_only"),
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        decision, intent = self.executor.approve_and_persist(
+            candidate,
+            self.context(),
+            self.token,
+            order_type=OrderType.LIMIT,
+            limit_price=Decimal("99"),
+        )
+        self.assertTrue(decision.approved)
+        self.assertIsNotNone(intent)
+        self.store.append_audit(
+            "paper_execution_validation_session_started",
+            "run-1",
+            {"broker_mutations": 0},
+            occurred_at_utc=self.now,
+        )
+        self.store.append_audit(
+            "paper_validation_intent_persisted",
+            "run-1",
+            {
+                "intent_id": intent.intent_id,
+                "client_order_id": intent.client_order_id,
+            },
+            occurred_at_utc=self.now,
+        )
+        return intent
+
+    def test_preflight_recovers_only_provider_absent_zero_submit_validation_probe(self) -> None:
+        intent = self.persist_zero_submit_validation_probe()
+        self.store.freeze("paper_validation_failed_safe", now_utc=self.now)
+        self.store.append_audit(
+            "paper_validation_failed_safe",
+            "run-1",
+            {"error_type": "ValidationBlocked", "broker_mutations": 0},
+            occurred_at_utc=self.now,
+        )
+
+        report = self.reconciler.clear_freeze_after_verified_match(
+            run_id="preflight_smoke_spy",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        self.assertTrue(report.ok)
+        recovered = self.store.get_intent(intent.intent_id)
+        self.assertIsNotNone(recovered)
+        self.assertEqual(OrderState.REJECTED, recovered.state)
+        self.assertEqual(0, recovered.submission_attempts)
+        self.assertIsNone(recovered.broker_order_id)
+        self.assertEqual(
+            "broker_confirmed_never_submitted", recovered.last_error_code
+        )
+        outbox = self.store._connection.execute(
+            "SELECT status FROM outbox WHERE intent_id = ?", (intent.intent_id,)
+        ).fetchone()
+        self.assertEqual("blocked", outbox["status"])
+        self.assertFalse(self.store.is_frozen)
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual(
+            "zero_submit_validation_recovery",
+            self.store.order_events(intent.intent_id)[-1]["source"],
+        )
+        self.assertEqual(
+            ReconciliationStatus.CONFIRMED_ABSENT,
+            self.reconciler.reconcile_intent(intent.intent_id).status,
+        )
+        self.assertFalse(self.store.is_frozen)
+        self.assertEqual(
+            1,
+            len(self.store.audit_events("paper_validation_zero_submit_recovered")),
+        )
+
+    def test_zero_submit_recovery_never_clears_an_unrelated_freeze(self) -> None:
+        intent = self.persist_zero_submit_validation_probe()
+        self.store.freeze("operator_kill_switch", now_utc=self.now)
+        self.store.append_audit(
+            "paper_validation_failed_safe",
+            "run-1",
+            {"error_type": "ValidationBlocked", "broker_mutations": 0},
+            occurred_at_utc=self.now,
+        )
+
+        self.reconciler.clear_freeze_after_verified_match(
+            run_id="preflight_smoke_spy",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        self.assertEqual("operator_kill_switch", self.store.freeze_reason)
+        self.assertEqual(
+            OrderState.PERSISTED, self.store.get_intent(intent.intent_id).state
+        )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual([], self.broker.cancel_history)
+
+    def test_zero_submit_recovery_rejects_non_probe_validation_intent(self) -> None:
+        candidate = self.candidate(
+            stable_id="validation-entry-candidate",
+            strategy_id="paper_execution_validation",
+            strategy_version="v1",
+            model_id="PAPER_EXECUTION_TEST_ONLY",
+            source="execution_validation",
+            reason_codes=("fillable_entry", "broker_plumbing_only"),
+        )
+        intent = self.persist(candidate)
+        self.store.freeze("paper_validation_failed_safe", now_utc=self.now)
+        self.store.append_audit(
+            "paper_validation_failed_safe",
+            "run-1",
+            {"error_type": "ValidationBlocked", "broker_mutations": 0},
+            occurred_at_utc=self.now,
+        )
+
+        self.reconciler.clear_freeze_after_verified_match(
+            run_id="preflight_smoke_spy",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        self.assertEqual("paper_validation_failed_safe", self.store.freeze_reason)
+        self.assertEqual(
+            OrderState.PERSISTED, self.store.get_intent(intent.intent_id).state
+        )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual([], self.broker.cancel_history)
+
+    def test_same_candidate_cannot_create_two_durable_intents(self) -> None:
+        first = self.persist()
+        later = self.now + timedelta(seconds=1)
+        with self.assertRaises(IntentCollision):
+            self.executor.approve_and_persist(
+                self.candidate(),
+                self.context(now_utc=later, quote_observed_at_utc=later),
+                self.token,
+            )
+        self.assertEqual(1, len(self.store.list_intents(run_id="run-1")))
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual(first.candidate_id, self.candidate().stable_id)
+
+    def test_pending_same_symbol_entry_is_atomically_blocked(self) -> None:
+        self.persist()
+        with self.assertRaises(IntentCollision):
+            self.persist(self.candidate(stable_id="candidate-2"))
+        self.assertEqual(1, len(self.store.list_intents(run_id="run-1")))
+
+    def test_dispatch_uses_durable_submission_counter(self) -> None:
+        for index in range(4):
+            intent = self.persist(
+                self.candidate(stable_id=f"candidate-count-{index}")
+            )
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(submissions_today=0),
+                arm_token=self.token,
+            )
+            self.executor.cancel_owned_order(intent.client_order_id, run_id="run-1")
+
+        blocked = self.persist(self.candidate(stable_id="candidate-count-blocked"))
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                blocked.intent_id,
+                dispatch_context=self.context(submissions_today=0),
+                arm_token=self.token,
+            )
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+        self.assertEqual(4, len(self.broker.submission_history))
+
+    def test_dispatch_uses_durable_position_and_exposure(self) -> None:
+        entry = self.persist(self.candidate(stable_id="candidate-position-1"))
+        self.executor.submit_intent(
+            entry.intent_id,
+            dispatch_context=self.context(current_positions=0),
+            arm_token=self.token,
+        )
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.reconciler.reconcile_intent(entry.intent_id)
+
+        blocked = self.persist(self.candidate(stable_id="candidate-position-2"))
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                blocked.intent_id,
+                dispatch_context=self.context(
+                    current_positions=0,
+                    current_gross_notional=Decimal("0"),
+                    owned_quantity=Decimal("0"),
+                    quote_bid=Decimal("40"),
+                    quote_ask=Decimal("40.01"),
+                ),
+                arm_token=self.token,
+            )
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+        self.assertEqual(1, len(self.broker.submission_history))
+        all_reasons = {
+            reason
+            for event in self.store.audit_events("risk_decision")
+            for reason in event.details["reason_codes"]
+        }
+        self.assertIn("position_limit", all_reasons)
+        self.assertIn("daily_loss_limit", all_reasons)
+
+    def test_changed_kill_switch_blocks_after_approval(self) -> None:
+        self.assert_dispatch_risk_rejected(
+            "kill_switch_active", kill_switch_active=True
+        )
+
+    def test_changed_official_session_or_quote_blocks_after_approval(self) -> None:
+        self.assert_dispatch_risk_rejected(
+            ("market_closed", "outside_regular_hours"),
+            market_open=False,
+            regular_hours=False,
+        )
+
+    def test_changed_data_or_duplicate_state_blocks_after_approval(self) -> None:
+        self.assert_dispatch_risk_rejected(
+            (
+                "feed_not_allowed",
+                "data_gap",
+                "reconciliation_required",
+                "duplicate_intent",
+            ),
+            feed="sip",
+            data_gap_free=False,
+            reconciliation_ok=False,
+            duplicate_free=False,
+        )
+
+    def test_changed_submission_loss_or_position_caps_block_after_approval(self) -> None:
+        self.assert_dispatch_risk_rejected(
+            ("position_limit", "submission_limit", "daily_loss_limit"),
+            current_positions=1,
+            submissions_today=4,
+            daily_loss=Decimal("5"),
+        )
+
+    def test_changed_model_or_configuration_approval_blocks_after_approval(self) -> None:
+        self.assert_dispatch_risk_rejected(
+            "model_or_config_unapproved", configuration_hash_approved=False
+        )
+
+    def test_stale_dispatch_quote_blocks_after_approval(self) -> None:
+        self.assert_dispatch_risk_rejected(
+            "quote_stale",
+            quote_observed_at_utc=self.now - timedelta(seconds=6),
+        )
+
+    def test_dispatch_rechecks_arm_expiry_before_network_mutation(self) -> None:
+        approval_context = self.context(
+            run_deadline_at_utc=self.now + timedelta(minutes=20)
+        )
+        intent = self.persist(context=approval_context)
+        self.executor.clock = lambda: self.token.expires_at_utc
+        dispatch_context = self.context(
+            now_utc=self.token.expires_at_utc,
+            quote_observed_at_utc=self.token.expires_at_utc,
+            run_deadline_at_utc=self.now + timedelta(minutes=20),
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=dispatch_context,
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_approval_expired", self.store.freeze_reason)
+
+    def test_forged_old_context_cannot_extend_expired_dispatch_approval(self) -> None:
+        approval_context = self.context(
+            run_deadline_at_utc=self.now + timedelta(seconds=1)
+        )
+        intent = self.persist(context=approval_context)
+        self.executor.clock = lambda: self.now + timedelta(seconds=2)
+        # The supplied evidence still claims the pre-deadline instant and is
+        # within the normal freshness tolerance.  The executor clock wins.
+        forged_old_context = self.context(
+            now_utc=self.now,
+            quote_observed_at_utc=self.now,
+            run_deadline_at_utc=self.now + timedelta(seconds=1),
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=forged_old_context,
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_approval_expired", self.store.freeze_reason)
+
+    def test_context_skew_cannot_stack_with_quote_age(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-skewed-quote"))
+        self.executor.clock = lambda: self.now + timedelta(seconds=8)
+        compounded_context = self.context(
+            now_utc=self.now + timedelta(seconds=4),
+            quote_observed_at_utc=self.now,
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=compounded_context,
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+        reasons = {
+            reason
+            for event in self.store.audit_events("risk_decision")
+            for reason in event.details["reason_codes"]
+        }
+        self.assertIn("quote_stale", reasons)
+
+    def test_broker_reads_cannot_run_past_dispatch_deadline(self) -> None:
+        approval_context = self.context(
+            run_deadline_at_utc=self.now + timedelta(seconds=2)
+        )
+        intent = self.persist(
+            self.candidate(stable_id="candidate-read-toctou"),
+            approval_context,
+        )
+        moving_clock = {"now": self.now}
+        self.executor.clock = lambda: moving_clock["now"]
+        self.broker._clock = lambda: moving_clock["now"]
+        original_list_positions = self.broker.list_positions
+
+        def advancing_list_positions():
+            positions = original_list_positions()
+            moving_clock["now"] += timedelta(seconds=3)
+            return positions
+
+        self.broker.list_positions = advancing_list_positions  # type: ignore[method-assign]
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=approval_context,
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_approval_expired", self.store.freeze_reason)
+        self.assertEqual(OrderState.PERSISTED, self.store.get_intent(intent.intent_id).state)
+
+    def test_bounded_future_broker_clock_passes_both_dispatch_checks(self) -> None:
+        intent = self.persist(
+            self.candidate(stable_id="candidate-bounded-broker-clock")
+        )
+        original_get_clock = self.broker.get_clock
+
+        def bounded_future_clock():  # noqa: ANN202
+            return replace(
+                original_get_clock(),
+                timestamp_utc=self.now + timedelta(seconds=5),
+            )
+
+        self.broker.get_clock = bounded_future_clock  # type: ignore[method-assign]
+        result = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+
+        self.assertEqual(OrderState.NEW, result.stored.state)
+        self.assertEqual([intent.client_order_id], self.broker.submission_history)
+
+    def test_broker_clock_beyond_future_bound_freezes_before_submit(self) -> None:
+        intent = self.persist(
+            self.candidate(stable_id="candidate-future-broker-clock")
+        )
+        original_get_clock = self.broker.get_clock
+
+        def excessive_future_clock():  # noqa: ANN202
+            return replace(
+                original_get_clock(),
+                timestamp_utc=self.now + timedelta(seconds=5, microseconds=1),
+            )
+
+        self.broker.get_clock = excessive_future_clock  # type: ignore[method-assign]
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(),
+                arm_token=self.token,
+            )
+
+        self.assertEqual("pre_submit_snapshot_stale", self.store.freeze_reason)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_final_dispatch_rejects_broker_clock_beyond_future_bound(self) -> None:
+        intent = self.persist(
+            self.candidate(stable_id="candidate-final-future-broker-clock")
+        )
+        excessive_clock = replace(
+            self.broker.get_clock(),
+            timestamp_utc=self.now + timedelta(seconds=5, microseconds=1),
+        )
+
+        with self.assertRaises(ExecutionFrozen):
+            self.executor._require_final_dispatch_window(
+                self.store.get_intent(intent.intent_id),
+                self.context(),
+                broker_clock=excessive_clock,
+                now_utc=self.now,
+            )
+
+        self.assertEqual("pre_submit_clock_invalid", self.store.freeze_reason)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_non_clock_snapshot_timestamps_remain_strictly_causal(self) -> None:
+        intent = self.persist(
+            self.candidate(stable_id="candidate-future-account-snapshot")
+        )
+        original_get_account = self.broker.get_account
+
+        def future_account_snapshot():  # noqa: ANN202
+            return replace(
+                original_get_account(),
+                observed_at_utc=self.now + timedelta(microseconds=1),
+            )
+
+        self.broker.get_account = future_account_snapshot  # type: ignore[method-assign]
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(),
+                arm_token=self.token,
+            )
+
+        self.assertEqual("pre_submit_snapshot_stale", self.store.freeze_reason)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_public_state_machine_cannot_fabricate_submitting(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-public-submit"))
+        with self.assertRaises(StorageError):
+            self.store.transition_intent(
+                intent.intent_id,
+                expected_states={OrderState.PERSISTED},
+                new_state=OrderState.SUBMITTING,
+                source="manual_storage_fabrication",
+                increment_submission_attempts=True,
+                outbox_status="claimed",
+            )
+        with self.assertRaises(InvalidOrderTransition):
+            self.executor.state_machine.transition(
+                intent.intent_id,
+                OrderState.SUBMITTING,
+                source="manual_fabrication",
+                increment_submission_attempts=True,
+                outbox_status="claimed",
+            )
+        self.assertEqual(OrderState.PERSISTED, self.store.get_intent(intent.intent_id).state)
+        self.assertTrue(self.store.is_frozen)
+        with self.assertRaises(DispatchProofError):
+            self.store._issue_dispatch_proof(
+                intent.intent_id,
+                action="submit",
+                now_utc=self.now,
+            )
+
+    def test_dispatch_proof_is_state_bound_expiring_and_one_use(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-proof"))
+        self.executor.state_machine._begin_submission(
+            intent.intent_id,
+            source="proof_contract_test",
+        )
+        forged = "forged-dispatch-proof"
+        self.assertFalse(
+            self.store._consume_dispatch_proof(
+                forged,
+                intent_id=intent.intent_id,
+                action="submit",
+                now_utc=self.now,
+            )
+        )
+        proof = self.store._issue_dispatch_proof(
+            intent.intent_id,
+            action="submit",
+            now_utc=self.now,
+        )
+        durable_dump = "\n".join(self.store._connection.iterdump())
+        self.assertNotIn(proof, durable_dump)
+        self.assertTrue(
+            self.store._consume_dispatch_proof(
+                proof,
+                intent_id=intent.intent_id,
+                action="submit",
+                now_utc=self.now,
+            )
+        )
+        self.assertFalse(
+            self.store._consume_dispatch_proof(
+                proof,
+                intent_id=intent.intent_id,
+                action="submit",
+                now_utc=self.now,
+            )
+        )
+        expired = self.store._issue_dispatch_proof(
+            intent.intent_id,
+            action="submit",
+            now_utc=self.now,
+        )
+        self.assertFalse(
+            self.store._consume_dispatch_proof(
+                expired,
+                intent_id=intent.intent_id,
+                action="submit",
+                now_utc=self.now + timedelta(seconds=5),
+            )
+        )
+
+    def test_dispatch_rechecks_settled_cash_before_network_mutation(self) -> None:
+        intent = self.persist()
+        self.broker._cash = Decimal("0")  # deterministic fake broker truth
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("pre_submit_cash_invalid", self.store.freeze_reason)
+
+    def test_dispatch_rechecks_actual_cash_fraction_before_network_mutation(self) -> None:
+        intent = self.persist()
+        self.broker._cash = Decimal("500")  # 1% cap is $5, below this $10 intent
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(cash_available=Decimal("10000")),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("pre_submit_cash_invalid", self.store.freeze_reason)
+
+    def test_pre_submit_rejects_duplicate_position_symbols(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-duplicate-position"))
+        duplicate = PositionSnapshot("SPY", Decimal("0"), self.now)
+        self.broker.list_positions = lambda: (duplicate, duplicate)  # type: ignore[method-assign]
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("pre_submit_position_conflict", self.store.freeze_reason)
+
+    def test_pre_submit_rejects_known_client_with_mismatched_identity(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-order-identity"))
+        self.broker._orders[intent.client_order_id] = BrokerOrder(
+            client_order_id=intent.client_order_id,
+            broker_order_id="bo_mismatched_identity",
+            symbol="QQQ",
+            side=OrderSide.BUY,
+            state=OrderState.NEW,
+            updated_at_utc=self.now,
+            notional=Decimal("10"),
+            run_id="run-1",
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("pre_submit_order_conflict", self.store.freeze_reason)
+
+    def test_intent_is_durable_before_the_only_broker_submission(self) -> None:
+        intent = self.persist()
+        stored = self.store.get_intent(intent.intent_id)
+        self.assertEqual(OrderState.PERSISTED, stored.state)
+        self.assertFalse(stored.approval_snapshot["kill_switch_active"])
+        self.assertNotIn(self.token.value, json.dumps(stored.approval_snapshot))
+        result = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertEqual(OrderState.NEW, result.stored.state)
+        self.assertEqual([intent.client_order_id], self.broker.submission_history)
+        events = self.store.order_events(intent.intent_id)
+        self.assertEqual("persisted", events[0]["to_state"])
+        self.assertEqual("submitting", events[1]["to_state"])
+
+    def test_duplicate_submit_call_is_idempotent(self) -> None:
+        intent = self.persist()
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertEqual(1, self.broker.submission_history.count(intent.client_order_id))
+
+    def test_accept_then_timeout_reconciles_without_retry(self) -> None:
+        intent = self.persist()
+        self.broker.configure_unknown_once(
+            intent.client_order_id, accepted_by_broker=True
+        )
+        result = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertTrue(result.reconciled)
+        self.assertEqual(OrderState.NEW, result.stored.state)
+        self.assertEqual(1, self.broker.submission_history.count(intent.client_order_id))
+        self.assertEqual([intent.client_order_id], self.broker.lookup_history)
+
+    def test_unknown_absent_is_not_blindly_retried(self) -> None:
+        intent = self.persist()
+        self.broker.configure_unknown_once(
+            intent.client_order_id, accepted_by_broker=False
+        )
+        first = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertEqual(OrderState.SUBMIT_UNKNOWN, first.stored.state)
+        self.assertEqual(1, self.broker.submission_history.count(intent.client_order_id))
+
+        second = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertEqual(OrderState.SUBMIT_UNKNOWN, second.stored.state)
+        self.assertEqual(1, self.broker.submission_history.count(intent.client_order_id))
+        self.assertGreaterEqual(self.broker.lookup_history.count(intent.client_order_id), 2)
+
+        retried = self.executor.retry_submit_unknown(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertEqual(OrderState.NEW, retried.stored.state)
+        self.assertEqual(2, self.broker.submission_history.count(intent.client_order_id))
+        self.assertGreaterEqual(self.broker.lookup_history.count(intent.client_order_id), 3)
+
+    def test_impossible_transition_freezes_new_execution(self) -> None:
+        intent = self.persist()
+        with self.assertRaises(InvalidOrderTransition):
+            self.executor.state_machine.transition(
+                intent.intent_id,
+                OrderState.CANCELED,
+                source="test_invalid",
+            )
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual("invalid_order_transition", self.store.freeze_reason)
+
+    def test_cancel_is_exact_order_and_owner_scoped(self) -> None:
+        intent = self.persist()
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.broker.inject_external_order(
+            client_order_id="external-order-1", symbol="QQQ"
+        )
+        with self.assertRaises(OwnershipViolation):
+            self.executor.cancel_owned_order("external-order-1")
+        canceled = self.executor.cancel_owned_order(
+            intent.client_order_id, run_id="run-1"
+        )
+        self.assertEqual(OrderState.CANCELED, canceled.state)
+        self.assertEqual([intent.client_order_id], self.broker.cancel_history)
+
+    def test_owned_cancel_remains_available_after_submit_approval_expires(self) -> None:
+        approval_context = self.context(
+            run_deadline_at_utc=self.now + timedelta(seconds=1)
+        )
+        intent = self.persist(
+            self.candidate(stable_id="candidate-cancel-after-expiry"),
+            approval_context,
+        )
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=approval_context,
+            arm_token=self.token,
+        )
+        self.executor.clock = lambda: self.now + timedelta(seconds=2)
+        canceled = self.executor.cancel_owned_order(
+            intent.client_order_id,
+            run_id="run-1",
+        )
+        self.assertEqual(OrderState.CANCELED, canceled.state)
+        self.assertEqual([intent.client_order_id], self.broker.cancel_history)
+
+    def test_exact_owned_cancel_remains_available_while_core_is_frozen(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-frozen-cancel"))
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.store.freeze("integrity_freeze")
+        canceled = self.executor.cancel_owned_order(
+            intent.client_order_id,
+            run_id="run-1",
+        )
+        self.assertEqual(OrderState.CANCELED, canceled.state)
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual([intent.client_order_id], self.broker.cancel_history)
+
+    def test_late_fill_after_cancel_is_accepted_and_owned(self) -> None:
+        intent = self.persist()
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.executor.cancel_owned_order(intent.client_order_id, run_id="run-1")
+        self.broker.fill_order(
+            intent.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+            final=True,
+        )
+        result = self.reconciler.reconcile_intent(intent.intent_id)
+        self.assertIs(result.status, ReconciliationStatus.MATCHED)
+        self.assertEqual(OrderState.FILLED, self.store.get_intent(intent.intent_id).state)
+        self.assertEqual(Decimal("0.1"), self.store.owned_quantity("run-1", "SPY"))
+
+    def test_startup_unowned_state_freezes(self) -> None:
+        self.broker.inject_external_order(
+            client_order_id="external-order-1", symbol="QQQ"
+        )
+        report = self.reconciler.startup_reconcile(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertFalse(report.ok)
+        self.assertIn("unowned_open_order", report.reason_codes)
+        self.assertTrue(self.store.is_frozen)
+
+    def test_startup_rejects_duplicate_position_symbols(self) -> None:
+        duplicate = PositionSnapshot("SPY", Decimal("0"), self.now)
+        self.broker.list_positions = lambda: (duplicate, duplicate)  # type: ignore[method-assign]
+        report = self.reconciler.startup_reconcile(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertFalse(report.ok)
+        self.assertIn("duplicate_broker_position", report.reason_codes)
+        self.assertTrue(self.store.is_frozen)
+
+    def test_verified_full_match_clears_prior_startup_mismatch_freeze(self) -> None:
+        self.broker.inject_external_position("SPY", Decimal("1"))
+        mismatch = self.reconciler.startup_reconcile(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertFalse(mismatch.ok)
+        self.assertIn("position_ownership_mismatch", mismatch.reason_codes)
+        self.assertEqual(
+            "startup_reconciliation_mismatch", self.store.freeze_reason
+        )
+
+        self.broker._positions.clear()
+        recovered = self.reconciler.clear_freeze_after_verified_match(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        self.assertTrue(recovered.ok)
+        self.assertFalse(self.store.is_frozen)
+        unfrozen = self.store.audit_events("execution_unfrozen")
+        self.assertEqual(1, len(unfrozen))
+        self.assertEqual(
+            "startup_reconciliation_mismatch",
+            unfrozen[0].details["cleared_freeze_reason"],
+        )
+
+    def test_verified_match_never_clears_or_converts_operator_freeze(self) -> None:
+        self.store.freeze("operator_kill_switch", now_utc=self.now)
+        self.broker.inject_external_position("SPY", Decimal("1"))
+        mismatch = self.reconciler.clear_freeze_after_verified_match(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertFalse(mismatch.ok)
+        self.assertEqual("operator_kill_switch", self.store.freeze_reason)
+
+        self.broker._positions.clear()
+        matched = self.reconciler.clear_freeze_after_verified_match(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        self.assertTrue(matched.ok)
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual("operator_kill_switch", self.store.freeze_reason)
+        self.assertEqual((), self.store.audit_events("execution_unfrozen"))
+
+    def test_fill_regression_cannot_report_match_or_clear_freeze(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-fill-regression"))
+        self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        first_fill = self.broker.fill_order(
+            intent.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+            final=True,
+        )
+        first = self.reconciler.reconcile_intent(intent.intent_id)
+        self.assertIs(first.status, ReconciliationStatus.MATCHED)
+        self.broker._orders[intent.client_order_id] = replace(
+            first_fill,
+            filled_quantity=Decimal("0.05"),
+        )
+        self.store.freeze("preexisting_integrity_freeze")
+        report = self.reconciler.clear_freeze_after_verified_match(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertFalse(report.ok)
+        self.assertIn("intent_reconciliation_failed", report.reason_codes)
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual("preexisting_integrity_freeze", self.store.freeze_reason)
+        result = next(
+            item for item in report.intent_results if item.intent_id == intent.intent_id
+        )
+        self.assertIs(result.status, ReconciliationStatus.MISMATCH)
+        self.assertEqual("fill_quantity_regressed", result.reason)
+
+    def test_exit_cannot_exceed_proven_fill_ledger_quantity(self) -> None:
+        entry = self.persist()
+        self.executor.submit_intent(
+            entry.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.reconciler.reconcile_intent(entry.intent_id)
+
+        exit_candidate = self.candidate(
+            stable_id="candidate-exit-1",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        exit_context = self.context(
+            startup_flat=False,
+            current_gross_notional=Decimal("10"),
+            current_positions=1,
+            cash_available=Decimal("0"),
+            buying_power=Decimal("100000"),
+            owned_quantity=Decimal("0.1"),
+            daily_loss=Decimal("10"),
+            submissions_today=4,
+            round_trips_today=1,
+        )
+        result = self.executor.close_owned_quantity(
+            exit_candidate, exit_context, self.token
+        )
+        self.assertEqual(OrderState.NEW, result.stored.state)
+
+        duplicate_exit = self.candidate(
+            stable_id="candidate-exit-duplicate",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        with self.assertRaises(IntentCollision):
+            self.executor.close_owned_quantity(
+                duplicate_exit, exit_context, self.token
+            )
+        self.assertEqual(2, len(self.broker.submission_history))
+
+        too_large = self.candidate(
+            stable_id="candidate-exit-2",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.2"),
+        )
+        with self.assertRaises(OwnershipViolation):
+            self.executor.close_owned_quantity(too_large, exit_context, self.token)
+
+    def test_emergency_exit_bypasses_only_freeze_kill_run_and_arm_gates(self) -> None:
+        entry = self.persist(self.candidate(stable_id="candidate-emergency-entry"))
+        self.executor.submit_intent(
+            entry.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.reconciler.reconcile_intent(entry.intent_id)
+        self.store.freeze("operator_kill_switch")
+        exit_candidate = self.candidate(
+            stable_id="candidate-emergency-exit",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        expired_context = self.context(
+            run_deadline_at_utc=self.now - timedelta(seconds=1),
+            kill_switch_active=True,
+            startup_flat=False,
+            current_gross_notional=Decimal("10"),
+            current_positions=1,
+            owned_quantity=Decimal("0.1"),
+        )
+        result = self.executor.close_owned_quantity(
+            exit_candidate,
+            expired_context,
+            "invalid-expired-arm-token",
+        )
+        self.assertEqual(OrderState.NEW, result.stored.state)
+        self.assertTrue(result.stored.approval_snapshot["emergency_cleanup"])
+        self.assertLessEqual(
+            result.stored.approval_expires_at_utc - self.now,
+            timedelta(seconds=15),
+        )
+        self.assertTrue(self.store.is_frozen)
+        second_exit = self.candidate(
+            stable_id="candidate-emergency-exit-duplicate",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        with self.assertRaises(IntentCollision):
+            self.executor.close_owned_quantity(
+                second_exit,
+                expired_context,
+                "invalid-expired-arm-token",
+            )
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_emergency_exit_still_rejects_stale_market_data(self) -> None:
+        entry = self.persist(self.candidate(stable_id="candidate-stale-cleanup-entry"))
+        self.executor.submit_intent(
+            entry.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.reconciler.reconcile_intent(entry.intent_id)
+        self.store.freeze("operator_kill_switch")
+        exit_candidate = self.candidate(
+            stable_id="candidate-stale-cleanup-exit",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        stale_context = self.context(
+            kill_switch_active=True,
+            startup_flat=False,
+            current_gross_notional=Decimal("10"),
+            current_positions=1,
+            owned_quantity=Decimal("0.1"),
+            quote_observed_at_utc=self.now - timedelta(seconds=6),
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.close_owned_quantity(
+                exit_candidate,
+                stale_context,
+                "invalid-expired-arm-token",
+            )
+        self.assertEqual(1, len(self.broker.submission_history))
+
+
+class _FakeResponse:
+    def __init__(self, url: str, payload: object) -> None:
+        self._url = url
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def geturl(self) -> str:
+        return self._url
+
+    def read(self, _limit: int) -> bytes:
+        return self._body
+
+
+class _QueueOpener:
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self.responses = responses
+        self.requests = []
+
+    def open(self, request, timeout):  # noqa: ANN001
+        self.requests.append((request, timeout))
+        return self.responses.pop(0)
+
+
+class ConcreteAdapterContractTests(ExecutionFixture):
+    def test_read_only_preflight_truth_is_strict_and_fixed_origin(self) -> None:
+        adapter = AlpacaPaperPreflightClient(
+            api_key="fake-key", secret_key="fake-secret"
+        )
+        responses = [
+            _FakeResponse(
+                PAPER_TRADING_HOST + "/v2/account",
+                {
+                    "id": ACCOUNT_ID,
+                    "status": "ACTIVE",
+                    "buying_power": "100000",
+                    "cash": "0",
+                },
+            ),
+            _FakeResponse(
+                PAPER_TRADING_HOST + "/v2/clock",
+                {
+                    "timestamp": "2026-07-20T15:00:00Z",
+                    "is_open": True,
+                    "next_open": "2026-07-21T13:30:00Z",
+                    "next_close": "2026-07-20T20:00:00Z",
+                },
+            ),
+            _FakeResponse(
+                PAPER_TRADING_HOST + "/v2/assets/SPY",
+                {
+                    "symbol": "SPY",
+                    "class": "us_equity",
+                    "status": "active",
+                    "tradable": True,
+                    "fractionable": True,
+                },
+            ),
+        ]
+        opener = _QueueOpener(responses)
+        adapter._opener = opener  # type: ignore[attr-defined]
+        account = adapter.get_account()
+        clock = adapter.get_clock()
+        asset = adapter.get_asset("SPY")
+        self.assertEqual(Decimal("0"), account.cash)
+        self.assertEqual(Decimal("100000"), account.buying_power)
+        self.assertTrue(clock.is_open)
+        self.assertEqual("us_equity", asset.asset_class)
+        self.assertTrue(asset.tradable)
+        self.assertTrue(asset.fractionable)
+        self.assertTrue(asset.is_etf)
+        self.assertFalse(asset.is_leveraged)
+        self.assertEqual(
+            [
+                PAPER_TRADING_HOST + "/v2/account",
+                PAPER_TRADING_HOST + "/v2/clock",
+                PAPER_TRADING_HOST + "/v2/assets/SPY",
+            ],
+            [request.full_url for request, _ in opener.requests],
+        )
+
+    def test_changed_response_origin_is_rejected(self) -> None:
+        adapter = AlpacaPaperPreflightClient(
+            api_key="fake-key", secret_key="fake-secret"
+        )
+        adapter._opener = _QueueOpener(  # type: ignore[attr-defined]
+            [
+                _FakeResponse(
+                    "https://example.invalid/v2/account",
+                    {
+                        "id": ACCOUNT_ID,
+                        "status": "ACTIVE",
+                        "buying_power": "1",
+                        "cash": "1",
+                    },
+                )
+            ]
+        )
+        with self.assertRaises(BrokerError):
+            adapter.get_account()
+
+    def test_asset_response_must_bind_requested_symbol_and_equity_class(self) -> None:
+        malformed = (
+            {"symbol": "QQQ", "class": "us_equity"},
+            {"symbol": "SPY", "class": "crypto"},
+        )
+        for override in malformed:
+            with self.subTest(override=override):
+                adapter = AlpacaPaperPreflightClient(
+                    api_key="fake-key", secret_key="fake-secret"
+                )
+                payload = {
+                    "status": "active",
+                    "tradable": True,
+                    "fractionable": True,
+                    **override,
+                }
+                adapter._opener = _QueueOpener(  # type: ignore[attr-defined]
+                    [_FakeResponse(PAPER_TRADING_HOST + "/v2/assets/SPY", payload)]
+                )
+                with self.assertRaises(BrokerError):
+                    adapter.get_asset("SPY")
+
+    def test_read_only_order_lookup_is_fixed_origin_and_strictly_parsed(self) -> None:
+        client_order_id = "AAB4:lookup-contract"
+        adapter = AlpacaPaperPreflightClient(
+            api_key="fake-key", secret_key="fake-secret"
+        )
+        opener = _QueueOpener(
+            [
+                _FakeResponse(
+                    PAPER_TRADING_HOST
+                    + "/v2/orders:by_client_order_id?client_order_id=AAB4%3Alookup-contract",
+                    {
+                        "id": "broker-order-1",
+                        "client_order_id": client_order_id,
+                        "symbol": "SPY",
+                        "side": "buy",
+                        "status": "new",
+                        "qty": None,
+                        "notional": "10",
+                        "filled_qty": "0",
+                        "filled_avg_price": None,
+                        "updated_at": "2026-07-20T15:00:00Z",
+                    },
+                )
+            ]
+        )
+        adapter._opener = opener  # type: ignore[attr-defined]
+        order = adapter.get_order_by_client_order_id(client_order_id)
+        self.assertIsNotNone(order)
+        self.assertEqual(OrderState.NEW, order.state)
+        self.assertEqual("GET", opener.requests[0][0].get_method())
+        self.assertEqual(
+            PAPER_TRADING_HOST
+            + "/v2/orders:by_client_order_id?client_order_id=AAB4%3Alookup-contract",
+            opener.requests[0][0].full_url,
+        )
+
+    def test_credentialed_factory_requires_exact_rotation_confirmation(self) -> None:
+        for confirmation in ("false", "True", "1", ""):
+            with self.subTest(confirmation=confirmation), self.assertRaises(
+                ConfigurationError
+            ):
+                broker_module._require_credentials_rotated(confirmation)
+        broker_module._require_credentials_rotated("true")
+
+    def test_public_preflight_transport_is_physically_get_only(self) -> None:
+        adapter = AlpacaPaperPreflightClient(
+            api_key="fake-key",
+            secret_key="fake-secret",
+        )
+        self.assertFalse(hasattr(adapter, "submit_order"))
+        self.assertFalse(hasattr(adapter, "cancel_order"))
+        self.assertFalse(hasattr(adapter, "_request_json"))
+        self.assertFalse(hasattr(broker_module, "_MUTATION_FACTORY_CAPABILITY"))
+        # Recreating the removed attribute cannot add a mutation path.
+        adapter._mutation_factory_capability = object()  # type: ignore[attr-defined]
+        self.assertFalse(hasattr(adapter, "_request_json"))
+        with self.assertRaises(TypeError):
+            adapter._read_json("/v2/orders", method="POST")  # type: ignore[call-arg]
+
+    def test_mutation_requests_are_pure_fixed_route_serializations(self) -> None:
+        intent = self.persist(self.candidate(stable_id="candidate-adapter-1"))
+        submit = broker_module._serialize_paper_submit_request(intent)
+        self.assertEqual("POST", submit.method)
+        self.assertEqual("/v2/orders", submit.path)
+        self.assertFalse(submit.expect_empty)
+        self.assertEqual(
+            {
+                "symbol": "SPY",
+                "side": "buy",
+                "type": "market",
+                "time_in_force": "day",
+                "client_order_id": intent.client_order_id,
+                "extended_hours": False,
+                "notional": "10",
+            },
+            submit.body,
+        )
+        cancel = broker_module._serialize_paper_cancel_request("broker/order 1")
+        self.assertEqual("DELETE", cancel.method)
+        self.assertEqual("/v2/orders/broker%2Forder%201", cancel.path)
+        self.assertIsNone(cancel.body)
+        self.assertTrue(cancel.expect_empty)
+
+    def test_open_order_list_rejects_any_malformed_member(self) -> None:
+        adapter = AlpacaPaperPreflightClient(
+            api_key="fake-key", secret_key="fake-secret"
+        )
+        adapter._opener = _QueueOpener(  # type: ignore[attr-defined]
+            [
+                _FakeResponse(
+                    PAPER_TRADING_HOST
+                    + "/v2/orders?status=open&limit=500&direction=asc",
+                    [{"id": "apparently-valid"}, "malformed"],
+                )
+            ]
+        )
+        with self.assertRaises(BrokerError):
+            adapter.list_open_orders()
+
+    def test_fake_models_cash_independently_and_exposes_preflight_truth(self) -> None:
+        broker = FakeBroker(
+            account_id=ACCOUNT_ID,
+            buying_power=Decimal("100000"),
+            cash=Decimal("0"),
+            clock=lambda: NOW,
+        )
+        account = broker.get_account()
+        self.assertEqual(Decimal("0"), account.cash)
+        self.assertEqual(Decimal("100000"), account.buying_power)
+        self.assertTrue(broker.get_clock().is_open)
+        self.assertTrue(broker.get_asset("SPY").fractionable)
+
+
+if __name__ == "__main__":
+    unittest.main()

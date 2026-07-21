@@ -1,0 +1,13 @@
+{
+  "captured_at_utc": "2026-07-20T15:30:00Z",
+  "operating_system": "Windows",
+  "python": "3.12.10",
+  "dependencies": {
+    "alpaca-py": "0.43.5",
+    "openai": "2.46.0",
+    "python-dotenv": "1.2.2",
+    "pydantic": "2.13.4"
+  },
+  "network_used": false,
+  "secret_values_included": false
+}

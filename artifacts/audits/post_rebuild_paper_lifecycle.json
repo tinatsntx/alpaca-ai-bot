@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "status": "VALIDATED",
+  "historical_paper_execution": "USER_CONFIRMED",
+  "post_rebuild_paper_execution": "VALIDATED",
+  "paper_execution_infrastructure": "OPERATIONAL",
+  "adaptive_champion": "NO_TRADE",
+  "strategy_edge": "NO_EDGE_CLAIM",
+  "live_money_execution": "FORBIDDEN",
+  "run_id": "pval_20260721T135314Z_09802ddd8d06",
+  "completed_at_utc": "2026-07-21T14:06:52.925965Z",
+  "paper_host": "https://paper-api.alpaca.markets",
+  "account_hash": "48b7bd65f85e",
+  "account_suffix": "2045",
+  "symbol": "SPY",
+  "maximum_notional": "10.00",
+  "flat": true,
+  "owned_open_orders": 0,
+  "owned_position_quantity": "0",
+  "unresolved_intents": 0,
+  "unowned_objects_modified": 0,
+  "intent_states": {
+    "fillable_entry": "filled",
+    "nonmarketable_probe": "canceled",
+    "owned_exit": "filled"
+  },
+  "intent_evidence": [
+    {
+      "broker_order_identity": {
+        "sha256": "7cab2b9aa401a4d80c3e636181fb0e558e429d72e9cc96eecc53c45a539120e2",
+        "suffix": "4b6e"
+      },
+      "client_order_id": "AAB4:47603b:b1f5a6:8146e7b1:7e8a9751e807:0",
+      "intent_id": "intent_a51b1640c082578eab06a4fc",
+      "notional": null,
+      "order_type": "limit",
+      "purpose": "entry",
+      "quantity": "0.003357",
+      "role": "nonmarketable_probe",
+      "side": "buy",
+      "symbol": "SPY",
+      "terminal_state": "canceled"
+    },
+    {
+      "broker_order_identity": {
+        "sha256": "168dc46a90877d7bb667495c0f560a41438fbe2d8481b7997a63014c7ac8e564",
+        "suffix": "81f2"
+      },
+      "client_order_id": "AAB4:47603b:b1f5a6:8146e7b1:c74f74625a26:0",
+      "intent_id": "intent_a4a2e5d30c6472b07de33b3e",
+      "notional": "10.00",
+      "order_type": "market",
+      "purpose": "entry",
+      "quantity": null,
+      "role": "fillable_entry",
+      "side": "buy",
+      "symbol": "SPY",
+      "terminal_state": "filled"
+    },
+    {
+      "broker_order_identity": {
+        "sha256": "c3ad2602e4bc5bfad421dc1553f3c2219a3ce52361f143b5df47528974faea1e",
+        "suffix": "b3ba"
+      },
+      "client_order_id": "AAB4:47603b:b1f5a6:8146e7b1:0b40cae14f9a:0",
+      "intent_id": "intent_e8f0acb2c81c24823ff6c676",
+      "notional": null,
+      "order_type": "market",
+      "purpose": "exit",
+      "quantity": "0.013410331",
+      "role": "owned_exit",
+      "side": "sell",
+      "symbol": "SPY",
+      "terminal_state": "filled"
+    }
+  ],
+  "preflight_event_id": "ae_559a6f2cacea5da589e5336e",
+  "trade_update_event_ids": [
+    "trade_update_df690c255d7349ae3a927307",
+    "trade_update_ef8ee2b5096250d1d9d9d651",
+    "trade_update_4c83694ae66eccabdc2b4882"
+  ],
+  "trade_update_connection_count": 1,
+  "provider_lifecycle_completed_at_utc": "2026-07-21T14:04:33.157336+00:00",
+  "prior_lifecycle_process_id": 31468,
+  "restart_process_id": 42988,
+  "restart_reconciliation_reason_codes": [],
+  "prior_freeze_reason": "paper_validation_failed_safe",
+  "validation_freeze_cleared": true,
+  "current_freeze_reason": null,
+  "lifecycle_history": [
+    {
+      "sequence": 1,
+      "run_id": "pval_20260721T134509Z_bed6a3e935a2",
+      "event_at_utc": "2026-07-21T13:45:19.767481+00:00",
+      "status": "BLOCKED_BEFORE_BROKER_SUBMISSION",
+      "reason": "pre_submit_snapshot_stale",
+      "submission_attempts": 0,
+      "broker_order_identity_created": false,
+      "recovered_at_utc": "2026-07-21T13:53:08.489705+00:00",
+      "recovery": "BROKER_ABSENCE_CONFIRMED_TWICE_INTENT_REJECTED",
+      "broker_mutations": 0
+    },
+    {
+      "sequence": 2,
+      "run_id": "pval_20260721T135314Z_09802ddd8d06",
+      "event_at_utc": "2026-07-21T13:53:32.236033+00:00",
+      "status": "FAILED_SAFE_WITH_OWNED_POSITION",
+      "error_type": "OwnershipViolation",
+      "entry_terminal_state": "filled",
+      "owned_quantity": "0.013410331",
+      "exit_intent_persisted_at_failure": false,
+      "owner_scoped_cleanup_flat": false,
+      "unowned_objects_modified": 0
+    },
+    {
+      "sequence": 3,
+      "run_id": "pval_20260721T135314Z_09802ddd8d06",
+      "event_at_utc": "2026-07-21T14:04:33.157336+00:00",
+      "status": "LIFECYCLE_FLAT_AWAITING_PROCESS_RESTART",
+      "recovered_owned_quantity": "0.013410331",
+      "owned_exit_terminal_state": "filled",
+      "flat": true,
+      "owned_open_orders": 0,
+      "restart_required": true,
+      "unowned_objects_modified": 0
+    },
+    {
+      "sequence": 4,
+      "run_id": "pval_20260721T135314Z_09802ddd8d06",
+      "event_at_utc": "2026-07-21T14:04:45.976607+00:00",
+      "recorded_status": "VALIDATED",
+      "status": "SUPERSEDED_INCOMPLETE_RESTART_EVIDENCE",
+      "flat": true,
+      "validation_freeze_cleared": false,
+      "superseded": true
+    },
+    {
+      "sequence": 5,
+      "run_id": "pval_20260721T135314Z_09802ddd8d06",
+      "event_at_utc": "2026-07-21T14:06:52.925965+00:00",
+      "status": "VALIDATED",
+      "flat": true,
+      "owned_open_orders": 0,
+      "unresolved_intents": 0,
+      "restart_process_was_distinct": true,
+      "prior_freeze_reason": "paper_validation_failed_safe",
+      "validation_freeze_cleared": true,
+      "current_freeze_reason": null,
+      "unowned_objects_modified": 0
+    }
+  ],
+  "timestamp_note": "Provider event timestamps and local completion timestamps retain their recorded source clocks.",
+  "sanitized_commands": [
+    "python -m alpaca_bot.cli --state-root runtime paper-validate-recover-owned --run-id pval_20260721T135314Z_09802ddd8d06 --ttl-seconds 600 --state-timeout-seconds 10 --confirm PAPER_EXECUTION_OWNER_RECOVERY_ONLY --env-file .env",
+    "python -m alpaca_bot.cli --state-root runtime paper-validate-restart --run-id pval_20260721T135314Z_09802ddd8d06 --env-file .env"
+  ],
+  "secret_values_included": false
+}

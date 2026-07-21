@@ -1,0 +1,19 @@
+"""Quick smoke test for live X sentiment wiring."""
+from config import WATCHLIST, X_SENTIMENT_LOOKBACK_HOURS, X_SENTIMENT_MAX_POSTS, X_APP_NAME
+from sentiment import get_x_sentiment, format_sentiment_for_prompt
+
+if __name__ == "__main__":
+    # Test on a short subset first for speed/rate limits
+    symbols = WATCHLIST[:3]
+    print(f"Testing X sentiment for: {symbols}")
+    data = get_x_sentiment(
+        symbols,
+        lookback_hours=X_SENTIMENT_LOOKBACK_HOURS,
+        max_results=X_SENTIMENT_MAX_POSTS,
+        app_name=X_APP_NAME,
+    )
+    print("\n" + format_sentiment_for_prompt(data))
+    for sym, val in data.items():
+        assert not val.startswith("[X sentiment unavailable]"), val
+        assert not val.startswith("[X fetch error]"), val
+    print("OK — live X sentiment is wired.")

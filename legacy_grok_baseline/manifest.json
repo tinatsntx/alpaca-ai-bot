@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "recovered_at_utc": "2026-07-20T22:33:07Z",
+  "source": "local_grok_and_codex_task_records",
+  "executable": false,
+  "secret_values_included": false,
+  "files": {
+    "agent.py": {"original_sha256": "d6e302fd1ea2662ff714b025333d15a9d85f8c6c184aa091bd0afb2b8c8e9f40", "readable_copy": "source/agent.py.txt", "readable_copy_exact": true},
+    "alpaca_client.py": {"original_sha256": "365c8e25695911de14010f90d09247ba0821024a3090a37a5334b845270b71c0", "readable_copy": "source/alpaca_client.py.txt", "readable_copy_exact": true},
+    "config.py": {"original_sha256": "97f263dbb0fee862d2bb758c3b5e2958b1c7e6d7c336712acffdd88963f5c4d8", "readable_copy": "source/config.py.txt", "readable_copy_sha256": "79ab878b4a256c33d59798d4e7556d594e7f078026b40f6ee2e87f9488ee2706", "exact_bytes": "exact_crlf_sources.json#config.py"},
+    "execution.py": {"original_sha256": "6609c2ac29e1332b6cc6c1bea41b00e15861c38a84064b03e5662e77b3387f37", "readable_copy": "source/execution.py.txt", "readable_copy_exact": true},
+    "logger.py": {"original_sha256": "d8252f2d4c8937e4617b182b40164a1ef8e8e96b1bf2a0d421bf2e5e5bd2f980", "readable_copy": "source/logger.py.txt", "readable_copy_exact": true},
+    "main.py": {"original_sha256": "574dd5d2fe18fdb48a8f40ac52e6f969660b560d93af4a26c95274f44db4731d", "readable_copy": "source/main.py.txt", "readable_copy_exact": true},
+    "sentiment.py": {"original_sha256": "e6262838dfc764081fdb35b329e855f205dd3726b6f638e46a7b9a861f630f78", "readable_copy": "source/sentiment.py.txt", "readable_copy_exact": true},
+    "test_connection.py": {"original_sha256": "e0bdae5ab5678aadb24da668d54fdce1576a0cc064da477a1420e0a339942dd1", "readable_copy": "source/test_connection.py.txt", "readable_copy_sha256": "389c745748ce4ed3fe29c738de8ad4d21e083c6f2ce58645b6af97a6a65d234e", "exact_bytes": "exact_crlf_sources.json#test_connection.py"},
+    "test_x_sentiment.py": {"original_sha256": "402740b411a6a756db4e21778c4f5551defd7e0755b626f316a63f378ab9d04f", "readable_copy": "source/test_x_sentiment.py.txt", "readable_copy_exact": true}
+  }
+}

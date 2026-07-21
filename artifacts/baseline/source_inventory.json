@@ -1,0 +1,21 @@
+{
+  "captured_at_utc": "2026-07-20T15:30:00Z",
+  "git_repository": false,
+  "secret_values_included": false,
+  "files": {
+    "agent.py": "d6e302fd1ea2662ff714b025333d15a9d85f8c6c184aa091bd0afb2b8c8e9f40",
+    "alpaca_client.py": "365c8e25695911de14010f90d09247ba0821024a3090a37a5334b845270b71c0",
+    "config.py": "97f263dbb0fee862d2bb758c3b5e2958b1c7e6d7c336712acffdd88963f5c4d8",
+    "execution.py": "6609c2ac29e1332b6cc6c1bea41b00e15861c38a84064b03e5662e77b3387f37",
+    "logger.py": "d8252f2d4c8937e4617b182b40164a1ef8e8e96b1bf2a0d421bf2e5e5bd2f980",
+    "main.py": "574dd5d2fe18fdb48a8f40ac52e6f969660b560d93af4a26c95274f44db4731d",
+    "sentiment.py": "e6262838dfc764081fdb35b329e855f205dd3726b6f638e46a7b9a861f630f78",
+    "test_connection.py": "e0bdae5ab5678aadb24da668d54fdce1576a0cc064da477a1420e0a339942dd1",
+    "test_x_sentiment.py": "402740b411a6a756db4e21778c4f5551defd7e0755b626f316a63f378ab9d04f"
+  },
+  "private_journal": {
+    "path": "logs/decisions.jsonl",
+    "sha256": "74954e5f5c907ab306a97ba9dcdcb910b248e1c28df262440a9d9926c87b66ae",
+    "content_copied": false
+  }
+}

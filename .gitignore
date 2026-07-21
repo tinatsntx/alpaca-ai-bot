@@ -1,0 +1,99 @@
+# Local credentials and enrollment state
+.env
+.env.*
+!.env.example
+x application.txt
+secrets/
+private/
+credentials/
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+
+# Python/runtime state
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Mutable journals and databases
+logs/
+runtime/
+state/
+*.jsonl
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Local operational or provider evidence must never enter source control
+data/raw/
+raw_market_data/
+market_data/raw/
+provider_payloads/
+broker_exports/
+screenshots/
+*.har
+artifacts/research/captures/
+artifacts/research/raw/
+artifacts/baselines/*source.zip
+ops/**/credentials*
+ops/**/task-password*
+
+# Local Codex exports and machine-specific working material
+.codex/
+*codex-conversation*
+*conversation-export*
+
+# Generated, potentially sensitive run payloads. Sanitized manifests and
+# README files may be force-added deliberately after review.
+artifacts/paper-runs/*.jsonl
+artifacts/reconciliation/*.jsonl
+artifacts/experiments/staging/
+artifacts/models/staging/
+
+# Raw data, captures, and runtime/research products stay local. Sanitized,
+# deliberately reviewed artifacts below are narrow source-control exceptions.
+data/
+datasets/
+raw_data/
+captures/
+artifacts/**
+!artifacts/audits/
+!artifacts/audits/*.json
+!artifacts/audits/*.md
+!artifacts/baseline/
+!artifacts/baseline/*.json
+!artifacts/baselines/
+!artifacts/baselines/*.json
+!artifacts/experiments/
+!artifacts/experiments/*.json
+!artifacts/paper-runs/
+!artifacts/paper-runs/*.json
+!artifacts/reconciliation/
+!artifacts/reconciliation/*.json
+!artifacts/research/
+!artifacts/research/*.json
+!artifacts/research/strategy_experiment_ledger.jsonl
+reports/private/
+models/runtime/
+
+# Build and editor products
+build/
+dist/
+*.egg-info/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

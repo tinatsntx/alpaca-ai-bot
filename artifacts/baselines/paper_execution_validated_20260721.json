@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "baseline_id": "paper_execution_validated_20260721_pval_09802ddd8d06_sha256_6bae0c231b94",
+  "created_at_utc": "2026-07-21T14:49:54.3144333Z",
+  "repository_path": "C:\\Users\\mstin\\code\\alpaca_ai_bot",
+  "version_control": {
+    "git_repository": false,
+    "commit": null,
+    "tag_created": false,
+    "commit_status": "UNAVAILABLE_NON_GIT_DIRECTORY",
+    "recommended_annotated_tag": "paper-execution-validated-v4-20260721-pval-09802ddd8d06",
+    "tag_precondition": "Establish Git only after the explicit secret audit, commit an exact manifest-matching tree, and never move or reuse the annotated tag."
+  },
+  "validated_execution": {
+    "validation_run_id": "pval_20260721T135314Z_09802ddd8d06",
+    "validated_at_utc": "2026-07-21T14:06:52.925965Z",
+    "test_result": {
+      "tests_passed": 336,
+      "failures": 0,
+      "errors": 0,
+      "source": "validated lifecycle handoff and preserved status reports"
+    },
+    "paper_execution_infrastructure": "OPERATIONAL",
+    "paper_execution_path": "VALIDATED",
+    "strategy_edge_validated": false,
+    "adaptive_champion": "NO_TRADE",
+    "live_money_execution": "FORBIDDEN",
+    "paper_host": "https://paper-api.alpaca.markets",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0
+  },
+  "content_address": {
+    "algorithm": "sha256",
+    "record_construction": "For each included file, sort by repository-relative POSIX path and concatenate UTF-8(path), NUL, lowercase file SHA-256, LF; hash the concatenation.",
+    "file_count": 53,
+    "sha256": "6bae0c231b94be1f25f878c3e66ff0e19aeb9e0bffe7489ca7e3f15cb8aa178d",
+    "category_sha256": {
+      "executor": "970595067f3c3d7e33867010bc5bb69c4c96058b513564b282d51e794b6fa0f9",
+      "configuration": "9bb81f1c2a11bcbcfbfd8c447970d594216ce2b16f5194c6b80caec63ba1cbce",
+      "executor_tests": "54b7306bdfe41cd5c53523ffd324aa8b77e42cb684b9853ebe353a7589617266",
+      "validation_and_legacy_evidence": "827581edfd2423ecd84880a8c1a9e5b3a41af11f07cfe6c3f660878cdfb9281d"
+    }
+  },
+  "paper_only_invariants": [
+    "PAPER-ONLY SAFETY LOCK: ENABLED",
+    "LIVE ORDER ROUTING: FORBIDDEN",
+    "The order-capable Alpaca adapter constructs TradingClient with literal paper=True.",
+    "The only approved trading origin is https://paper-api.alpaca.markets and endpoint overrides are forbidden.",
+    "Only the executor may receive an approved durable intent.",
+    "Persist intent and deterministic client_order_id before submission.",
+    "Unknown submission outcomes reconcile by exact client_order_id before retry.",
+    "Cancel and exit operations are limited to run-owned orders and quantities.",
+    "Account-wide cancel and liquidation are forbidden.",
+    "Regular-hours, intraday, long-only, no-leverage execution remains enforced.",
+    "NO_TRADE remains the first fallback.",
+    "Strategy promotion remains manual and strategy edge remains unvalidated."
+  ],
+  "configuration_schema": {
+    "runtime_schema": "alpaca_bot.config.RuntimeConfig",
+    "risk_schema": "alpaca_bot.config.RiskProfile",
+    "account_binding_schema": "alpaca_bot.config.AccountBinding",
+    "schema_source": {
+      "path": "alpaca_bot/config.py",
+      "sha256": "e86e32e05e4c2a8acace503380c154711d0c5771bb6ecd671d72af3836860eec"
+    },
+    "placeholder_environment_schema": {
+      "path": ".env.example",
+      "sha256": "f9f1b719c92ed847196c7534fbf8cb25130c97a3a7dac95ead8e4c50549ad3cc",
+      "contains_placeholders_only": true
+    },
+    "dependency_schema": {
+      "pyproject_sha256": "a33e85540a72c4eaaf63dd582914c0be07b75e987446ca3482272b88e0889e3b",
+      "requirements_lock_sha256": "294d27f9031a218e626e83f9acce04b5b222b2f20356ad66a123a2434484ff05"
+    },
+    "credential_values_in_schema": false
+  },
+  "code_boundary": {
+    "sealed_executor_and_controls": [
+      "alpaca_bot/broker.py",
+      "alpaca_bot/config.py",
+      "alpaca_bot/domain.py",
+      "alpaca_bot/execution.py",
+      "alpaca_bot/paper_execution_validation.py",
+      "alpaca_bot/paper_streams.py",
+      "alpaca_bot/reconciliation.py",
+      "alpaca_bot/safety.py",
+      "alpaca_bot/static_guard.py",
+      "alpaca_bot/storage.py"
+    ],
+    "change_controlled_executor_bridges": [
+      "alpaca_bot/cli.py",
+      "alpaca_bot/data.py",
+      "alpaca_bot/market_calendar.py",
+      "alpaca_bot/market_data_adapter.py"
+    ],
+    "strategy_research_deliberately_not_sealed": [
+      "alpaca_bot/strategy.py",
+      "alpaca_bot/research.py",
+      "alpaca_bot/replay.py",
+      "alpaca_bot/learning.py",
+      "alpaca_bot/live_shadow.py",
+      "alpaca_bot/dataset.py",
+      "alpaca_bot/meta_dataset.py",
+      "alpaca_bot/meta_trainer.py",
+      "alpaca_bot/model_registry.py",
+      "alpaca_bot/sentiment.py",
+      "alpaca_bot/scheduler.py"
+    ],
+    "boundary_rule": "Research may produce timestamped counterfactual candidates only. It must not import or receive broker mutation authority; executor changes require a separately reproduced infrastructure defect."
+  },
+  "excluded_private_files": [
+    {
+      "path": ".env",
+      "exists": true,
+      "length_bytes": 318,
+      "last_write_utc": "2026-07-20T23:35:49.5489984Z",
+      "acl_protected": true,
+      "access_rule_count": 3,
+      "acl_sddl_sha256": "7ad8d019e130a9c5a72a0b996fba4f5a83f41c94f580e507b4608e4b648d58f5",
+      "content_read_by_preservation_operation": false,
+      "content_hashed": false
+    },
+    {
+      "path": "x application.txt",
+      "exists": true,
+      "length_bytes": 251,
+      "last_write_utc": "2026-07-17T17:08:01.0536429Z",
+      "acl_protected": true,
+      "access_rule_count": 3,
+      "acl_sddl_sha256": "7ad8d019e130a9c5a72a0b996fba4f5a83f41c94f580e507b4608e4b648d58f5",
+      "content_read_by_preservation_operation": false,
+      "content_hashed": false
+    }
+  ],
+  "external_validation_reports": [
+    {
+      "logical_name": "ALPACA_HISTORICAL_PAPER_EXECUTION_BASELINE.md",
+      "sha256": "b257f8addfbae17b76e14930e81b02a0e76a01460103a1592cf7ab431cb49add",
+      "length_bytes": 8526,
+      "last_write_utc": "2026-07-21T14:08:05.7505610Z"
+    },
+    {
+      "logical_name": "ALPACA_POST_REBUILD_PAPER_LIFECYCLE_STATUS.md",
+      "sha256": "6a3a0ac74e6100abe222b820e3f042321970c1fdd92277434c2218edfb9ce9da",
+      "length_bytes": 5948,
+      "last_write_utc": "2026-07-21T14:10:29.6427403Z"
+    },
+    {
+      "logical_name": "ALPACA_ADAPTIVE_V4_COMPLETION_REPORT.md",
+      "sha256": "97dca3f203893be126c5e86ed7ec2e7535014909567f5abface97f0fc61688fd",
+      "length_bytes": 16392,
+      "last_write_utc": "2026-07-21T14:10:29.6427403Z"
+    }
+  ],
+  "files": {
+    "executor": [
+      {"path": "AGENTS.md", "sha256": "8b17070440e47652ab293055d457fefe850a22d4636ceea0a1417b81ad85eaad", "length_bytes": 5500},
+      {"path": "alpaca_bot/broker.py", "sha256": "6ea1d239ac9c7390a80c559f728073ca8d85149054aedb0251e07cf2e0f2cc1b", "length_bytes": 48695},
+      {"path": "alpaca_bot/cli.py", "sha256": "8b385bb7cd9de8f8c8f404142f7c32b5e8b3b61ef211e6fc3311eb42ddedc4a8", "length_bytes": 150043},
+      {"path": "alpaca_bot/config.py", "sha256": "e86e32e05e4c2a8acace503380c154711d0c5771bb6ecd671d72af3836860eec", "length_bytes": 15232},
+      {"path": "alpaca_bot/data.py", "sha256": "db730e7de74b7a2689139cf6bbb1e5bdbdf22e4df14502db609dfdeee7f60471", "length_bytes": 21169},
+      {"path": "alpaca_bot/domain.py", "sha256": "0e1357532d9c7b8068cfa3239a7ccee54abd9edb84513f95ec12a716983ff9ba", "length_bytes": 28141},
+      {"path": "alpaca_bot/execution.py", "sha256": "564520daef754ff8f19ffad1fe5aafec9f78f2546b78b5deb8860877bf68156e", "length_bytes": 51049},
+      {"path": "alpaca_bot/market_calendar.py", "sha256": "dc332375fa564e0111bd1acc115edb0b83c2f3a5fd96f10520501f484ba51a0e", "length_bytes": 8041},
+      {"path": "alpaca_bot/market_data_adapter.py", "sha256": "9c8044d6b1e587e610fe26b1ddac51f2194a6c8cbfd796ae3b869e468595708a", "length_bytes": 41539},
+      {"path": "alpaca_bot/paper_execution_validation.py", "sha256": "2b6b4dd3168e7ea76c8955fe665f45b7bcde1b2ff4fffbbfb410bfaf4070b63e", "length_bytes": 44341},
+      {"path": "alpaca_bot/paper_streams.py", "sha256": "2498408ca848be07c3233ee8b7029ff16bf23edb3cb053a38a3190f6e034950d", "length_bytes": 35924},
+      {"path": "alpaca_bot/reconciliation.py", "sha256": "c3ca8647c5434f0716ced26f8aa5662c3cba79b576476c8d6a3ef0a204f602d7", "length_bytes": 19907},
+      {"path": "alpaca_bot/safety.py", "sha256": "e499e739a05f098346a6aaa11cc59f790a15351b6d842c0e9faa2fcd3cf79e16", "length_bytes": 28907},
+      {"path": "alpaca_bot/static_guard.py", "sha256": "bd815e195b5cdddd520ca7ebbd00456261bab14ba851bbf18df3183d6f33adbd", "length_bytes": 17851},
+      {"path": "alpaca_bot/storage.py", "sha256": "16ac75fc7b6c14dd802e5446e1338d620df8a98da80503942119964dead21cca", "length_bytes": 77160}
+    ],
+    "configuration": [
+      {"path": ".env.example", "sha256": "f9f1b719c92ed847196c7534fbf8cb25130c97a3a7dac95ead8e4c50549ad3cc", "length_bytes": 456},
+      {"path": ".gitignore", "sha256": "ceb83ca4cc0ed604a0fd2bb8fb950c55ea57998ba897a041132d7d5c678ea50c", "length_bytes": 564},
+      {"path": "pyproject.toml", "sha256": "a33e85540a72c4eaaf63dd582914c0be07b75e987446ca3482272b88e0889e3b", "length_bytes": 584},
+      {"path": "requirements.lock", "sha256": "294d27f9031a218e626e83f9acce04b5b222b2f20356ad66a123a2434484ff05", "length_bytes": 152}
+    ],
+    "executor_tests": [
+      {"path": "tests/test_alpaca_paper_execution_adapter.py", "sha256": "9bee202e20f3fd9128c6b1f1e25d97eb45f9b6fd909f4d3b6f07eaee45bbdadf", "length_bytes": 16658},
+      {"path": "tests/test_cli.py", "sha256": "dc113046c1259e6f4cfd8b8c5468560575b347a0dc650adc5929970fe0d08e56", "length_bytes": 44539},
+      {"path": "tests/test_core_domain_config.py", "sha256": "93ca2929a505c7006aaf1360454613476578f5cf693aacb17269e2abaa3d4c54", "length_bytes": 8439},
+      {"path": "tests/test_core_execution_reconciliation.py", "sha256": "5a9f60b3b6fc7c593110c9226200718fe2f981e8641a22c73ae05cecd7822c06", "length_bytes": 57558},
+      {"path": "tests/test_core_storage_safety.py", "sha256": "b0d238930788281d1a439f645fbce73f05f43688aa8834816794fd5aab1bdcd5", "length_bytes": 15159},
+      {"path": "tests/test_legacy_alpaca_path.py", "sha256": "080f6053ac28007d8cd6e3e3af8b8b3163b959f3d5b487f371b2529997ac18a4", "length_bytes": 5078},
+      {"path": "tests/test_market_data_adapter.py", "sha256": "f548b71d80c0fcc7c17daba76dc78938c056542abbf2974fc1a86be06fe2c4cd", "length_bytes": 4684},
+      {"path": "tests/test_market_data_live_contract.py", "sha256": "39dd947361926c776edbd436a250a4ecbe7f3f295041380b7adb255d9e8978da", "length_bytes": 10841},
+      {"path": "tests/test_owner_recovery_cli.py", "sha256": "a7247e208197099b8e0cccf59f5497ded96b1d8d1a33a18f0afd0099daa161f6", "length_bytes": 10425},
+      {"path": "tests/test_paper_execution_validation.py", "sha256": "683ff2e720ede88002db930caf2615c4ce57669220eb6c51822d82113f908a00", "length_bytes": 29992},
+      {"path": "tests/test_paper_streams.py", "sha256": "1a47563534b653ead12fbfd3be06143af857b0a7346f43097f7929e8e63e5933", "length_bytes": 15998},
+      {"path": "tests/test_project_contract.py", "sha256": "e02ba2051171e0980749989024af6c0b26b2528fa285bfe866fdc5486228abca", "length_bytes": 12423},
+      {"path": "tests/test_static_guard.py", "sha256": "79e07c39c5cc4437b1c45a44330495fd766ff1a96eb65f634b63ab78fc2bb8a0", "length_bytes": 9066}
+    ],
+    "validation_and_legacy_evidence": [
+      {"path": "artifacts/audits/historical_paper_execution_baseline.json", "sha256": "acea082782e2597f8cf9b3122ea57ffca74a29096ea372bb2983ec8c576ea274", "length_bytes": 5213},
+      {"path": "artifacts/audits/historical_paper_execution_baseline.md", "sha256": "8acd2c64136294f0b475fae856f6851ce186e9302dd3ff50625b7bcc6339d1e2", "length_bytes": 8591},
+      {"path": "artifacts/audits/post_rebuild_paper_lifecycle.json", "sha256": "81bb60676f30dbc38731fab52f5d663f600517268b70bcf81943cae899b76616", "length_bytes": 5702},
+      {"path": "artifacts/audits/post_rebuild_paper_lifecycle.md", "sha256": "dd83edbd5a03f3fb4349354395e1fbf760e5d4eb1401c8c22374af29dbece1c6", "length_bytes": 3285},
+      {"path": "artifacts/baseline/environment.json", "sha256": "9f0191145e7feeaf800d480e86a62c5266ae552eddcc5e0cf91a3a8e54d92e09", "length_bytes": 295},
+      {"path": "artifacts/baseline/source_inventory.json", "sha256": "4fa42146ff8f0b7c4467a8c3b8b71b0d08982d00028ef87da5e19ae6d79dc5a9", "length_bytes": 1095},
+      {"path": "artifacts/paper-runs/validated.json", "sha256": "bb875a708cbb9da6f8fc7d4413f8b3723372994006b93edbc3af47a16d1c5242", "length_bytes": 2030},
+      {"path": "artifacts/reconciliation/offline_status.json", "sha256": "a30f43a5c272d92ed2ecb49e1bd49a8f9d987c8a6a9a6f8fd720c03182cafc94", "length_bytes": 1274},
+      {"path": "legacy_grok_baseline/README.md", "sha256": "8b182bcca1fdf927eab65ee63f35d7a6e06031a518ef78497c93451aab5b383e", "length_bytes": 1193},
+      {"path": "legacy_grok_baseline/manifest.json", "sha256": "7c0bda4ad63aef981c0c9893dd2d919f3260e1e8d672895cebb7c738bd08b38c", "length_bytes": 2077},
+      {"path": "legacy_grok_baseline/exact_crlf_sources.json", "sha256": "48fff473de1ed7293c20f7092c068ea12f2be32009e5abda71bf457c413658d0", "length_bytes": 3250},
+      {"path": "legacy_grok_baseline/source/agent.py.txt", "sha256": "d6e302fd1ea2662ff714b025333d15a9d85f8c6c184aa091bd0afb2b8c8e9f40", "length_bytes": 4664},
+      {"path": "legacy_grok_baseline/source/alpaca_client.py.txt", "sha256": "365c8e25695911de14010f90d09247ba0821024a3090a37a5334b845270b71c0", "length_bytes": 2675},
+      {"path": "legacy_grok_baseline/source/config.py.txt", "sha256": "79ab878b4a256c33d59798d4e7556d594e7f078026b40f6ee2e87f9488ee2706", "length_bytes": 1477},
+      {"path": "legacy_grok_baseline/source/execution.py.txt", "sha256": "6609c2ac29e1332b6cc6c1bea41b00e15861c38a84064b03e5662e77b3387f37", "length_bytes": 7656},
+      {"path": "legacy_grok_baseline/source/logger.py.txt", "sha256": "d8252f2d4c8937e4617b182b40164a1ef8e8e96b1bf2a0d421bf2e5e5bd2f980", "length_bytes": 1509},
+      {"path": "legacy_grok_baseline/source/main.py.txt", "sha256": "574dd5d2fe18fdb48a8f40ac52e6f969660b560d93af4a26c95274f44db4731d", "length_bytes": 3700},
+      {"path": "legacy_grok_baseline/source/sentiment.py.txt", "sha256": "e6262838dfc764081fdb35b329e855f205dd3726b6f638e46a7b9a861f630f78", "length_bytes": 10602},
+      {"path": "legacy_grok_baseline/source/test_connection.py.txt", "sha256": "389c745748ce4ed3fe29c738de8ad4d21e083c6f2ce58645b6af97a6a65d234e", "length_bytes": 600},
+      {"path": "legacy_grok_baseline/source/test_x_sentiment.py.txt", "sha256": "402740b411a6a756db4e21778c4f5551defd7e0755b626f316a63f378ab9d04f", "length_bytes": 806},
+      {"path": "logs/decisions.jsonl", "sha256": "74954e5f5c907ab306a97ba9dcdcb910b248e1c28df262440a9d9926c87b66ae", "length_bytes": 3674}
+    ]
+  },
+  "secret_values_included": false
+}

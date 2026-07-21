@@ -1,0 +1,30 @@
+# config.py
+
+# === Alpaca Settings ===
+PAPER_TRADING = True                 # Keep True until you intentionally go live
+ENABLE_EXECUTION = True              # Place orders after risk checks (paper if PAPER_TRADING)
+
+# === Watchlist ===
+WATCHLIST = ["SPY", "QQQ", "NVDA", "TSLA", "AAPL"]
+
+# === Timing ===
+CHECK_INTERVAL_MINUTES = 30          # How often the agent runs
+
+# === Risk / Freedom Settings (More Freedom Mode) ===
+MAX_POSITION_PCT = 0.12              # Max 12% of portfolio per position
+MAX_DAILY_LOSS_PCT = 0.08            # Block new buys if down 8% on the day
+ALLOW_SHORTS = False                 # Set to True if you want to allow short selling later
+MIN_CONFIDENCE = 0.55                # Skip trades below this confidence
+MIN_NOTIONAL_USD = 25.0              # Skip tiny orders (except full position exits)
+
+# === LLM Settings ===
+DECISION_MODEL = "gpt-5.6-sol"            # Change to "gpt-5.6-sol" or whatever model name you have access to
+TEMPERATURE = 0.7                    # Higher = more creative/freedom (0.7 is good for agentic)
+
+# === X Sentiment ===
+FETCH_X_SENTIMENT = True             # Automatically fetch every cycle
+X_SENTIMENT_LOOKBACK_HOURS = 6       # How far back to look for sentiment
+X_SENTIMENT_MAX_POSTS = 20           # Posts per symbol (API min 10, max 100)
+X_APP_NAME = "x-app"                 # xurl app name used for OAuth token
+# Optional fallbacks (if set, used instead of xurl token):
+#   X_ACCESS_TOKEN or X_BEARER_TOKEN in .env

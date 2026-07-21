@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-07-21T14:06:52.925965Z",
+  "labels": {
+    "historical_paper_execution": "USER_CONFIRMED",
+    "post_rebuild_paper_execution": "VALIDATED",
+    "adaptive_champion": "NO_TRADE",
+    "live_money_execution": "FORBIDDEN"
+  },
+  "startup": {
+    "working_directory": "C:\\Users\\mstin\\code\\alpaca_ai_bot",
+    "sanitized_command": "python -c \"from main import run_agent_cycle; run_agent_cycle()\"",
+    "operator_authorized": true,
+    "single_cycle": true,
+    "cycle_started_local": "2026-07-20T09:32:38",
+    "timezone": "America/Chicago"
+  },
+  "source_path": [
+    {"file": "main.py", "lines": "39-104", "role": "cycle composition"},
+    {"file": "agent.py", "lines": "69-149", "role": "model decision"},
+    {"file": "execution.py", "lines": "72-246", "role": "risk, sizing, submission"},
+    {"file": "alpaca_client.py", "lines": "17-26,72-85", "role": "paper clients and submit sink"},
+    {"file": "logger.py", "lines": "10-47", "role": "local journal"}
+  ],
+  "sdk": {
+    "package": "alpaca-py",
+    "version": "0.43.5",
+    "paper_constructor": "TradingClient(..., paper=True)",
+    "endpoint": "https://paper-api.alpaca.markets",
+    "endpoint_evidence": ["source", "installed SDK mapping", "trade transcript", "local journal"]
+  },
+  "order": {
+    "symbol": "NVDA",
+    "side": "buy",
+    "type": "market",
+    "time_in_force": "day",
+    "quantity": "30",
+    "notional": null,
+    "approximate_price_at_submit": "205.72",
+    "journal_timestamp_local_naive": "2026-07-20T09:32:50.140555",
+    "submitted_at_utc": "2026-07-20T14:32:51.02943482Z",
+    "filled_at_utc": "2026-07-20T14:32:52.001520098Z",
+    "filled_average_price": "205.75",
+    "client_order_id": "503ec260-c7df-45f5-9c91-e5a8633e3639",
+    "client_order_id_local_ownership_evidence": false,
+    "broker_order_identity": {
+      "suffix": "2329",
+      "sha256": "92d4b57ceff299be83d9f0867dfafad890f63e3a6864b29b58e7745bdcae6166"
+    }
+  },
+  "states": {
+    "submitted": {"observed": true, "evidence": "terminal and local journal"},
+    "acknowledged": {"observed": true, "raw_state": "OrderStatus.PENDING_NEW"},
+    "filled": {"observed": true, "evidence": "read-only exact-order lookup", "direct_filled_state_confirmed": true},
+    "canceled": {"observed": false, "exact_order_lookup": "not canceled"},
+    "replaced": {"observed": false, "exact_order_lookup": "not replaced"},
+    "closed": {
+      "observed": true,
+      "evidence_scope": "user-confirmed outcome plus current flat broker state; exact close record not correlated",
+      "user_confirmed_later_liquidation": true,
+      "current_account_flat": true,
+      "exact_close_record_correlated": false,
+      "exact_close_identity_timestamp_quantity_price": "unknown"
+    }
+  },
+  "automation": {
+    "entry": "operator-authorized run; automated decision, sizing, and submission",
+    "exit": "no automatic legacy exit evidenced; later operator-directed liquidation user-confirmed"
+  },
+  "local_records": {
+    "decision_journal": "logs/decisions.jsonl",
+    "decision_journal_sha256": "74954e5f5c907ab306a97ba9dcdcb910b248e1c28df262440a9d9926c87b66ae",
+    "records": 1,
+    "legacy_source_archive": "legacy_grok_baseline/source",
+    "exact_crlf_archive": "legacy_grok_baseline/exact_crlf_sources.json"
+  },
+  "read_only_verification": {
+    "scope": "2026-07-20 enrollment and legacy-order inspection before the controlled validation lifecycle",
+    "rotation_acknowledgment_present_exactly_once": true,
+    "rotation_acknowledgment_user_authorized": true,
+    "existing_credential_values_changed": false,
+    "credential_values_displayed": false,
+    "dedicated_paper_account_enrolled_at_utc": "2026-07-20T23:36:01Z",
+    "paper_host_confirmed": true,
+    "sanitized_account_identity": {
+      "suffix": "2045",
+      "hash": "48b7bd65f85e"
+    },
+    "orders_submitted": 0,
+    "broker_mutations": 0
+  },
+  "post_rebuild_validation": {
+    "status": "VALIDATED",
+    "run_id": "pval_20260721T135314Z_09802ddd8d06",
+    "paper_host": "https://paper-api.alpaca.markets",
+    "symbol": "SPY",
+    "maximum_notional": "10.00",
+    "nonmarketable_probe": "canceled",
+    "fillable_entry": "filled",
+    "owned_exit": "filled",
+    "restart_reconciliation": "passed",
+    "validation_failure_freeze_after_restart": null,
+    "current_account_flat": true,
+    "unowned_objects_modified": 0,
+    "strategy_edge": "NO_EDGE_CLAIM"
+  },
+  "current_broker_truth_queried": true,
+  "current_broker_position": null,
+  "current_broker_state": {
+    "flat": true,
+    "positions": 0,
+    "open_orders": 0,
+    "legacy_nvda_close": {
+      "user_confirmed": true,
+      "exact_broker_record_correlated": false
+    }
+  },
+  "gaps": [
+    "broker client_order_id was absent from the legacy request and journal and is not a deterministic local ownership identity",
+    "the later operator-directed NVDA liquidation is user-confirmed and the account is now flat, but its exact close identity, timestamp, quantity, and price were not correlated",
+    "resolved decision provider/model not durably recorded",
+    "paper plumbing is validated separately, but strategy edge remains unvalidated"
+  ],
+  "secret_values_included": false
+}

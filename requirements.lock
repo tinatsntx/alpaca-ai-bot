@@ -1,0 +1,5 @@
+# Exact direct runtime pins. See KNOWN_LIMITATIONS.md for transitive-lock scope.
+alpaca-py==0.43.5
+openai==2.46.0
+python-dotenv==1.2.2
+pydantic==2.13.4

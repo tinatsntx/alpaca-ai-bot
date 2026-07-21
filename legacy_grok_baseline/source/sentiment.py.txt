@@ -1,0 +1,311 @@
+# sentiment.py
+"""
+Fetch recent X (Twitter) posts for watchlist symbols and summarize sentiment.
+
+Token resolution order:
+1. X_ACCESS_TOKEN / X_BEARER_TOKEN / TWITTER_BEARER_TOKEN env vars
+2. Cached OAuth2 token from ~/.xurl (xurl CLI store)
+3. `npx -y @xdevplatform/xurl token --app <name>` (or local xurl if on PATH)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+# Simple lexicon for a quick directional score (not ML — the LLM still reasons over text).
+BULLISH_WORDS = {
+    "bull", "bullish", "moon", "mooning", "breakout", "rally", "surge", "soar",
+    "buy", "long", "calls", "call", "undervalued", "upgrade", "beat", "beats",
+    "strong", "strength", "record", "ath", "upside", "accumulate",
+    "growth", "outperform", "rocket", "squeeze", "green", "winner", "winning",
+}
+BEARISH_WORDS = {
+    "bear", "bearish", "crash", "dump", "dumping", "sell", "short", "puts",
+    "put", "overvalued", "downgrade", "miss", "misses", "weak", "weakness",
+    "downside", "bubble", "fade", "falling", "drop", "drops", "red", "loser",
+    "recession", "risk", "warning", "cut", "cuts", "lawsuit", "ban",
+}
+
+
+def _read_token_from_xurl_store(app_name: str = "x-app") -> Optional[str]:
+    """Read OAuth2 access_token from ~/.xurl YAML written by xurl."""
+    path = os.path.join(os.path.expanduser("~"), ".xurl")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+
+    # Prefer PyYAML if present; otherwise a light structured parse for our known shape.
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text) or {}
+        apps = data.get("apps") or {}
+        app = apps.get(app_name) or apps.get(data.get("default_app")) or {}
+        tokens = app.get("oauth2_tokens") or {}
+        # Prefer default_user if present
+        default_user = app.get("default_user")
+        if default_user and default_user in tokens:
+            at = ((tokens[default_user] or {}).get("oauth2") or {}).get("access_token")
+            if at:
+                return str(at).strip()
+        for _user, entry in tokens.items():
+            at = ((entry or {}).get("oauth2") or {}).get("access_token")
+            if at:
+                return str(at).strip()
+    except Exception:
+        pass
+
+    # Fallback: regex under the app block (good enough for xurl's simple YAML)
+    # Find access_token after the app_name section.
+    app_idx = text.find(f"{app_name}:")
+    region = text[app_idx:] if app_idx >= 0 else text
+    m = re.search(r"access_token:\s*(\S+)", region)
+    if m:
+        return m.group(1).strip().strip('"').strip("'")
+    m = re.search(r"access_token:\s*(\S+)", text)
+    if m:
+        return m.group(1).strip().strip('"').strip("'")
+    return None
+
+
+def _find_xurl_cmd() -> Optional[List[str]]:
+    """Return a command list that runs xurl on this machine."""
+    # Prefer npx on Windows — walking npm-cache can pick a bad binary (WinError 193).
+    for name in ("npx.cmd", "npx"):
+        npx = shutil.which(name)
+        if npx:
+            return [npx, "-y", "@xdevplatform/xurl"]
+
+    which = shutil.which("xurl")
+    if which:
+        return [which]
+    return None
+
+
+def _get_access_token(app_name: str = "x-app") -> str:
+    """Resolve a Bearer token for the X API."""
+    for key in ("X_ACCESS_TOKEN", "X_BEARER_TOKEN", "TWITTER_BEARER_TOKEN"):
+        val = os.getenv(key)
+        if val:
+            return val.strip()
+
+    stored = _read_token_from_xurl_store(app_name=app_name)
+    if stored:
+        return stored
+
+    cmd = _find_xurl_cmd()
+    if not cmd:
+        raise RuntimeError(
+            "No X token available. Set X_BEARER_TOKEN or run: "
+            f"npx -y @xdevplatform/xurl auth oauth2 --app {app_name}"
+        )
+
+    try:
+        # On Windows, shell helps when invoking npx.cmd
+        use_shell = os.name == "nt" and cmd[0].lower().endswith((".cmd", ".bat"))
+        result = subprocess.run(
+            cmd + ["token", "--app", app_name],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+            shell=use_shell,
+        )
+    except Exception as e:
+        raise RuntimeError(f"Failed to get xurl token: {e}") from e
+
+    token = (result.stdout or "").strip()
+    if result.returncode != 0 or not token:
+        err = (result.stderr or result.stdout or "unknown error").strip()
+        raise RuntimeError(
+            f"xurl token failed: {err}. Run: npx -y @xdevplatform/xurl auth oauth2 --app {app_name}"
+        )
+    return token.splitlines()[0].strip()
+
+
+def _api_get(path_with_query: str, token: str) -> Dict[str, Any]:
+    url = f"https://api.x.com{path_with_query}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "alpaca-ai-bot-x-sentiment/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"X API HTTP {e.code}: {body[:500]}") from e
+
+
+def _build_query(symbol: str) -> str:
+    # Prefer cashtag; include bare ticker for broader coverage. Exclude retweets.
+    return f"(${symbol} OR {symbol}) lang:en -is:retweet"
+
+
+def fetch_recent_posts(
+    symbol: str,
+    token: str,
+    lookback_hours: int = 6,
+    max_results: int = 20,
+) -> List[Dict[str, Any]]:
+    """Fetch recent posts mentioning a symbol via recent search."""
+    max_results = max(10, min(int(max_results), 100))  # API bounds
+    start = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    start_time = start.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    params = {
+        "query": _build_query(symbol),
+        "max_results": str(max_results),
+        "start_time": start_time,
+        "tweet.fields": "created_at,public_metrics,lang",
+    }
+    qs = urllib.parse.urlencode(params)
+    data = _api_get(f"/2/tweets/search/recent?{qs}", token)
+    return list(data.get("data") or [])
+
+
+def _polarity_score(text: str) -> float:
+    """Return a rough score in [-1, 1] from keyword hits."""
+    lowered = text.lower()
+    tokens = re.findall(r"[a-z$][a-z0-9']+", lowered)
+    bull = sum(1 for t in tokens if t.lstrip("$") in BULLISH_WORDS)
+    bear = sum(1 for t in tokens if t.lstrip("$") in BEARISH_WORDS)
+    for phrase in ("dip buy", "to the moon", "all time high"):
+        if phrase in lowered:
+            bull += 1
+    for phrase in ("sell off", "sell-off", "going to zero"):
+        if phrase in lowered:
+            bear += 1
+    total = bull + bear
+    if total == 0:
+        return 0.0
+    return (bull - bear) / total
+
+
+def _engagement_weight(metrics: Optional[Dict[str, Any]]) -> float:
+    if not metrics:
+        return 1.0
+    likes = float(metrics.get("like_count") or 0)
+    rts = float(metrics.get("retweet_count") or 0)
+    replies = float(metrics.get("reply_count") or 0)
+    quotes = float(metrics.get("quote_count") or 0)
+    eng = likes + 2 * rts + replies + quotes
+    return 1.0 + min(eng, 200) / 50.0
+
+
+def summarize_posts(symbol: str, posts: List[Dict[str, Any]], lookback_hours: int) -> str:
+    if not posts:
+        return (
+            f"No recent English posts found for ${symbol} in the last "
+            f"{lookback_hours}h (or search returned empty)."
+        )
+
+    weighted_scores: List[Tuple[float, float]] = []
+    samples: List[str] = []
+
+    for post in posts:
+        text = (post.get("text") or "").replace("\n", " ").strip()
+        if not text:
+            continue
+        score = _polarity_score(text)
+        w = _engagement_weight(post.get("public_metrics"))
+        weighted_scores.append((score, w))
+        if len(samples) < 3:
+            snippet = text if len(text) <= 160 else text[:157] + "..."
+            samples.append(f'"{snippet}"')
+
+    if not weighted_scores:
+        return f"Posts found for ${symbol} but none had usable text."
+
+    w_sum = sum(w for _, w in weighted_scores)
+    avg = sum(s * w for s, w in weighted_scores) / w_sum
+
+    if avg >= 0.25:
+        label = "Bullish"
+    elif avg <= -0.25:
+        label = "Bearish"
+    elif avg >= 0.08:
+        label = "Slightly bullish"
+    elif avg <= -0.08:
+        label = "Slightly bearish"
+    else:
+        label = "Mixed / neutral"
+
+    sample_block = " | ".join(samples) if samples else "n/a"
+    return (
+        f"{label} (score {avg:+.2f}, n={len(weighted_scores)} posts, "
+        f"last {lookback_hours}h). Samples: {sample_block}"
+    )
+
+
+def get_x_sentiment(
+    symbols: List[str],
+    lookback_hours: int = 6,
+    max_results: int = 20,
+    app_name: str = "x-app",
+) -> Dict[str, str]:
+    """
+    Fetch recent X sentiment for given symbols.
+
+    Returns a dict like:
+    {
+      "NVDA": "Bullish (score +0.41, n=18 posts, last 6h). Samples: ...",
+      ...
+    }
+    """
+    sentiment_data: Dict[str, str] = {}
+
+    try:
+        token = _get_access_token(app_name=app_name)
+    except Exception as e:
+        msg = f"[X sentiment unavailable] {e}"
+        return {symbol: msg for symbol in symbols}
+
+    for symbol in symbols:
+        sym = symbol.upper().strip()
+        try:
+            posts = fetch_recent_posts(
+                sym,
+                token=token,
+                lookback_hours=lookback_hours,
+                max_results=max_results,
+            )
+            sentiment_data[sym] = summarize_posts(sym, posts, lookback_hours)
+            print(f"  [X] {sym}: {sentiment_data[sym][:140]}...")
+        except Exception as e:
+            sentiment_data[sym] = f"[X fetch error] {e}"
+            print(f"  [X] {sym}: error — {e}")
+
+    return sentiment_data
+
+
+def format_sentiment_for_prompt(sentiment_dict: Dict[str, str]) -> str:
+    """Format sentiment nicely for the LLM prompt"""
+    if not sentiment_dict:
+        return "No recent X sentiment data available."
+
+    formatted = "## Recent X / Twitter Sentiment (live)\n"
+    for symbol, sentiment in sentiment_dict.items():
+        formatted += f"- **{symbol}**: {sentiment}\n"
+    formatted += (
+        "\nUse this as one input among many. Prefer price action and risk rules "
+        "over pure social hype. Discount low-n or error results.\n"
+    )
+    return formatted

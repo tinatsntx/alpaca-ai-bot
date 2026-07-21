@@ -1,0 +1,149 @@
+# agent.py
+
+import json
+import os
+from typing import Any, Dict, Optional
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from config import DECISION_MODEL, TEMPERATURE
+
+load_dotenv()
+
+_client: Optional[OpenAI] = None
+
+
+def _get_client() -> OpenAI:
+    """OpenAI-compatible client: prefers XAI_API_KEY (api.x.ai), else OPENAI_API_KEY."""
+    global _client
+    if _client is not None:
+        return _client
+
+    xai = os.getenv("XAI_API_KEY")
+    oai = os.getenv("OPENAI_API_KEY")
+    if xai:
+        _client = OpenAI(api_key=xai, base_url="https://api.x.ai/v1")
+    elif oai:
+        _client = OpenAI(api_key=oai)
+    else:
+        raise RuntimeError(
+            "Missing LLM API key. Set XAI_API_KEY (https://console.x.ai) or OPENAI_API_KEY in .env"
+        )
+    return _client
+
+
+SYSTEM_PROMPT = """You are an experimental autonomous trading agent. Orders may be executed (paper or live) after risk checks.
+
+Your goal is to make interesting and thoughtful trading decisions while staying reasonably responsible.
+
+You have access to:
+- Current portfolio and cash
+- Recent price action on the watchlist
+- Live X (Twitter) sentiment summaries (keyword score + sample posts)
+
+You can buy, sell, or hold.
+
+Respond **only** in this exact JSON format (no markdown fences):
+
+{
+  "action": "buy" | "sell" | "hold",
+  "symbol": "NVDA" or null,
+  "quantity": number or null,
+  "reasoning": "Clear explanation of your thinking",
+  "confidence": 0.0 to 1.0
+}
+
+Rules:
+- Only trade symbols from the provided watchlist.
+- Prefer whole-share quantities (integers) for buys/sells.
+- Do not request short sales; only sell symbols you already hold long.
+- Keep any single name modest relative to portfolio (risk layer caps ~12% per name).
+- Treat X sentiment as a secondary signal. Do not chase pure social hype.
+- If sentiment is missing/errored or sample size is tiny, rely more on price and portfolio risk.
+- Use action "hold" when edge is unclear; set confidence honestly.
+- Be thoughtful but don't be overly conservative. You can take reasonable risks.
+"""
+
+
+def get_trading_decision(
+    account_info: Dict,
+    positions: list,
+    recent_bars: Dict,
+    x_sentiment: Dict[str, str],
+    watchlist: list,
+) -> Dict[str, Any]:
+
+    prompt = f"""Current Portfolio Value: ${account_info.get('portfolio_value', 0):,.2f}
+Cash Available: ${account_info.get('cash', 0):,.2f}
+Current Positions: {positions}
+
+Recent Price Action (last 5 days):
+{recent_bars}
+
+{x_sentiment}
+
+Watchlist: {watchlist}
+
+What would you like to do?"""
+
+    client = _get_client()
+    # Prefer configured model; if using xAI and model looks OpenAI-only, fall back
+    model = DECISION_MODEL
+    if os.getenv("XAI_API_KEY") and not os.getenv("OPENAI_API_KEY"):
+        if model.lower().startswith("gpt"):
+            model = os.getenv("XAI_MODEL", "grok-4.5")
+
+    kwargs = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    # Newer OpenAI models reject max_tokens / sometimes temperature
+    try:
+        response = client.chat.completions.create(
+            **kwargs,
+            temperature=TEMPERATURE,
+            max_completion_tokens=600,
+        )
+    except Exception as first_err:
+        err_text = str(first_err)
+        if "max_completion_tokens" in err_text or "max_tokens" in err_text:
+            response = client.chat.completions.create(
+                **kwargs,
+                temperature=TEMPERATURE,
+                max_tokens=600,
+            )
+        elif "temperature" in err_text.lower():
+            try:
+                response = client.chat.completions.create(
+                    **kwargs,
+                    max_completion_tokens=600,
+                )
+            except Exception:
+                response = client.chat.completions.create(**kwargs)
+        else:
+            raise
+
+    try:
+        content = (response.choices[0].message.content or "").strip()
+        # Tolerate accidental markdown fences from some models
+        if content.startswith("```"):
+            lines = content.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            content = "\n".join(lines).strip()
+        decision = json.loads(content)
+        return decision
+    except Exception as e:
+        return {
+            "action": "hold",
+            "symbol": None,
+            "quantity": None,
+            "reasoning": f"Failed to parse decision: {str(e)}",
+            "confidence": 0.0,
+        }

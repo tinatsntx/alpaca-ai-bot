@@ -1,0 +1,246 @@
+# execution.py
+"""
+Validate agent decisions against risk rules and place paper/live market orders.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+from config import (
+    ALLOW_SHORTS,
+    ENABLE_EXECUTION,
+    MAX_DAILY_LOSS_PCT,
+    MAX_POSITION_PCT,
+    MIN_CONFIDENCE,
+    MIN_NOTIONAL_USD,
+    PAPER_TRADING,
+    WATCHLIST,
+)
+from alpaca_client import (
+    get_account,
+    get_latest_price,
+    get_position_qty,
+    is_market_open,
+    place_market_order,
+)
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None:
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def daily_loss_breached(account=None) -> Tuple[bool, float]:
+    """
+    Return (breached, daily_pnl_pct) using Alpaca last_equity vs equity.
+    daily_pnl_pct is negative when losing.
+    """
+    account = account or get_account()
+    equity = _as_float(getattr(account, "equity", None) or getattr(account, "portfolio_value", 0))
+    last_equity = _as_float(getattr(account, "last_equity", None), default=0.0)
+    if last_equity <= 0:
+        return False, 0.0
+    pnl_pct = (equity - last_equity) / last_equity
+    return pnl_pct <= -abs(MAX_DAILY_LOSS_PCT), pnl_pct
+
+
+def _normalize_decision(decision: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(decision.get("action") or "hold").strip().lower()
+    symbol = decision.get("symbol")
+    if symbol is not None:
+        symbol = str(symbol).strip().upper() or None
+    qty = decision.get("quantity")
+    try:
+        qty = float(qty) if qty is not None else None
+    except (TypeError, ValueError):
+        qty = None
+    conf = _as_float(decision.get("confidence"), 0.0)
+    return {
+        "action": action,
+        "symbol": symbol,
+        "quantity": qty,
+        "confidence": conf,
+        "reasoning": decision.get("reasoning"),
+    }
+
+
+def validate_and_size(
+    decision: Dict[str, Any],
+    account=None,
+    positions: Optional[list] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """
+    Validate a decision and return (ok, reason, order_spec).
+    order_spec = {"side": "buy"|"sell", "symbol": str, "qty": float} when ok to trade.
+    """
+    d = _normalize_decision(decision)
+    action = d["action"]
+    symbol = d["symbol"]
+    qty = d["quantity"]
+    conf = d["confidence"]
+
+    if not ENABLE_EXECUTION:
+        return False, "Execution disabled (ENABLE_EXECUTION=False)", None
+
+    if action in ("hold", "none", ""):
+        return False, "Hold — no order", None
+
+    if action not in ("buy", "sell"):
+        return False, f"Unknown action '{action}'", None
+
+    if conf < MIN_CONFIDENCE:
+        return False, f"Confidence {conf:.2f} below MIN_CONFIDENCE {MIN_CONFIDENCE}", None
+
+    if not symbol:
+        return False, "Missing symbol", None
+
+    if symbol not in [s.upper() for s in WATCHLIST]:
+        return False, f"{symbol} not in watchlist", None
+
+    if qty is None or qty <= 0:
+        return False, f"Invalid quantity: {qty}", None
+
+    # Whole-share sizing for simplicity/safety (fractional still ok if model asks <1 and broker allows)
+    qty = round(float(qty), 4)
+    if qty >= 1:
+        qty = float(int(qty))  # whole shares for size >= 1
+
+    account = account or get_account()
+    portfolio_value = _as_float(getattr(account, "portfolio_value", 0))
+    cash = _as_float(getattr(account, "cash", 0))
+    buying_power = _as_float(getattr(account, "buying_power", cash), default=cash)
+
+    breached, pnl_pct = daily_loss_breached(account)
+    if breached and action == "buy":
+        return (
+            False,
+            f"Daily loss circuit breaker: PnL {pnl_pct:.2%} <= -{MAX_DAILY_LOSS_PCT:.0%}",
+            None,
+        )
+
+    if not is_market_open():
+        return False, "Market is closed — order not sent", None
+
+    try:
+        price = get_latest_price(symbol)
+    except Exception as e:
+        return False, f"Could not get price for {symbol}: {e}", None
+
+    if price <= 0:
+        return False, f"Invalid price for {symbol}: {price}", None
+
+    owned = get_position_qty(symbol)
+
+    if action == "sell":
+        if owned <= 0 and not ALLOW_SHORTS:
+            return False, f"No long position in {symbol} to sell (shorts disabled)", None
+        if not ALLOW_SHORTS and qty > owned:
+            qty = float(int(owned)) if owned >= 1 else round(owned, 4)
+            if qty <= 0:
+                return False, f"Nothing to sell for {symbol}", None
+        # Always allow selling down a position (including full exit of small leftovers)
+        return True, f"Sell {qty} {symbol} @ ~${price:.2f}", {"side": "sell", "symbol": symbol, "qty": qty}
+
+    # BUY path
+    max_position_value = portfolio_value * MAX_POSITION_PCT
+    current_value = max(owned, 0) * price
+    room = max_position_value - current_value
+    if room <= 0:
+        return (
+            False,
+            f"Max position reached for {symbol} "
+            f"({current_value:.0f} / {max_position_value:.0f} = {MAX_POSITION_PCT:.0%} cap)",
+            None,
+        )
+
+    desired_notional = qty * price
+    affordable = min(desired_notional, room, max(buying_power, 0), max(cash, 0) if cash > 0 else buying_power)
+    if affordable < MIN_NOTIONAL_USD:
+        return (
+            False,
+            f"Buy notional too small after caps "
+            f"(affordable ${affordable:.2f}, min ${MIN_NOTIONAL_USD})",
+            None,
+        )
+
+    sized_qty = affordable / price
+    if sized_qty >= 1:
+        sized_qty = float(int(sized_qty))
+    else:
+        sized_qty = round(sized_qty, 4)
+
+    if sized_qty <= 0:
+        return False, "Sized quantity is zero after risk caps", None
+
+    note = ""
+    if sized_qty + 1e-9 < qty:
+        note = f" (sized down from {qty} by risk/cash caps)"
+
+    return (
+        True,
+        f"Buy {sized_qty} {symbol} @ ~${price:.2f}{note}",
+        {"side": "buy", "symbol": symbol, "qty": sized_qty},
+    )
+
+
+def execute_decision(
+    decision: Dict[str, Any],
+    account=None,
+    positions: Optional[list] = None,
+) -> Dict[str, Any]:
+    """
+    Validate + optionally submit a market order.
+    Returns a result dict for logging.
+    """
+    result: Dict[str, Any] = {
+        "executed": False,
+        "skipped": True,
+        "reason": "",
+        "order_id": None,
+        "side": None,
+        "symbol": None,
+        "qty": None,
+        "paper": PAPER_TRADING,
+    }
+
+    ok, reason, order = validate_and_size(decision, account=account, positions=positions)
+    result["reason"] = reason
+    if not ok or not order:
+        print(f"[EXEC] Skip: {reason}")
+        return result
+
+    print(f"[EXEC] Submitting: {reason} | paper={PAPER_TRADING}")
+    try:
+        order_resp = place_market_order(
+            symbol=order["symbol"],
+            qty=order["qty"],
+            side=order["side"],
+        )
+        result.update(
+            {
+                "executed": True,
+                "skipped": False,
+                "reason": reason,
+                "order_id": getattr(order_resp, "id", None),
+                "side": order["side"],
+                "symbol": order["symbol"],
+                "qty": order["qty"],
+                "status": str(getattr(order_resp, "status", "")),
+            }
+        )
+        print(
+            f"[EXEC] Order submitted id={result['order_id']} "
+            f"{order['side']} {order['qty']} {order['symbol']} status={result.get('status')}"
+        )
+    except Exception as e:
+        result["reason"] = f"Order failed: {e}"
+        result["executed"] = False
+        result["skipped"] = True
+        print(f"[EXEC] ERROR: {e}")
+
+    return result

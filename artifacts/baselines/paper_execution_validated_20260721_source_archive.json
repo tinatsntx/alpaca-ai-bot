@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "baseline_id": "paper_execution_validated_20260721_pval_09802ddd8d06_sha256_6bae0c231b94",
+  "archive_path": "artifacts/baselines/paper_execution_validated_20260721_source.zip",
+  "archive_format": "zip",
+  "archive_entries": 53,
+  "archive_length_bytes": 216123,
+  "archive_sha256": "23de7ca07de4f6380b37189ea9bd3cc9a74507042e82ff57e7648b7530fc67b6",
+  "sealed_content_set_sha256": "6bae0c231b94be1f25f878c3e66ff0e19aeb9e0bffe7489ca7e3f15cb8aa178d",
+  "source_manifest_path": "artifacts/baselines/paper_execution_validated_20260721.json",
+  "source_manifest_sha256": "ca642aa77d545c3e855f83161e12e07bb5b6a12a388dd70ec435a0c17d891eae",
+  "private_files_included": false,
+  "excluded_private_paths": [
+    ".env",
+    "x application.txt"
+  ],
+  "purpose": "Restorable secret-free copy of the exact 53-file validated paper-execution baseline in a directory without Git history."
+}

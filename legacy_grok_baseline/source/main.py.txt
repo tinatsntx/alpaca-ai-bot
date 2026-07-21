@@ -1,0 +1,123 @@
+# main.py
+
+import time
+from config import (
+    WATCHLIST,
+    CHECK_INTERVAL_MINUTES,
+    FETCH_X_SENTIMENT,
+    X_SENTIMENT_LOOKBACK_HOURS,
+    X_SENTIMENT_MAX_POSTS,
+    X_APP_NAME,
+    ENABLE_EXECUTION,
+    PAPER_TRADING,
+    MAX_POSITION_PCT,
+    MAX_DAILY_LOSS_PCT,
+    MIN_CONFIDENCE,
+)
+from alpaca_client import get_account, get_positions, get_bars, is_market_open
+from sentiment import get_x_sentiment, format_sentiment_for_prompt
+from agent import get_trading_decision
+from execution import execute_decision, daily_loss_breached
+from logger import log_decision
+
+
+def _serialize_positions(positions) -> list:
+    out = []
+    for p in positions:
+        out.append(
+            {
+                "symbol": p.symbol,
+                "qty": float(p.qty),
+                "market_value": float(p.market_value),
+                "unrealized_pl": float(getattr(p, "unrealized_pl", 0) or 0),
+                "avg_entry_price": float(getattr(p, "avg_entry_price", 0) or 0),
+            }
+        )
+    return out
+
+
+def run_agent_cycle():
+    print("\n" + "=" * 60)
+    print(f"Running agent cycle at {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(
+        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | "
+        f"Execution: {'ON' if ENABLE_EXECUTION else 'OFF'} | "
+        f"Market open: {is_market_open()}"
+    )
+    print("=" * 60)
+
+    # 1. Account + positions
+    account = get_account()
+    positions = get_positions()
+    positions_summary = _serialize_positions(positions)
+
+    account_info = {
+        "portfolio_value": float(account.portfolio_value),
+        "cash": float(account.cash),
+        "equity": float(getattr(account, "equity", account.portfolio_value)),
+        "buying_power": float(getattr(account, "buying_power", account.cash)),
+    }
+
+    breached, pnl_pct = daily_loss_breached(account)
+    print(
+        f"Portfolio ${account_info['portfolio_value']:,.2f} | "
+        f"Cash ${account_info['cash']:,.2f} | "
+        f"Day PnL {pnl_pct:.2%}"
+        + (" [BUY CIRCUIT BREAKER]" if breached else "")
+    )
+
+    # 2. Recent price data
+    bars = get_bars(WATCHLIST, days=5)
+
+    # 3. Live X sentiment
+    x_sentiment_raw = {}
+    if FETCH_X_SENTIMENT:
+        print("Fetching live X sentiment...")
+        x_sentiment_raw = get_x_sentiment(
+            WATCHLIST,
+            lookback_hours=X_SENTIMENT_LOOKBACK_HOURS,
+            max_results=X_SENTIMENT_MAX_POSTS,
+            app_name=X_APP_NAME,
+        )
+    else:
+        print("X sentiment disabled (FETCH_X_SENTIMENT=False)")
+
+    x_sentiment_formatted = format_sentiment_for_prompt(x_sentiment_raw)
+
+    # 4. LLM decision
+    decision = get_trading_decision(
+        account_info=account_info,
+        positions=positions_summary,
+        recent_bars=bars,
+        x_sentiment=x_sentiment_formatted,
+        watchlist=WATCHLIST,
+    )
+
+    # 5. Execute with risk checks
+    execution_result = execute_decision(
+        decision,
+        account=account,
+        positions=positions,
+    )
+
+    # 6. Log
+    log_decision(decision, account_info, x_sentiment_raw, execution=execution_result)
+
+
+if __name__ == "__main__":
+    print("Starting Alpaca + X Sentiment Agent")
+    print(f"  PAPER_TRADING={PAPER_TRADING}")
+    print(f"  ENABLE_EXECUTION={ENABLE_EXECUTION}")
+    print(f"  MAX_POSITION_PCT={MAX_POSITION_PCT:.0%}")
+    print(f"  MAX_DAILY_LOSS_PCT={MAX_DAILY_LOSS_PCT:.0%}")
+    print(f"  MIN_CONFIDENCE={MIN_CONFIDENCE}")
+    print(f"  Interval={CHECK_INTERVAL_MINUTES} minutes")
+    print(f"  Watchlist={WATCHLIST}")
+
+    while True:
+        try:
+            run_agent_cycle()
+        except Exception as e:
+            print(f"Error in cycle: {e}")
+
+        time.sleep(CHECK_INTERVAL_MINUTES * 60)
