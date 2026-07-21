@@ -58,8 +58,10 @@ class ProjectContractTests(unittest.TestCase):
         for line in lines:
             with self.subTest(requirement=line):
                 self.assertRegex(line, r"^[A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+$")
-                self.assertNotIn("http", line.lower())
-                self.assertNotIn("git+", line.lower())
+                self.assertIsNone(
+                    re.search(r"(?i)(?:https?://|git\+|@)", line),
+                    "dependency locks must not contain URL, VCS, or direct-reference specs",
+                )
 
     def test_example_environment_contains_placeholders_only(self) -> None:
         text = (ROOT / ".env.example").read_text(encoding="utf-8")

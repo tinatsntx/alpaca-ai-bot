@@ -500,31 +500,136 @@ class AutonomyController:
                 );
                 """
             )
-            row = connection.execute(
-                "SELECT state FROM autonomy_state_v1 WHERE singleton=1"
-            ).fetchone()
-            if row is None:
-                now = self._now_utc()
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute(
-                    "INSERT INTO autonomy_state_v1 VALUES(1, ?, 0, ?, ?, ?)",
-                    (
-                        AutonomyState.BOOTSTRAP_REQUIRED.value,
-                        POLICY_HASH,
-                        now.isoformat(),
-                        "INITIALIZED_FAIL_CLOSED",
-                    ),
-                )
-                self._append_event(
-                    connection,
-                    {
-                        "event_type": "autonomy_initialized",
-                        "state": AutonomyState.BOOTSTRAP_REQUIRED.value,
-                        "policy_hash": POLICY_HASH,
-                        "at_utc": now,
-                    },
-                )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    "SELECT singleton,state,revision,policy_hash,updated_at_utc,last_reason_code "
+                    "FROM autonomy_state_v1 ORDER BY singleton"
+                ).fetchall()
+                if not rows:
+                    now = self._now_utc()
+                    connection.execute(
+                        "INSERT INTO autonomy_state_v1 VALUES(1, ?, 0, ?, ?, ?)",
+                        (
+                            AutonomyState.BOOTSTRAP_REQUIRED.value,
+                            POLICY_HASH,
+                            now.isoformat(),
+                            "INITIALIZED_FAIL_CLOSED",
+                        ),
+                    )
+                    self._append_event(
+                        connection,
+                        {
+                            "event_type": "autonomy_initialized",
+                            "state": AutonomyState.BOOTSTRAP_REQUIRED.value,
+                            "policy_hash": POLICY_HASH,
+                            "at_utc": now,
+                        },
+                    )
+                elif len(rows) != 1 or int(rows[0]["singleton"]) != 1:
+                    raise AutonomyError("autonomy policy state is unavailable or mismatched")
+                elif str(rows[0]["policy_hash"]) != POLICY_HASH:
+                    self._migrate_pristine_fail_closed_policy(connection, rows[0])
                 connection.execute("COMMIT")
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def _migrate_pristine_fail_closed_policy(
+        self,
+        connection: sqlite3.Connection,
+        state_row: sqlite3.Row,
+    ) -> None:
+        """Rebind only an unused initialization ledger to the current policy.
+
+        A policy update must never inherit bootstrap approval or order authority
+        from an older policy.  The sole automatic migration is therefore an
+        untouched, zero-revision, fail-closed initialization.  The original
+        event remains in place and a second content-addressed event records the
+        exact old-to-new binding.
+        """
+
+        prior_policy_hash = str(state_row["policy_hash"])
+        receipt_count = int(
+            connection.execute("SELECT COUNT(*) FROM autonomy_bootstrap_v1").fetchone()[0]
+        )
+        events = connection.execute(
+            "SELECT sequence,prior_hash,event_hash,event_json "
+            "FROM autonomy_events_v1 ORDER BY sequence"
+        ).fetchall()
+        pristine = (
+            str(state_row["state"]) == AutonomyState.BOOTSTRAP_REQUIRED.value
+            and int(state_row["revision"]) == 0
+            and str(state_row["last_reason_code"]) == "INITIALIZED_FAIL_CLOSED"
+            and re.fullmatch(r"[0-9a-f]{64}", prior_policy_hash) is not None
+            and prior_policy_hash != POLICY_HASH
+            and receipt_count == 0
+            and len(events) == 1
+        )
+        document: object = None
+        encoded = ""
+        if pristine:
+            encoded = str(events[0]["event_json"])
+            try:
+                document = json.loads(encoded)
+            except (json.JSONDecodeError, TypeError):
+                pristine = False
+        expected_keys = {
+            "prior_hash",
+            "event_type",
+            "state",
+            "policy_hash",
+            "at_utc",
+        }
+        zero_hash = "0" * 64
+        if pristine and isinstance(document, Mapping):
+            initialized_at = str(state_row["updated_at_utc"])
+            try:
+                parsed_at = datetime.fromisoformat(initialized_at)
+                canonical_at = parsed_at.astimezone(UTC).isoformat()
+            except (TypeError, ValueError):
+                canonical_at = ""
+            pristine = (
+                int(events[0]["sequence"]) == 1
+                and str(events[0]["prior_hash"]) == zero_hash
+                and set(document) == expected_keys
+                and document.get("prior_hash") == zero_hash
+                and document.get("event_type") == "autonomy_initialized"
+                and document.get("state") == AutonomyState.BOOTSTRAP_REQUIRED.value
+                and document.get("policy_hash") == prior_policy_hash
+                and document.get("at_utc") == initialized_at
+                and canonical_at == initialized_at
+                and encoded == _canonical(document)
+                and str(events[0]["event_hash"]) == _sha256(document)
+            )
+        else:
+            pristine = False
+        if not pristine:
+            raise AutonomyError(
+                "stale autonomy policy is not a pristine fail-closed initialization"
+            )
+
+        migrated_at = self._now_utc()
+        updated = connection.execute(
+            "UPDATE autonomy_state_v1 SET policy_hash=? "
+            "WHERE singleton=1 AND policy_hash=?",
+            (POLICY_HASH, prior_policy_hash),
+        )
+        if updated.rowcount != 1:
+            raise AutonomyError("stale autonomy policy changed during migration")
+        self._append_event(
+            connection,
+            {
+                "event_type": "autonomy_policy_migrated_fail_closed",
+                "state": AutonomyState.BOOTSTRAP_REQUIRED.value,
+                "revision": 0,
+                "prior_policy_hash": prior_policy_hash,
+                "policy_hash": POLICY_HASH,
+                "reason_code": "PRISTINE_FAIL_CLOSED_POLICY_MIGRATION",
+                "at_utc": migrated_at,
+            },
+        )
 
     def _append_event(
         self, connection: sqlite3.Connection, event: Mapping[str, object]

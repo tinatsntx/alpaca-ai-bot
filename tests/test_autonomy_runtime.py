@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -94,11 +96,14 @@ class FakeSessionEngine:
 
 
 def passing_preflight() -> dict[str, object]:
+    binding = load_frozen_strategy_manifest_binding(repository_root=Path(__file__).resolve().parents[1])
+    policy = paper_canary_policy()
     names = {
         "account_enrolled",
         "exact_paper_host",
         "account_match",
         "account_active",
+        "dedicated_account",
         "account_flat",
         "no_open_orders",
         "market_open",
@@ -117,13 +122,55 @@ def passing_preflight() -> dict[str, object]:
         "trade_update_stream_health",
         "stream_reconnect_bounds",
         "rest_reconciliation",
+        "strategy_v1_manifest",
+        "paper_canary_risk_policy",
+        "risk_budget_snapshot",
+        "paper_risk_capital_ceiling",
+        "live_endpoint_unreachable",
     }
     return {
         "status": "PASSED",
+        "profile": "canary",
         "paper_host": PAPER_HOST,
+        "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+        "strategy_specification": "FROZEN_V1",
+        "strategy_specification_sha256": binding.specification_sha256,
+        "strategy_manifest_byte_sha256": binding.manifest_byte_sha256,
+        "active_risk_stage": "PAPER_CANARY",
+        "risk_policy_sha256": policy.policy_sha256,
+        "risk_budget_snapshot_sha256": "b" * 64,
+        "risk_capital_ceiling_status": "FULL_ACCOUNT_EQUITY",
+        "live_endpoint_reachable": False,
+        "fresh_broker_reconciliation": True,
+        "broker_clients_created": 1,
         "orders_submitted": 0,
         "secret_values_included": False,
         "gates": [{"gate": name, "passed": True} for name in sorted(names)],
+    }
+
+
+def preserved_validation() -> dict[str, object]:
+    return {
+        "status": "PRESERVED_PAPER_EXECUTION_PATH_VERIFIED",
+        "run_id": "pval_20260721T135314Z_09802ddd8d06",
+        "paper_host": PAPER_HOST,
+        "artifact_bundle_sha256": "c" * 64,
+        "local_truth_sha256": "d" * 64,
+        "intent_states": {
+            "nonmarketable_probe": "canceled",
+            "fillable_entry": "filled",
+            "owned_exit": "filled",
+        },
+        "flat": True,
+        "owned_open_orders": 0,
+        "owned_position_quantity": "0",
+        "unresolved_intents": 0,
+        "unowned_objects_modified": 0,
+        "fresh_broker_reconciliation_required": True,
+        "broker_clients_created": 0,
+        "broker_mutations": 0,
+        "orders_submitted": 0,
+        "secret_values_included": False,
     }
 
 
@@ -231,6 +278,34 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             "strategy_specification_v1_manifest.json",
             binding.path.name,
         )
+
+    def test_frozen_strategy_manifest_rejects_bound_source_drift_at_runtime(self) -> None:
+        copied_root = Path(self.temporary.name) / "copied-repository"
+        manifest_relative = Path(
+            "artifacts/research/strategy_specification_v1_manifest.json"
+        )
+        source_manifest = self.repo / manifest_relative
+        document = json.loads(source_manifest.read_text(encoding="utf-8"))
+        bound_paths = [
+            Path(str(row["path"]))
+            for group in (
+                "document_bindings",
+                "source_bindings",
+                "test_and_fixture_bindings",
+            )
+            for row in document[group]
+        ]
+        for relative in (manifest_relative, *bound_paths):
+            target = copied_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.repo / relative, target)
+
+        load_frozen_strategy_manifest_binding(repository_root=copied_root)
+        strategy = copied_root / "alpaca_bot/strategy.py"
+        strategy.write_bytes(strategy.read_bytes() + b"\n")
+
+        with self.assertRaisesRegex(TrustedRuntimeError, "bound file integrity"):
+            load_frozen_strategy_manifest_binding(repository_root=copied_root)
 
     def test_canary_evidence_uses_exact_post_reentry_epoch_only(self) -> None:
         specification_sha256 = "1" * 64
@@ -405,37 +480,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertTrue(result.due_job_id.startswith("autowork_"))
         self.assertEqual(1, runner.status()["due_job_count"])
 
-    def test_validation_refreshes_preflight_then_requires_lifecycle_and_restart(
+    def test_validation_uses_fresh_preflight_and_preserved_local_evidence_only(
         self,
     ) -> None:
-        lifecycle = {
-            "status": "LIFECYCLE_FLAT_AWAITING_PROCESS_RESTART",
-            "paper_host": PAPER_HOST,
-            "flat": True,
-            "unowned_objects_modified": 0,
-            "orders_submitted": 3,
-            "secret_values_included": False,
-            "run_id": "pval_20260721T140100Z_abcdef123456",
-        }
-        restart = {
-            "status": "VALIDATED",
-            "run_id": lifecycle["run_id"],
-            "paper_host": PAPER_HOST,
-            "flat": True,
-            "owned_open_orders": 0,
-            "owned_position_quantity": "0",
-            "unowned_objects_modified": 0,
-            "secret_values_included": False,
-            "intent_states": {
-                "nonmarketable_probe": "canceled",
-                "fillable_entry": "filled",
-                "owned_exit": "filled",
-            },
-        }
         invoker = FakeInvoker(
             WorkflowInvocation(0, passing_preflight()),
-            WorkflowInvocation(0, lifecycle),
-            WorkflowInvocation(0, restart),
+            WorkflowInvocation(0, preserved_validation()),
         )
         result = self.runner(invoker).run_phase(
             "session",
@@ -443,13 +493,33 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             scheduled_for_utc=NOW,
         )
         self.assertEqual(
-            ["paper-preflight", "paper-validate-execution", "paper-validate-restart"],
+            ["paper-preflight", "paper-verify-preserved-validation"],
             [name for name, _ in invoker.calls],
         )
         self.assertEqual(AutonomyState.DETERMINISTIC_CANARY_READY, result.target_state)
-        self.assertEqual(3, result.orders_submitted)
+        self.assertEqual(0, result.orders_submitted)
         self.assertEqual(PAPER_VALIDATION_PROFILE, result.execution_profile)
         self.assertTrue(all(result.transition_facts.values()))  # type: ignore[union-attr]
+
+    def test_invalid_preserved_evidence_blocks_without_lifecycle_command(self) -> None:
+        invalid = preserved_validation()
+        invalid["artifact_bundle_sha256"] = "tampered"
+        invoker = FakeInvoker(
+            WorkflowInvocation(0, passing_preflight()),
+            WorkflowInvocation(0, invalid),
+        )
+        result = self.runner(invoker).run_phase(
+            "session",
+            state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+            scheduled_for_utc=NOW,
+        )
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertIsNone(result.target_state)
+        self.assertEqual(0, result.orders_submitted)
+        self.assertEqual(
+            ["paper-preflight", "paper-verify-preserved-validation"],
+            [name for name, _ in invoker.calls],
+        )
 
     def test_full_autonomy_receipt_cannot_claim_unknown_or_production_profile(
         self,

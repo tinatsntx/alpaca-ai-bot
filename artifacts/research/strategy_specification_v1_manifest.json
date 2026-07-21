@@ -389,8 +389,8 @@
     },
     {
       "path": "alpaca_bot/cli.py",
-      "length_bytes": 163497,
-      "sha256": "d788b23aed13c3ca54b79fa0810e217eb4f70cb6442e661fcff07ddbfc0e6eb5",
+      "length_bytes": 184401,
+      "sha256": "766082fb1a08e6aacb5a7e26aa5cf528443aa46ab824ed7b5f24a9fbae729ba6",
       "role": "replay_and_shadow_composition"
     },
     {
@@ -468,8 +468,8 @@
     },
     {
       "path": "tests/test_cli.py",
-      "length_bytes": 49103,
-      "sha256": "afa2f45ce2497f97a567f490598e0acc95e7be2307f112130f3361b93e9336ab"
+      "length_bytes": 54051,
+      "sha256": "380a72a9a96bd8275775f270795cea7ec21a73e57d1598cfd36729c9e1a78f04"
     },
     {
       "path": "tests/test_data_calendar_dataset.py",
@@ -519,7 +519,7 @@
     "algorithm": "sha256",
     "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
     "scope": "canonical_json_excluding_top_level_integrity",
-    "specification_sha256": "3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b",
-    "content_address": "sha256:3bb250009cd971149645c003b7f699e8f14c1a2562c7dbfc04d39603427adb6b"
+    "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac",
+    "content_address": "sha256:385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
   }
 }

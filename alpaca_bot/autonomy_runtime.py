@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterator, Mapping, Protocol, Sequence
 
 from .autonomy import (
@@ -42,7 +42,6 @@ from .autonomy import (
     AutonomyState,
     active_production_paper_risk_profile,
 )
-from .paper_execution_validation import VALIDATION_CONFIRMATION
 from .percent_equity_risk import (
     CanaryStageEvidence,
     paper_canary_policy,
@@ -55,9 +54,13 @@ RUNTIME_PRODUCER_ID = "AAB4_TRUSTED_PHASE_RUNTIME_V1"
 MAX_WORKFLOW_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_WORKFLOW_SECONDS = 8 * 60 * 60
 MAX_STRATEGY_MANIFEST_BYTES = 512 * 1024
+MAX_STRATEGY_BOUND_FILES = 128
+MAX_STRATEGY_BOUND_FILE_BYTES = 4 * 1024 * 1024
 MAX_PRIVATE_ENV_BYTES = 64 * 1024
 NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
 PAPER_VALIDATION_PROFILE = "OWNER_SCOPED_MAX_25_BROKER_PLUMBING"
+PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260721T135314Z_09802ddd8d06"
+PRESERVED_PAPER_VALIDATION_WORKFLOW = "paper-verify-preserved-validation"
 _REGISTERED_DAY_RISK_POLICIES = {
     policy.stage.value: policy.policy_sha256
     for policy in (paper_canary_policy(), paper_standard_policy())
@@ -69,6 +72,7 @@ _REQUIRED_PREFLIGHT_GATES = frozenset(
         "exact_paper_host",
         "account_match",
         "account_active",
+        "dedicated_account",
         "account_flat",
         "no_open_orders",
         "market_open",
@@ -87,6 +91,11 @@ _REQUIRED_PREFLIGHT_GATES = frozenset(
         "trade_update_stream_health",
         "stream_reconnect_bounds",
         "rest_reconciliation",
+        "strategy_v1_manifest",
+        "paper_canary_risk_policy",
+        "risk_budget_snapshot",
+        "paper_risk_capital_ceiling",
+        "live_endpoint_unreachable",
     }
 )
 _ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -113,6 +122,114 @@ class FrozenStrategyManifestBinding:
     specification_sha256: str
     manifest_byte_sha256: str
     path: Path
+
+
+def _verify_frozen_strategy_file_bindings(
+    document: Mapping[str, object],
+    *,
+    repository_root: Path,
+    manifest_path: Path,
+) -> None:
+    """Re-prove every sealed document, source, test, and fixture byte binding."""
+
+    groups = (
+        "document_bindings",
+        "source_bindings",
+        "test_and_fixture_bindings",
+    )
+    observed_paths: set[str] = set()
+    total = 0
+    for group in groups:
+        rows = document.get(group)
+        if not isinstance(rows, list) or not rows:
+            raise TrustedRuntimeError(
+                f"sealed Strategy V1 {group} are unavailable"
+            )
+        total += len(rows)
+        if total > MAX_STRATEGY_BOUND_FILES:
+            raise TrustedRuntimeError("sealed Strategy V1 binding count is invalid")
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise TrustedRuntimeError("sealed Strategy V1 file binding is invalid")
+            relative_text = row.get("path")
+            expected_length = row.get("length_bytes")
+            expected_sha256 = row.get("sha256")
+            if (
+                not isinstance(relative_text, str)
+                or not 1 <= len(relative_text) <= 240
+                or re.fullmatch(r"[A-Za-z0-9_.\-/]+", relative_text) is None
+            ):
+                raise TrustedRuntimeError("sealed Strategy V1 binding path is invalid")
+            relative = PurePosixPath(relative_text)
+            if (
+                relative.is_absolute()
+                or relative.as_posix() != relative_text
+                or any(part in {"", ".", ".."} for part in relative.parts)
+                or relative_text in observed_paths
+            ):
+                raise TrustedRuntimeError("sealed Strategy V1 binding path is invalid")
+            observed_paths.add(relative_text)
+
+            allowed_path = (
+                group == "document_bindings"
+                and relative.parts[0] == "docs"
+                and relative.suffix == ".md"
+            ) or (
+                group == "source_bindings"
+                and (
+                    (
+                        relative.parts[0] == "alpaca_bot"
+                        and relative.suffix == ".py"
+                    )
+                    or relative_text
+                    == "artifacts/research/percentage_equity_risk_policy_v8_manifest.json"
+                )
+            ) or (
+                group == "test_and_fixture_bindings"
+                and relative.parts[0] == "tests"
+                and relative.suffix in {".py", ".json"}
+            )
+            if not allowed_path:
+                raise TrustedRuntimeError(
+                    "sealed Strategy V1 binding leaves its fixed public scope"
+                )
+            if (
+                isinstance(expected_length, bool)
+                or not isinstance(expected_length, int)
+                or not 1 <= expected_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+                or not isinstance(expected_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
+            ):
+                raise TrustedRuntimeError("sealed Strategy V1 file binding is invalid")
+
+            candidate = repository_root.joinpath(*relative.parts)
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(repository_root)
+                if (
+                    resolved != candidate
+                    or resolved == manifest_path
+                    or candidate.is_symlink()
+                    or not candidate.is_file()
+                    or candidate.stat().st_size > MAX_STRATEGY_BOUND_FILE_BYTES
+                ):
+                    raise TrustedRuntimeError(
+                        "sealed Strategy V1 bound file is unavailable or unsafe"
+                    )
+                body = candidate.read_bytes()
+            except (OSError, ValueError) as exc:
+                raise TrustedRuntimeError(
+                    "sealed Strategy V1 bound file is unavailable or unsafe"
+                ) from exc
+            if (
+                len(body) != expected_length
+                or not secrets.compare_digest(
+                    hashlib.sha256(body).hexdigest(), expected_sha256
+                )
+            ):
+                raise TrustedRuntimeError(
+                    "sealed Strategy V1 bound file integrity did not verify"
+                )
 
 
 def load_frozen_strategy_manifest_binding(
@@ -156,6 +273,14 @@ def load_frozen_strategy_manifest_binding(
         len(claimed) != 64
         or any(character not in "0123456789abcdef" for character in claimed)
         or hashlib.sha256(canonical).hexdigest() != claimed
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope")
+        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or document.get("schema_version")
+        != "strategy-specification-manifest-v1"
+        or document.get("manifest_id")
+        != "alpaca-adaptive-strategy-specification-v1"
         or document.get("strategy_id") != STRATEGY_ID
         or document.get("specification_status") != "FROZEN_V1"
         or document.get("research_status") != "PRE_REGISTERED_EXPERIMENT"
@@ -164,6 +289,11 @@ def load_frozen_strategy_manifest_binding(
         raise TrustedRuntimeError(
             "sealed Strategy V1 manifest integrity did not verify"
         )
+    _verify_frozen_strategy_file_bindings(
+        document,
+        repository_root=Path(repository_root).resolve(),
+        manifest_path=path,
+    )
     return FrozenStrategyManifestBinding(
         specification_sha256=claimed,
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
@@ -571,8 +701,7 @@ class FixedCliWorkflowInvoker:
     _ALLOWLIST = frozenset(
         {
             "paper-preflight",
-            "paper-validate-execution",
-            "paper-validate-restart",
+            PRESERVED_PAPER_VALIDATION_WORKFLOW,
             "nightly",
             "weekly",
         }
@@ -1737,7 +1866,7 @@ class ProductionPhaseRunner:
             "paper-preflight",
             (
                 "--profile",
-                "smoke",
+                "canary",
                 "--symbol",
                 "SPY",
                 "--stream-ttl-seconds",
@@ -1771,12 +1900,38 @@ class ProductionPhaseRunner:
                 reason_code="OFFICIAL_SESSION_CLOSED",
                 now=now,
             )
+        risk_policy_sha256 = payload.get("risk_policy_sha256")
+        risk_snapshot_sha256 = payload.get("risk_budget_snapshot_sha256")
+        strategy_specification_sha256 = payload.get(
+            "strategy_specification_sha256"
+        )
+        strategy_manifest_sha256 = payload.get("strategy_manifest_byte_sha256")
+        hashes_valid = all(
+            isinstance(value, str)
+            and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+            for value in (
+                risk_policy_sha256,
+                risk_snapshot_sha256,
+                strategy_specification_sha256,
+                strategy_manifest_sha256,
+            )
+        )
         valid = (
             invocation.return_code == 0
             and payload.get("status") == "PASSED"
+            and payload.get("profile") == "canary"
             and payload.get("paper_host") == PAPER_HOST
             and payload.get("orders_submitted") == 0
             and payload.get("secret_values_included") is False
+            and payload.get("strategy_id") == STRATEGY_ID
+            and payload.get("strategy_specification") == "FROZEN_V1"
+            and risk_policy_sha256 == PAPER_CANARY_RISK_POLICY_HASH
+            and payload.get("active_risk_stage") == "PAPER_CANARY"
+            and payload.get("risk_capital_ceiling_status")
+            in {"FULL_ACCOUNT_EQUITY", "FINITE_DECREASE_ONLY_BOUND"}
+            and payload.get("live_endpoint_reachable") is False
+            and payload.get("fresh_broker_reconciliation") is True
+            and hashes_valid
             and _REQUIRED_PREFLIGHT_GATES.issubset(gate_map)
             and all(gate_map[name] is True for name in _REQUIRED_PREFLIGHT_GATES)
         )
@@ -1789,7 +1944,11 @@ class ProductionPhaseRunner:
                 source_state=state,
                 workflow="paper-preflight",
                 credentials_read=True,
-                broker_clients_created=None,
+                broker_clients_created=(
+                    payload.get("broker_clients_created")
+                    if isinstance(payload.get("broker_clients_created"), int)
+                    else None
+                ),
                 orders_submitted=0,
             )
         return TrustedPhaseResult(
@@ -1811,8 +1970,15 @@ class ProductionPhaseRunner:
             },
             workflow="paper-preflight",
             credentials_read=True,
-            broker_clients_created=None,
+            broker_clients_created=(
+                payload.get("broker_clients_created")
+                if isinstance(payload.get("broker_clients_created"), int)
+                else None
+            ),
             orders_submitted=0,
+            effective_risk_stage="PAPER_CANARY",
+            risk_policy_sha256=str(risk_policy_sha256),
+            risk_budget_snapshot_sha256=str(risk_snapshot_sha256),
         )
 
     def _run_paper_validation(
@@ -1823,11 +1989,10 @@ class ProductionPhaseRunner:
         *,
         phase: str,
     ) -> TrustedPhaseResult:
-        env_path = self.repository_root / ".env"
-        # The existing lifecycle command correctly requires a read-only
-        # preflight receipt no older than five minutes.  Never rely on the
-        # earlier state transition's historical receipt: refresh it in this
-        # same scheduled worker immediately before any paper mutation.
+        # The provider lifecycle is already preserved as an immutable,
+        # content-addressed baseline.  Refresh current GET-only broker truth,
+        # then verify that exact local baseline.  Production autonomy must
+        # never rerun the separate maximum-$25 mutation workflow.
         fresh_preflight = self._run_preflight(phase, state, now, scheduled)
         if fresh_preflight.status != "TRUSTED_TRANSITION_READY":
             if fresh_preflight.due_job_id is not None:
@@ -1853,107 +2018,62 @@ class ProductionPhaseRunner:
                 broker_clients_created=None,
                 orders_submitted=0,
             )
-        lifecycle = self.invoker.invoke(
-            "paper-validate-execution",
-            (
-                "--symbol",
-                "SPY",
-                "--max-notional",
-                "25",
-                "--ttl-seconds",
-                "600",
-                "--state-timeout-seconds",
-                "10",
-                "--confirm",
-                VALIDATION_CONFIRMATION,
-                "--env-file",
-                str(env_path),
-            ),
-        )
-        payload = lifecycle.payload
-        if (
-            payload.get("status") == "BLOCKED_SAFELY"
-            and "MARKET" in str(payload.get("message", "")).upper()
-        ):
-            return self._persist_due(
-                phase=phase,
-                state=state,
-                scheduled=scheduled,
-                work_kind="PAPER_LIFECYCLE_NEXT_RTH",
-                reason_code="OFFICIAL_SESSION_CLOSED",
-                now=now,
-            )
-        lifecycle_valid = (
-            lifecycle.return_code == 0
-            and payload.get("status") == "LIFECYCLE_FLAT_AWAITING_PROCESS_RESTART"
-            and payload.get("paper_host") == PAPER_HOST
-            and payload.get("flat") is True
-            and payload.get("unowned_objects_modified") == 0
-            and payload.get("orders_submitted") in {2, 3, 4}
-            and payload.get("secret_values_included") is False
-            and isinstance(payload.get("run_id"), str)
-        )
-        if not lifecycle_valid:
-            return TrustedPhaseResult(
-                phase=phase,
-                status="BLOCKED_SAFE",
-                reason_code="PAPER_LIFECYCLE_NOT_VERIFIED",
-                observed_at_utc=now,
-                source_state=state,
-                workflow="paper-validate-execution",
-                credentials_read=True,
-                broker_clients_created=None,
-                orders_submitted=(
-                    payload.get("orders_submitted")
-                    if isinstance(payload.get("orders_submitted"), int)
-                    else None
-                ),
-                execution_profile=PAPER_VALIDATION_PROFILE,
-            )
-        run_id = str(payload["run_id"])
-        restarted = self.invoker.invoke(
-            "paper-validate-restart",
-            ("--run-id", run_id, "--env-file", str(env_path)),
-        )
-        restart = restarted.payload
-        restart_valid = (
-            restarted.return_code == 0
-            and restart.get("status") == "VALIDATED"
-            and restart.get("run_id") == run_id
-            and restart.get("paper_host") == PAPER_HOST
-            and restart.get("flat") is True
-            and restart.get("owned_open_orders") == 0
-            and str(restart.get("owned_position_quantity")) in {"0", "0.0"}
-            and restart.get("unowned_objects_modified") == 0
-            and restart.get("secret_values_included") is False
-        )
-        if not restart_valid:
-            return TrustedPhaseResult(
-                phase=phase,
-                status="BLOCKED_SAFE",
-                reason_code="PAPER_RESTART_RECONCILIATION_NOT_VERIFIED",
-                observed_at_utc=now,
-                source_state=state,
-                workflow="paper-validate-restart",
-                credentials_read=True,
-                broker_clients_created=None,
-                orders_submitted=int(payload.get("orders_submitted", 0)),
-                execution_profile=PAPER_VALIDATION_PROFILE,
-            )
-        intent_states = restart.get("intent_states")
+        preserved = self.invoker.invoke(PRESERVED_PAPER_VALIDATION_WORKFLOW, ())
+        payload = preserved.payload
+        intent_states = payload.get("intent_states")
         expected = {
             "nonmarketable_probe": "canceled",
             "fillable_entry": "filled",
             "owned_exit": "filled",
         }
-        if intent_states != expected:
-            raise TrustedRuntimeError(
-                "validated lifecycle intent states are incomplete"
+        digest_values = (
+            payload.get("artifact_bundle_sha256"),
+            payload.get("local_truth_sha256"),
+        )
+        preserved_valid = (
+            preserved.return_code == 0
+            and payload.get("status") == "PRESERVED_PAPER_EXECUTION_PATH_VERIFIED"
+            and payload.get("run_id") == PRESERVED_PAPER_VALIDATION_RUN_ID
+            and payload.get("paper_host") == PAPER_HOST
+            and payload.get("flat") is True
+            and payload.get("owned_open_orders") == 0
+            and str(payload.get("owned_position_quantity")) in {"0", "0.0"}
+            and payload.get("unresolved_intents") == 0
+            and payload.get("unowned_objects_modified") == 0
+            and payload.get("fresh_broker_reconciliation_required") is True
+            and payload.get("broker_clients_created") == 0
+            and payload.get("broker_mutations") == 0
+            and payload.get("orders_submitted") == 0
+            and payload.get("secret_values_included") is False
+            and intent_states == expected
+            and all(
+                isinstance(value, str)
+                and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+                for value in digest_values
+            )
+        )
+        if not preserved_valid:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="PRESERVED_PAPER_LIFECYCLE_NOT_VERIFIED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow=PRESERVED_PAPER_VALIDATION_WORKFLOW,
+                credentials_read=fresh_preflight.credentials_read,
+                broker_clients_created=fresh_preflight.broker_clients_created,
+                orders_submitted=0,
+                execution_profile=PAPER_VALIDATION_PROFILE,
+                effective_risk_stage=fresh_preflight.effective_risk_stage,
+                risk_policy_sha256=fresh_preflight.risk_policy_sha256,
+                risk_budget_snapshot_sha256=(
+                    fresh_preflight.risk_budget_snapshot_sha256
+                ),
             )
         return TrustedPhaseResult(
             phase=phase,
             status="TRUSTED_TRANSITION_READY",
-            reason_code="PAPER_LIFECYCLE_AND_RESTART_VALIDATED",
+            reason_code="PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED",
             observed_at_utc=now,
             source_state=state,
             target_state=AutonomyState.DETERMINISTIC_CANARY_READY,
@@ -1969,11 +2089,18 @@ class ProductionPhaseRunner:
                 "restart_reconciliation_passed": True,
                 "zero_unowned_mutations": True,
             },
-            workflow="paper-validate-execution+paper-validate-restart",
-            credentials_read=True,
-            broker_clients_created=None,
-            orders_submitted=int(payload.get("orders_submitted", 0)),
+            workflow=(
+                "paper-preflight+" + PRESERVED_PAPER_VALIDATION_WORKFLOW
+            ),
+            credentials_read=fresh_preflight.credentials_read,
+            broker_clients_created=fresh_preflight.broker_clients_created,
+            orders_submitted=0,
             execution_profile=PAPER_VALIDATION_PROFILE,
+            effective_risk_stage=fresh_preflight.effective_risk_stage,
+            risk_policy_sha256=fresh_preflight.risk_policy_sha256,
+            risk_budget_snapshot_sha256=(
+                fresh_preflight.risk_budget_snapshot_sha256
+            ),
         )
 
     def _run_learning(

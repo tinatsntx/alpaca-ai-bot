@@ -12,11 +12,17 @@ $stateRoot = Join-Path $RepositoryRoot "runtime"
 $taskPath = "\AlpacaAdaptivePaperV4\"
 $taskNames = @("Premarket", "Session", "SessionEnd", "Nightly", "Weekly", "Watchdog")
 
-if (Test-Path -LiteralPath $python -PathType Leaf) {
-    & $python -m alpaca_bot.autonomy_service --state-root $stateRoot record-tasks-uninstalled
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw "The repository virtual environment is required for fail-closed removal."
+}
+Push-Location -LiteralPath $RepositoryRoot
+try {
+    & $python -m alpaca_bot.autonomy_service --state-root $stateRoot prepare-tasks-uninstall
     if ($LASTEXITCODE -ne 0) {
-        throw "The autonomy service could not record the fail-closed task removal."
+        throw "The autonomy service could not enter fail-closed task removal."
     }
+} finally {
+    Pop-Location
 }
 
 foreach ($taskName in $taskNames) {
@@ -25,6 +31,20 @@ foreach ($taskName in $taskNames) {
         Disable-ScheduledTask -TaskPath $taskPath -TaskName $taskName | Out-Null
         Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Confirm:$false
     }
+}
+$remaining = @(Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue)
+if ($remaining.Count -ne 0) {
+    throw "Task removal is incomplete; NOT_INSTALLED evidence was not recorded."
+}
+
+Push-Location -LiteralPath $RepositoryRoot
+try {
+    & $python -m alpaca_bot.autonomy_service --state-root $stateRoot record-tasks-uninstalled
+    if ($LASTEXITCODE -ne 0) {
+        throw "The autonomy service could not prove and record completed task removal."
+    }
+} finally {
+    Pop-Location
 }
 
 Write-Output "The exact paper-autonomy task set was removed. Credentials and durable evidence were retained."

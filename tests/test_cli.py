@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -817,9 +818,104 @@ class CliTests(unittest.TestCase):
         self.assertEqual("CREDENTIAL_ROTATION_REQUIRED", payload["reason_code"])
         composition.assert_not_called()
 
+    def test_invalid_risk_capital_ceiling_blocks_before_client_construction(self) -> None:
+        path = self.env_file(
+            "ALPACA_API_KEY=rotated-key\n"
+            "ALPACA_SECRET_KEY=rotated-secret\n"
+            "AAB4_CREDENTIALS_ROTATED=true\n"
+            "AAB4_PAPER_RISK_CAPITAL_CEILING=not-a-number\n"
+        )
+        with patch(
+            "alpaca_bot.broker.AlpacaPaperPreflightClient",
+            side_effect=AssertionError("invalid ceiling constructed a broker client"),
+        ):
+            code, payload = self.run_cli(
+                "paper-preflight",
+                "--profile",
+                "canary",
+                "--env-file",
+                str(path),
+            )
+        self.assertEqual(cli.EXIT_BLOCKED, code)
+        self.assertEqual("PAPER_RISK_CAPITAL_CEILING_INVALID", payload["reason_code"])
+        self.assertEqual(0, payload["orders_submitted"])
+
+    def test_preserved_validation_artifacts_are_code_pinned_and_tamper_evident(
+        self,
+    ) -> None:
+        bundle = cli._load_pinned_preserved_validation_artifacts()
+        self.assertEqual(
+            "20bde9421b170453caafe62418664e5f85cf9e2e8f4be7a4640e0c2980ca5c32",
+            bundle["artifact_bundle_sha256"],
+        )
+        copied_root = Path(self.temp.name) / "tampered-repository"
+        for relative in cli._PRESERVED_PAPER_VALIDATION_ARTIFACTS:
+            source = ROOT / relative
+            destination = copied_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        target = copied_root / "artifacts" / "paper-runs" / "validated.json"
+        target.write_bytes(target.read_bytes() + b" ")
+        with self.assertRaises(cli.CliBlocked) as raised:
+            cli._load_pinned_preserved_validation_artifacts(copied_root)
+        self.assertEqual(
+            "PRESERVED_VALIDATION_EVIDENCE_INVALID",
+            raised.exception.reason_code,
+        )
+
+    def test_preserved_validation_command_is_local_only_and_zero_order(self) -> None:
+        database = self.state_root / "core.sqlite3"
+        database.parent.mkdir(parents=True)
+        database.touch()
+        lifecycle = {
+            "intent_states": {
+                "nonmarketable_probe": "canceled",
+                "fillable_entry": "filled",
+                "owned_exit": "filled",
+            }
+        }
+
+        class FakeStore:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+
+            def __enter__(self) -> "FakeStore":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with patch.object(
+            cli,
+            "_load_pinned_preserved_validation_artifacts",
+            return_value={
+                "documents": {
+                    "artifacts/audits/post_rebuild_paper_lifecycle.json": lifecycle
+                },
+                "artifact_bundle_sha256": "a" * 64,
+            },
+        ), patch.object(
+            cli,
+            "_verify_preserved_validation_local_truth",
+            return_value="b" * 64,
+        ), patch(
+            "alpaca_bot.storage.CoreStore",
+            FakeStore,
+        ), patch(
+            "alpaca_bot.broker.AlpacaPaperPreflightClient",
+            side_effect=AssertionError("local verifier constructed a broker client"),
+        ):
+            code, payload = self.run_cli("paper-verify-preserved-validation")
+        self.assertEqual(0, code)
+        self.assertEqual("PRESERVED_PAPER_EXECUTION_PATH_VERIFIED", payload["status"])
+        self.assertEqual(0, payload["broker_clients_created"])
+        self.assertEqual(0, payload["broker_mutations"])
+        self.assertEqual(0, payload["orders_submitted"])
+
     def test_paper_preflight_proves_all_read_only_integration_gates(self) -> None:
         from alpaca_bot.broker import FakeBroker
         from alpaca_bot.domain import RuntimeMode
+        from alpaca_bot.percent_equity_risk import paper_canary_policy
         from alpaca_bot.safety import AccountEnrollmentManager
         from alpaca_bot.storage import CoreStore
 
@@ -872,6 +968,18 @@ class CliTests(unittest.TestCase):
         iex_probe.probe.return_value = iex_health
         trade_observer = Mock()
         trade_observer.observe.return_value = trade_health
+        canary_policy = paper_canary_policy()
+        risk_snapshot = SimpleNamespace(
+            policy=canary_policy,
+            account_reconciled=True,
+            broker_state_consistent=True,
+            trading_blocked=False,
+            account_blocked=False,
+            paper_risk_capital_ceiling=None,
+            snapshot_sha256="f" * 64,
+        )
+        risk_source = Mock()
+        risk_source.capture_and_persist_startup.return_value = risk_snapshot
         env_path = self.env_file(
             "ALPACA_API_KEY=rotated-preflight-key\n"
             "ALPACA_SECRET_KEY=rotated-preflight-secret\n"
@@ -892,12 +1000,15 @@ class CliTests(unittest.TestCase):
         ), patch(
             "alpaca_bot.paper_streams.AlpacaPaperTradeUpdatesObserver",
             return_value=trade_observer,
+        ), patch(
+            "alpaca_bot.production_risk.ProductionPaperRiskSnapshotSource",
+            return_value=risk_source,
         ):
             calendar_constructor.return_value.calendar.return_value = calendar
             code, payload = self.run_cli(
                 "paper-preflight",
                 "--profile",
-                "smoke",
+                "canary",
                 "--symbol",
                 "SPY",
                 "--stream-ttl-seconds",
@@ -910,6 +1021,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual("PASSED", payload["status"])
         self.assertTrue(all(gate["passed"] for gate in payload["gates"]))
         self.assertEqual(0, payload["orders_submitted"])
+        self.assertEqual("FROZEN_V1", payload["strategy_specification"])
+        self.assertEqual(canary_policy.policy_sha256, payload["risk_policy_sha256"])
+        self.assertEqual("f" * 64, payload["risk_budget_snapshot_sha256"])
+        self.assertFalse(payload["live_endpoint_reachable"])
+        self.assertTrue(payload["fresh_broker_reconciliation"])
+        risk_source.capture_and_persist_startup.assert_called_once_with(
+            official_session,
+            canary_policy,
+        )
         with CoreStore(database) as store:
             receipts = store.audit_events("paper_read_only_preflight_passed")
             unfrozen = store.audit_events("execution_unfrozen")
