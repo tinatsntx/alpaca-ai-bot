@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "observed_at_utc": "2026-07-21T20:41:32Z",
+  "secret_values_included": false,
+  "repository": {
+    "name_with_owner": "tinatsntx/alpaca-ai-bot",
+    "url": "https://github.com/tinatsntx/alpaca-ai-bot",
+    "visibility": "PRIVATE",
+    "default_branch": "main",
+    "viewer_permission": "ADMIN"
+  },
+  "baseline": {
+    "validation_run_id": "pval_20260721T135314Z_09802ddd8d06",
+    "commit": "25e2dfc12b3b18067d4ebcf08ad52b607859458e",
+    "tree": "5f139ae969a297f99d196055c7388a157a663cb5",
+    "tag": "pval-20260721T135314Z-09802ddd8d06-sanitized-reconstruction",
+    "tag_object": "0fadb245094c59b57dbcd3b524937ff4a4abfc52",
+    "tag_kind": "SANITIZED_RECONSTRUCTION",
+    "exact_validated_tree_tagged": false,
+    "exact_archive_verified_separately": true,
+    "qualification": "Decision-journal material was excluded and Git-governance files were added; this tag is not the exact validated tree tag."
+  },
+  "feature_snapshot": {
+    "branch": "feat/percent-equity-risk-v8",
+    "published_commit": "71bf8a55140a2fbd585fc5c12ebac365706beac9",
+    "published_tree": "e40ccf886d54360694d2eb1a286ceacecf01c7d8",
+    "remote_branch_matches_published_commit": true,
+    "draft_pull_request": 1,
+    "reviewed_correction_commit": "fe0cf92793859094bb81780525d55f6f83e8ea95",
+    "reviewed_correction_tree": "d3d4f81eaa702094f2b2c5abbaa1256f9a144a62",
+    "remote_branch_matches_reviewed_correction": true,
+    "independent_critical_high_findings_open": 0,
+    "local_untracked_governance_audit_files": 3
+  },
+  "tracked_data_boundary": {
+    "tracked_secret_or_runtime_path_matches": [
+      ".env.example"
+    ],
+    "real_env_tracked": false,
+    "private_application_text_tracked": false,
+    "logs_tracked": false,
+    "runtime_state_tracked": false,
+    "database_classes_tracked": false,
+    "ignored_local_paths_observed_without_reading_values": [
+      ".env",
+      "x application.txt",
+      "logs/",
+      "runtime/"
+    ],
+    "actions_secret_count": 0,
+    "actions_variable_count": 0
+  },
+  "repository_preflight": {
+    "source": "github_actions_run_29866599672",
+    "schema_version": 1,
+    "offline": true,
+    "scope": "WORKTREE_AND_TRACKED_SET",
+    "candidate_files_scanned": 179,
+    "finding_count": 0,
+    "private_paths_present_but_excluded": [],
+    "secret_values_included": false,
+    "status": "PASSED"
+  },
+  "ci": {
+    "workflow": "Offline safety CI",
+    "run_id": 29866599672,
+    "job_id": 88756293472,
+    "head_sha": "fe0cf92793859094bb81780525d55f6f83e8ea95",
+    "conclusion": "SUCCESS",
+    "offline_tests_passed": 559,
+    "offline_tests_failed": 0,
+    "static_authority_guard": "PASSED",
+    "deterministic_replay": "PASSED_NETWORK_CALLS_0"
+  },
+  "history_limitations": {
+    "sanitized_baseline_contains_local_username_path_fragments": true,
+    "affected_document_count": 3,
+    "current_feature_tree_contains_local_username_path_fragments": false,
+    "history_rewritten": false,
+    "reason_history_not_rewritten": "Preserve the baseline object identity and accurately qualified immutable tag; retained text is a local machine path, not a credential value."
+  },
+  "runtime_git_authority": "NONE",
+  "status": "REPOSITORY_INITIALIZED_PRIVATE_BASELINE_PRESERVED",
+  "remaining_gate": "V8 is independently reviewed and protected CI is green; PR finalization and merge remain."
+}
