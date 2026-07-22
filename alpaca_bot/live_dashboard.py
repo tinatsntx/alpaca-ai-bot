@@ -18,6 +18,7 @@ from typing import Mapping, Sequence
 from .cli import _status_payload
 from .dashboard import DashboardState, build_server
 from .evaluation_runner import EvaluationRunnerError, load_latest_evaluation
+from .path_identity import canonical_path, path_has_link_component
 from .production_session_market_data import (
     HYBRID_MODE,
     ProductionSessionMarketDataError,
@@ -30,20 +31,7 @@ def _absolute_without_resolution(path: Path) -> Path:
 
 
 def _path_has_link_component(path: Path) -> bool:
-    candidate = _absolute_without_resolution(path)
-    for component in tuple(reversed(candidate.parents)) + (candidate,):
-        try:
-            component.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return True
-        if component.is_symlink():
-            return True
-        is_junction = getattr(component, "is_junction", None)
-        if callable(is_junction) and is_junction():
-            return True
-    return False
+    return path_has_link_component(path)
 
 
 def _invalid_evaluation_projection() -> Mapping[str, object]:
@@ -163,14 +151,15 @@ def _evaluation_projection(state_root: Path) -> Mapping[str, object] | None:
 def build_live_state(state_root: Path) -> DashboardState:
     """Build a last-known-good dashboard view backed by local runtime files."""
 
-    root = _absolute_without_resolution(state_root)
-    if _path_has_link_component(root):
+    selected_root = _absolute_without_resolution(state_root)
+    if _path_has_link_component(selected_root):
         invalid = {
             "status": "EVIDENCE_INVALID",
             "reason_code": "STATE_ROOT_LINK_FORBIDDEN",
             "evaluation": dict(_invalid_evaluation_projection()),
         }
         return DashboardState(snapshot=invalid, snapshot_loader=lambda: invalid)
+    root = canonical_path(selected_root)
 
     def load() -> dict[str, object]:
         payload = _status_payload(root)

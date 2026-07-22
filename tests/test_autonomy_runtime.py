@@ -973,7 +973,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 api_key="TEST_PAPER_KEY",
                 secret_key="TEST_PAPER_SECRET",
             )
-            risk_store_constructor.assert_called_once_with(self.state / "core.sqlite3")
+            risk_store_constructor.assert_called_once_with(
+                self.state.resolve() / "core.sqlite3"
+            )
             risk_source_constructor.assert_called_once()
             trade_observer_constructor.assert_called_once()
             trade_poller_constructor.assert_called_once_with(

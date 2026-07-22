@@ -53,6 +53,7 @@ from .historical_capture import (
     STRATEGY_ID,
 )
 from .live_shadow import REGIME_FEATURE_VERSION, RELATIVE_VOLUME_FEATURE_VERSION
+from .path_identity import absolute_path, canonical_path, path_has_link_component
 from .research import load_research_report
 from .scalable_historical_capture import (
     BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS,
@@ -220,7 +221,10 @@ def _content_sha256(value: object) -> str:
 
 
 def _absolute_without_links(path: Path) -> Path:
-    return Path(os.path.abspath(os.fspath(path)))
+    selected = absolute_path(path)
+    if path_has_link_component(selected):
+        raise AutomatedResearchError("filesystem links and reparse points are forbidden")
+    return canonical_path(selected)
 
 
 def _read_direct_file(
