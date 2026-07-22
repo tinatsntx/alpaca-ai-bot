@@ -1,13 +1,13 @@
 # Controlled Alpaca paper execution validation
 
-The post-rebuild paper execution path is provider-validated for broker plumbing. Legacy generic strategy commands remain safe blockers; the separate autonomous phase/session path is implemented but inactive until its exact one-time acknowledgement, installed-task evidence, and machine gates exist. The validation-only path is composed from the fixed paper adapter, bounded trade-update/IEX observers, startup reconciliation, signed short-lived authority, deterministic owned intents, exact-owner cancel/exit behavior, and fresh-process restart reporting. This proof does not validate strategy edge or unattended operation.
+The post-rebuild paper execution path is provider-validated for broker plumbing. Legacy generic strategy commands remain safe blockers; the separate autonomous phase/session path is implemented and its exact one-time acknowledgement plus installed-task evidence now exist, while every runtime machine gate remains mandatory. The validation-only path is composed from the fixed paper adapter, bounded trade-update/IEX observers, startup reconciliation, signed short-lived authority, deterministic owned intents, exact-owner cancel/exit behavior, and fresh-process restart reporting. This proof does not validate strategy edge or unattended operation.
 
 ## Machine-readable preflight requirements
 
 - Explicit mode is one of `alpaca_paper_smoke`, `alpaca_paper_canary`, `alpaca_paper_bounded`.
 - Exact trading host equals `https://paper-api.alpaca.markets` at settings, adapter, and outbound transport layers.
 - No URL override or generic broker destination exists.
-- `AAB4_CREDENTIALS_ROTATED=true` is a truthful credential-rotation attestation. It is not the separate autonomous-paper acknowledgement, which remains absent.
+- `AAB4_CREDENTIALS_ROTATED=true` is a truthful credential-rotation attestation. It is separate from the autonomous-paper acknowledgement and grants no order authority by itself.
 - Credential categories are present but values are never printed.
 - Full expected paper account ID matches broker truth.
 - Dedicated account, account response, zero unexplained orders/positions, local integrity, and startup reconciliation all pass.

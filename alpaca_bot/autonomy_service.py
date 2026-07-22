@@ -43,7 +43,7 @@ from .autonomy import (
     active_production_paper_risk_profile,
 )
 from .percent_equity_risk import paper_canary_policy, paper_standard_policy
-from .scheduler import JobOverlap, LocalScheduler
+from .scheduler import JobOverlap, LocalScheduler, SESSION_WORKER_LEASE_TTL
 
 
 UTC = timezone.utc
@@ -414,13 +414,20 @@ class AutonomyService:
             # Lazy import preserves a broker-free/read-only import boundary for
             # status and bootstrap.  The production runner itself invokes only
             # fixed local CLI workflows and never accepts external gate facts.
-            from .autonomy_runtime import ProductionPhaseRunner
+            from .autonomy_runtime import (
+                AutonomyOwnedResearchWorkflowInvoker,
+                ProductionPhaseRunner,
+            )
 
             phase_runner = ProductionPhaseRunner(
                 state_root=self.paths.state_root,
                 repository_root=REPOSITORY_ROOT,
                 now=self._now,
                 controller=self.controller,
+                invoker=AutonomyOwnedResearchWorkflowInvoker(
+                    repository_root=REPOSITORY_ROOT,
+                    state_root=self.paths.state_root,
+                ),
             )
         self.phase_runner = phase_runner
 
@@ -798,6 +805,7 @@ class AutonomyService:
         *,
         phase_work: Mapping[str, object],
         scheduler_active: bool,
+        session_worker_active: bool,
     ) -> dict[str, object]:
         receipt = phase_work.get("latest_receipt")
         by_phase = phase_work.get("latest_receipts_by_phase")
@@ -843,14 +851,14 @@ class AutonomyService:
             is not None
             and receipt.get("percentage_risk_authority") is True
         )
-        operational_proven = bool(
-            scheduler_active
-            and phase_work.get("integrity_ok") is True
+        durable_lifecycle_proven = bool(
+            phase_work.get("integrity_ok") is True
             and isinstance(receipt, Mapping)
             and receipt.get("producer_id") == "AAB4_TRUSTED_PHASE_RUNTIME_V1"
             and receipt.get("policy_hash") == POLICY_HASH
             and receipt.get("phase") == "session"
-            and receipt.get("full_autonomy_proven") is True
+            and receipt.get("status") == "TRUSTED_SESSION_COMPLETE"
+            and receipt.get("durable_lifecycle_proven") is True
             and receipt.get("execution_profile") == INITIAL_CANARY_PROFILE_ID
             and percentage_risk_proven
             and receipt.get("github_runtime_authority") == GITHUB_RUNTIME_AUTHORITY
@@ -858,21 +866,23 @@ class AutonomyService:
             and receipt.get("automatic_source_mutation") is False
             and receipt.get("automatic_pr_merge") is False
         )
-        current_session_active = (
-            bool(
-                operational_proven
-                and receipt.get("execution_lease_active") is True
-                and fresh
-            )
-            if isinstance(receipt, Mapping)
-            else False
-        )
+        current_session_active = bool(scheduler_active and session_worker_active)
         return {
-            "status": "ACTIVE" if operational_proven else "NOT_PROVEN",
-            "proven": operational_proven,
-            "operational_readiness_proven": operational_proven,
+            "status": (
+                "ACTIVE"
+                if current_session_active and durable_lifecycle_proven
+                else "RUNNING"
+                if current_session_active
+                else "LIFECYCLE_PROVEN"
+                if durable_lifecycle_proven
+                else "NOT_PROVEN"
+            ),
+            "proven": durable_lifecycle_proven,
+            "durable_lifecycle_proven": durable_lifecycle_proven,
+            "operational_readiness_proven": durable_lifecycle_proven,
             "current_session_active": current_session_active,
             "fresh_execution_lease_receipt": current_session_active,
+            "session_worker_lease_active": current_session_active,
             "effective_risk_stage": (
                 receipt_risk_stage if risk_policy_bound else "PAPER_CANARY"
             ),
@@ -883,16 +893,19 @@ class AutonomyService:
             ),
             "risk_policy_bound": risk_policy_bound,
             "current_risk_budget_and_percentage_decision_proven": (
-                percentage_risk_proven and fresh
+                percentage_risk_proven and fresh and current_session_active
             ),
             "reason_code": (
                 "FULL_AUTONOMY_ACTIVE"
-                if operational_proven
+                if current_session_active and durable_lifecycle_proven
                 else (
-                    "CURRENT_RISK_BUDGET_AND_PERCENTAGE_DECISION_NOT_PROVEN"
-                    if isinstance(receipt, Mapping)
-                    and receipt.get("full_autonomy_proven") is True
-                    else "SESSION_ENGINE_AND_ACTIVE_LEASE_NOT_PROVEN"
+                    "SESSION_WORKER_ACTIVE_LIFECYCLE_NOT_YET_PROVEN"
+                    if current_session_active
+                    else (
+                        "FULL_LIFECYCLE_PROVEN_WORKER_IDLE"
+                        if durable_lifecycle_proven
+                        else "SESSION_ENGINE_AND_ACTIVE_LEASE_NOT_PROVEN"
+                    )
                 )
             ),
         }
@@ -917,9 +930,27 @@ class AutonomyService:
         full_autonomy = self._full_autonomy_status(
             phase_work=phase_work,
             scheduler_active=control_plane_active,
+            session_worker_active=(
+                executor_worker.get("active") is True
+                and controller_status.state
+                in {
+                    AutonomyState.DETERMINISTIC_CANARY_READY,
+                    AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                    AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                    AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                    AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                    AutonomyState.NO_NEW_ENTRIES,
+                    AutonomyState.RECONCILE,
+                    AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                }
+            ),
         )
         full_autonomy_active = full_autonomy["proven"] is True
         current_session_active = full_autonomy["current_session_active"] is True
+        current_risk_authority = (
+            full_autonomy["current_risk_budget_and_percentage_decision_proven"]
+            is True
+        )
         active_risk_stage = str(full_autonomy["effective_risk_stage"])
         active_risk_policy_sha256 = str(full_autonomy["risk_policy_sha256"])
         state = controller_status.state
@@ -941,47 +972,39 @@ class AutonomyService:
             AutonomyState.ADAPTIVE_CANARY_ACTIVE,
             AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
         }
+        entry_capable_state = state in {
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }
+        paper_authority_active = bool(
+            current_session_active
+            and current_risk_authority
+            and entry_capable_state
+        )
         paper_authority = (
             f"ENABLED_{active_risk_stage}_FIXED_FRACTIONAL_STOP_RISK"
-            if current_session_active
+            if paper_authority_active
             else controller_status.paper_order_authority
         )
         if not control_plane_active:
             paper_authority = "DISABLED_AUTOMATION_NOT_HEALTHY"
-        elif (
-            state
-            in {
-                AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
-                AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
-                AutonomyState.ADAPTIVE_CANARY_ACTIVE,
-                AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
-            }
-            and not current_session_active
-        ):
+        elif entry_capable_state and not paper_authority_active:
             paper_authority = (
                 "DISABLED_CURRENT_RISK_SNAPSHOT_OR_DECISION_NOT_PROVEN"
-                if full_autonomy_active
+                if current_session_active or full_autonomy_active
                 else "DISABLED_FULL_AUTONOMY_NOT_PROVEN"
             )
         latest_receipt = phase_work.get("latest_receipt")
         latest = latest_receipt if isinstance(latest_receipt, Mapping) else {}
-        receipts_by_phase = phase_work.get("latest_receipts_by_phase")
-        session_receipt = (
-            receipts_by_phase.get("session")
-            if isinstance(receipts_by_phase, Mapping)
-            else None
-        )
-        execution_receipt = (
-            session_receipt if isinstance(session_receipt, Mapping) else latest
-        )
         active_risk_profile = active_production_paper_risk_profile(
             active_risk_stage=active_risk_stage,
             risk_policy_sha256=active_risk_policy_sha256,
         )
         current_execution_profile = (
             str(active_risk_profile["current_risk_profile_id"])
-            if current_session_active
-            and execution_receipt.get("execution_profile") == INITIAL_CANARY_PROFILE_ID
+            if paper_authority_active
             else "NO_ORDER_AUTHORITY"
         )
         payload = {
@@ -993,36 +1016,40 @@ class AutonomyService:
             else "AWAITING_MACHINE_EVIDENCE",
             "deterministic_canary": (
                 "ACTIVE_AUTONOMOUS_PAPER"
-                if deterministic_active and full_autonomy_active
+                if deterministic_active and current_session_active
                 else (
-                    "READY"
+                    "RUNNING_AWAITING_CANDIDATE"
                     if state is AutonomyState.DETERMINISTIC_CANARY_READY
+                    and current_session_active
                     else (
-                        "BOOTSTRAP_REQUIRED"
-                        if state is AutonomyState.BOOTSTRAP_REQUIRED
-                        else "NOT_ACTIVE"
+                        "READY"
+                        if state is AutonomyState.DETERMINISTIC_CANARY_READY
+                        else (
+                            "BOOTSTRAP_REQUIRED"
+                            if state is AutonomyState.BOOTSTRAP_REQUIRED
+                            else "NOT_ACTIVE"
+                        )
                     )
                 )
             ),
             "adaptive_shadow": "ACTIVE"
-            if adaptive_shadow and full_autonomy_active
+            if adaptive_shadow and current_session_active
             else "NOT_ACTIVE",
-            "adaptive_champion": (
-                "ACTIVE"
-                if state is AutonomyState.BOUNDED_ADAPTIVE_CHAMPION
-                and full_autonomy_active
-                else "SHADOW_ONLY"
-            ),
+            "adaptive_champion": "NO_TRADE",
             "autonomous_scheduler": (
                 "ACTIVE"
-                if full_autonomy_active
+                if current_session_active
                 else (
-                    "CONTROL_PLANE_ACTIVE_FULL_AUTONOMY_NOT_PROVEN"
-                    if control_plane_active
+                    "CONTROL_PLANE_ACTIVE_LIFECYCLE_PROVEN_IDLE"
+                    if control_plane_active and full_autonomy_active
                     else (
-                        "INSTALLED_NOT_ACTIVE"
-                        if task_status["status"] == "INSTALLED"
-                        else task_status["status"]
+                        "CONTROL_PLANE_ACTIVE_FULL_AUTONOMY_NOT_PROVEN"
+                        if control_plane_active
+                        else (
+                            "INSTALLED_NOT_ACTIVE"
+                            if task_status["status"] == "INSTALLED"
+                            else task_status["status"]
+                        )
                     )
                 )
             ),
@@ -1031,6 +1058,9 @@ class AutonomyService:
             "risk_policy_sha256": active_risk_policy_sha256,
             "live_money_authority": LIVE_MONEY_AUTHORITY,
             "edge_claim": "NO_EDGE_CLAIM",
+            # Normalize the public status label without changing the durable
+            # controller policy hash, whose legacy field is sealed as NONE.
+            "strategy_edge_claim": "NO_EDGE_CLAIM",
             "execution_profiles": {
                 "current_authorized_profile": current_execution_profile,
                 "broker_plumbing_validation": {
@@ -1048,7 +1078,7 @@ class AutonomyService:
                     "percentage_risk_decision_required": True,
                     "permanent_production_sizing": False,
                     "currently_authorized": (
-                        current_session_active
+                        paper_authority_active
                         and active_risk_stage == "PAPER_CANARY"
                     ),
                 },
@@ -1336,9 +1366,69 @@ class AutonomyService:
             raise AutonomyServiceError(
                 "external transition evidence is disabled; trusted workflows produce receipts"
             )
+        if phase in {"session", "watchdog"}:
+            worker = self._scheduler_executor_worker_status()
+            worker_state = self.controller.status().state
+            if worker.get("active") is True and worker_state in {
+                AutonomyState.DETERMINISTIC_CANARY_READY,
+                AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                AutonomyState.NO_NEW_ENTRIES,
+                AutonomyState.RECONCILE,
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            }:
+                if not self._integrity_ok():
+                    raise AutonomyServiceError("durable state integrity check failed")
+                self._require_current_windows_runtime_contract()
+                job_id = str(worker.get("job_id", ""))
+                healthy = {
+                    "status": "SESSION_WORKER_HEALTHY",
+                    "reason_code": "FENCED_SESSION_WORKER_ALREADY_ACTIVE",
+                    "state": self.controller.status().state.value,
+                    "state_integrity_verified": True,
+                    "credentials_read": False,
+                    "broker_clients_created": 0,
+                    "orders_submitted": 0,
+                    "execution_lease_active": True,
+                    "durable_lifecycle_proven": False,
+                }
+                self._write_heartbeat(phase=phase, job_id=job_id, result=healthy)
+                payload = {
+                    "schema_version": 1,
+                    "phase": phase,
+                    "job_id": job_id,
+                    "job_status": "running",
+                    "reused": True,
+                    "result": healthy,
+                    "paper_host": PAPER_HOST,
+                    "live_money_authority": LIVE_MONEY_AUTHORITY,
+                    "broker_clients_created": 0,
+                    "orders_submitted": 0,
+                }
+                self.status()
+                return payload
         initial = self.controller.status()
         invocation_key = f"r{initial.revision}_{initial.state.value.lower()}"
-        job_name = f"autonomy_{phase.replace('-', '_')}_{invocation_key}"
+        recovery_worker = bool(
+            phase == "watchdog"
+            and initial.state
+            in {
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                AutonomyState.DETERMINISTIC_CANARY_READY,
+                AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                AutonomyState.NO_NEW_ENTRIES,
+                AutonomyState.RECONCILE,
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            }
+        )
+        job_phase = "session_recovery" if recovery_worker else phase.replace("-", "_")
+        job_name = f"autonomy_{job_phase}_{invocation_key}"
         lane = "research" if phase in {"nightly", "weekly"} else "executor"
         scheduled = scheduled_for_utc or self._stable_slot(phase)
 
@@ -1347,106 +1437,129 @@ class AutonomyService:
                 raise AutonomyServiceError("durable state integrity check failed")
             self._require_current_windows_runtime_contract()
             bootstrap_advanced = False
-            if phase in {"premarket", "watchdog"}:
+            if phase in {"premarket", "session", "watchdog"}:
                 bootstrap_advanced = self._bootstrap_transition_if_ready()
-            current = self.controller.status()
             run_method = getattr(self.phase_runner, "run_phase", None)
             if not callable(run_method):
                 raise AutonomyServiceError("trusted phase runner is unavailable")
-            try:
-                trusted = run_method(
-                    phase,
-                    state=current.state,
-                    scheduled_for_utc=scheduled,
-                )
-            except Exception as exc:
-                if current.state not in {
-                    AutonomyState.BOOTSTRAP_REQUIRED,
-                    AutonomyState.READ_ONLY_PREFLIGHT,
-                    AutonomyState.PAPER_LIFECYCLE_VALIDATION,
-                    AutonomyState.DETERMINISTIC_CANARY_READY,
-                    AutonomyState.NO_NEW_ENTRIES,
-                    AutonomyState.RECONCILE,
-                    AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
-                    AutonomyState.SAFE_DISABLED_STATE,
-                }:
-                    self.controller.trip_safety(
-                        reason_code="TRUSTED_PHASE_WORKFLOW_FAILED",
+            transitions = 0
+            while True:
+                current = self.controller.status()
+                try:
+                    trusted = run_method(
+                        phase,
+                        state=current.state,
+                        scheduled_for_utc=scheduled,
+                    )
+                except Exception as exc:
+                    if current.state not in {
+                        AutonomyState.BOOTSTRAP_REQUIRED,
+                        AutonomyState.READ_ONLY_PREFLIGHT,
+                        AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                        AutonomyState.DETERMINISTIC_CANARY_READY,
+                        AutonomyState.NO_NEW_ENTRIES,
+                        AutonomyState.RECONCILE,
+                        AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                        AutonomyState.SAFE_DISABLED_STATE,
+                    }:
+                        self.controller.trip_safety(
+                            reason_code="TRUSTED_PHASE_WORKFLOW_FAILED",
+                            facts={
+                                "safety_failure_detected": True,
+                                "trusted_phase_workflow_valid": False,
+                            },
+                        )
+                    raise AutonomyServiceError(
+                        f"trusted phase workflow failed ({type(exc).__name__})"
+                    ) from None
+                source_state = getattr(trusted, "source_state", None)
+                if source_state is not current.state:
+                    raise AutonomyServiceError("trusted phase result source state is stale")
+                target = getattr(trusted, "target_state", None)
+                facts = getattr(trusted, "transition_facts", None)
+                if getattr(trusted, "safety_trip", False) is True:
+                    next_status = self.controller.trip_safety(
+                        reason_code=str(getattr(trusted, "reason_code")),
                         facts={
                             "safety_failure_detected": True,
                             "trusted_phase_workflow_valid": False,
                         },
                     )
-                raise AutonomyServiceError(
-                    f"trusted phase workflow failed ({type(exc).__name__})"
-                ) from None
-            source_state = getattr(trusted, "source_state", None)
-            if source_state is not current.state:
-                raise AutonomyServiceError("trusted phase result source state is stale")
-            target = getattr(trusted, "target_state", None)
-            facts = getattr(trusted, "transition_facts", None)
-            if getattr(trusted, "safety_trip", False) is True:
-                next_status = self.controller.trip_safety(
-                    reason_code=str(getattr(trusted, "reason_code")),
-                    facts={
-                        "safety_failure_detected": True,
-                        "trusted_phase_workflow_valid": False,
-                    },
+                elif target is not None:
+                    if not isinstance(facts, Mapping) or not facts:
+                        raise AutonomyServiceError("trusted transition facts are missing")
+                    next_status = self.controller.transition(
+                        target,
+                        facts=facts,
+                        reason_code=str(getattr(trusted, "reason_code")),
+                    )
+                else:
+                    next_status = self.controller.status()
+                receipt = getattr(trusted, "receipt", None)
+                if not isinstance(receipt, Mapping):
+                    raise AutonomyServiceError("trusted phase receipt is missing")
+                result = {
+                    "status": str(getattr(trusted, "status", "BLOCKED_SAFE")),
+                    "reason_code": str(
+                        getattr(trusted, "reason_code", "TRUSTED_RESULT_INVALID")
+                    ),
+                    "bootstrap_advanced": bootstrap_advanced,
+                    "state": next_status.state.value,
+                    "revision": next_status.revision,
+                    "trusted_receipt_sha256": receipt.get("receipt_sha256"),
+                    "due_job_id": getattr(trusted, "due_job_id", None),
+                    "state_integrity_verified": True,
+                    "credentials_read": bool(
+                        getattr(trusted, "credentials_read", False)
+                    ),
+                    "broker_clients_created": getattr(
+                        trusted, "broker_clients_created", None
+                    ),
+                    "orders_submitted": getattr(trusted, "orders_submitted", None),
+                    "execution_lease_active": bool(
+                        getattr(trusted, "execution_lease_active", False)
+                    ),
+                    "full_autonomy_proven": bool(
+                        getattr(trusted, "full_autonomy_proven", False)
+                    ),
+                    "durable_lifecycle_proven": bool(
+                        getattr(trusted, "durable_lifecycle_proven", False)
+                    ),
+                    "execution_profile": str(
+                        getattr(trusted, "execution_profile", "NO_ORDER_AUTHORITY")
+                    ),
+                    "effective_risk_stage": str(
+                        getattr(trusted, "effective_risk_stage", "PAPER_CANARY")
+                    ),
+                    "risk_policy_sha256": getattr(
+                        trusted, "risk_policy_sha256", PAPER_CANARY_RISK_POLICY_HASH
+                    ),
+                    "risk_budget_snapshot_sha256": getattr(
+                        trusted, "risk_budget_snapshot_sha256", None
+                    ),
+                    "percentage_risk_decision_sha256": getattr(
+                        trusted, "percentage_risk_decision_sha256", None
+                    ),
+                    "percentage_risk_authority": bool(
+                        getattr(trusted, "percentage_risk_authority", False)
+                    ),
+                }
+                continue_session_startup = bool(
+                    phase in {"session", "watchdog"}
+                    and target is not None
+                    and next_status.state
+                    in {
+                        AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                        AutonomyState.DETERMINISTIC_CANARY_READY,
+                    }
                 )
-            elif target is not None:
-                if not isinstance(facts, Mapping) or not facts:
-                    raise AutonomyServiceError("trusted transition facts are missing")
-                next_status = self.controller.transition(
-                    target,
-                    facts=facts,
-                    reason_code=str(getattr(trusted, "reason_code")),
-                )
-            else:
-                next_status = self.controller.status()
-            receipt = getattr(trusted, "receipt", None)
-            if not isinstance(receipt, Mapping):
-                raise AutonomyServiceError("trusted phase receipt is missing")
-            result = {
-                "status": str(getattr(trusted, "status", "BLOCKED_SAFE")),
-                "reason_code": str(
-                    getattr(trusted, "reason_code", "TRUSTED_RESULT_INVALID")
-                ),
-                "bootstrap_advanced": bootstrap_advanced,
-                "state": next_status.state.value,
-                "revision": next_status.revision,
-                "trusted_receipt_sha256": receipt.get("receipt_sha256"),
-                "due_job_id": getattr(trusted, "due_job_id", None),
-                "state_integrity_verified": True,
-                "credentials_read": bool(getattr(trusted, "credentials_read", False)),
-                "broker_clients_created": getattr(
-                    trusted, "broker_clients_created", None
-                ),
-                "orders_submitted": getattr(trusted, "orders_submitted", None),
-                "execution_lease_active": bool(
-                    getattr(trusted, "execution_lease_active", False)
-                ),
-                "full_autonomy_proven": bool(
-                    getattr(trusted, "full_autonomy_proven", False)
-                ),
-                "execution_profile": str(
-                    getattr(trusted, "execution_profile", "NO_ORDER_AUTHORITY")
-                ),
-                "effective_risk_stage": str(
-                    getattr(trusted, "effective_risk_stage", "PAPER_CANARY")
-                ),
-                "risk_policy_sha256": getattr(
-                    trusted, "risk_policy_sha256", PAPER_CANARY_RISK_POLICY_HASH
-                ),
-                "risk_budget_snapshot_sha256": getattr(
-                    trusted, "risk_budget_snapshot_sha256", None
-                ),
-                "percentage_risk_decision_sha256": getattr(
-                    trusted, "percentage_risk_decision_sha256", None
-                ),
-                "percentage_risk_authority": bool(
-                    getattr(trusted, "percentage_risk_authority", False)
-                ),
-            }
+                if not continue_session_startup:
+                    break
+                transitions += 1
+                if transitions > 2:
+                    raise AutonomyServiceError(
+                        "session startup exceeded the fixed trusted transition bound"
+                    )
             self._write_heartbeat(phase=phase, job_id=job_id, result=result)
             return result
 
@@ -1456,7 +1569,11 @@ class AutonomyService:
             scheduled_for=scheduled,
             owner=f"autonomy-service-{os.getpid()}",
             handler=handler,
-            lease_ttl=timedelta(minutes=30),
+            lease_ttl=(
+                timedelta(minutes=30)
+                if lane == "research"
+                else SESSION_WORKER_LEASE_TTL
+            ),
             market_is_open=False,
         )
         payload = {

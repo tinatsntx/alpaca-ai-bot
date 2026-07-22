@@ -1,9 +1,9 @@
 """Build canonical meta-label training rows from immutable replay sessions.
 
-The dataset builder deliberately reuses the production price-only opening-range
+The dataset builder deliberately reuses the exact frozen context-gated V1
 strategy, fixed-risk replay path, and the predeclared ``base`` execution-cost
 scenario.  It never reads broker fills.  Each row has one fixed, numeric,
-point-in-time feature schema:
+point-in-time feature schema bound to the candidate's immutable anchor:
 
 ``breakout_distance_bps``
     Closed signal-bar close above the opening-range high, in basis points.
@@ -25,7 +25,7 @@ not make a label mature early.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
 import os
@@ -33,17 +33,31 @@ from pathlib import Path
 import tempfile
 from typing import Mapping, Sequence
 
-from .data import EventEnvelope
+from .data import EventEnvelope, MarketBar, canonical_sha256
 from .domain import TradeCandidate, canonical_json, require_utc
 from .fixture_io import LoadedReplay, load_replay_fixture
 from .learning import MetaAction
 from .meta_trainer import MetaObservation
-from .replay import BASE, ReplayClock, ReplayEngine, ReplayExecution
-from .research import ResearchTrade, _evaluate_trade_lifecycle
-from .strategy import PriceOnlyOpeningRangeStrategy, Regime
+from .replay import BASE, ReplayExecution
+from .research import (
+    IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
+    IMPUTED_ENTRY_MARK_FORBIDDEN,
+    IMPUTED_OUTCOME_MARK_FORBIDDEN,
+    REGULAR_SESSION_OUTCOME_UNAVAILABLE,
+    ResearchTrade,
+    _evaluate_trade_lifecycle,
+    is_imputed_bar_event,
+)
+from .strategy import Regime
+from .strategy_evaluation import (
+    StrategyArmIdentity,
+    StrategyParityError,
+    candidate_opportunity_sha256,
+    evaluate_context_arm,
+)
 
 
-SCHEMA_VERSION = "meta-dataset-v1"
+SCHEMA_VERSION = "meta-dataset-v2"
 FEATURE_SCHEMA: tuple[str, ...] = (
     "breakout_distance_bps",
     "minutes_from_open",
@@ -89,9 +103,39 @@ class _CausalBar:
     event: EventEnvelope
     start_at: datetime
     end_at: datetime
+    open: Decimal
     high: Decimal
     low: Decimal
     close: Decimal
+    volume: Decimal
+
+    def market_bar(self) -> MarketBar:
+        return MarketBar(
+            event_id=self.event.event_id,
+            symbol=self.event.symbol or "",
+            start_at=self.start_at,
+            end_at=self.end_at,
+            available_at=self.event.available_at,
+            open=self.open,
+            high=self.high,
+            low=self.low,
+            close=self.close,
+            volume=self.volume,
+            feed=self.event.feed,
+            sequence=self.event.sequence,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _FeatureSnapshot:
+    features: tuple[tuple[str, Decimal], ...]
+    regime: str
+    available_at_utc: datetime
+    source_sha256s: tuple[str, ...]
+    anchor_event_id: str
+    anchor_event_sha256: str
+    strategy_config_sha256: str
+    opportunity_sha256: str
 
 
 def _decimal(value: object, name: str, *, positive: bool = False) -> Decimal:
@@ -157,9 +201,11 @@ def _causal_bars(
                 event=event,
                 start_at=start_at,
                 end_at=end_at,
+                open=_decimal(event.payload.get("open"), "bar.open", positive=True),
                 high=_decimal(event.payload.get("high"), "bar.high", positive=True),
                 low=_decimal(event.payload.get("low"), "bar.low", positive=True),
                 close=_decimal(event.payload.get("close"), "bar.close", positive=True),
+                volume=_decimal(event.payload.get("volume"), "bar.volume"),
             )
         )
     return tuple(bars)
@@ -188,8 +234,10 @@ def _latest_causal_event(
 
 
 def _feature_snapshot(
-    loaded: LoadedReplay, candidate: TradeCandidate
-) -> tuple[tuple[tuple[str, Decimal], ...], str, datetime, tuple[str, ...]]:
+    loaded: LoadedReplay,
+    candidate: TradeCandidate,
+    arm_identity: StrategyArmIdentity,
+) -> _FeatureSnapshot:
     session = loaded.engine.strategy.calendar.require_open(candidate.available_at_utc)
     opening_end = session.open_utc + loaded.engine.strategy.config.opening_range
     bars = _causal_bars(loaded, candidate)
@@ -205,10 +253,43 @@ def _feature_snapshot(
         or any(left.end_at != right.start_at for left, right in zip(opening, opening[1:]))
     ):
         raise MetaDatasetCausalityError("opening range is incomplete or gapped")
-    signals = tuple(bar for bar in bars if bar.start_at >= opening_end)
-    if not signals:
-        raise MetaDatasetCausalityError("candidate lacks a causal closed signal bar")
-    signal = signals[-1]
+    selection = loaded.engine.strategy.select_qualifying_signal(
+        symbol=candidate.symbol,
+        bars=tuple(bar.market_bar() for bar in bars),
+        as_of_utc=candidate.available_at_utc,
+    )
+    signal = selection.signal
+    if signal is None:
+        raise MetaDatasetCausalityError("candidate lacks its qualifying anchor")
+    if (
+        signal.event_id not in candidate.source_event_ids
+        or signal.end_at != candidate.observed_at_utc
+    ):
+        raise MetaDatasetCausalityError(
+            "candidate does not bind the exact first qualifying anchor"
+        )
+    frozen_features = {feature.name: feature for feature in selection.frozen_features}
+    if set(frozen_features) != {"relative_volume", "regime"}:
+        raise MetaDatasetCausalityError("candidate lacks exact frozen context features")
+    relative_volume = frozen_features["relative_volume"]
+    regime_feature = frozen_features["regime"]
+    if not isinstance(relative_volume.value, Decimal):
+        raise MetaDatasetCausalityError("relative volume is not an exact decimal")
+    try:
+        regime = Regime(regime_feature.value).value
+    except ValueError as exc:
+        raise MetaDatasetCausalityError("regime is not recognized") from exc
+    frozen_source_ids = tuple(
+        dict.fromkeys(
+            source_id
+            for feature in selection.frozen_features
+            for source_id in feature.source_event_ids
+        )
+    )
+    if any(source_id not in candidate.source_event_ids for source_id in frozen_source_ids):
+        raise MetaDatasetCausalityError(
+            "frozen feature lineage differs from the candidate"
+        )
     opening_high = max(bar.high for bar in opening)
     opening_low = min(bar.low for bar in opening)
     opening_midpoint = (opening_high + opening_low) / Decimal("2")
@@ -229,31 +310,6 @@ def _feature_snapshot(
         raise MetaDatasetCausalityError("decision quote is crossed")
     quote_midpoint = (bid + ask) / Decimal("2")
 
-    relative_volume = _latest_causal_event(loaded, candidate, "relative_volume")
-    relative_observed_at = _timestamp(
-        relative_volume.payload.get("observed_at", relative_volume.exchange_timestamp),
-        "relative_volume.observed_at",
-    )
-    if relative_observed_at > candidate.available_at_utc:
-        raise MetaDatasetCausalityError(
-            "relative volume was not observed by decision time"
-        )
-    relative_value = _decimal(
-        relative_volume.payload.get("value"), "relative_volume.value", positive=True
-    )
-
-    regime_event = _latest_causal_event(loaded, candidate, "regime")
-    regime_observed_at = _timestamp(
-        regime_event.payload.get("observed_at", regime_event.exchange_timestamp),
-        "regime.observed_at",
-    )
-    if regime_observed_at > candidate.available_at_utc:
-        raise MetaDatasetCausalityError("regime was not observed by decision time")
-    try:
-        regime = Regime(str(regime_event.payload.get("value"))).value
-    except ValueError as exc:
-        raise MetaDatasetCausalityError("regime is not recognized") from exc
-
     features = (
         (
             "breakout_distance_bps",
@@ -264,17 +320,16 @@ def _feature_snapshot(
             "opening_range_width_bps",
             (opening_high - opening_low) / opening_midpoint * _BPS,
         ),
-        ("relative_volume", relative_value),
+        ("relative_volume", relative_volume.value),
         ("spread_bps", (ask - bid) / quote_midpoint * _BPS),
     )
     feature_events = tuple(
         dict.fromkeys(
             (
                 *(bar.event.event_id for bar in opening),
-                signal.event.event_id,
+                signal.event_id,
                 quote.event_id,
-                relative_volume.event_id,
-                regime_event.event_id,
+                *frozen_source_ids,
             )
         )
     )
@@ -285,21 +340,36 @@ def _feature_snapshot(
     if features_available_at > candidate.available_at_utc:
         raise MetaDatasetCausalityError("feature snapshot includes future information")
     feature_hashes = tuple(event_index[event_id].checksum for event_id in feature_events)
-    return features, regime, features_available_at, feature_hashes
-
-
-def _price_only_base_replay(loaded: LoadedReplay):
-    price_strategy = PriceOnlyOpeningRangeStrategy(
-        loaded.engine.strategy.config,
-        loaded.engine.strategy.calendar,
+    strategy_config_sha256 = canonical_sha256(loaded.engine.strategy.config)
+    if strategy_config_sha256 != arm_identity.strategy_config_sha256:
+        raise MetaDatasetCausalityError("meta strategy config differs from research parity")
+    opportunity_sha256 = candidate_opportunity_sha256(candidate)
+    try:
+        opportunity_index = arm_identity.opportunity_ids.index(candidate.stable_id)
+    except ValueError as exc:
+        raise MetaDatasetCausalityError(
+            "meta candidate is absent from research opportunity identity"
+        ) from exc
+    if arm_identity.opportunity_sha256s[opportunity_index] != opportunity_sha256:
+        raise MetaDatasetCausalityError("meta opportunity content hash differs")
+    anchor_event = event_index[signal.event_id]
+    return _FeatureSnapshot(
+        features=features,
+        regime=regime,
+        available_at_utc=features_available_at,
+        source_sha256s=feature_hashes,
+        anchor_event_id=signal.event_id,
+        anchor_event_sha256=anchor_event.checksum,
+        strategy_config_sha256=strategy_config_sha256,
+        opportunity_sha256=opportunity_sha256,
     )
-    return ReplayEngine(
-        strategy=price_strategy,
-        expected_feed=loaded.engine.expected_feed,
-        scenario=BASE,
-        clock=ReplayClock(loaded.events[0].available_at),
-        risk_snapshot=loaded.engine.risk_snapshot,
-    ).run(loaded.events, context=loaded.context, seed=loaded.seed)
+
+
+def _context_base_replay(loaded: LoadedReplay):
+    try:
+        return evaluate_context_arm(loaded, BASE)
+    except StrategyParityError as exc:
+        raise MetaDatasetCausalityError(str(exc)) from exc
 
 
 def _base_trade(
@@ -328,16 +398,19 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
         raise MetaDatasetCausalityError("replay fixture contains no events")
     if loaded.events[-1].available_at > as_of:
         raise OutcomeImmatureError("fixture contains market data unavailable at as_of")
-    replay = _price_only_base_replay(loaded)
+    arm = _context_base_replay(loaded)
+    replay = arm.result
     if not replay.candidates:
         return None
     if len(replay.candidates) != 1:
         raise MetaDatasetCausalityError(
-            "each session may emit at most one price-only candidate"
+            "each session may emit at most one context-gated candidate"
         )
     candidate = replay.candidates[0]
     if candidate.exit_at_utc is None:
-        raise MetaDatasetCausalityError("price-only candidate lacks a fixed exit horizon")
+        raise MetaDatasetCausalityError(
+            "context-gated candidate lacks a fixed exit horizon"
+        )
     if candidate.exit_at_utc > as_of:
         raise OutcomeImmatureError("candidate outcome horizon has not matured at as_of")
 
@@ -354,42 +427,86 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
         executions,
         frozenset(intent.candidate_id for intent in replay.intents),
     )
+    if {
+        IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
+        IMPUTED_ENTRY_MARK_FORBIDDEN,
+        IMPUTED_OUTCOME_MARK_FORBIDDEN,
+    }.intersection(trade.reason_codes):
+        raise MetaDatasetCausalityError(
+            IMPUTED_OUTCOME_MARK_FORBIDDEN
+        )
     if (
         trade.net_return_proxy is None
         or trade.exited_at_utc is None
         or trade.exit_reason is None
     ):
+        if REGULAR_SESSION_OUTCOME_UNAVAILABLE in trade.reason_codes:
+            raise OutcomeImmatureError(
+                "candidate has no regular-session outcome evidence"
+            )
         if "LABEL_HORIZON_NOT_MATURE" in trade.reason_codes:
             raise OutcomeImmatureError("candidate label horizon is not mature")
         raise MetaDatasetCausalityError(
             "base execution did not produce a closed market-data outcome"
         )
 
-    maturity_events = tuple(
-        event
-        for event in loaded.events
-        if event.event_type in {"bar", "quote"}
-        and event.available_at >= candidate.exit_at_utc
-    )
+    try:
+        session_date = date.fromisoformat(loaded.events[0].session_id)
+    except (IndexError, ValueError) as exc:
+        raise MetaDatasetCausalityError(
+            "fixture session identity is not an official calendar date"
+        ) from exc
+    session = loaded.engine.strategy.calendar.require_session(session_date)
+    maturity_events = []
+    for event in loaded.events:
+        if (
+            event.event_type not in {"bar", "quote"}
+            or event.available_at < candidate.exit_at_utc
+            or event.available_at >= session.close_utc
+            or is_imputed_bar_event(event)
+        ):
+            continue
+        observed_at = _timestamp(
+            event.payload.get(
+                "end_at" if event.event_type == "bar" else "event_at",
+                event.exchange_timestamp,
+            ),
+            "outcome market timestamp",
+        )
+        if observed_at < session.close_utc:
+            maturity_events.append(event)
     if not maturity_events:
         raise OutcomeImmatureError(
-            "fixture has no market-data event at or after the label horizon"
+            "fixture has no regular-session market-data event at or after the label horizon"
         )
     maturity_witness = maturity_events[0]
+    if (
+        trade.exit_reason == "time_exit"
+        and maturity_witness.checksum not in trade.source_event_hashes
+    ):
+        raise MetaDatasetCausalityError(
+            "time-exit economics do not bind the market-data maturity witness"
+        )
     finalized_at = max(maturity_witness.available_at, trade.exited_at_utc)
     if finalized_at > as_of:
         raise OutcomeImmatureError("candidate outcome is not finalized at as_of")
 
-    features, regime, features_available_at, feature_hashes = _feature_snapshot(
-        loaded, candidate
-    )
+    feature_snapshot = _feature_snapshot(loaded, candidate, arm.identity)
     lineage = {
         "schema_version": SCHEMA_VERSION,
         "fixture_sha256": loaded.fixture_sha256,
         "journal_sha256": replay.journal_hash,
         "candidate_id": candidate.stable_id,
+        "evaluation_arm_id": arm.identity.evaluation_arm_id,
+        "strategy_id": arm.identity.strategy_id,
+        "strategy_version": arm.identity.strategy_version,
+        "strategy_config_sha256": feature_snapshot.strategy_config_sha256,
+        "source_config_sha256": arm.identity.source_config_sha256,
+        "opportunity_sha256": feature_snapshot.opportunity_sha256,
+        "anchor_event_id": feature_snapshot.anchor_event_id,
+        "anchor_event_sha256": feature_snapshot.anchor_event_sha256,
         "scenario": BASE.name,
-        "feature_event_sha256s": feature_hashes,
+        "feature_event_sha256s": feature_snapshot.source_sha256s,
         "outcome_event_sha256s": tuple(
             dict.fromkeys((*trade.source_event_hashes, maturity_witness.checksum))
         ),
@@ -411,12 +528,12 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
         observation_id=observation_id,
         candidate_id=candidate.stable_id,
         symbol=candidate.symbol,
-        regime=regime,
-        features_available_at_utc=features_available_at,
+        regime=feature_snapshot.regime,
+        features_available_at_utc=feature_snapshot.available_at_utc,
         decided_at_utc=candidate.available_at_utc,
         outcome_matures_at_utc=candidate.exit_at_utc,
         outcome_finalized_at_utc=finalized_at,
-        features=features,
+        features=feature_snapshot.features,
         label=int(trade.net_return_proxy > 0),
         net_return=trade.net_return_proxy,
         feature_source="immutable_market_data_predecision",
@@ -477,9 +594,10 @@ def build_meta_dataset(
 ) -> MetaDatasetResult:
     """Build and atomically persist chronological mature meta observations.
 
-    Input order is evidence: fixtures must be strictly chronological, with one
-    unique session and immutable file hash each.  Any immature session rejects
-    the whole dataset; it is never silently omitted.
+    Input order is evidence: fixtures must be chronological by official
+    session and symbol, with one unique symbol/session opportunity and
+    immutable file hash each. Any immature opportunity rejects the whole
+    dataset; it is never silently omitted.
     """
 
     as_of = require_utc(as_of_utc, "as_of_utc")
@@ -490,15 +608,26 @@ def build_meta_dataset(
     fixture_hashes = tuple(item.fixture_sha256 for item in loaded_sessions)
     if len(set(fixture_hashes)) != len(fixture_hashes):
         raise MetaDatasetCausalityError("duplicate immutable fixtures are forbidden")
-    session_ids = tuple(item.events[0].session_id for item in loaded_sessions)
-    if len(set(session_ids)) != len(session_ids):
-        raise MetaDatasetCausalityError("duplicate market sessions are forbidden")
-    first_available = tuple(item.events[0].available_at for item in loaded_sessions)
-    if first_available != tuple(sorted(first_available)) or any(
-        left >= right for left, right in zip(first_available, first_available[1:])
-    ):
+    opportunity_keys = tuple(
+        (
+            item.events[0].session_id,
+            next(event.symbol for event in item.events if event.symbol is not None),
+        )
+        for item in loaded_sessions
+    )
+    if len(set(opportunity_keys)) != len(opportunity_keys):
         raise MetaDatasetCausalityError(
-            "fixtures must be supplied in strict chronological order"
+            "duplicate symbol/session opportunities are forbidden"
+        )
+    chronological = tuple(
+        (item.events[0].available_at, symbol)
+        for item, (_, symbol) in zip(
+            loaded_sessions, opportunity_keys, strict=True
+        )
+    )
+    if chronological != tuple(sorted(chronological)):
+        raise MetaDatasetCausalityError(
+            "fixtures must be supplied in chronological symbol/session order"
         )
 
     built = tuple(
@@ -512,7 +641,14 @@ def build_meta_dataset(
         fixture_hash for fixture_hash, observation in built if observation is None
     )
     ordered = tuple(
-        sorted(observations, key=lambda item: (item.decided_at_utc, item.observation_id))
+        sorted(
+            observations,
+            key=lambda item: (
+                item.decided_at_utc,
+                item.symbol,
+                item.observation_id,
+            ),
+        )
     )
     if observations != ordered:
         raise MetaDatasetCausalityError("observation order differs from fixture order")

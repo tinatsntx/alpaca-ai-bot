@@ -14,6 +14,7 @@ or cancelling an order.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import ssl
@@ -1006,7 +1007,9 @@ class AlpacaStockStream:
         feed: Feed | str,
         symbols: Iterable[str],
         on_bar: Callable[[MarketBar], Awaitable[None]],
-        on_quote: Callable[[MarketQuote], Awaitable[None]],
+        on_quote: Callable[[MarketQuote], Awaitable[None]] | None = None,
+        subscribe_bars: bool = True,
+        subscribe_quotes: bool = True,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not api_key or not secret_key:
@@ -1014,12 +1017,22 @@ class AlpacaStockStream:
         selected = tuple(dict.fromkeys(_symbol(value) for value in symbols))
         if not selected or len(selected) > len(RESEARCH_UNIVERSE):
             raise ValueError("stream symbols must be a bounded V4 universe")
+        if not isinstance(subscribe_bars, bool) or not isinstance(
+            subscribe_quotes, bool
+        ):
+            raise TypeError("stream subscription switches must be booleans")
+        if not subscribe_bars and not subscribe_quotes:
+            raise ValueError("stream must subscribe to bars, quotes, or both")
+        if subscribe_quotes and on_quote is None:
+            raise ValueError("quote callback is required when quotes are subscribed")
         self._api_key = api_key
         self._secret_key = secret_key
         self.feed = require_feed(feed)
         self.symbols = selected
         self._on_bar = on_bar
         self._on_quote = on_quote
+        self._subscribe_bars = subscribe_bars
+        self._subscribe_quotes = subscribe_quotes
         self._clock = clock or (lambda: datetime.now(UTC))
         self._stream = None
 
@@ -1054,21 +1067,40 @@ class AlpacaStockStream:
         event_at = _timestamp(getattr(value, "timestamp", None), "stream quote timestamp")
         available = require_utc(self._clock(), "stream receive time")
         symbol = _symbol(getattr(value, "symbol", ""))
+        bid = _decimal(getattr(value, "bid_price", None), "bid")
+        ask = _decimal(getattr(value, "ask_price", None), "ask")
+        bid_size = _decimal(
+            getattr(value, "bid_size", "0"), "bid_size", nonnegative=True
+        )
+        ask_size = _decimal(
+            getattr(value, "ask_size", "0"), "ask_size", nonnegative=True
+        )
         quote = MarketQuote(
             event_id="quote_"
             + canonical_sha256(
-                {"symbol": symbol, "event_at": event_at, "feed": self.feed.value}
+                {
+                    "symbol": symbol,
+                    "event_at": event_at,
+                    "bid": bid,
+                    "ask": ask,
+                    "bid_size": bid_size,
+                    "ask_size": ask_size,
+                    "feed": self.feed.value,
+                }
             )[:24],
             symbol=symbol,
             event_at=event_at,
             available_at=available,
-            bid=_decimal(getattr(value, "bid_price", None), "bid"),
-            ask=_decimal(getattr(value, "ask_price", None), "ask"),
-            bid_size=_decimal(getattr(value, "bid_size", "0"), "bid_size", nonnegative=True),
-            ask_size=_decimal(getattr(value, "ask_size", "0"), "ask_size", nonnegative=True),
+            bid=bid,
+            ask=ask,
+            bid_size=bid_size,
+            ask_size=ask_size,
             feed=self.feed,
         )
-        await self._on_quote(quote)
+        callback = self._on_quote
+        if callback is None:
+            raise MarketDataAdapterError("quote arrived without a quote subscription")
+        await callback(quote)
 
     def run(self) -> None:
         from alpaca.data.enums import DataFeed
@@ -1081,10 +1113,30 @@ class AlpacaStockStream:
             feed=DataFeed(self.feed.value),
         )
         self._stream = stream
-        stream.subscribe_bars(self._bar, *self.symbols)
-        stream.subscribe_quotes(self._quote, *self.symbols)
+        if self._subscribe_bars:
+            stream.subscribe_bars(self._bar, *self.symbols)
+        if self._subscribe_quotes:
+            stream.subscribe_quotes(self._quote, *self.symbols)
         stream.run()
 
-    async def stop(self) -> None:
-        if self._stream is not None:
-            await self._stream.stop_ws()
+    def stop(self) -> None:
+        """Stop the SDK on its owner loop without cross-loop coroutine use.
+
+        Alpaca's public synchronous ``stop`` method marshals ``stop_ws`` onto
+        the loop owned by ``run``.  A callback failure already executing on
+        that loop cannot synchronously wait on itself, so that narrow case
+        schedules ``stop_ws`` locally and returns.
+        """
+
+        stream = self._stream
+        if stream is None:
+            return
+        owner_loop = getattr(stream, "_loop", None)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and running_loop is owner_loop:
+            running_loop.create_task(stream.stop_ws())
+            return
+        stream.stop()

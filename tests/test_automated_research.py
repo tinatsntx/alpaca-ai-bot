@@ -1,0 +1,745 @@
+from __future__ import annotations
+
+import ast
+from copy import deepcopy
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from alpaca_bot.automated_research import (
+    AUTONOMY_RESEARCH_WORKER_AUTHORITY,
+    AutomatedResearchCoordinator,
+    AutomatedResearchError,
+    FIXED_RESEARCH_UNIVERSE,
+    FixtureInventory,
+    PreparedResearchWorkflow,
+    ResearchInputsUnavailable,
+    discover_completed_iex_fixtures,
+)
+from alpaca_bot.historical_capture import (
+    HistoricalCaptureRequest,
+    HistoricalFixtureCapture,
+)
+from alpaca_bot.market_data_adapter import EventBatch
+from alpaca_bot.meta_dataset import FEATURE_SCHEMA
+from alpaca_bot.autonomy_runtime import WorkflowInvocation
+from alpaca_bot.autonomy_service import AutonomyService
+from alpaca_bot import research_worker
+from tests.test_historical_capture import (
+    SESSION_DATE,
+    _InjectedCalendar,
+    _InjectedMarketData,
+    _source_batches,
+)
+
+
+UTC = timezone.utc
+CUTOFF = datetime(2026, 7, 4, 12, tzinfo=UTC)
+
+
+def _canonical(value: object) -> bytes:
+    return (
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _retarget(batch: EventBatch, symbol: str) -> EventBatch:
+    events = tuple(
+        replace(
+            event,
+            symbol=symbol,
+            payload={**event.payload, "symbol": symbol},
+            payload_checksum=None,
+        )
+        for event in batch.events
+    )
+    return EventBatch(
+        events,
+        batch.pages_read,
+        batch.complete,
+        batch.next_page_token,
+        batch.endpoint,
+    )
+
+
+def _capture_fixture(root: Path, symbol: str):
+    bars, quotes = _source_batches(
+        received_at=datetime(2026, 7, 4, 10, tzinfo=UTC),
+        retrieval_marker=f"automated-{symbol.lower()}",
+    )
+    capture = HistoricalFixtureCapture(
+        calendar_rest=_InjectedCalendar(),
+        market_data_rest=_InjectedMarketData(
+            _retarget(bars, symbol), _retarget(quotes, symbol)
+        ),
+    )
+    return capture.capture(
+        HistoricalCaptureRequest(
+            session_date=SESSION_DATE,
+            symbol=symbol,
+            feed="iex",
+            output_directory=root,
+            seed=17,
+            scenario="base",
+        )
+    )
+
+
+def _capture_all(root: Path) -> list[object]:
+    return [_capture_fixture(root, symbol) for symbol in FIXED_RESEARCH_UNIVERSE]
+
+
+def _clone_pair_with_new_correlation(result: object) -> tuple[Path, Path]:
+    fixture_path = Path(getattr(result, "fixture_path"))
+    manifest_path = Path(getattr(result, "manifest_path"))
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    fixture["correlation_id"] = "duplicate_content_addressed_evidence"
+    fixture_raw = _canonical(fixture)
+    fixture_sha = hashlib.sha256(fixture_raw).hexdigest()
+    prefix = fixture_path.name[: -(64 + len(".replay.json") + 1)]
+    new_fixture = fixture_path.parent / (
+        prefix + f"_{fixture_sha}.replay.json"
+    )
+    new_fixture.write_bytes(fixture_raw)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["fixture"]["filename"] = new_fixture.name
+    manifest["fixture"]["sha256"] = fixture_sha
+    manifest_raw = _canonical(manifest)
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+    new_manifest = manifest_path.parent / (
+        prefix + f"_{manifest_sha}.manifest.json"
+    )
+    new_manifest.write_bytes(manifest_raw)
+    return new_fixture, new_manifest
+
+
+def _rewrite_pair_strategy(result: object) -> None:
+    fixture_path = Path(getattr(result, "fixture_path"))
+    manifest_path = Path(getattr(result, "manifest_path"))
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    fixture["strategy"]["max_spread_bps"] = "21"
+    fixture_raw = _canonical(fixture)
+    fixture_sha = hashlib.sha256(fixture_raw).hexdigest()
+    prefix = fixture_path.name[: -(64 + len(".replay.json") + 1)]
+    new_fixture = fixture_path.parent / (
+        prefix + f"_{fixture_sha}.replay.json"
+    )
+    new_fixture.write_bytes(fixture_raw)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["fixture"]["filename"] = new_fixture.name
+    manifest["fixture"]["sha256"] = fixture_sha
+    manifest_raw = _canonical(manifest)
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+    new_manifest = manifest_path.parent / (
+        prefix + f"_{manifest_sha}.manifest.json"
+    )
+    new_manifest.write_bytes(manifest_raw)
+    fixture_path.unlink()
+    manifest_path.unlink()
+
+
+class _NoCallsInvoker:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def invoke(self, workflow: str, arguments: tuple[str, ...]) -> WorkflowInvocation:
+        self.calls.append((workflow, tuple(arguments)))
+        raise AssertionError("pre-captured evidence should not invoke capture-history")
+
+
+class _CaptureInvoker:
+    def __init__(self, fixture_root: Path, *, fail_symbol: str | None = None) -> None:
+        self.fixture_root = fixture_root
+        self.fail_symbol = fail_symbol
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def invoke(self, workflow: str, arguments: tuple[str, ...]) -> WorkflowInvocation:
+        values = tuple(arguments)
+        self.calls.append((workflow, values))
+        self.assert_capture_shape(workflow, values)
+        session_date = date.fromisoformat(values[1])
+        symbol = values[3]
+        common = {
+            "schema_version": 1,
+            "requested_operation": "capture-history",
+            "classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+            "symbol": symbol,
+            "feed": "iex",
+            "fixed_alpaca_get_adapters_only": True,
+            "provider_writes": 0,
+            "orders_submitted": 0,
+            "active_order_authority": "NO_TRADE",
+            "secret_values_included": False,
+            "provider_response_payloads_included": False,
+        }
+        if symbol == self.fail_symbol:
+            return WorkflowInvocation(
+                1,
+                {
+                    **common,
+                    "status": "FAILED_SAFE",
+                    "session_date": session_date.isoformat(),
+                    "error_type": "TimeoutError",
+                },
+            )
+        result = _capture_fixture(self.fixture_root, symbol)
+        return WorkflowInvocation(
+            0,
+            {
+                **common,
+                "status": "CAPTURED",
+                "scenario": "base",
+                "seed": 17,
+                "session": {"date": session_date.isoformat()},
+                "fixture": {
+                    "path": str(result.fixture_path),
+                    "sha256": result.fixture_sha256,
+                },
+            },
+        )
+
+    @staticmethod
+    def assert_capture_shape(workflow: str, values: tuple[str, ...]) -> None:
+        if workflow != "capture-history" or values[::2] != (
+            "--date",
+            "--symbol",
+            "--feed",
+            "--scenario",
+            "--seed",
+            "--deadline-seconds",
+        ):
+            raise AssertionError("unexpected capture-history invocation")
+
+
+def _prepare_weekly_plan(
+    state: Path,
+    fixtures: Path,
+) -> tuple[AutomatedResearchCoordinator, PreparedResearchWorkflow, str]:
+    _capture_all(fixtures)
+    coordinator = AutomatedResearchCoordinator(
+        state_root=state,
+        invoker=_NoCallsInvoker(),
+        now=lambda: CUTOFF,
+    )
+    nightly = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+    if nightly.dataset_id is None:
+        raise AssertionError("nightly plan did not bind a dataset")
+    dataset_root = state / "meta-training" / "datasets"
+    dataset_root.mkdir(parents=True)
+    rows = b"".join(
+        _canonical({"observation_id": f"obs-{index}"}) for index in range(4)
+    )
+    dataset_path = dataset_root / f"{nightly.dataset_id}.jsonl"
+    dataset_path.write_bytes(rows)
+    dataset_sha = hashlib.sha256(rows).hexdigest()
+    pointer = {
+        "schema_version": 1,
+        "status": "MATURE_MARKET_LABELS_FINALIZED",
+        "dataset_id": nightly.dataset_id,
+        "dataset_sha256": dataset_sha,
+        "dataset_path": str(dataset_path),
+        "observation_count": 4,
+        "fixture_count": 4,
+        "no_candidate_session_count": 0,
+        "fixture_sha256s": list(nightly.fixture_sha256s),
+        "feature_schema": list(FEATURE_SCHEMA),
+        "as_of_utc": CUTOFF.isoformat(),
+        "label_source": "immutable_market_data_mature_outcome",
+        "paper_fills_used_as_labels": False,
+        "provider_calls": 0,
+        "orders_submitted": 0,
+    }
+    (state / "meta-training" / "latest_dataset.json").write_bytes(
+        _canonical(pointer)
+    )
+    weekly_at = datetime(2026, 7, 5, 12, tzinfo=UTC)
+    return (
+        coordinator,
+        coordinator.prepare("weekly", scheduled_for_utc=weekly_at),
+        dataset_sha,
+    )
+
+
+def _weekly_success_payload(
+    state: Path, plan: PreparedResearchWorkflow
+) -> dict[str, object]:
+    trial_id = plan.trial_id
+    cycle_id = plan.cycle_id
+    fixture_sha256s = plan.fixture_sha256s
+    report_payload = {
+        "trial_id": trial_id,
+        "cycle_id": cycle_id,
+        "status": "completed",
+        "paper_fills_used_as_alpha_labels": False,
+        "fixtures": [
+            {"fixture_sha256": fixture_sha256}
+            for fixture_sha256 in fixture_sha256s
+        ],
+    }
+    report_sha256 = hashlib.sha256(
+        json.dumps(
+            report_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    report_path = state / "research" / "reports" / f"{trial_id}.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_bytes(
+        _canonical({**report_payload, "report_sha256": report_sha256})
+    )
+    return {
+        "model_or_policy_mutated": False,
+        "active_model_or_policy_mutated": False,
+        "result": {
+            "provider_calls": 0,
+            "promotion_decisions": 0,
+            "trial_count": 1,
+            "candidate_artifact_created": True,
+            "edge_claim": "NO_EDGE_CLAIM",
+            "immutable_report": str(report_path),
+            "report_sha256": report_sha256,
+            "meta_artifact_sha256": "c" * 64,
+            "meta_report_sha256": "d" * 64,
+        },
+    }
+
+
+class AutomatedResearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = Path(self.temp.name)
+        self.fixtures = self.state / "research" / "fixtures"
+        self.fixtures.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_discovers_four_content_addressed_fixtures_deterministically(self) -> None:
+        _capture_all(self.fixtures)
+        first = discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
+        second = discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
+
+        self.assertEqual(
+            tuple(sorted(FIXED_RESEARCH_UNIVERSE)),
+            tuple(x.symbol for x in first.fixtures),
+        )
+        self.assertEqual(4, len(first.fixtures))
+        self.assertEqual(first.inventory_sha256, second.inventory_sha256)
+        self.assertEqual(first.fixture_sha256s, second.fixture_sha256s)
+
+    def test_fresh_service_nightly_does_not_contend_with_its_outer_scheduler(
+        self,
+    ) -> None:
+        _capture_all(self.fixtures)
+        service = AutonomyService(self.state, now=lambda: CUTOFF)
+
+        with patch.object(
+            service,
+            "_require_current_windows_runtime_contract",
+            return_value=None,
+        ):
+            first = service.run_phase("nightly", scheduled_for_utc=CUTOFF)
+            retry = service.run_phase("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertFalse(first["reused"])
+        self.assertTrue(retry["reused"])
+        self.assertEqual(
+            "MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED",
+            first["result"]["reason_code"],
+        )
+        self.assertNotEqual(
+            "NIGHTLY_WORKFLOW_EVIDENCE_REJECTED",
+            first["result"]["reason_code"],
+        )
+        self.assertEqual(0, first["broker_clients_created"])
+        self.assertEqual(0, first["orders_submitted"])
+        jobs = service.scheduler.jobs()
+        self.assertEqual(1, len(jobs))
+        self.assertTrue(str(jobs[0]["job_name"]).startswith("autonomy_nightly_"))
+
+    def test_autonomy_research_worker_has_no_nested_scheduler_dependency(self) -> None:
+        source = Path(research_worker.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        imported_modules = {
+            node.module
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module is not None
+        }
+        referenced_names = {
+            node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+        }
+        self.assertNotIn("scheduler", imported_modules)
+        self.assertNotIn("alpaca_bot.scheduler", imported_modules)
+        self.assertNotIn("LocalScheduler", referenced_names)
+
+    def test_rejects_tampering_links_duplicates_and_mixed_strategy(self) -> None:
+        results = _capture_all(self.fixtures)
+        fixture = Path(getattr(results[0], "fixture_path"))
+        fixture.write_bytes(fixture.read_bytes() + b" ")
+        with self.assertRaisesRegex(AutomatedResearchError, "content address"):
+            discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
+
+        self.temp.cleanup()
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = Path(self.temp.name)
+        self.fixtures = self.state / "research" / "fixtures"
+        self.fixtures.mkdir(parents=True)
+        results = _capture_all(self.fixtures)
+        outside_link = self.state / "manifest-hardlink.json"
+        os.link(Path(getattr(results[0], "manifest_path")), outside_link)
+        with self.assertRaisesRegex(AutomatedResearchError, "direct regular file"):
+            discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
+
+        outside_link.unlink()
+        duplicate_fixture, duplicate_manifest = _clone_pair_with_new_correlation(
+            results[0]
+        )
+        with self.assertRaisesRegex(AutomatedResearchError, "duplicate session and symbol"):
+            discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
+
+        # Remove the cloned pair and then prove a consistently re-hashed but
+        # non-frozen strategy is still rejected.
+        duplicate_fixture.unlink()
+        duplicate_manifest.unlink()
+        _rewrite_pair_strategy(results[1])
+        with self.assertRaisesRegex(AutomatedResearchError, "frozen Strategy V1"):
+            discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
+
+    def test_nightly_captures_all_four_symbols_and_records_failure(self) -> None:
+        invoker = _CaptureInvoker(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invoker,
+            now=lambda: CUTOFF,
+        )
+        plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual(4, plan.fixture_count)
+        self.assertEqual(4, len(invoker.calls))
+        self.assertEqual(
+            FIXED_RESEARCH_UNIVERSE,
+            tuple(call[1][3] for call in invoker.calls),
+        )
+        fixture_arguments = [
+            plan.arguments[index + 1]
+            for index, value in enumerate(plan.arguments)
+            if value == "--fixture"
+        ]
+        self.assertEqual(4, len(fixture_arguments))
+        self.assertIsNotNone(plan.capture_evidence_sha256)
+
+        with tempfile.TemporaryDirectory() as directory:
+            failed_state = Path(directory)
+            failed_fixtures = failed_state / "research" / "fixtures"
+            failed_fixtures.mkdir(parents=True)
+            failed_invoker = _CaptureInvoker(failed_fixtures, fail_symbol="QQQ")
+            failed = AutomatedResearchCoordinator(
+                state_root=failed_state,
+                invoker=failed_invoker,
+                now=lambda: CUTOFF,
+            )
+            with self.assertRaises(ResearchInputsUnavailable) as caught:
+                failed.prepare("nightly", scheduled_for_utc=CUTOFF)
+            self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", caught.exception.reason_code)
+            self.assertEqual(4, len(failed_invoker.calls))
+            self.assertIsNotNone(caught.exception.evidence_path)
+            receipt = json.loads(
+                caught.exception.evidence_path.read_text(encoding="utf-8")
+            )
+            symbol_results = receipt["payload"]["symbol_results"]
+            self.assertEqual(
+                ["SPY", "QQQ", "IWM", "DIA"],
+                [item["symbol"] for item in symbol_results],
+            )
+            self.assertEqual("FAILED_SAFE", symbol_results[1]["status"])
+            self.assertNotIn("message", symbol_results[1])
+
+    def test_partial_future_session_is_preserved_but_excluded_everywhere(
+        self,
+    ) -> None:
+        _capture_all(self.fixtures)
+        complete = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        partial_source = next(
+            item for item in complete.fixtures if item.symbol == "SPY"
+        )
+        partial = replace(
+            partial_source,
+            path=self.fixtures / "preserved-partial-spy.replay.json",
+            fixture_sha256="1" * 64,
+            manifest_path=self.fixtures / "preserved-partial-spy.manifest.json",
+            manifest_sha256="2" * 64,
+            session_date=date(2026, 7, 4),
+            first_available_at_utc=(
+                partial_source.first_available_at_utc + timedelta(days=1)
+            ),
+            last_available_at_utc=(
+                partial_source.last_available_at_utc + timedelta(days=1)
+            ),
+        )
+        mixed = FixtureInventory(
+            fixtures=complete.fixtures + (partial,),
+            inventory_sha256="3" * 64,
+            strategy_contract_sha256=complete.strategy_contract_sha256,
+        )
+        nightly_at = datetime(2026, 7, 5, 3, 59, tzinfo=UTC)
+        nightly = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_NoCallsInvoker(),
+            now=lambda: nightly_at,
+        )
+
+        with patch(
+            "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+            return_value=mixed,
+        ):
+            nightly_plan = nightly.prepare(
+                "nightly",
+                scheduled_for_utc=nightly_at,
+            )
+
+        self.assertEqual(5, len(mixed.fixtures))
+        self.assertEqual(4, nightly_plan.fixture_count)
+        self.assertNotIn(partial.fixture_sha256, nightly_plan.fixture_sha256s)
+        assert nightly_plan.capture_evidence_sha256 is not None
+        capture_receipt_path = (
+            self.state
+            / "research"
+            / "automated-capture"
+            / nightly_plan.capture_evidence_sha256[:2]
+            / f"{nightly_plan.capture_evidence_sha256}.json"
+        )
+        capture_receipt = json.loads(capture_receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(5, capture_receipt["payload"]["verified_fixture_count"])
+        self.assertEqual(
+            4,
+            capture_receipt["payload"]["eligible_complete_session_fixture_count"],
+        )
+        self.assertEqual(
+            1,
+            capture_receipt["payload"]["partial_or_future_fixtures_excluded"],
+        )
+
+        weekly_at = datetime(2026, 7, 12, 22, 30, tzinfo=UTC)
+        weekly = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_NoCallsInvoker(),
+            now=lambda: weekly_at,
+        )
+        dataset = SimpleNamespace(
+            dataset_id="dataset_complete_sessions_only",
+            path=self.state / "observations.jsonl",
+            dataset_sha256="4" * 64,
+            feature_schema=("context",),
+            observation_count=1,
+            as_of_utc=nightly_at,
+        )
+        with (
+            patch(
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+                return_value=mixed,
+            ),
+            patch(
+                "alpaca_bot.automated_research._load_exact_dataset",
+                return_value=dataset,
+            ) as load_dataset,
+        ):
+            weekly_plan = weekly.prepare(
+                "weekly",
+                scheduled_for_utc=weekly_at,
+            )
+
+        weekly_inventory = load_dataset.call_args.kwargs["inventory"]
+        self.assertEqual(4, len(weekly_inventory.fixtures))
+        self.assertEqual(
+            nightly_plan.fixture_sha256s,
+            weekly_inventory.fixture_sha256s,
+        )
+        self.assertEqual(4, weekly_plan.fixture_count)
+        self.assertNotIn(partial.fixture_sha256, weekly_plan.fixture_sha256s)
+
+    def test_weekly_uses_all_fixtures_and_the_exact_latest_dataset(self) -> None:
+        coordinator, first, dataset_sha = _prepare_weekly_plan(
+            self.state, self.fixtures
+        )
+        weekly_at = datetime(2026, 7, 5, 12, tzinfo=UTC)
+        second = coordinator.prepare("weekly", scheduled_for_utc=weekly_at)
+        self.assertEqual(first.input_sha256, second.input_sha256)
+        self.assertEqual(first.cycle_id, second.cycle_id)
+        self.assertEqual(first.trial_id, second.trial_id)
+        self.assertEqual(dataset_sha, first.dataset_sha256)
+        self.assertIn("--observations", first.arguments)
+        self.assertEqual(4, first.arguments.count("--fixture"))
+
+    def test_nightly_verifies_an_empty_no_candidate_dataset(self) -> None:
+        _capture_all(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_NoCallsInvoker(),
+            now=lambda: CUTOFF,
+        )
+        plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+        assert plan.dataset_id is not None
+        dataset_root = self.state / "meta-training" / "datasets"
+        dataset_root.mkdir(parents=True)
+        dataset_path = dataset_root / f"{plan.dataset_id}.jsonl"
+        dataset_path.write_bytes(b"")
+        dataset_sha256 = hashlib.sha256(b"").hexdigest()
+        pointer = {
+            "schema_version": 1,
+            "status": "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION",
+            "dataset_id": plan.dataset_id,
+            "dataset_sha256": dataset_sha256,
+            "dataset_path": str(dataset_path),
+            "observation_count": 0,
+            "fixture_count": 4,
+            "no_candidate_session_count": 4,
+            "fixture_sha256s": list(plan.fixture_sha256s),
+            "feature_schema": list(FEATURE_SCHEMA),
+            "as_of_utc": CUTOFF.isoformat(),
+            "label_source": "immutable_market_data_mature_outcome",
+            "paper_fills_used_as_labels": False,
+            "provider_calls": 0,
+            "orders_submitted": 0,
+        }
+        meta_root = self.state / "meta-training"
+        (meta_root / "latest_dataset.json").write_bytes(_canonical(pointer))
+        payload = {
+            "model_or_policy_mutated": False,
+            "active_model_or_policy_mutated": False,
+            "worker_authority": AUTONOMY_RESEARCH_WORKER_AUTHORITY,
+            "provider_calls": 0,
+            "provider_writes": 0,
+            "broker_clients_created": 0,
+            "orders_submitted": 0,
+            "result": {
+                "provider_calls": 0,
+                "promotion_decisions": 0,
+                "labels_finalized": 0,
+                "no_candidate_session_count": 4,
+            },
+        }
+        outcome = coordinator.verify_outcome(
+            plan,
+            return_code=0,
+            payload=payload,
+            scheduled_for_utc=CUTOFF,
+        )
+
+        self.assertTrue(outcome.did_work)
+        self.assertEqual(
+            "NIGHTLY_VERIFIED_NO_CANDIDATES_NO_MODEL_MUTATION",
+            outcome.reason_code,
+        )
+        self.assertEqual(dataset_sha256, outcome.dataset_sha256)
+
+        mutations = (
+            (("worker_authority",), "UNVERIFIED"),
+            (("provider_calls",), 1),
+            (("provider_writes",), 1),
+            (("broker_clients_created",), 1),
+            (("orders_submitted",), 1),
+        )
+        for path, value in mutations:
+            with self.subTest(path=path):
+                tampered = deepcopy(payload)
+                target = tampered
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.assertRaises(AutomatedResearchError):
+                    coordinator.verify_outcome(
+                        plan,
+                        return_code=0,
+                        payload=tampered,
+                        scheduled_for_utc=CUTOFF,
+                    )
+
+    def test_weekly_verification_publishes_idempotent_evaluation_evidence(self) -> None:
+        coordinator, plan, dataset_sha = _prepare_weekly_plan(
+            self.state, self.fixtures
+        )
+        payload = _weekly_success_payload(self.state, plan)
+        weekly_at = datetime(2026, 7, 5, 12, tzinfo=UTC)
+
+        first = coordinator.verify_outcome(
+            plan,
+            return_code=0,
+            payload=payload,
+            scheduled_for_utc=weekly_at,
+        )
+        second = coordinator.verify_outcome(
+            plan,
+            return_code=0,
+            payload=payload,
+            scheduled_for_utc=weekly_at,
+        )
+
+        self.assertEqual(first, second)
+        self.assertTrue(first.did_work)
+        self.assertEqual(dataset_sha, first.dataset_sha256)
+        self.assertIsNotNone(first.evaluation_artifact_sha256)
+        self.assertIsNotNone(first.evaluation_bundle_sha256)
+        self.assertEqual("FAIL_TO_ADVANCE", first.evaluation_gate_result)
+        artifact = (
+            self.state
+            / "research"
+            / "evaluations"
+            / "artifacts"
+            / f"evaluation-bundle-{first.evaluation_artifact_sha256}.json"
+        )
+        document = json.loads(artifact.read_bytes())
+        self.assertEqual("NO_EDGE_CLAIM", document["authority"]["strategy_edge"])
+        self.assertEqual("SHADOW_ONLY", document["authority"]["adaptive_model_authority"])
+        self.assertEqual("FORBIDDEN", document["authority"]["live_money_execution"])
+        self.assertEqual(
+            [0, 0, 0, 0, 0, 0, 0, 0],
+            list(document["activity"].values()),
+        )
+        self.assertEqual(
+            sorted(plan.fixture_sha256s),
+            sorted(document["bundle"]["fixture_sha256s"]),
+        )
+
+    def test_weekly_evaluation_integrity_error_blocks_instead_of_omitting(self) -> None:
+        coordinator, plan, _ = _prepare_weekly_plan(self.state, self.fixtures)
+        payload = _weekly_success_payload(self.state, plan)
+        fixture = plan.fixture_paths[0]
+        fixture.write_bytes(fixture.read_bytes() + b" ")
+
+        with self.assertRaisesRegex(
+            AutomatedResearchError,
+            "weekly evaluation artifact construction failed",
+        ):
+            coordinator.verify_outcome(
+                plan,
+                return_code=0,
+                payload=payload,
+                scheduled_for_utc=datetime(2026, 7, 5, 12, tzinfo=UTC),
+            )
+        self.assertFalse((self.state / "research" / "evaluations").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

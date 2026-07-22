@@ -8,17 +8,26 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from alpaca_bot.fixture_io import load_replay_fixture
 from alpaca_bot.learning import (
     AppendOnlyTrialRegistry,
     MetaAction,
     ResearchPlan,
     TrialSpec,
 )
-from alpaca_bot.replay import SCENARIOS
+from alpaca_bot.replay import BASE, SCENARIOS
 from alpaca_bot.research import (
+    IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
+    IMPUTED_OUTCOME_MARK_FORBIDDEN,
     OfflineResearchEngine,
+    REGULAR_SESSION_OUTCOME_UNAVAILABLE,
     ResearchSentimentDecision,
     load_research_report,
+)
+from alpaca_bot.strategy_evaluation import (
+    CONTEXT_EVALUATION_ARM_ID,
+    PRICE_ONLY_EVALUATION_ARM_ID,
+    evaluate_context_arm,
 )
 
 
@@ -82,7 +91,7 @@ def rich_fixture(directory: Path, name: str, *, outcome: str) -> Path:
     document = json.loads(FIXTURE.read_text(encoding="utf-8"))
     document["run_id"] = f"run_{name}"
     document["correlation_id"] = f"corr_{name}"
-    document["model_id"] = "PRICE_ONLY_CONTROL_V1"
+    document["model_id"] = "CONTEXT_GATED_ORB_FROZEN_V1"
     if outcome == "winner":
         low, high, close = "100.8", "102.1", "101.9"
     elif outcome == "loser":
@@ -140,6 +149,50 @@ def rich_fixture(directory: Path, name: str, *, outcome: str) -> Path:
     return path
 
 
+def set_symbol_and_fixed_universe(path: Path, symbol: str) -> Path:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["strategy"]["universe"] = ["SPY", "QQQ", "IWM", "DIA"]
+    for event in document["events"]:
+        if event["symbol"] is not None:
+            event["symbol"] = symbol
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def mark_imputed_bar(path: Path, event_id: str) -> Path:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    event = next(
+        item for item in document["events"] if item["event_id"] == event_id
+    )
+    event["payload"]["bar_origin"] = "IMPUTED_NO_PROVIDER_BAR"
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def move_outcome_after_regular_close(path: Path) -> Path:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    outcome = next(
+        event for event in document["events"] if event["event_id"] == "bar_outcome"
+    )
+    outcome["available_at"] = "2026-07-20T20:01:02Z"
+    outcome["payload"].update(
+        {
+            "start_at": "2026-07-20T20:00:00Z",
+            "end_at": "2026-07-20T20:01:00Z",
+        }
+    )
+    for index, event_id in enumerate(
+        ("heartbeat_exit_0", "heartbeat_exit_1", "heartbeat_exit_2"),
+        start=3,
+    ):
+        heartbeat = next(
+            event for event in document["events"] if event["event_id"] == event_id
+        )
+        heartbeat["available_at"] = f"2026-07-20T20:01:0{index}Z"
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def sentiment(action: MetaAction, factor: Decimal) -> ResearchSentimentDecision:
     return ResearchSentimentDecision(
         decision_id=f"sentiment_{action.value.lower()}",
@@ -184,7 +237,12 @@ class OfflineResearchEngineTests(unittest.TestCase):
 
             self.assertEqual("completed", report.status)
             self.assertEqual(tuple(SCENARIOS), tuple(item.scenario for item in report.scenarios))
+            self.assertEqual(
+                tuple(SCENARIOS),
+                tuple(item.scenario for item in report.baseline_scenarios),
+            )
             for scenario in report.scenarios:
+                self.assertEqual(CONTEXT_EVALUATION_ARM_ID, scenario.evaluation_arm_id)
                 self.assertEqual(1, scenario.aggregate.candidate_count)
                 self.assertEqual(1, scenario.aggregate.closed_trade_count)
                 self.assertGreater(scenario.aggregate.net_pnl_proxy, Decimal("0"))
@@ -197,6 +255,280 @@ class OfflineResearchEngineTests(unittest.TestCase):
                 ["trial_registered", "trial_result"],
                 [event["event_type"] for event in registry.events()],
             )
+
+    def test_imputed_candidate_dependency_is_explicit_no_trade_without_economics(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = mark_imputed_bar(
+                rich_fixture(root, "imputed_candidate", outcome="winner"),
+                "bar_signal",
+            )
+
+            report, _ = self.run_trial(
+                root,
+                fixture,
+                trial_id="trial_imputed_candidate_dependency",
+            )
+
+            for scenario in (*report.scenarios, *report.baseline_scenarios):
+                self.assertEqual(1, scenario.aggregate.candidate_count)
+                self.assertEqual(0, scenario.aggregate.filled_entry_count)
+                self.assertEqual(0, scenario.aggregate.closed_trade_count)
+                self.assertEqual(
+                    Decimal("0"), scenario.aggregate.closed_trade_net_pnl_proxy
+                )
+                self.assertIsNone(scenario.aggregate.net_pnl_proxy)
+                trade = scenario.sessions[0].trades[0]
+                self.assertEqual("risk_rejected", trade.entry_status)
+                self.assertIn(
+                    IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
+                    trade.reason_codes,
+                )
+                self.assertIsNone(trade.entry_fill_price)
+                self.assertIsNone(trade.exit_reason)
+                self.assertIsNone(trade.gross_pnl_proxy)
+                self.assertIsNone(trade.net_pnl_proxy)
+                self.assertEqual(Decimal("0"), trade.turnover_notional_proxy)
+
+    def test_imputed_outcome_bar_cannot_drive_stop_target_or_time_exit_economics(self) -> None:
+        cases = (
+            ("take_profit", "winner", None),
+            ("stop_loss", "loser", None),
+            (
+                "time_exit",
+                "winner",
+                {"low": "100.8", "high": "101.2", "close": "101.0"},
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for expected_exit, outcome, flat_prices in cases:
+                with self.subTest(exit_reason=expected_exit):
+                    fixture = rich_fixture(
+                        root,
+                        f"observed_{expected_exit}",
+                        outcome=outcome,
+                    )
+                    if flat_prices is not None:
+                        document = json.loads(fixture.read_text(encoding="utf-8"))
+                        outcome_bar = next(
+                            event
+                            for event in document["events"]
+                            if event["event_id"] == "bar_outcome"
+                        )
+                        outcome_bar["payload"].update(flat_prices)
+                        for offset in range(1, 5):
+                            document["events"].append(
+                                {
+                                    "event_id": f"bar_time_exit_fill_{offset}",
+                                    "event_type": "bar",
+                                    "symbol": "SPY",
+                                    "available_at": (
+                                        f"2026-07-20T15:0{offset + 1}:02Z"
+                                    ),
+                                    "sequence": 31 + offset,
+                                    "payload": {
+                                        "start_at": (
+                                            f"2026-07-20T15:0{offset}:00Z"
+                                        ),
+                                        "end_at": (
+                                            f"2026-07-20T15:0{offset + 1}:00Z"
+                                        ),
+                                        "open": "100.7",
+                                        "high": "100.8",
+                                        "low": "100.6",
+                                        "close": "100.7",
+                                        "volume": "1000",
+                                    },
+                                }
+                            )
+                        fixture.write_text(
+                            json.dumps(document, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+
+                    control, _ = self.run_trial(
+                        root,
+                        fixture,
+                        trial_id=f"trial_observed_{expected_exit}",
+                    )
+                    control_trade = control.scenarios[0].sessions[0].trades[0]
+                    self.assertEqual(expected_exit, control_trade.exit_reason)
+                    self.assertIsNotNone(control_trade.net_pnl_proxy)
+                    if expected_exit == "time_exit":
+                        self.assertEqual(
+                            Decimal("100.7"),
+                            control_trade.raw_exit_price,
+                        )
+
+                    mark_imputed_bar(fixture, "bar_outcome")
+                    if expected_exit == "time_exit":
+                        imputed_document = json.loads(
+                            fixture.read_text(encoding="utf-8")
+                        )
+                        imputed_document["events"] = [
+                            event
+                            for event in imputed_document["events"]
+                            if not event["event_id"].startswith(
+                                "bar_time_exit_fill_"
+                            )
+                        ]
+                        fixture.write_text(
+                            json.dumps(imputed_document, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+                    report, _ = self.run_trial(
+                        root,
+                        fixture,
+                        trial_id=f"trial_imputed_{expected_exit}",
+                    )
+                    for scenario in (
+                        *report.scenarios,
+                        *report.baseline_scenarios,
+                    ):
+                        self.assertEqual(0, scenario.aggregate.closed_trade_count)
+                        self.assertEqual(
+                            Decimal("0"),
+                            scenario.aggregate.closed_trade_gross_pnl_proxy,
+                        )
+                        self.assertEqual(
+                            Decimal("0"),
+                            scenario.aggregate.closed_trade_net_pnl_proxy,
+                        )
+                        self.assertIsNone(scenario.aggregate.gross_pnl_proxy)
+                        self.assertIsNone(scenario.aggregate.net_pnl_proxy)
+                        trade = scenario.sessions[0].trades[0]
+                        self.assertIn(
+                            IMPUTED_OUTCOME_MARK_FORBIDDEN,
+                            trade.reason_codes,
+                        )
+                        self.assertIsNone(trade.exit_reason)
+                        self.assertIsNone(trade.raw_exit_price)
+                        self.assertIsNone(trade.exit_fill_price)
+                        self.assertIsNone(trade.gross_pnl_proxy)
+                        self.assertIsNone(trade.net_pnl_proxy)
+
+    def test_after_hours_market_events_cannot_close_research_trades(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = move_outcome_after_regular_close(
+                rich_fixture(root, "after_close", outcome="winner")
+            )
+
+            report, _ = self.run_trial(
+                root,
+                fixture,
+                trial_id="trial_after_close_forbidden",
+            )
+
+            for scenario in (*report.scenarios, *report.baseline_scenarios):
+                self.assertEqual(0, scenario.aggregate.closed_trade_count)
+                trade = scenario.sessions[0].trades[0]
+                self.assertIn(
+                    REGULAR_SESSION_OUTCOME_UNAVAILABLE,
+                    trade.reason_codes,
+                )
+                self.assertIsNone(trade.exited_at_utc)
+                self.assertIsNone(trade.raw_exit_price)
+                self.assertIsNone(trade.net_pnl_proxy)
+
+    def test_context_and_price_only_arms_have_explicit_hash_bound_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = rich_fixture(root, "parity", outcome="winner")
+            report, _ = self.run_trial(root, fixture, trial_id="trial_parity")
+
+            self.assertEqual(4, len(report.scenarios))
+            self.assertEqual(4, len(report.baseline_scenarios))
+            self.assertTrue(
+                all(
+                    item.evaluation_arm_id == CONTEXT_EVALUATION_ARM_ID
+                    for item in report.scenarios
+                )
+            )
+            self.assertTrue(
+                all(
+                    item.evaluation_arm_id == PRICE_ONLY_EVALUATION_ARM_ID
+                    for item in report.baseline_scenarios
+                )
+            )
+            context_sessions = tuple(item.sessions[0] for item in report.scenarios)
+            baseline_sessions = tuple(
+                item.sessions[0] for item in report.baseline_scenarios
+            )
+            self.assertEqual(1, len({item.journal_sha256 for item in context_sessions}))
+            self.assertEqual(1, len({item.opportunity_set_sha256 for item in context_sessions}))
+            self.assertEqual(
+                context_sessions[0].journal_sha256,
+                baseline_sessions[0].journal_sha256,
+            )
+            self.assertEqual(
+                context_sessions[0].source_config_sha256,
+                baseline_sessions[0].source_config_sha256,
+            )
+            self.assertNotEqual(
+                context_sessions[0].strategy_config_sha256,
+                baseline_sessions[0].strategy_config_sha256,
+            )
+            direct = evaluate_context_arm(load_replay_fixture(fixture), BASE).identity
+            self.assertEqual(direct, report.strategy_parity[0])
+            self.assertEqual(
+                direct.opportunity_sha256s,
+                context_sessions[0].opportunity_sha256s,
+            )
+
+    def test_same_day_symbols_are_distinct_opportunities_and_one_day_block(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            qqq = set_symbol_and_fixed_universe(
+                rich_fixture(root, "same_day_qqq", outcome="winner"),
+                "QQQ",
+            )
+            spy = set_symbol_and_fixed_universe(
+                rich_fixture(root, "same_day_spy", outcome="winner"),
+                "SPY",
+            )
+            cycle_id = "cycle_same_day_symbols"
+            registry = AppendOnlyTrialRegistry(
+                root / "same-day.jsonl", now=lambda: NOW
+            )
+            report = OfflineResearchEngine(now=lambda: NOW).run(
+                fixture_paths=(qqq, spy),
+                plan=plan(cycle_id),
+                trial=trial(cycle_id, "trial_same_day_symbols"),
+                registry=registry,
+            )
+
+            self.assertEqual("completed", report.status)
+            self.assertEqual(2, len(report.fixtures))
+            self.assertEqual(1, report.evidence.observed_sessions)
+            self.assertEqual(("QQQ", "SPY"), tuple(item.symbol for item in report.fixtures))
+            for scenario in report.scenarios:
+                self.assertEqual(1, scenario.aggregate.session_count)
+                self.assertEqual(2, scenario.aggregate.candidate_count)
+                self.assertEqual(2, len(scenario.sessions))
+
+    def test_context_filters_do_not_disappear_into_price_only_results(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = rich_fixture(root, "low_volume", outcome="winner")
+            document = json.loads(fixture.read_text(encoding="utf-8"))
+            signal = next(
+                event for event in document["events"] if event["event_id"] == "bar_signal"
+            )
+            signal["payload"]["volume"] = "1000"
+            fixture.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+            report, _ = self.run_trial(
+                root,
+                fixture,
+                trial_id="trial_low_volume_separate_arms",
+            )
+            for context, baseline in zip(
+                report.scenarios, report.baseline_scenarios, strict=True
+            ):
+                self.assertEqual(0, context.aggregate.candidate_count)
+                self.assertEqual(1, baseline.aggregate.candidate_count)
 
     def test_sentiment_veto_improves_loss_and_harms_win_without_originating(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

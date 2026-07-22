@@ -157,6 +157,57 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([], errors)
         self.assertFalse(self.scheduler.active_lane("executor")["active"])
 
+    def test_crashed_session_worker_can_be_replaced_after_short_lease(self) -> None:
+        with self.scheduler._connection() as connection:
+            connection.execute(
+                "INSERT INTO scheduler_leases "
+                "(lane,owner,invocation_token,expires_at_utc,heartbeat_at_utc) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    "executor",
+                    "crashed-owner",
+                    "crashed-token",
+                    (self.now + timedelta(seconds=45)).isoformat(),
+                    self.now.isoformat(),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO scheduler_jobs "
+                "(job_id,job_name,lane,scheduled_for_utc,status,started_at_utc,"
+                "finished_at_utc,result_json) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "crashed-job",
+                    "autonomy_session_r3_ready",
+                    "executor",
+                    self.now.isoformat(),
+                    "running",
+                    self.now.isoformat(),
+                    None,
+                    "{}",
+                ),
+            )
+        with self.assertRaises(JobOverlap):
+            self.scheduler.run_once(
+                job_name="autonomy_watchdog_r3_ready",
+                lane="executor",
+                scheduled_for=self.now,
+                owner="recovery-owner",
+                handler=lambda _: {"status": "recovered"},
+                lease_ttl=timedelta(seconds=45),
+            )
+
+        self.now += timedelta(seconds=46)
+        recovered = self.scheduler.run_once(
+            job_name="autonomy_watchdog_r3_ready",
+            lane="executor",
+            scheduled_for=self.now,
+            owner="recovery-owner",
+            handler=lambda _: {"status": "recovered"},
+            lease_ttl=timedelta(seconds=45),
+        )
+        self.assertEqual("completed", recovered.status)
+        self.assertEqual("recovered", recovered.result["status"])
+
     def test_training_is_blocked_intraday(self) -> None:
         with self.assertRaises(IntradayMutationBlocked):
             self.scheduler.run_once(

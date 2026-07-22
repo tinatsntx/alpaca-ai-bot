@@ -19,6 +19,8 @@ from typing import Callable, Iterator, Mapping
 
 
 UTC = timezone.utc
+SESSION_WORKER_LEASE_TTL = timedelta(seconds=45)
+SESSION_WORKER_LEASE_MAX_AGE = timedelta(seconds=60)
 
 
 class JobOverlap(RuntimeError):
@@ -335,16 +337,22 @@ class LocalScheduler:
             started = _utc(datetime.fromisoformat(str(job["started_at_utc"])))
         except (TypeError, ValueError):
             return {"status": "INVALID", "active": False, "lane": lane}
-        # ``run_once`` caps the lease TTL at six hours.  Requiring the same
-        # bound here prevents a corrupt or hand-edited far-future lease from
-        # being treated as proof that a worker is alive.
+        session_worker = str(job["job_name"]).startswith("autonomy_session_")
+        max_lease_age = (
+            SESSION_WORKER_LEASE_MAX_AGE
+            if session_worker
+            else timedelta(hours=6)
+        )
+        # Session workers use a deliberately short renewable lease so a dead
+        # process can be replaced promptly.  Other lanes retain the scheduler's
+        # six-hour hard cap for backward-compatible research jobs.
         valid = (
             started <= now
             and heartbeat <= now
             and heartbeat >= started
             and expires > now
-            and expires - heartbeat <= timedelta(hours=6)
-            and now - heartbeat <= timedelta(hours=6)
+            and expires - heartbeat <= max_lease_age
+            and now - heartbeat <= max_lease_age
         )
         if not valid:
             return {"status": "STALE_OR_INVALID", "active": False, "lane": lane}

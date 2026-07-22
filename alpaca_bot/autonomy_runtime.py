@@ -53,6 +53,10 @@ UTC = timezone.utc
 RUNTIME_PRODUCER_ID = "AAB4_TRUSTED_PHASE_RUNTIME_V1"
 MAX_WORKFLOW_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_WORKFLOW_SECONDS = 8 * 60 * 60
+MAX_CAPTURE_WORKFLOW_SECONDS = 16 * 60
+MAX_WORKFLOW_ARGUMENTS = 512
+MAX_WORKFLOW_ARGUMENT_CHARS = 4_096
+MAX_WORKFLOW_COMMAND_CHARS = 28_000
 MAX_STRATEGY_MANIFEST_BYTES = 512 * 1024
 MAX_STRATEGY_BOUND_FILES = 128
 MAX_STRATEGY_BOUND_FILE_BYTES = 4 * 1024 * 1024
@@ -111,6 +115,8 @@ _SESSION_PHASE_STATES = frozenset(
         AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
     }
 )
+_EXECUTION_DUE_PHASES = ("premarket", "session", "session-end", "watchdog")
+_DUE_CLAIM_TTL = timedelta(seconds=60)
 
 
 class TrustedRuntimeError(RuntimeError):
@@ -142,9 +148,7 @@ def _verify_frozen_strategy_file_bindings(
     for group in groups:
         rows = document.get(group)
         if not isinstance(rows, list) or not rows:
-            raise TrustedRuntimeError(
-                f"sealed Strategy V1 {group} are unavailable"
-            )
+            raise TrustedRuntimeError(f"sealed Strategy V1 {group} are unavailable")
         total += len(rows)
         if total > MAX_STRATEGY_BOUND_FILES:
             raise TrustedRuntimeError("sealed Strategy V1 binding count is invalid")
@@ -171,23 +175,24 @@ def _verify_frozen_strategy_file_bindings(
             observed_paths.add(relative_text)
 
             allowed_path = (
-                group == "document_bindings"
-                and relative.parts[0] == "docs"
-                and relative.suffix == ".md"
-            ) or (
-                group == "source_bindings"
-                and (
-                    (
-                        relative.parts[0] == "alpaca_bot"
-                        and relative.suffix == ".py"
-                    )
-                    or relative_text
-                    == "artifacts/research/percentage_equity_risk_policy_v8_manifest.json"
+                (
+                    group == "document_bindings"
+                    and relative.parts[0] == "docs"
+                    and relative.suffix == ".md"
                 )
-            ) or (
-                group == "test_and_fixture_bindings"
-                and relative.parts[0] == "tests"
-                and relative.suffix in {".py", ".json"}
+                or (
+                    group == "source_bindings"
+                    and (
+                        (relative.parts[0] == "alpaca_bot" and relative.suffix == ".py")
+                        or relative_text
+                        == "artifacts/research/percentage_equity_risk_policy_v8_manifest.json"
+                    )
+                )
+                or (
+                    group == "test_and_fixture_bindings"
+                    and relative.parts[0] == "tests"
+                    and relative.suffix in {".py", ".json"}
+                )
             )
             if not allowed_path:
                 raise TrustedRuntimeError(
@@ -221,11 +226,8 @@ def _verify_frozen_strategy_file_bindings(
                 raise TrustedRuntimeError(
                     "sealed Strategy V1 bound file is unavailable or unsafe"
                 ) from exc
-            if (
-                len(body) != expected_length
-                or not secrets.compare_digest(
-                    hashlib.sha256(body).hexdigest(), expected_sha256
-                )
+            if len(body) != expected_length or not secrets.compare_digest(
+                hashlib.sha256(body).hexdigest(), expected_sha256
             ):
                 raise TrustedRuntimeError(
                     "sealed Strategy V1 bound file integrity did not verify"
@@ -274,13 +276,10 @@ def load_frozen_strategy_manifest_binding(
         or any(character not in "0123456789abcdef" for character in claimed)
         or hashlib.sha256(canonical).hexdigest() != claimed
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or integrity.get("content_address") != f"sha256:{claimed}"
-        or document.get("schema_version")
-        != "strategy-specification-manifest-v1"
-        or document.get("manifest_id")
-        != "alpaca-adaptive-strategy-specification-v1"
+        or document.get("schema_version") != "strategy-specification-manifest-v1"
+        or document.get("manifest_id") != "alpaca-adaptive-strategy-specification-v1"
         or document.get("strategy_id") != STRATEGY_ID
         or document.get("specification_status") != "FROZEN_V1"
         or document.get("research_status") != "PRE_REGISTERED_EXPERIMENT"
@@ -477,10 +476,7 @@ def _derive_canary_stage_evidence(
         if (
             promotion_evidence_eligible_after_utc is None
             or not isinstance(promotion_governance_state_sha256, str)
-            or re.fullmatch(
-                r"[0-9a-f]{64}", promotion_governance_state_sha256
-            )
-            is None
+            or re.fullmatch(r"[0-9a-f]{64}", promotion_governance_state_sha256) is None
         ):
             raise TrustedRuntimeError("promotion evidence cutoff binding is invalid")
         eligible_after = _require_utc(
@@ -553,9 +549,7 @@ def _derive_canary_stage_evidence(
                     )
                 try:
                     recorded_at = _require_utc(
-                        datetime.fromisoformat(
-                            recorded_at_raw.replace("Z", "+00:00")
-                        ),
+                        datetime.fromisoformat(recorded_at_raw.replace("Z", "+00:00")),
                         "session receipt recorded timestamp",
                     )
                 except (TypeError, ValueError):
@@ -702,6 +696,7 @@ class FixedCliWorkflowInvoker:
         {
             "paper-preflight",
             PRESERVED_PAPER_VALIDATION_WORKFLOW,
+            "capture-history",
             "nightly",
             "weekly",
         }
@@ -715,20 +710,81 @@ class FixedCliWorkflowInvoker:
                 "runtime state root must be a direct private directory"
             )
 
+    def _research_module(self) -> str:
+        """Use the independently scheduled CLI outside service composition."""
+
+        return "alpaca_bot.cli"
+
     def invoke(self, workflow: str, arguments: Sequence[str]) -> WorkflowInvocation:
         if workflow not in self._ALLOWLIST:
             raise TrustedRuntimeError(
                 "workflow is not in the fixed production allowlist"
             )
-        command = [
-            sys.executable,
-            "-m",
-            "alpaca_bot.cli",
-            "--state-root",
-            str(self.state_root),
-            workflow,
-            *tuple(str(item) for item in arguments),
-        ]
+        normalized_arguments = tuple(str(item) for item in arguments)
+        if len(normalized_arguments) > MAX_WORKFLOW_ARGUMENTS or any(
+            not value
+            or len(value) > MAX_WORKFLOW_ARGUMENT_CHARS
+            or "\x00" in value
+            or "\r" in value
+            or "\n" in value
+            for value in normalized_arguments
+        ):
+            raise TrustedRuntimeError("workflow arguments exceed their fixed bounds")
+        if workflow == "capture-history":
+            expected_options = (
+                "--date",
+                "--symbol",
+                "--feed",
+                "--scenario",
+                "--seed",
+                "--deadline-seconds",
+            )
+            if (
+                len(normalized_arguments) != 12
+                or normalized_arguments[::2] != expected_options
+                or re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized_arguments[1]) is None
+                or normalized_arguments[3] not in {"SPY", "QQQ", "IWM", "DIA"}
+                or normalized_arguments[5] != "iex"
+                or normalized_arguments[7] != "base"
+                or normalized_arguments[9] != "17"
+                or normalized_arguments[11] != "900"
+            ):
+                raise TrustedRuntimeError(
+                    "capture-history arguments differ from the fixed GET-only request"
+                )
+        if workflow == "capture-history":
+            command = [
+                sys.executable,
+                "-m",
+                "alpaca_bot.scalable_historical_capture",
+                "--state-root",
+                str(self.state_root),
+                *normalized_arguments,
+            ]
+        elif workflow in {"nightly", "weekly"}:
+            command = [
+                sys.executable,
+                "-m",
+                self._research_module(),
+                "--state-root",
+                str(self.state_root),
+                workflow,
+                *normalized_arguments,
+            ]
+        else:
+            command = [
+                sys.executable,
+                "-m",
+                "alpaca_bot.cli",
+                "--state-root",
+                str(self.state_root),
+                workflow,
+                *normalized_arguments,
+            ]
+        if sum(len(item) + 1 for item in command) > MAX_WORKFLOW_COMMAND_CHARS:
+            raise TrustedRuntimeError(
+                "workflow command exceeds the Windows command bound"
+            )
         # The child receives the process environment because the existing CLI
         # needs normal Python/Windows runtime variables.  Trading credentials
         # are nevertheless read only from the explicit repository-local file.
@@ -738,7 +794,11 @@ class FixedCliWorkflowInvoker:
             check=False,
             capture_output=True,
             text=False,
-            timeout=MAX_WORKFLOW_SECONDS,
+            timeout=(
+                MAX_CAPTURE_WORKFLOW_SECONDS
+                if workflow == "capture-history"
+                else MAX_WORKFLOW_SECONDS
+            ),
         )
         stdout = completed.stdout or b""
         if len(stdout) <= 0 or len(stdout) > MAX_WORKFLOW_OUTPUT_BYTES:
@@ -753,6 +813,13 @@ class FixedCliWorkflowInvoker:
         if not isinstance(payload, Mapping):
             raise TrustedRuntimeError("workflow output root must be an object")
         return WorkflowInvocation(completed.returncode, dict(payload))
+
+
+class AutonomyOwnedResearchWorkflowInvoker(FixedCliWorkflowInvoker):
+    """Select the unscheduled body only inside ``AutonomyService``'s lease."""
+
+    def _research_module(self) -> str:
+        return "alpaca_bot.research_worker"
 
 
 @dataclass(frozen=True, slots=True)
@@ -772,12 +839,17 @@ class TrustedPhaseResult:
     orders_submitted: int | None = 0
     execution_lease_active: bool = False
     full_autonomy_proven: bool = False
+    durable_lifecycle_proven: bool = False
     execution_profile: str = NO_ORDER_PROFILE
     effective_risk_stage: str = "PAPER_CANARY"
     risk_policy_sha256: str = PAPER_CANARY_RISK_POLICY_HASH
     risk_budget_snapshot_sha256: str | None = None
     percentage_risk_decision_sha256: str | None = None
     percentage_risk_authority: bool = False
+    research_input_sha256: str | None = None
+    research_evidence_sha256: str | None = None
+    research_dataset_sha256: str | None = None
+    research_fixture_count: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -804,9 +876,8 @@ class TrustedPhaseResult:
                 "trusted receipt execution profile is not allowlisted"
             )
         if (
-            self.full_autonomy_proven
-            and self.execution_profile != INITIAL_CANARY_PROFILE_ID
-        ):
+            self.full_autonomy_proven or self.durable_lifecycle_proven
+        ) and self.execution_profile != INITIAL_CANARY_PROFILE_ID:
             raise TrustedRuntimeError(
                 "full autonomy is currently authorized only for the initial bounded canary"
             )
@@ -824,6 +895,9 @@ class TrustedPhaseResult:
             "risk_policy_sha256",
             "risk_budget_snapshot_sha256",
             "percentage_risk_decision_sha256",
+            "research_input_sha256",
+            "research_evidence_sha256",
+            "research_dataset_sha256",
         ):
             value = getattr(self, name)
             if value is not None and (
@@ -831,7 +905,13 @@ class TrustedPhaseResult:
                 or any(character not in "0123456789abcdef" for character in value)
             ):
                 raise TrustedRuntimeError(f"{name} must be lowercase SHA-256")
-        if self.full_autonomy_proven and (
+        if (
+            isinstance(self.research_fixture_count, bool)
+            or not isinstance(self.research_fixture_count, int)
+            or self.research_fixture_count < 0
+        ):
+            raise TrustedRuntimeError("research fixture count is invalid")
+        if (self.full_autonomy_proven or self.durable_lifecycle_proven) and (
             not self.percentage_risk_authority
             or self.risk_budget_snapshot_sha256 is None
             or self.percentage_risk_decision_sha256 is None
@@ -862,12 +942,19 @@ class TrustedPhaseResult:
             "orders_submitted": self.orders_submitted,
             "execution_lease_active": self.execution_lease_active,
             "full_autonomy_proven": self.full_autonomy_proven,
+            "durable_lifecycle_proven": self.durable_lifecycle_proven,
             "execution_profile": self.execution_profile,
             "effective_risk_stage": self.effective_risk_stage,
             "risk_policy_sha256": self.risk_policy_sha256,
             "risk_budget_snapshot_sha256": self.risk_budget_snapshot_sha256,
             "percentage_risk_decision_sha256": self.percentage_risk_decision_sha256,
             "percentage_risk_authority": self.percentage_risk_authority,
+            "research_input_sha256": self.research_input_sha256,
+            "research_evidence_sha256": self.research_evidence_sha256,
+            "research_dataset_sha256": self.research_dataset_sha256,
+            "research_fixture_count": self.research_fixture_count,
+            "strategy_edge_claim": "NO_EDGE_CLAIM",
+            "automatic_strategy_promotion": False,
             "production_paper_risk_profile": active_production_paper_risk_profile(
                 active_risk_stage=self.effective_risk_stage,
                 risk_policy_sha256=self.risk_policy_sha256,
@@ -879,6 +966,21 @@ class TrustedPhaseResult:
             "live_money_authority": LIVE_MONEY_AUTHORITY,
         }
         return dict(_jsonable({**material, "receipt_sha256": _sha256(material)}))  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class DueWorkClaim:
+    job_id: str
+    phase: str
+    work_kind: str
+    scheduled_for_utc: datetime
+    claim_token: str
+
+
+def _stable_due_job_id(work_kind: str) -> str:
+    return (
+        "autowork_" + _sha256({"policy_hash": POLICY_HASH, "work_kind": work_kind})[:32]
+    )
 
 
 class PhaseWorkStore:
@@ -898,7 +1000,9 @@ class PhaseWorkStore:
                     state TEXT NOT NULL,
                     reason_code TEXT NOT NULL,
                     created_at_utc TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL
+                    updated_at_utc TEXT NOT NULL,
+                    claim_token TEXT,
+                    claim_expires_at_utc TEXT
                 );
                 CREATE TABLE IF NOT EXISTS autonomy_phase_receipts_v1 (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -908,6 +1012,76 @@ class PhaseWorkStore:
                     observed_at_utc TEXT NOT NULL
                 );
                 """
+            )
+            columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(autonomy_due_work_v1)")
+            }
+            if "claim_token" not in columns:
+                connection.execute(
+                    "ALTER TABLE autonomy_due_work_v1 ADD COLUMN claim_token TEXT"
+                )
+            if "claim_expires_at_utc" not in columns:
+                connection.execute(
+                    "ALTER TABLE autonomy_due_work_v1 ADD COLUMN claim_expires_at_utc TEXT"
+                )
+            self._coalesce_existing_due(connection)
+
+    @staticmethod
+    def _coalesce_existing_due(connection: sqlite3.Connection) -> None:
+        """Migrate timestamp-keyed legacy rows to one stable row per work kind."""
+
+        rows = connection.execute(
+            "SELECT job_id,phase,work_kind,scheduled_for_utc,reason_code,"
+            "created_at_utc,updated_at_utc FROM autonomy_due_work_v1 "
+            "WHERE state='DUE' ORDER BY work_kind,scheduled_for_utc,job_id"
+        ).fetchall()
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["work_kind"]), []).append(row)
+        for work_kind, pending in grouped.items():
+            canonical_id = _stable_due_job_id(work_kind)
+            if len(pending) == 1 and str(pending[0]["job_id"]) == canonical_id:
+                continue
+            claimed = connection.execute(
+                "SELECT 1 FROM autonomy_due_work_v1 WHERE job_id=? AND state='CLAIMED'",
+                (canonical_id,),
+            ).fetchone()
+            connection.execute(
+                "UPDATE autonomy_due_work_v1 SET state='COMPLETED',"
+                "reason_code='COALESCED_DUPLICATE_DUE_WORK' "
+                "WHERE work_kind=? AND state='DUE'",
+                (work_kind,),
+            )
+            if claimed is not None:
+                continue
+            selected = pending[0]
+            connection.execute(
+                """
+                INSERT INTO autonomy_due_work_v1
+                    (job_id,phase,work_kind,scheduled_for_utc,state,reason_code,
+                     created_at_utc,updated_at_utc,claim_token,claim_expires_at_utc)
+                VALUES(?,?,?,?,?,?,?,?,NULL,NULL)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    phase=excluded.phase,
+                    work_kind=excluded.work_kind,
+                    scheduled_for_utc=excluded.scheduled_for_utc,
+                    state='DUE',
+                    reason_code=excluded.reason_code,
+                    updated_at_utc=excluded.updated_at_utc,
+                    claim_token=NULL,
+                    claim_expires_at_utc=NULL
+                """,
+                (
+                    canonical_id,
+                    str(selected["phase"]),
+                    work_kind,
+                    str(selected["scheduled_for_utc"]),
+                    "DUE",
+                    str(selected["reason_code"]),
+                    str(selected["created_at_utc"]),
+                    str(selected["updated_at_utc"]),
+                ),
             )
 
     def _connect(self) -> sqlite3.Connection:
@@ -939,26 +1113,25 @@ class PhaseWorkStore:
     ) -> str:
         scheduled = _require_utc(scheduled_for_utc, "scheduled_for_utc")
         now = _require_utc(now_utc, "now_utc")
-        job_id = (
-            "autowork_"
-            + _sha256(
-                {
-                    "policy_hash": POLICY_HASH,
-                    "phase": phase,
-                    "work_kind": work_kind,
-                    "scheduled_for_utc": scheduled,
-                }
-            )[:32]
-        )
+        # One open row per governed work kind prevents five-minute watchdog
+        # ticks from creating an unbounded queue.  A completed row may be
+        # reopened for the next official session without losing its identity.
+        job_id = _stable_due_job_id(work_kind)
         with self._connection() as connection:
             connection.execute(
                 """
                 INSERT INTO autonomy_due_work_v1
-                    (job_id,phase,work_kind,scheduled_for_utc,state,reason_code,created_at_utc,updated_at_utc)
-                VALUES(?,?,?,?,?,?,?,?)
+                    (job_id,phase,work_kind,scheduled_for_utc,state,reason_code,
+                     created_at_utc,updated_at_utc,claim_token,claim_expires_at_utc)
+                VALUES(?,?,?,?,?,?,?,?,NULL,NULL)
                 ON CONFLICT(job_id) DO UPDATE SET
+                    phase=excluded.phase,
+                    scheduled_for_utc=excluded.scheduled_for_utc,
+                    state='DUE',
                     reason_code=excluded.reason_code,
-                    updated_at_utc=excluded.updated_at_utc
+                    updated_at_utc=excluded.updated_at_utc,
+                    claim_token=NULL,
+                    claim_expires_at_utc=NULL
                 """,
                 (
                     job_id,
@@ -973,12 +1146,118 @@ class PhaseWorkStore:
             )
         return job_id
 
-    def complete_due(self, job_id: str, *, now_utc: datetime) -> None:
+    def claim_due(
+        self,
+        *,
+        phases: Sequence[str],
+        now_utc: datetime,
+    ) -> DueWorkClaim | None:
+        if not phases:
+            raise TrustedRuntimeError("due-work claim requires an eligible phase")
+        now = _require_utc(now_utc, "now_utc")
+        token = secrets.token_hex(16)
+        placeholders = ",".join("?" for _ in phases)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                f"""
+                SELECT job_id,phase,work_kind,scheduled_for_utc
+                FROM autonomy_due_work_v1
+                WHERE phase IN ({placeholders})
+                  AND scheduled_for_utc<=?
+                  AND (
+                    state='DUE'
+                    OR (
+                      state='CLAIMED'
+                      AND claim_expires_at_utc IS NOT NULL
+                      AND claim_expires_at_utc<=?
+                    )
+                  )
+                ORDER BY scheduled_for_utc,job_id
+                LIMIT 1
+                """,
+                (*tuple(phases), now.isoformat(), now.isoformat()),
+            ).fetchone()
+            if row is None:
+                return None
+            updated = connection.execute(
+                """
+                UPDATE autonomy_due_work_v1
+                SET state='CLAIMED',claim_token=?,claim_expires_at_utc=?,updated_at_utc=?
+                WHERE job_id=? AND (
+                  state='DUE'
+                  OR (state='CLAIMED' AND claim_expires_at_utc<=?)
+                )
+                """,
+                (
+                    token,
+                    (now + _DUE_CLAIM_TTL).isoformat(),
+                    now.isoformat(),
+                    str(row["job_id"]),
+                    now.isoformat(),
+                ),
+            )
+            if updated.rowcount != 1:
+                raise TrustedRuntimeError("due work changed during claim")
+        return DueWorkClaim(
+            job_id=str(row["job_id"]),
+            phase=str(row["phase"]),
+            work_kind=str(row["work_kind"]),
+            scheduled_for_utc=_require_utc(
+                datetime.fromisoformat(str(row["scheduled_for_utc"])),
+                "due scheduled_for_utc",
+            ),
+            claim_token=token,
+        )
+
+    def next_due(self, *, phases: Sequence[str]) -> Mapping[str, object] | None:
+        if not phases:
+            return None
+        placeholders = ",".join("?" for _ in phases)
+        with self._connection() as connection:
+            row = connection.execute(
+                f"""
+                SELECT job_id,phase,work_kind,scheduled_for_utc,state
+                FROM autonomy_due_work_v1
+                WHERE phase IN ({placeholders}) AND state IN ('DUE','CLAIMED')
+                ORDER BY scheduled_for_utc,job_id LIMIT 1
+                """,
+                tuple(phases),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def complete_due(
+        self,
+        job_id: str,
+        *,
+        now_utc: datetime,
+        claim_token: str | None = None,
+    ) -> None:
+        now = _require_utc(now_utc, "now_utc")
+        condition = "job_id=?"
+        arguments: tuple[object, ...] = (now.isoformat(), job_id)
+        if claim_token is not None:
+            condition += " AND state='CLAIMED' AND claim_token=?"
+            arguments = (*arguments, claim_token)
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE autonomy_due_work_v1 "
+                "SET state='COMPLETED',updated_at_utc=?,claim_token=NULL,"
+                f"claim_expires_at_utc=NULL WHERE {condition}",
+                arguments,
+            )
+
+    def release_due(self, claim: DueWorkClaim, *, now_utc: datetime) -> None:
         now = _require_utc(now_utc, "now_utc")
         with self._connection() as connection:
             connection.execute(
-                "UPDATE autonomy_due_work_v1 SET state='COMPLETED',updated_at_utc=? WHERE job_id=?",
-                (now.isoformat(), job_id),
+                """
+                UPDATE autonomy_due_work_v1
+                SET state='DUE',updated_at_utc=?,claim_token=NULL,
+                    claim_expires_at_utc=NULL
+                WHERE job_id=? AND state='CLAIMED' AND claim_token=?
+                """,
+                (now.isoformat(), claim.job_id, claim.claim_token),
             )
 
     def append_receipt(self, receipt: Mapping[str, object]) -> None:
@@ -1003,7 +1282,8 @@ class PhaseWorkStore:
         with self._connection() as connection:
             integrity = connection.execute("PRAGMA quick_check").fetchone()
             due = connection.execute(
-                "SELECT COUNT(*) FROM autonomy_due_work_v1 WHERE state='DUE'"
+                "SELECT COUNT(*) FROM autonomy_due_work_v1 "
+                "WHERE state IN ('DUE','CLAIMED')"
             ).fetchone()
             row = connection.execute(
                 "SELECT receipt_json FROM autonomy_phase_receipts_v1 ORDER BY sequence DESC LIMIT 1"
@@ -1058,6 +1338,7 @@ class ProductionPhaseRunner:
         controller: AutonomyController | None = None,
         session_engine_factory: Callable[[], object] | None = None,
         risk_recovery_observer: Callable[[], Mapping[str, object]] | None = None,
+        automated_research: object | None = None,
     ) -> None:
         self.state_root = Path(state_root).resolve()
         self.repository_root = Path(repository_root).resolve()
@@ -1070,6 +1351,15 @@ class ProductionPhaseRunner:
         self.controller = controller
         self._session_engine_factory = session_engine_factory
         self._risk_recovery_observer = risk_recovery_observer
+        if automated_research is None:
+            from .automated_research import AutomatedResearchCoordinator
+
+            automated_research = AutomatedResearchCoordinator(
+                state_root=self.state_root,
+                invoker=self.invoker,
+                now=self._now,
+            )
+        self.automated_research = automated_research
         if adaptive_governance is None:
             # No machine-evidence authority is installed by default.  The
             # durable governance engine therefore remains SHADOW_ONLY while
@@ -1181,6 +1471,62 @@ class ProductionPhaseRunner:
     ) -> TrustedPhaseResult:
         now = self._now_utc()
         scheduled = _require_utc(scheduled_for_utc, "scheduled_for_utc")
+        due_phases = (
+            _EXECUTION_DUE_PHASES if phase in _EXECUTION_DUE_PHASES else (phase,)
+        )
+        claim = self.work.claim_due(phases=due_phases, now_utc=now)
+        pending = self.work.next_due(phases=due_phases) if claim is None else None
+        try:
+            if (
+                phase == "watchdog"
+                and pending is not None
+                and state
+                in {
+                    AutonomyState.READ_ONLY_PREFLIGHT,
+                    AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                    *_SESSION_PHASE_STATES,
+                }
+            ):
+                result = TrustedPhaseResult(
+                    phase=phase,
+                    status="DUE_WORK_PENDING",
+                    reason_code="DUE_WORK_NOT_READY",
+                    observed_at_utc=now,
+                    source_state=state,
+                    workflow="internal-due-work",
+                    orders_submitted=0,
+                )
+            else:
+                result = self._dispatch_phase(
+                    phase,
+                    state=state,
+                    scheduled=scheduled,
+                    now=now,
+                )
+        except Exception:
+            if claim is not None:
+                self.work.release_due(claim, now_utc=self._now_utc())
+            raise
+        self.work.append_receipt(result.receipt)
+        if claim is not None:
+            # A result that rescheduled the same stable job has already reset
+            # it to DUE and cleared the claim token, so this fenced completion
+            # intentionally becomes a no-op for that row.
+            self.work.complete_due(
+                claim.job_id,
+                now_utc=self._now_utc(),
+                claim_token=claim.claim_token,
+            )
+        return result
+
+    def _dispatch_phase(
+        self,
+        phase: str,
+        *,
+        state: AutonomyState,
+        scheduled: datetime,
+        now: datetime,
+    ) -> TrustedPhaseResult:
         if (
             phase in {"premarket", "session"}
             and state is AutonomyState.READ_ONLY_PREFLIGHT
@@ -1232,7 +1578,7 @@ class ProductionPhaseRunner:
                 state=state,
                 scheduled=scheduled,
                 now=now,
-                max_iterations=1,
+                max_iterations=None,
             )
         elif phase == "watchdog":
             snapshot = self.work.status()
@@ -1269,7 +1615,6 @@ class ProductionPhaseRunner:
                 observed_at_utc=now,
                 source_state=state,
             )
-        self.work.append_receipt(result.receipt)
         return result
 
     def _observe_safe_disabled_risk_recovery(self) -> Mapping[str, object]:
@@ -1602,6 +1947,10 @@ class ProductionPhaseRunner:
         }
         if status not in allowed:
             raise TrustedRuntimeError("session result status is not allowlisted")
+        if value.get("durable_lifecycle_proven") is True and status != "COMPLETE":
+            raise TrustedRuntimeError(
+                "durable lifecycle proof requires a completed owner-scoped lifecycle"
+            )
         broker_mutations = value.get("broker_mutations")
         if (
             isinstance(broker_mutations, bool)
@@ -1626,6 +1975,13 @@ class ProductionPhaseRunner:
             "orders_submitted": None,
             "execution_lease_active": bool(value.get("execution_lease_active", False)),
             "full_autonomy_proven": bool(value.get("full_autonomy_proven", False)),
+            "durable_lifecycle_proven": bool(
+                status == "COMPLETE"
+                and percentage_authority
+                and isinstance(value.get("receipt_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", str(value.get("receipt_sha256")))
+                is not None
+            ),
             "execution_profile": INITIAL_CANARY_PROFILE_ID,
             "effective_risk_stage": effective_risk_stage,
             "risk_policy_sha256": risk_policy_sha256,
@@ -1706,15 +2062,23 @@ class ProductionPhaseRunner:
         from .autonomous_session import (
             AlpacaRestSessionDataSource,
             BoundedPaperTradeUpdatePoller,
+            FROZEN_UNIVERSE,
+            MODEL_ID,
             ScheduledPaperSessionEngine,
         )
         from .broker import AlpacaPaperPreflightClient
+        from .data import Feed
         from .market_data_adapter import (
             AlpacaMarketDataRest,
             AlpacaOfficialCalendarRest,
+            AlpacaStockStream,
         )
         from .paper_streams import AlpacaPaperTradeUpdatesObserver
+        from .production_session_market_data import (
+            ProductionSessionMarketDataCoordinator,
+        )
         from .production_risk import ProductionPaperRiskSnapshotSource
+        from .session_stream_supervisor import BarCallback, BlockingSessionStream
         from .storage import CoreStore
 
         manifest = load_frozen_strategy_manifest_binding(
@@ -1737,9 +2101,7 @@ class ProductionPhaseRunner:
         except FileNotFoundError:
             promotion_evidence = None
         else:
-            promotion_generation = governance_status[
-                "promotion_evidence_generation"
-            ]
+            promotion_generation = governance_status["promotion_evidence_generation"]
             promotion_cutoff = governance_status[
                 "promotion_evidence_eligible_after_utc"
             ]
@@ -1764,24 +2126,50 @@ class ProductionPhaseRunner:
                 promotion_evidence_generation=promotion_generation,
                 promotion_evidence_eligible_after_utc=promotion_cutoff,
                 promotion_governance_state_sha256=(
-                    governance_state_sha256
-                    if promotion_generation > 0
-                    else None
+                    governance_state_sha256 if promotion_generation > 0 else None
                 ),
             )
         session_risk_policy = risk_source.active_policy(promotion_evidence)
-        data_source = AlpacaRestSessionDataSource(
+        market_data_rest = AlpacaMarketDataRest(
+            api_key=api_key,
+            secret_key=secret_key,
+            clock=self._now,
+        )
+        rest_data_source = AlpacaRestSessionDataSource(
             calendar_rest=AlpacaOfficialCalendarRest(
                 api_key=api_key,
                 secret_key=secret_key,
                 clock=self._now,
             ),
-            market_data_rest=AlpacaMarketDataRest(
+            market_data_rest=market_data_rest,
+            specification_sha256=manifest.specification_sha256,
+        )
+
+        def bar_stream_factory(on_bar: BarCallback) -> BlockingSessionStream:
+            return AlpacaStockStream(
                 api_key=api_key,
                 secret_key=secret_key,
+                feed=Feed.IEX,
+                symbols=FROZEN_UNIVERSE,
+                on_bar=on_bar,
+                on_quote=None,
+                subscribe_bars=True,
+                subscribe_quotes=False,
                 clock=self._now,
-            ),
+            )
+
+        data_coordinator = ProductionSessionMarketDataCoordinator(
+            rest_source=rest_data_source,
+            risk_source=risk_source,
+            market_data_rest=market_data_rest,
+            bar_stream_factory=bar_stream_factory,
+            state_root=self.state_root,
             specification_sha256=manifest.specification_sha256,
+            manifest_byte_sha256=manifest.manifest_byte_sha256,
+            strategy_id=STRATEGY_ID,
+            model_id=MODEL_ID,
+            symbols=FROZEN_UNIVERSE,
+            clock=self._now,
         )
         trade_updates = BoundedPaperTradeUpdatePoller(
             AlpacaPaperTradeUpdatesObserver(
@@ -1815,8 +2203,8 @@ class ProductionPhaseRunner:
             delegate=ScheduledPaperSessionEngine(
                 state_root=self.state_root,
                 controller=self.controller,
-                data_source=data_source,
-                risk_snapshot_source=risk_source,
+                data_source=data_coordinator,
+                risk_snapshot_source=data_coordinator,
                 stack_factory=stack_factory,
                 trade_updates=trade_updates,
                 specification_sha256=manifest.specification_sha256,
@@ -1824,7 +2212,9 @@ class ProductionPhaseRunner:
                 risk_policy=session_risk_policy,
                 now=self._now,
             ),
-            close_resources=(risk_store.close,),
+            # ``_OwnedSessionEngine`` closes in reverse order so the stream
+            # writer is stopped and joined before the shared risk store.
+            close_resources=(risk_store.close, data_coordinator.close),
         )
 
     def _persist_due(
@@ -1839,6 +2229,10 @@ class ProductionPhaseRunner:
         credentials_read: bool = False,
         broker_clients_created: int | None = 0,
         orders_submitted: int | None = 0,
+        research_input_sha256: str | None = None,
+        research_evidence_sha256: str | None = None,
+        research_dataset_sha256: str | None = None,
+        research_fixture_count: int = 0,
     ) -> TrustedPhaseResult:
         job_id = self.work.persist_due(
             phase=phase,
@@ -1857,6 +2251,10 @@ class ProductionPhaseRunner:
             credentials_read=credentials_read,
             broker_clients_created=broker_clients_created,
             orders_submitted=orders_submitted,
+            research_input_sha256=research_input_sha256,
+            research_evidence_sha256=research_evidence_sha256,
+            research_dataset_sha256=research_dataset_sha256,
+            research_fixture_count=research_fixture_count,
         )
 
     def _run_preflight(
@@ -1914,13 +2312,10 @@ class ProductionPhaseRunner:
             )
         risk_policy_sha256 = payload.get("risk_policy_sha256")
         risk_snapshot_sha256 = payload.get("risk_budget_snapshot_sha256")
-        strategy_specification_sha256 = payload.get(
-            "strategy_specification_sha256"
-        )
+        strategy_specification_sha256 = payload.get("strategy_specification_sha256")
         strategy_manifest_sha256 = payload.get("strategy_manifest_byte_sha256")
         hashes_valid = all(
-            isinstance(value, str)
-            and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
             for value in (
                 risk_policy_sha256,
                 risk_snapshot_sha256,
@@ -2101,18 +2496,14 @@ class ProductionPhaseRunner:
                 "restart_reconciliation_passed": True,
                 "zero_unowned_mutations": True,
             },
-            workflow=(
-                "paper-preflight+" + PRESERVED_PAPER_VALIDATION_WORKFLOW
-            ),
+            workflow=("paper-preflight+" + PRESERVED_PAPER_VALIDATION_WORKFLOW),
             credentials_read=fresh_preflight.credentials_read,
             broker_clients_created=fresh_preflight.broker_clients_created,
             orders_submitted=0,
             execution_profile=PAPER_VALIDATION_PROFILE,
             effective_risk_stage=fresh_preflight.effective_risk_stage,
             risk_policy_sha256=fresh_preflight.risk_policy_sha256,
-            risk_budget_snapshot_sha256=(
-                fresh_preflight.risk_budget_snapshot_sha256
-            ),
+            risk_budget_snapshot_sha256=(fresh_preflight.risk_budget_snapshot_sha256),
         )
 
     def _run_learning(
@@ -2128,36 +2519,95 @@ class ProductionPhaseRunner:
         # remains held because no independent machine-evidence authority is
         # configured; a training command's own JSON cannot self-attest gates.
         governance = self._maintain_adaptive_governance()
-        invocation = self.invoker.invoke(
-            workflow,
-            ("--as-of", scheduled.isoformat()),
+        from .automated_research import (
+            AutomatedResearchError,
+            PreparedResearchWorkflow,
+            ResearchInputsUnavailable,
         )
-        result = invocation.payload.get("result")
-        result_payload = result if isinstance(result, Mapping) else {}
-        did_work = any(
-            int(result_payload.get(name, 0)) > 0
-            for name in ("labels_finalized", "trial_count")
-            if isinstance(result_payload.get(name, 0), int)
-        )
-        if invocation.return_code != 0:
-            return TrustedPhaseResult(
-                phase=workflow,
-                status="BLOCKED_SAFE",
-                reason_code=f"{workflow.upper()}_WORKFLOW_FAILED",
-                observed_at_utc=now,
-                source_state=state,
-                workflow=workflow,
-                broker_clients_created=None,
-                orders_submitted=0,
-            )
-        if not did_work:
+
+        prepare = getattr(self.automated_research, "prepare", None)
+        verify_outcome = getattr(self.automated_research, "verify_outcome", None)
+        if not callable(prepare) or not callable(verify_outcome):
+            raise TrustedRuntimeError("automated research coordinator is unavailable")
+        try:
+            plan = prepare(workflow, scheduled_for_utc=scheduled)
+        except ResearchInputsUnavailable as exc:
             return self._persist_due(
                 phase=workflow,
                 state=state,
                 scheduled=scheduled,
                 work_kind=f"{workflow.upper()}_EVIDENCE_INPUTS",
-                reason_code=f"{workflow.upper()}_INPUT_DATA_NOT_CONFIGURED",
+                reason_code=exc.reason_code,
                 now=now,
+                research_evidence_sha256=exc.evidence_sha256,
+            )
+        except AutomatedResearchError:
+            return TrustedPhaseResult(
+                phase=workflow,
+                status="BLOCKED_SAFE",
+                reason_code=f"{workflow.upper()}_EVIDENCE_INTEGRITY_FAILED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="automated-research-evidence",
+                broker_clients_created=0,
+                orders_submitted=0,
+            )
+        if not isinstance(plan, PreparedResearchWorkflow) or plan.workflow != workflow:
+            raise TrustedRuntimeError("automated research plan identity is invalid")
+
+        invocation = self.invoker.invoke(workflow, plan.arguments)
+        try:
+            outcome = verify_outcome(
+                plan,
+                return_code=invocation.return_code,
+                payload=invocation.payload,
+                scheduled_for_utc=scheduled,
+            )
+        except ResearchInputsUnavailable as exc:
+            return self._persist_due(
+                phase=workflow,
+                state=state,
+                scheduled=scheduled,
+                work_kind=f"{workflow.upper()}_EVIDENCE_INPUTS",
+                reason_code=exc.reason_code,
+                now=now,
+                credentials_read=plan.capture_evidence_sha256 is not None,
+                research_input_sha256=plan.input_sha256,
+                research_evidence_sha256=(
+                    exc.evidence_sha256 or plan.capture_evidence_sha256
+                ),
+                research_dataset_sha256=plan.dataset_sha256,
+                research_fixture_count=plan.fixture_count,
+            )
+        except AutomatedResearchError:
+            return TrustedPhaseResult(
+                phase=workflow,
+                status="BLOCKED_SAFE",
+                reason_code=f"{workflow.upper()}_WORKFLOW_EVIDENCE_REJECTED",
+                observed_at_utc=now,
+                source_state=state,
+                workflow=workflow,
+                credentials_read=plan.capture_evidence_sha256 is not None,
+                broker_clients_created=0,
+                orders_submitted=0,
+                research_input_sha256=plan.input_sha256,
+                research_evidence_sha256=plan.capture_evidence_sha256,
+                research_dataset_sha256=plan.dataset_sha256,
+                research_fixture_count=plan.fixture_count,
+            )
+        if not outcome.did_work:
+            return self._persist_due(
+                phase=workflow,
+                state=state,
+                scheduled=scheduled,
+                work_kind=f"{workflow.upper()}_EVIDENCE_INPUTS",
+                reason_code=outcome.reason_code,
+                now=now,
+                credentials_read=plan.capture_evidence_sha256 is not None,
+                research_input_sha256=plan.input_sha256,
+                research_evidence_sha256=outcome.evidence_sha256,
+                research_dataset_sha256=outcome.dataset_sha256,
+                research_fixture_count=plan.fixture_count,
             )
         if governance.get("machine_evidence_authority") != "CONFIGURED_AND_VERIFIED":
             return self._persist_due(
@@ -2167,6 +2617,11 @@ class ProductionPhaseRunner:
                 work_kind="ADAPTIVE_GOVERNANCE_MACHINE_EVIDENCE",
                 reason_code="MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED",
                 now=now,
+                credentials_read=plan.capture_evidence_sha256 is not None,
+                research_input_sha256=plan.input_sha256,
+                research_evidence_sha256=outcome.evidence_sha256,
+                research_dataset_sha256=outcome.dataset_sha256,
+                research_fixture_count=plan.fixture_count,
             )
         return TrustedPhaseResult(
             phase=workflow,
@@ -2176,6 +2631,11 @@ class ProductionPhaseRunner:
             source_state=state,
             workflow=workflow,
             orders_submitted=0,
+            credentials_read=plan.capture_evidence_sha256 is not None,
+            research_input_sha256=plan.input_sha256,
+            research_evidence_sha256=outcome.evidence_sha256,
+            research_dataset_sha256=outcome.dataset_sha256,
+            research_fixture_count=plan.fixture_count,
         )
 
 
@@ -2693,6 +3153,7 @@ def compose_production_canary_stack(
 
 
 __all__ = [
+    "AutonomyOwnedResearchWorkflowInvoker",
     "FixedCliWorkflowInvoker",
     "FrozenStrategyManifestBinding",
     "NO_ORDER_PROFILE",

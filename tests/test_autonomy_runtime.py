@@ -4,29 +4,45 @@ import json
 import shutil
 import tempfile
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from alpaca_bot.autonomy import INITIAL_CANARY_PROFILE_ID, PAPER_HOST, AutonomyState
+from alpaca_bot.autonomy import (
+    INITIAL_CANARY_PROFILE_ID,
+    PAPER_HOST,
+    STRATEGY_ID,
+    AutonomyState,
+)
+from alpaca_bot.automated_research import (
+    PreparedResearchWorkflow,
+    ResearchInputsUnavailable,
+    ResearchWorkflowOutcome,
+)
 from alpaca_bot.autonomy_runtime import (
+    AutonomyOwnedResearchWorkflowInvoker,
     FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
     ProductionPhaseRunner,
     TrustedPhaseResult,
     TrustedRuntimeError,
     WorkflowInvocation,
+    _OwnedSessionEngine,
     _derive_canary_stage_evidence,
     _derive_live_endpoint_reachability_from_local_config,
     load_frozen_strategy_manifest_binding,
 )
 from alpaca_bot.autonomous_session import (
+    FROZEN_UNIVERSE,
+    MODEL_ID,
     ImmutableSessionEvidence,
     ScheduledSessionResult,
     SessionStatus,
 )
+from alpaca_bot.data import Feed
 from alpaca_bot.percent_equity_risk import (
     can_promote_canary_to_standard,
     paper_canary_policy,
@@ -48,6 +64,65 @@ class FakeInvoker:
         if not self.results:
             raise AssertionError("unexpected workflow invocation")
         return self.results.pop(0)
+
+
+class FakeAutomatedResearch:
+    def __init__(
+        self,
+        *,
+        fixture_count: int = 1,
+        unavailable_reason: str | None = None,
+    ) -> None:
+        self.fixture_count = fixture_count
+        self.unavailable_reason = unavailable_reason
+        self.prepared: list[tuple[str, datetime]] = []
+        self.verified: list[tuple[str, int]] = []
+
+    def prepare(
+        self, workflow: str, *, scheduled_for_utc: datetime
+    ) -> PreparedResearchWorkflow:
+        self.prepared.append((workflow, scheduled_for_utc))
+        if self.unavailable_reason is not None:
+            raise ResearchInputsUnavailable(self.unavailable_reason)
+        paths = tuple(
+            Path(f"C:/verified/{index}.replay.json")
+            for index in range(self.fixture_count)
+        )
+        hashes = tuple(f"{index + 1:064x}" for index in range(self.fixture_count))
+        arguments: list[str] = ["--as-of", scheduled_for_utc.isoformat()]
+        for path in paths:
+            arguments.extend(("--fixture", str(path)))
+        if workflow == "nightly":
+            arguments.extend(("--dataset-id", "dataset_" + "a" * 32))
+        return PreparedResearchWorkflow(
+            workflow=workflow,
+            arguments=tuple(arguments),
+            input_sha256="b" * 64,
+            fixture_paths=paths,
+            fixture_sha256s=hashes,
+            dataset_id="dataset_" + "a" * 32,
+            dataset_sha256="c" * 64 if workflow == "weekly" else None,
+            cycle_id="cycle_" + "d" * 32 if workflow == "weekly" else None,
+            trial_id="trial_" + "e" * 32 if workflow == "weekly" else None,
+            capture_evidence_sha256="f" * 64 if workflow == "nightly" else None,
+        )
+
+    def verify_outcome(
+        self,
+        plan: PreparedResearchWorkflow,
+        *,
+        return_code: int,
+        payload: object,
+        scheduled_for_utc: datetime,
+    ) -> ResearchWorkflowOutcome:
+        del payload, scheduled_for_utc
+        self.verified.append((plan.workflow, return_code))
+        return ResearchWorkflowOutcome(
+            did_work=True,
+            reason_code=f"{plan.workflow.upper()}_VERIFIED",
+            evidence_sha256="9" * 64,
+            dataset_sha256=plan.dataset_sha256 or "8" * 64,
+        )
 
 
 class FakeAdaptiveGovernance:
@@ -97,7 +172,9 @@ class FakeSessionEngine:
 
 
 def passing_preflight() -> dict[str, object]:
-    binding = load_frozen_strategy_manifest_binding(repository_root=Path(__file__).resolve().parents[1])
+    binding = load_frozen_strategy_manifest_binding(
+        repository_root=Path(__file__).resolve().parents[1]
+    )
     policy = paper_canary_policy()
     names = {
         "account_enrolled",
@@ -205,19 +282,88 @@ class FixedCliWorkflowInvokerTests(unittest.TestCase):
 
     def test_extra_text_or_multiple_documents_are_rejected(self) -> None:
         for stdout in (
-            b"diagnostic\n{\"status\":\"PASSED\"}\n",
-            b"{\"status\":\"PASSED\"}\n{\"extra\":true}\n",
+            b'diagnostic\n{"status":"PASSED"}\n',
+            b'{"status":"PASSED"}\n{"extra":true}\n',
         ):
             with self.subTest(stdout=stdout):
                 completed = SimpleNamespace(returncode=0, stdout=stdout)
+                with (
+                    patch(
+                        "alpaca_bot.autonomy_runtime.subprocess.run",
+                        return_value=completed,
+                    ),
+                    self.assertRaisesRegex(
+                        TrustedRuntimeError,
+                        "one sanitized JSON object",
+                    ),
+                ):
+                    self.invoker.invoke("paper-preflight", ())
+
+    def test_capture_history_is_fixed_get_only_and_has_a_bounded_timeout(self) -> None:
+        completed = SimpleNamespace(returncode=0, stdout=b'{"status":"CAPTURED"}\n')
+        arguments = (
+            "--date",
+            "2026-07-20",
+            "--symbol",
+            "SPY",
+            "--feed",
+            "iex",
+            "--scenario",
+            "base",
+            "--seed",
+            "17",
+            "--deadline-seconds",
+            "900",
+        )
+        with patch(
+            "alpaca_bot.autonomy_runtime.subprocess.run",
+            return_value=completed,
+        ) as run:
+            self.invoker.invoke("capture-history", arguments)
+        command = run.call_args.args[0]
+        self.assertEqual("alpaca_bot.scalable_historical_capture", command[2])
+        self.assertEqual("--date", command[5])
+        self.assertEqual(960, run.call_args.kwargs["timeout"])
+        self.assertNotIn("--env-file", command)
+
+    def test_autonomy_research_uses_unscheduled_worker_under_outer_lease(self) -> None:
+        arguments = ("--as-of", NOW.isoformat())
+        autonomy_invoker = AutonomyOwnedResearchWorkflowInvoker(
+            repository_root=self.repository,
+            state_root=self.state,
+        )
+        for workflow in ("nightly", "weekly"):
+            with self.subTest(workflow=workflow):
+                completed = SimpleNamespace(
+                    returncode=0,
+                    stdout=b'{"status":"completed","result":{}}\n',
+                )
                 with patch(
                     "alpaca_bot.autonomy_runtime.subprocess.run",
                     return_value=completed,
-                ), self.assertRaisesRegex(
-                    TrustedRuntimeError,
-                    "one sanitized JSON object",
-                ):
-                    self.invoker.invoke("paper-preflight", ())
+                ) as run:
+                    result = autonomy_invoker.invoke(workflow, arguments)
+
+                command = run.call_args.args[0]
+                self.assertEqual("alpaca_bot.research_worker", command[2])
+                self.assertEqual(workflow, command[5])
+                self.assertNotIn("alpaca_bot.cli", command)
+                self.assertEqual(0, result.return_code)
+
+                with patch(
+                    "alpaca_bot.autonomy_runtime.subprocess.run",
+                    return_value=completed,
+                ) as direct_run:
+                    self.invoker.invoke(workflow, arguments)
+                direct_command = direct_run.call_args.args[0]
+                self.assertEqual("alpaca_bot.cli", direct_command[2])
+                self.assertNotIn("alpaca_bot.research_worker", direct_command)
+
+    def test_workflow_command_length_is_bounded_before_process_creation(self) -> None:
+        with patch("alpaca_bot.autonomy_runtime.subprocess.run") as run:
+            with self.assertRaisesRegex(TrustedRuntimeError, "Windows command bound"):
+                self.invoker.invoke("weekly", tuple("x" * 300 for _ in range(100)))
+        run.assert_not_called()
 
 
 class ProductionPhaseRunnerTests(unittest.TestCase):
@@ -234,6 +380,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         adaptive_governance: object | None = None,
         session_engine_factory=None,
         risk_recovery_observer=None,
+        automated_research=None,
     ) -> ProductionPhaseRunner:
         return ProductionPhaseRunner(
             state_root=self.state,
@@ -243,6 +390,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             adaptive_governance=adaptive_governance,
             session_engine_factory=session_engine_factory,
             risk_recovery_observer=risk_recovery_observer,
+            automated_research=automated_research,
         )
 
     def test_safe_disabled_recovery_observation_is_get_only_and_fixed_gate(
@@ -325,7 +473,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             binding.path.name,
         )
 
-    def test_frozen_strategy_manifest_rejects_bound_source_drift_at_runtime(self) -> None:
+    def test_frozen_strategy_manifest_rejects_bound_source_drift_at_runtime(
+        self,
+    ) -> None:
         copied_root = Path(self.temporary.name) / "copied-repository"
         manifest_relative = Path(
             "artifacts/research/strategy_specification_v1_manifest.json"
@@ -372,9 +522,10 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             status: str,
         ) -> None:
             session_date = (
-                datetime(2026, 1, 1, tzinfo=UTC)
-                + timedelta(days=session_number)
-            ).date().isoformat()
+                (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=session_number))
+                .date()
+                .isoformat()
+            )
             evidence_store.append_receipt(
                 {
                     "session_date": session_date,
@@ -478,17 +629,15 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(20, complete.retained_no_trade_sessions)
         self.assertEqual(1, complete.promotion_evidence_generation)
         self.assertEqual(cutoff, complete.promotion_evidence_eligible_after_utc)
-        self.assertEqual(
-            governance_sha256, complete.promotion_governance_state_sha256
-        )
+        self.assertEqual(governance_sha256, complete.promotion_governance_state_sha256)
         self.assertTrue(can_promote_canary_to_standard(complete))
         self.assertEqual(
             91,
             len(
                 tuple(
-                    (self.state / "autonomy" / "session_evidence" / "nightly_inbox").glob(
-                        "*.json"
-                    )
+                    (
+                        self.state / "autonomy" / "session_evidence" / "nightly_inbox"
+                    ).glob("*.json")
                 )
             ),
         )
@@ -496,16 +645,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
     def test_promotion_endpoint_fact_comes_from_offline_config_invariant(
         self,
     ) -> None:
-        self.assertFalse(
-            _derive_live_endpoint_reachability_from_local_config()
-        )
+        self.assertFalse(_derive_live_endpoint_reachability_from_local_config())
         with patch(
             "alpaca_bot.config.validate_paper_host",
             side_effect=lambda value: value,
         ):
-            with self.assertRaisesRegex(
-                TrustedRuntimeError, "live trading endpoint"
-            ):
+            with self.assertRaisesRegex(TrustedRuntimeError, "live trading endpoint"):
                 _derive_live_endpoint_reachability_from_local_config()
 
     def test_closed_official_session_persists_due_job_without_advancing(self) -> None:
@@ -528,6 +673,94 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(1, result.broker_clients_created)
         self.assertEqual(0, result.orders_submitted)
         self.assertEqual(1, runner.status()["due_job_count"])
+
+    def test_due_work_is_coalesced_claimed_and_completed(self) -> None:
+        runner = self.runner(FakeInvoker())
+        first = runner.work.persist_due(
+            phase="session",
+            work_kind="AUTONOMOUS_CANARY_SESSION",
+            scheduled_for_utc=NOW,
+            reason_code="SESSION_DUE",
+            now_utc=NOW,
+        )
+        second = runner.work.persist_due(
+            phase="watchdog",
+            work_kind="AUTONOMOUS_CANARY_SESSION",
+            scheduled_for_utc=NOW + timedelta(seconds=1),
+            reason_code="SESSION_RECOVERY_DUE",
+            now_utc=NOW,
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(1, runner.status()["due_job_count"])
+
+        claim = runner.work.claim_due(
+            phases=("session", "watchdog"),
+            now_utc=NOW + timedelta(seconds=1),
+        )
+        self.assertIsNotNone(claim)
+        assert claim is not None
+        runner.work.complete_due(
+            claim.job_id,
+            now_utc=NOW + timedelta(seconds=2),
+            claim_token=claim.claim_token,
+        )
+        self.assertEqual(0, runner.status()["due_job_count"])
+
+    def test_expired_due_claim_has_bounded_takeover(self) -> None:
+        runner = self.runner(FakeInvoker())
+        runner.work.persist_due(
+            phase="session",
+            work_kind="AUTONOMOUS_CANARY_SESSION",
+            scheduled_for_utc=NOW,
+            reason_code="SESSION_DUE",
+            now_utc=NOW,
+        )
+        first = runner.work.claim_due(phases=("session",), now_utc=NOW)
+        self.assertIsNotNone(first)
+        self.assertIsNone(
+            runner.work.claim_due(
+                phases=("session",),
+                now_utc=NOW + timedelta(seconds=59),
+            )
+        )
+        takeover = runner.work.claim_due(
+            phases=("session",),
+            now_utc=NOW + timedelta(seconds=60),
+        )
+        self.assertIsNotNone(takeover)
+        assert first is not None and takeover is not None
+        self.assertNotEqual(first.claim_token, takeover.claim_token)
+
+    def test_legacy_timestamp_keyed_due_rows_are_coalesced_on_startup(self) -> None:
+        runner = self.runner(FakeInvoker())
+        with runner.work._connection() as connection:
+            for offset in (0, 300):
+                stamp = NOW + timedelta(seconds=offset)
+                connection.execute(
+                    "INSERT INTO autonomy_due_work_v1 "
+                    "(job_id,phase,work_kind,scheduled_for_utc,state,reason_code,"
+                    "created_at_utc,updated_at_utc,claim_token,claim_expires_at_utc) "
+                    "VALUES(?,?,?,?,?,?,?,?,NULL,NULL)",
+                    (
+                        f"legacy-{offset}",
+                        "watchdog",
+                        "AUTONOMOUS_CANARY_SESSION",
+                        stamp.isoformat(),
+                        "DUE",
+                        "LEGACY_DUE",
+                        NOW.isoformat(),
+                        NOW.isoformat(),
+                    ),
+                )
+
+        migrated = self.runner(FakeInvoker())
+        self.assertEqual(1, migrated.status()["due_job_count"])
+        with migrated.work._connection() as connection:
+            rows = connection.execute(
+                "SELECT job_id FROM autonomy_due_work_v1 WHERE state='DUE'"
+            ).fetchall()
+        self.assertEqual(1, len(rows))
+        self.assertTrue(str(rows[0]["job_id"]).startswith("autowork_"))
 
     def test_validation_uses_fresh_preflight_and_preserved_local_evidence_only(
         self,
@@ -611,6 +844,240 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertFalse(result.execution_lease_active)
         self.assertFalse(result.full_autonomy_proven)
 
+    def test_production_session_engine_composes_one_lazy_hybrid_source_and_closes_all(
+        self,
+    ) -> None:
+        specification_sha256 = "1" * 64
+        manifest_byte_sha256 = "2" * 64
+        manifest = SimpleNamespace(
+            specification_sha256=specification_sha256,
+            manifest_byte_sha256=manifest_byte_sha256,
+        )
+        controller = object()
+        read_client = object()
+        risk_store = MagicMock(name="risk_store")
+        risk_source = MagicMock(name="risk_source")
+        risk_source.governance_status.side_effect = FileNotFoundError
+        risk_policy = object()
+        risk_source.active_policy.return_value = risk_policy
+        market_data_rest = object()
+        calendar_rest = object()
+        rest_data_source = object()
+        data_coordinator = MagicMock(name="data_coordinator")
+        trade_observer = object()
+        trade_updates = object()
+        scheduled_delegate = object()
+        stock_stream = MagicMock(name="bar_only_iex_stock_stream")
+
+        runner = ProductionPhaseRunner(
+            state_root=self.state,
+            repository_root=self.repo,
+            now=lambda: NOW,
+            invoker=FakeInvoker(),
+            adaptive_governance=FakeAdaptiveGovernance(),
+            controller=controller,  # type: ignore[arg-type]
+            automated_research=FakeAutomatedResearch(),
+        )
+
+        with ExitStack() as patches:
+            credential_loader = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomy_runtime._require_private_paper_credentials",
+                    return_value=(
+                        "TEST_PAPER_KEY",
+                        "TEST_PAPER_SECRET",
+                        Decimal("1000"),
+                    ),
+                )
+            )
+            manifest_loader = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomy_runtime.load_frozen_strategy_manifest_binding",
+                    return_value=manifest,
+                )
+            )
+            read_client_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.broker.AlpacaPaperPreflightClient",
+                    return_value=read_client,
+                )
+            )
+            risk_store_constructor = patches.enter_context(
+                patch("alpaca_bot.storage.CoreStore", return_value=risk_store)
+            )
+            risk_source_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.production_risk.ProductionPaperRiskSnapshotSource",
+                    return_value=risk_source,
+                )
+            )
+            market_data_rest_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.market_data_adapter.AlpacaMarketDataRest",
+                    return_value=market_data_rest,
+                )
+            )
+            calendar_rest_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.market_data_adapter.AlpacaOfficialCalendarRest",
+                    return_value=calendar_rest,
+                )
+            )
+            rest_source_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomous_session.AlpacaRestSessionDataSource",
+                    return_value=rest_data_source,
+                )
+            )
+            stock_stream_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.market_data_adapter.AlpacaStockStream",
+                    return_value=stock_stream,
+                )
+            )
+            coordinator_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.production_session_market_data.ProductionSessionMarketDataCoordinator",
+                    return_value=data_coordinator,
+                )
+            )
+            trade_observer_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.paper_streams.AlpacaPaperTradeUpdatesObserver",
+                    return_value=trade_observer,
+                )
+            )
+            trade_poller_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomous_session.BoundedPaperTradeUpdatePoller",
+                    return_value=trade_updates,
+                )
+            )
+            scheduled_engine_constructor = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomous_session.ScheduledPaperSessionEngine",
+                    return_value=scheduled_delegate,
+                )
+            )
+            canary_stack_constructor = patches.enter_context(
+                patch("alpaca_bot.autonomy_runtime.compose_production_canary_stack")
+            )
+
+            engine = runner._build_production_session_engine()
+
+            self.assertIsInstance(engine, _OwnedSessionEngine)
+            self.assertIs(scheduled_delegate, engine.delegate)
+            credential_loader.assert_called_once_with(self.repo / ".env")
+            manifest_loader.assert_called_once_with(repository_root=self.repo)
+            read_client_constructor.assert_called_once_with(
+                api_key="TEST_PAPER_KEY",
+                secret_key="TEST_PAPER_SECRET",
+            )
+            risk_store_constructor.assert_called_once_with(self.state / "core.sqlite3")
+            risk_source_constructor.assert_called_once()
+            trade_observer_constructor.assert_called_once()
+            trade_poller_constructor.assert_called_once_with(
+                trade_observer,
+                ttl_seconds=1,
+            )
+            canary_stack_constructor.assert_not_called()
+
+            market_data_rest_constructor.assert_called_once_with(
+                api_key="TEST_PAPER_KEY",
+                secret_key="TEST_PAPER_SECRET",
+                clock=runner._now,
+            )
+            calendar_rest_constructor.assert_called_once_with(
+                api_key="TEST_PAPER_KEY",
+                secret_key="TEST_PAPER_SECRET",
+                clock=runner._now,
+            )
+            rest_kwargs = rest_source_constructor.call_args.kwargs
+            self.assertIs(calendar_rest, rest_kwargs["calendar_rest"])
+            self.assertIs(market_data_rest, rest_kwargs["market_data_rest"])
+            self.assertEqual(
+                specification_sha256,
+                rest_kwargs["specification_sha256"],
+            )
+
+            coordinator_constructor.assert_called_once()
+            coordinator_kwargs = coordinator_constructor.call_args.kwargs
+            self.assertIs(rest_data_source, coordinator_kwargs["rest_source"])
+            self.assertIs(risk_source, coordinator_kwargs["risk_source"])
+            self.assertIs(
+                market_data_rest,
+                coordinator_kwargs["market_data_rest"],
+            )
+            self.assertEqual(
+                specification_sha256,
+                coordinator_kwargs["specification_sha256"],
+            )
+            self.assertEqual(
+                manifest_byte_sha256,
+                coordinator_kwargs["manifest_byte_sha256"],
+            )
+            self.assertEqual(STRATEGY_ID, coordinator_kwargs["strategy_id"])
+            self.assertEqual(MODEL_ID, coordinator_kwargs["model_id"])
+            self.assertEqual(FROZEN_UNIVERSE, coordinator_kwargs["symbols"])
+
+            scheduled_engine_constructor.assert_called_once()
+            scheduled_kwargs = scheduled_engine_constructor.call_args.kwargs
+            self.assertIs(data_coordinator, scheduled_kwargs["data_source"])
+            self.assertIs(
+                data_coordinator,
+                scheduled_kwargs["risk_snapshot_source"],
+            )
+            self.assertEqual(
+                specification_sha256,
+                scheduled_kwargs["specification_sha256"],
+            )
+            self.assertEqual(
+                manifest_byte_sha256,
+                scheduled_kwargs["manifest_byte_sha256"],
+            )
+            self.assertIs(risk_policy, scheduled_kwargs["risk_policy"])
+
+            stock_stream_constructor.assert_not_called()
+            stock_stream.start.assert_not_called()
+            stock_stream.run.assert_not_called()
+            stock_stream.run_forever.assert_not_called()
+
+            on_bar = MagicMock(name="on_bar")
+            bar_stream_factory = coordinator_kwargs["bar_stream_factory"]
+            self.assertIs(stock_stream, bar_stream_factory(on_bar))
+            stream_kwargs = stock_stream_constructor.call_args.kwargs
+            self.assertEqual(Feed.IEX, stream_kwargs["feed"])
+            self.assertEqual(FROZEN_UNIVERSE, stream_kwargs["symbols"])
+            self.assertIs(on_bar, stream_kwargs["on_bar"])
+            self.assertIsNone(stream_kwargs["on_quote"])
+            self.assertTrue(stream_kwargs["subscribe_bars"])
+            self.assertFalse(stream_kwargs["subscribe_quotes"])
+            self.assertIs(runner._now, stream_kwargs["clock"])
+            stock_stream.start.assert_not_called()
+            stock_stream.run.assert_not_called()
+            stock_stream.run_forever.assert_not_called()
+
+            close_order: list[str] = []
+
+            def close_coordinator() -> None:
+                close_order.append("coordinator")
+                raise RuntimeError("coordinator close failed")
+
+            def close_risk_store() -> None:
+                close_order.append("risk_store")
+
+            data_coordinator.close.side_effect = close_coordinator
+            risk_store.close.side_effect = close_risk_store
+            with self.assertRaisesRegex(
+                TrustedRuntimeError,
+                "session resources did not close cleanly",
+            ):
+                engine.close()
+
+            self.assertEqual(["coordinator", "risk_store"], close_order)
+            data_coordinator.close.assert_called_once_with()
+            risk_store.close.assert_called_once_with()
+
     def test_configured_session_engine_maps_exact_v8_terminal_evidence(self) -> None:
         engine = FakeSessionEngine(
             ScheduledSessionResult(
@@ -644,6 +1111,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertTrue(result.percentage_risk_authority)
         self.assertFalse(result.execution_lease_active)
         self.assertFalse(result.full_autonomy_proven)
+        self.assertTrue(result.durable_lifecycle_proven)
 
     def test_exact_registered_standard_stage_survives_trusted_receipt_mapping(
         self,
@@ -690,13 +1158,11 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             risk_policy_sha256=standard.policy_sha256,
         )
         contradictory = base.to_mapping()
-        contradictory["production_paper_risk_profile"] = (
-            ScheduledSessionResult(
-                status=SessionStatus.NO_TRADE,
-                reason_codes=("PREREGISTERED_NO_TRADE",),
-                observed_at_utc=NOW,
-            ).to_mapping()["production_paper_risk_profile"]
-        )
+        contradictory["production_paper_risk_profile"] = ScheduledSessionResult(
+            status=SessionStatus.NO_TRADE,
+            reason_codes=("PREREGISTERED_NO_TRADE",),
+            observed_at_utc=NOW,
+        ).to_mapping()["production_paper_risk_profile"]
         session_result = SimpleNamespace(
             observed_at_utc=NOW,
             to_mapping=lambda: contradictory,
@@ -712,11 +1178,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
 
         self.assertEqual("BLOCKED_SAFE", result.status)
-        self.assertEqual(
-            "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED", result.reason_code
-        )
+        self.assertEqual("AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED", result.reason_code)
 
-    def test_watchdog_uses_one_bounded_session_tick_and_persists_due_work(self) -> None:
+    def test_watchdog_recovery_relaunches_continuous_session_worker(self) -> None:
         next_run = NOW.replace(second=1)
         engine = FakeSessionEngine(
             ScheduledSessionResult(
@@ -732,7 +1196,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             state=AutonomyState.DETERMINISTIC_CANARY_READY,
             scheduled_for_utc=NOW,
         )
-        self.assertEqual([1], engine.calls)
+        self.assertEqual([None], engine.calls)
         self.assertEqual("DUE_WORK_PERSISTED", result.status)
         self.assertIsNotNone(result.due_job_id)
         self.assertEqual(1, runner.status()["due_job_count"])
@@ -740,23 +1204,45 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
     def test_nightly_invokes_existing_workflow_but_retains_missing_input_as_due(
         self,
     ) -> None:
-        invoker = FakeInvoker(
-            WorkflowInvocation(
-                0,
-                {
-                    "status": "completed",
-                    "result": {"labels_finalized": 0, "trial_count": 0},
-                },
-            )
+        invoker = FakeInvoker()
+        automated = FakeAutomatedResearch(
+            unavailable_reason="NIGHTLY_VERIFIED_FIXTURES_MISSING"
         )
-        result = self.runner(invoker).run_phase(
+        result = self.runner(invoker, automated_research=automated).run_phase(
             "nightly",
             state=AutonomyState.DETERMINISTIC_CANARY_READY,
             scheduled_for_utc=NOW,
         )
-        self.assertEqual("NIGHTLY_INPUT_DATA_NOT_CONFIGURED", result.reason_code)
+        self.assertEqual("NIGHTLY_VERIFIED_FIXTURES_MISSING", result.reason_code)
         self.assertIsNotNone(result.due_job_id)
+        self.assertEqual([], invoker.calls)
+
+    def test_nightly_passes_the_verified_four_symbol_fixture_set(self) -> None:
+        invoker = FakeInvoker(
+            WorkflowInvocation(
+                0,
+                {
+                    "model_or_policy_mutated": False,
+                    "active_model_or_policy_mutated": False,
+                    "result": {},
+                },
+            )
+        )
+        automated = FakeAutomatedResearch(fixture_count=4)
+        result = self.runner(invoker, automated_research=automated).run_phase(
+            "nightly",
+            state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            scheduled_for_utc=NOW,
+        )
+
+        self.assertEqual(
+            "MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED", result.reason_code
+        )
+        self.assertEqual(4, result.research_fixture_count)
         self.assertEqual("nightly", invoker.calls[0][0])
+        self.assertEqual(4, invoker.calls[0][1].count("--fixture"))
+        self.assertEqual("NO_EDGE_CLAIM", result.receipt["strategy_edge_claim"])
+        self.assertFalse(result.receipt["automatic_strategy_promotion"])
 
     def test_weekly_invokes_governance_but_cannot_self_attest_training_output(
         self,
@@ -775,7 +1261,11 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 },
             )
         )
-        runner = self.runner(invoker, adaptive_governance=governance)
+        runner = self.runner(
+            invoker,
+            adaptive_governance=governance,
+            automated_research=FakeAutomatedResearch(),
+        )
         result = runner.run_phase(
             "weekly",
             state=AutonomyState.DETERMINISTIC_CANARY_READY,

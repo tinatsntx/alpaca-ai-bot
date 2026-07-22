@@ -422,11 +422,9 @@ class AutonomyStatus:
             ),
             "adaptive_shadow": "ACTIVE" if adaptive_shadow_active else "NOT_ACTIVE",
             "adaptive_model_authority": self.adaptive_model_authority,
-            "adaptive_champion": (
-                "ACTIVE"
-                if self.state is AutonomyState.BOUNDED_ADAPTIVE_CHAMPION
-                else "SHADOW_ONLY"
-            ),
+            # Authority and identity are separate.  SHADOW_ONLY describes what
+            # adaptive artifacts may do; it is not the selected champion.
+            "adaptive_champion": "NO_TRADE",
             "strategy_edge_claim": self.strategy_edge_claim,
             "paper_order_authority": self.paper_order_authority,
             "live_money_authority": self.live_money_authority,

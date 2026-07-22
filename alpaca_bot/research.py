@@ -9,8 +9,8 @@ provide stop/target/time-exit outcomes; broker or paper fills are never labels.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, fields, is_dataclass, replace
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import hashlib
@@ -31,13 +31,28 @@ from .learning import (
     TrialSpec,
     TrialStatus,
 )
-from .replay import ExecutionScenario, ReplayClock, ReplayEngine, ReplayExecution, SCENARIOS
-from .strategy import PriceOnlyOpeningRangeStrategy
+from .replay import ExecutionScenario, ReplayExecution, SCENARIOS
+from .strategy_evaluation import (
+    CONTEXT_EVALUATION_ARM_ID,
+    PRICE_ONLY_EVALUATION_ARM_ID,
+    StrategyArmIdentity,
+    evaluate_context_arm,
+    evaluate_price_only_arm,
+    require_arm_identity_parity,
+)
 
 
 UTC = timezone.utc
-RESEARCH_SCHEMA_VERSION = "offline-research-v1"
+RESEARCH_SCHEMA_VERSION = "offline-research-v2"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+OBSERVED_BAR_ORIGIN = "OBSERVED_PROVIDER_BAR"
+IMPUTED_BAR_ORIGIN = "IMPUTED_NO_PROVIDER_BAR"
+IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE = (
+    "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE"
+)
+IMPUTED_ENTRY_MARK_FORBIDDEN = "IMPUTED_ENTRY_MARK_FORBIDDEN"
+IMPUTED_OUTCOME_MARK_FORBIDDEN = "IMPUTED_OUTCOME_MARK_FORBIDDEN"
+REGULAR_SESSION_OUTCOME_UNAVAILABLE = "REGULAR_SESSION_OUTCOME_UNAVAILABLE"
 
 
 class ResearchError(RuntimeError):
@@ -309,6 +324,15 @@ class Metrics:
 
 @dataclass(frozen=True, slots=True)
 class SessionScenarioReport:
+    evaluation_arm_id: str
+    strategy_id: str
+    strategy_version: str
+    strategy_config_sha256: str
+    source_config_sha256: str
+    journal_sha256: str
+    opportunity_ids: tuple[str, ...]
+    opportunity_sha256s: tuple[str, ...]
+    opportunity_set_sha256: str
     session_id: str
     fixture_sha256: str
     scenario: str
@@ -318,6 +342,7 @@ class SessionScenarioReport:
 
 @dataclass(frozen=True, slots=True)
 class ScenarioReport:
+    evaluation_arm_id: str
     scenario: str
     aggregate: Metrics
     sessions: tuple[SessionScenarioReport, ...]
@@ -343,6 +368,9 @@ class ResearchReport:
     status: str
     fixtures: tuple[FixtureEvidence, ...]
     scenarios: tuple[ScenarioReport, ...]
+    baseline_scenarios: tuple[ScenarioReport, ...]
+    strategy_parity: tuple[StrategyArmIdentity, ...]
+    baseline_strategy_parity: tuple[StrategyArmIdentity, ...]
     sentiment_comparison_requested: bool
     sentiment_input_count: int
     evidence: EvidenceAssessment
@@ -359,6 +387,26 @@ class ResearchReport:
             raise ResearchCausalityError("paper fills cannot be alpha labels")
         if self.alpha_label_source != "immutable_replay_market_data":
             raise ResearchCausalityError("research label source is not immutable market data")
+        if self.status == "completed":
+            expected_scenarios = tuple(SCENARIOS)
+            if tuple(item.scenario for item in self.scenarios) != expected_scenarios:
+                raise ResearchCausalityError("context arm lacks every declared scenario")
+            if tuple(item.scenario for item in self.baseline_scenarios) != expected_scenarios:
+                raise ResearchCausalityError("price-only arm lacks every declared scenario")
+            if any(
+                item.evaluation_arm_id != CONTEXT_EVALUATION_ARM_ID
+                for item in self.scenarios
+            ):
+                raise ResearchCausalityError("primary scenarios are not context-gated V1")
+            if any(
+                item.evaluation_arm_id != PRICE_ONLY_EVALUATION_ARM_ID
+                for item in self.baseline_scenarios
+            ):
+                raise ResearchCausalityError("baseline scenarios are not price-only")
+            if len(self.strategy_parity) != len(self.fixtures) or len(
+                self.baseline_strategy_parity
+            ) != len(self.fixtures):
+                raise ResearchCausalityError("strategy parity evidence is incomplete")
 
     def payload_dict(self) -> dict[str, Any]:
         return _plain(self)
@@ -385,11 +433,24 @@ class _Observation:
     high: Decimal
     spread_bps: Decimal | None
     bar_start_at_utc: datetime | None
+    is_imputed_bar: bool = False
+
+
+def is_imputed_bar_event(event: EventEnvelope) -> bool:
+    """Return whether a replay bar is a continuity record, not a market mark."""
+
+    return (
+        event.event_type == "bar"
+        and event.payload.get("bar_origin") == IMPUTED_BAR_ORIGIN
+    )
 
 
 def _decode_observation(index: int, event: EventEnvelope) -> _Observation | None:
     payload = event.payload
     if event.event_type == "bar":
+        bar_origin = payload.get("bar_origin")
+        if bar_origin not in {None, OBSERVED_BAR_ORIGIN, IMPUTED_BAR_ORIGIN}:
+            raise ResearchCausalityError("bar origin is not recognized")
         bar = MarketBar(
             event_id=event.event_id,
             symbol=event.symbol or str(payload.get("symbol", "")),
@@ -416,6 +477,7 @@ def _decode_observation(index: int, event: EventEnvelope) -> _Observation | None
             bar.high,
             None,
             bar.start_at,
+            bar_origin == IMPUTED_BAR_ORIGIN,
         )
     if event.event_type == "quote":
         quote = MarketQuote(
@@ -605,10 +667,38 @@ def _evaluate_trade_lifecycle(
     has_intent: bool,
     sentiment: tuple[str, MetaAction, Decimal, tuple[str, ...], str | None],
 ) -> ResearchTrade:
+    try:
+        session_date = date.fromisoformat(loaded.events[0].session_id)
+    except (IndexError, ValueError) as exc:
+        raise ResearchCausalityError(
+            "replay session identity is not an official calendar date"
+        ) from exc
+    session = loaded.engine.strategy.calendar.require_session(session_date)
     observations = _observations(loaded, candidate.symbol)
     entry_reference, entry_spread_bps, reference_hashes = _find_entry_reference(
         observations, candidate
     )
+    event_by_id = {event.event_id: event for event in loaded.events}
+    if any(
+        is_imputed_bar_event(event_by_id[source_id])
+        for source_id in candidate.source_event_ids
+        if source_id in event_by_id
+    ):
+        empty = _empty_trade(
+            session_id=loaded.events[0].session_id,
+            scenario=scenario.name,
+            candidate=candidate,
+            entry_status="risk_rejected",
+            sentiment=sentiment,
+            entry_reference=entry_reference,
+            source_hashes=reference_hashes,
+        )
+        return replace(
+            empty,
+            reason_codes=tuple(
+                (*empty.reason_codes, IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE)
+            ),
+        )
     if execution is None:
         return _empty_trade(
             session_id=loaded.events[0].session_id,
@@ -632,7 +722,11 @@ def _evaluate_trade_lifecycle(
         )
     if execution.average_fill_price is None or execution.filled_quantity <= 0:
         raise ResearchError("filled replay execution lacks valid economics")
-    if candidate.stop_price is None or candidate.take_profit is None:
+    if (
+        candidate.stop_price is None
+        or candidate.take_profit is None
+        or candidate.exit_at_utc is None
+    ):
         return _empty_trade(
             session_id=loaded.events[0].session_id,
             scenario=scenario.name,
@@ -643,6 +737,27 @@ def _evaluate_trade_lifecycle(
             entry_reference=entry_reference,
             source_hashes=reference_hashes,
         )
+    exit_at_utc = candidate.exit_at_utc
+    if (
+        execution.executed_at_utc >= session.close_utc
+        or exit_at_utc > session.close_utc
+    ):
+        empty = _empty_trade(
+            session_id=loaded.events[0].session_id,
+            scenario=scenario.name,
+            candidate=candidate,
+            entry_status=execution.status,
+            sentiment=sentiment,
+            execution=execution,
+            entry_reference=entry_reference,
+            source_hashes=reference_hashes,
+        )
+        return replace(
+            empty,
+            reason_codes=tuple(
+                (*empty.reason_codes, REGULAR_SESSION_OUTCOME_UNAVAILABLE)
+            ),
+        )
     try:
         entry_event_index = next(
             index
@@ -652,11 +767,28 @@ def _evaluate_trade_lifecycle(
     except StopIteration as exc:
         raise ResearchError("entry execution event is absent from fixture") from exc
 
-    after_entry = [
+    if is_imputed_bar_event(loaded.events[entry_event_index]):
+        empty = _empty_trade(
+            session_id=loaded.events[0].session_id,
+            scenario=scenario.name,
+            candidate=candidate,
+            entry_status="unfilled",
+            sentiment=sentiment,
+            entry_reference=entry_reference,
+            source_hashes=reference_hashes,
+        )
+        return replace(
+            empty,
+            reason_codes=tuple((*empty.reason_codes, IMPUTED_ENTRY_MARK_FORBIDDEN)),
+        )
+
+    raw_after_entry = [
         item
         for item in observations
         if item.index > entry_event_index
         and item.observed_at_utc > execution.executed_at_utc
+        and item.observed_at_utc < session.close_utc
+        and item.available_at_utc < session.close_utc
         and (
             item.kind != "bar"
             or (
@@ -665,13 +797,22 @@ def _evaluate_trade_lifecycle(
             )
         )
     ]
+    imputed_outcome_present = any(
+        item.is_imputed_bar
+        and item.observed_at_utc <= exit_at_utc
+        for item in raw_after_entry
+    )
+    after_entry = [item for item in raw_after_entry if not item.is_imputed_bar]
+    outcome_quality_reasons = (
+        (IMPUTED_OUTCOME_MARK_FORBIDDEN,) if imputed_outcome_present else ()
+    )
     trigger: _Observation | None = None
     trigger_reason: str | None = None
     trigger_price: Decimal | None = None
     adverse_same_bar = False
     last_mature_mark: _Observation | None = None
     for item in after_entry:
-        if item.observed_at_utc <= candidate.exit_at_utc:
+        if item.observed_at_utc <= exit_at_utc:
             last_mature_mark = item
             stop_hit = item.low <= candidate.stop_price
             target_hit = item.high >= candidate.take_profit
@@ -706,16 +847,27 @@ def _evaluate_trade_lifecycle(
             return ResearchTrade(
                 **{
                     **{field.name: getattr(empty, field.name) for field in fields(empty)},
-                    "reason_codes": tuple((*empty.reason_codes, "NO_LATER_MARKET_DATA")),
+                    "reason_codes": tuple(
+                        (
+                            *empty.reason_codes,
+                            *outcome_quality_reasons,
+                            "NO_LATER_MARKET_DATA",
+                            REGULAR_SESSION_OUTCOME_UNAVAILABLE,
+                        )
+                    ),
                 }
             )
-        maturity_events = [
-            (index, event)
-            for index, event in enumerate(loaded.events)
-            if index >= last_mature_mark.index
-            and event.available_at >= candidate.exit_at_utc
-        ]
-        if not maturity_events:
+        maturity_mark = next(
+            (
+                item
+                for item in after_entry
+                if item.index >= last_mature_mark.index
+                and item.observed_at_utc >= exit_at_utc
+                and item.available_at_utc >= exit_at_utc
+            ),
+            None,
+        )
+        if maturity_mark is None:
             empty = _empty_trade(
                 session_id=loaded.events[0].session_id,
                 scenario=scenario.name,
@@ -729,25 +881,19 @@ def _evaluate_trade_lifecycle(
             return ResearchTrade(
                 **{
                     **{field.name: getattr(empty, field.name) for field in fields(empty)},
-                    "reason_codes": tuple((*empty.reason_codes, "LABEL_HORIZON_NOT_MATURE")),
+                    "reason_codes": tuple(
+                        (
+                            *empty.reason_codes,
+                            *outcome_quality_reasons,
+                            "LABEL_HORIZON_NOT_MATURE",
+                            REGULAR_SESSION_OUTCOME_UNAVAILABLE,
+                        )
+                    ),
                 }
             )
-        trigger_index, trigger_event = maturity_events[0]
-        trigger = _Observation(
-            trigger_index,
-            trigger_event.event_id,
-            trigger_event.checksum,
-            "time_trigger",
-            candidate.exit_at_utc,
-            trigger_event.available_at,
-            last_mature_mark.mark,
-            last_mature_mark.mark,
-            last_mature_mark.mark,
-            last_mature_mark.spread_bps,
-            None,
-        )
+        trigger = maturity_mark
         trigger_reason = "time_exit"
-        trigger_price = last_mature_mark.mark
+        trigger_price = maturity_mark.mark
 
     assert trigger_reason is not None and trigger_price is not None
     due_index = trigger.index + scenario.latency_events
@@ -775,12 +921,90 @@ def _evaluate_trade_lifecycle(
         )
 
     due_event = loaded.events[due_index]
+    if (
+        due_event.available_at >= session.close_utc
+        or due_event.exchange_timestamp >= session.close_utc
+    ):
+        empty = _empty_trade(
+            session_id=loaded.events[0].session_id,
+            scenario=scenario.name,
+            candidate=candidate,
+            entry_status=execution.status,
+            sentiment=sentiment,
+            execution=execution,
+            entry_reference=entry_reference,
+            source_hashes=tuple((*reference_hashes, trigger.event_hash)),
+        )
+        return replace(
+            empty,
+            exit_reason=trigger_reason,
+            exit_triggered_at_utc=trigger.available_at_utc,
+            adverse_same_bar_ordering_applied=adverse_same_bar,
+            reason_codes=tuple(
+                (
+                    *empty.reason_codes,
+                    *outcome_quality_reasons,
+                    REGULAR_SESSION_OUTCOME_UNAVAILABLE,
+                )
+            ),
+        )
+    if is_imputed_bar_event(due_event):
+        outcome_quality_reasons = tuple(
+            dict.fromkeys(
+                (*outcome_quality_reasons, IMPUTED_OUTCOME_MARK_FORBIDDEN)
+            )
+        )
     due_observations = [
         item
         for item in after_entry
         if item.index <= due_index and item.observed_at_utc > execution.executed_at_utc
     ]
-    due_mark = due_observations[-1] if due_observations else trigger
+    if trigger_reason == "time_exit":
+        due_mark = next(
+            (
+                item
+                for item in after_entry
+                if item.index >= due_index
+                and item.observed_at_utc >= exit_at_utc
+                and item.available_at_utc >= exit_at_utc
+            ),
+            None,
+        )
+        if due_mark is None:
+            empty = _empty_trade(
+                session_id=loaded.events[0].session_id,
+                scenario=scenario.name,
+                candidate=candidate,
+                entry_status=execution.status,
+                sentiment=sentiment,
+                execution=execution,
+                entry_reference=entry_reference,
+                source_hashes=tuple((*reference_hashes, trigger.event_hash)),
+            )
+            return replace(
+                empty,
+                exit_reason=trigger_reason,
+                exit_triggered_at_utc=trigger.available_at_utc,
+                adverse_same_bar_ordering_applied=adverse_same_bar,
+                reason_codes=tuple(
+                    (
+                        *empty.reason_codes,
+                        *outcome_quality_reasons,
+                        "EXIT_LATENCY_MARK_NOT_AVAILABLE",
+                        REGULAR_SESSION_OUTCOME_UNAVAILABLE,
+                    )
+                ),
+            )
+        due_index = due_mark.index
+        due_event = loaded.events[due_index]
+        due_observations = [
+            item
+            for item in after_entry
+            if item.index <= due_index
+            and item.observed_at_utc > execution.executed_at_utc
+        ]
+    else:
+        due_mark = due_observations[-1] if due_observations else trigger
     raw_exit = due_mark.mark
     if trigger_reason == "stop_loss":
         raw_exit = min(trigger_price, raw_exit)
@@ -792,7 +1016,7 @@ def _evaluate_trade_lifecycle(
         ),
         entry_spread_bps,
     )
-    reasons = list(sentiment[3])
+    reasons = [*sentiment[3], *outcome_quality_reasons]
     if latest_spread is None:
         latest_spread = Decimal("0")
         reasons.append("EXIT_SPREAD_UNAVAILABLE_ZERO_PROXY")
@@ -1104,6 +1328,9 @@ class OfflineResearchEngine:
             status="failed",
             fixtures=(),
             scenarios=(),
+            baseline_scenarios=(),
+            strategy_parity=(),
+            baseline_strategy_parity=(),
             sentiment_comparison_requested=sentiment_requested,
             sentiment_input_count=sentiment_input_count,
             evidence=EvidenceAssessment(
@@ -1154,15 +1381,20 @@ class OfflineResearchEngine:
             evidence = tuple(_fixture_evidence(item) for item in loaded_sessions)
             if len({item.fixture_sha256 for item in evidence}) != len(evidence):
                 raise ResearchCausalityError("duplicate immutable fixtures are forbidden")
-            chronological = tuple(
-                item.first_available_at_utc for item in evidence
+            opportunity_keys = tuple(
+                (item.session_id, item.symbol) for item in evidence
             )
-            if chronological != tuple(sorted(chronological)) or len(
-                {item.session_id for item in evidence}
-            ) != len(evidence):
+            chronological = tuple(
+                (item.first_available_at_utc, item.symbol) for item in evidence
+            )
+            if (
+                chronological != tuple(sorted(chronological))
+                or len(set(opportunity_keys)) != len(opportunity_keys)
+            ):
                 raise ResearchCausalityError(
-                    "fixtures must be unique chronological sessions in input order"
+                    "fixtures must be unique chronological symbol/session opportunities in input order"
                 )
+            unique_session_count = len({item.session_id for item in evidence})
             for item in evidence:
                 if not (
                     plan.test_window[0]
@@ -1175,25 +1407,39 @@ class OfflineResearchEngine:
                     )
 
             scenario_reports: list[ScenarioReport] = []
+            baseline_scenario_reports: list[ScenarioReport] = []
+            context_parity_by_fixture: dict[str, StrategyArmIdentity] = {}
+            baseline_parity_by_fixture: dict[str, StrategyArmIdentity] = {}
             used_sentiment_ids: set[str] = set()
             for scenario_name, scenario in SCENARIOS.items():
                 session_reports: list[SessionScenarioReport] = []
+                baseline_session_reports: list[SessionScenarioReport] = []
                 for loaded, fixture in zip(loaded_sessions, evidence):
-                    price_strategy = PriceOnlyOpeningRangeStrategy(
-                        loaded.engine.strategy.config,
-                        loaded.engine.strategy.calendar,
-                    )
-                    replay = ReplayEngine(
-                        strategy=price_strategy,
-                        expected_feed=loaded.engine.expected_feed,
-                        scenario=scenario,
-                        clock=ReplayClock(loaded.events[0].available_at),
-                        risk_snapshot=loaded.engine.risk_snapshot,
-                    ).run(
-                        loaded.events,
-                        context=loaded.context,
-                        seed=loaded.seed,
-                    )
+                    context_arm = evaluate_context_arm(loaded, scenario)
+                    baseline_arm = evaluate_price_only_arm(loaded, scenario)
+                    if (
+                        context_arm.identity.journal_sha256
+                        != baseline_arm.identity.journal_sha256
+                        or context_arm.identity.source_config_sha256
+                        != baseline_arm.identity.source_config_sha256
+                    ):
+                        raise ResearchCausalityError(
+                            "context and price-only arms did not use one immutable journal"
+                        )
+                    prior_context = context_parity_by_fixture.get(fixture.fixture_sha256)
+                    prior_baseline = baseline_parity_by_fixture.get(fixture.fixture_sha256)
+                    if prior_context is None or prior_baseline is None:
+                        context_parity_by_fixture[fixture.fixture_sha256] = (
+                            context_arm.identity
+                        )
+                        baseline_parity_by_fixture[fixture.fixture_sha256] = (
+                            baseline_arm.identity
+                        )
+                    else:
+                        require_arm_identity_parity(prior_context, context_arm.identity)
+                        require_arm_identity_parity(prior_baseline, baseline_arm.identity)
+
+                    replay = context_arm.result
                     execution_map = _execution_by_candidate(replay.executions)
                     intent_candidates = {intent.candidate_id for intent in replay.intents}
                     trades: list[ResearchTrade] = []
@@ -1229,6 +1475,23 @@ class OfflineResearchEngine:
                     )
                     session_reports.append(
                         SessionScenarioReport(
+                            evaluation_arm_id=context_arm.identity.evaluation_arm_id,
+                            strategy_id=context_arm.identity.strategy_id,
+                            strategy_version=context_arm.identity.strategy_version,
+                            strategy_config_sha256=(
+                                context_arm.identity.strategy_config_sha256
+                            ),
+                            source_config_sha256=(
+                                context_arm.identity.source_config_sha256
+                            ),
+                            journal_sha256=context_arm.identity.journal_sha256,
+                            opportunity_ids=context_arm.identity.opportunity_ids,
+                            opportunity_sha256s=(
+                                context_arm.identity.opportunity_sha256s
+                            ),
+                            opportunity_set_sha256=(
+                                context_arm.identity.opportunity_set_sha256
+                            ),
                             session_id=fixture.session_id,
                             fixture_sha256=fixture.fixture_sha256,
                             scenario=scenario_name,
@@ -1236,21 +1499,102 @@ class OfflineResearchEngine:
                             trades=tuple(trades),
                         )
                     )
+
+                    baseline_replay = baseline_arm.result
+                    baseline_execution_map = _execution_by_candidate(
+                        baseline_replay.executions
+                    )
+                    baseline_intent_candidates = {
+                        intent.candidate_id for intent in baseline_replay.intents
+                    }
+                    baseline_trades = tuple(
+                        _evaluate_trade_lifecycle(
+                            loaded=loaded,
+                            scenario=scenario,
+                            candidate=candidate,
+                            execution=baseline_execution_map.get(candidate.stable_id),
+                            has_intent=(
+                                candidate.stable_id in baseline_intent_candidates
+                            ),
+                            sentiment=(
+                                "not_requested",
+                                MetaAction.ABSTAIN,
+                                Decimal("1"),
+                                (),
+                                None,
+                            ),
+                        )
+                        for candidate in baseline_replay.candidates
+                    )
+                    baseline_metrics = _aggregate_metrics(
+                        baseline_trades,
+                        session_count=1,
+                        intent_count=len(baseline_replay.intents),
+                        risk_rejected_count=sum(
+                            not decision.approved
+                            for decision in baseline_replay.risk_decisions
+                        ),
+                        sentiment_requested=False,
+                    )
+                    baseline_session_reports.append(
+                        SessionScenarioReport(
+                            evaluation_arm_id=baseline_arm.identity.evaluation_arm_id,
+                            strategy_id=baseline_arm.identity.strategy_id,
+                            strategy_version=baseline_arm.identity.strategy_version,
+                            strategy_config_sha256=(
+                                baseline_arm.identity.strategy_config_sha256
+                            ),
+                            source_config_sha256=(
+                                baseline_arm.identity.source_config_sha256
+                            ),
+                            journal_sha256=baseline_arm.identity.journal_sha256,
+                            opportunity_ids=baseline_arm.identity.opportunity_ids,
+                            opportunity_sha256s=(
+                                baseline_arm.identity.opportunity_sha256s
+                            ),
+                            opportunity_set_sha256=(
+                                baseline_arm.identity.opportunity_set_sha256
+                            ),
+                            session_id=fixture.session_id,
+                            fixture_sha256=fixture.fixture_sha256,
+                            scenario=scenario_name,
+                            metrics=baseline_metrics,
+                            trades=baseline_trades,
+                        )
+                    )
                 unused = len(sentiment_index) - len(used_sentiment_ids)
                 aggregate = _aggregate_metrics(
                     session_reports,
-                    session_count=len(session_reports),
+                    session_count=unique_session_count,
                     sentiment_input_count=len(sentiment_index),
                     sentiment_unused_input_count=max(0, unused),
                     sentiment_requested=requested,
                 )
                 scenario_reports.append(
-                    ScenarioReport(scenario_name, aggregate, tuple(session_reports))
+                    ScenarioReport(
+                        CONTEXT_EVALUATION_ARM_ID,
+                        scenario_name,
+                        aggregate,
+                        tuple(session_reports),
+                    )
+                )
+                baseline_aggregate = _aggregate_metrics(
+                    baseline_session_reports,
+                    session_count=unique_session_count,
+                    sentiment_requested=False,
+                )
+                baseline_scenario_reports.append(
+                    ScenarioReport(
+                        PRICE_ONLY_EVALUATION_ARM_ID,
+                        scenario_name,
+                        baseline_aggregate,
+                        tuple(baseline_session_reports),
+                    )
                 )
 
             scenario_by_name = {item.scenario: item for item in scenario_reports}
             evidence_reasons: list[str] = []
-            if len(evidence) < self.evidence_policy.minimum_sessions:
+            if unique_session_count < self.evidence_policy.minimum_sessions:
                 evidence_reasons.append("MINIMUM_SESSION_EVIDENCE_NOT_MET")
             for name in self.evidence_policy.positive_net_scenarios:
                 metrics = scenario_by_name[name].aggregate
@@ -1270,7 +1614,7 @@ class OfflineResearchEngine:
             if sufficient and not positive:
                 evidence_reasons.append("NET_EDGE_NOT_POSITIVE_ACROSS_REQUIRED_SCENARIOS")
             assessment = EvidenceAssessment(
-                observed_sessions=len(evidence),
+                observed_sessions=unique_session_count,
                 required_sessions=self.evidence_policy.minimum_sessions,
                 required_closed_trades_per_scenario=(
                     self.evidence_policy.minimum_closed_trades_per_scenario
@@ -1292,10 +1636,24 @@ class OfflineResearchEngine:
                 status="completed",
                 fixtures=evidence,
                 scenarios=tuple(scenario_reports),
+                baseline_scenarios=tuple(baseline_scenario_reports),
+                strategy_parity=tuple(
+                    context_parity_by_fixture[item.fixture_sha256]
+                    for item in evidence
+                ),
+                baseline_strategy_parity=tuple(
+                    baseline_parity_by_fixture[item.fixture_sha256]
+                    for item in evidence
+                ),
                 sentiment_comparison_requested=requested,
                 sentiment_input_count=len(sentiment_index),
                 evidence=assessment,
-                reason_codes=("ALL_COST_SCENARIOS_EVALUATED",),
+                reason_codes=(
+                    "EXACT_CONTEXT_GATED_V1_ARM_EVALUATED",
+                    "PRICE_ONLY_BASELINE_EVALUATED_SEPARATELY",
+                    "ALL_COST_SCENARIOS_EVALUATED",
+                    "STRATEGY_CONFIG_JOURNAL_OPPORTUNITY_PARITY_VERIFIED",
+                ),
             )
             if output_path is not None:
                 write_research_report(report, output_path)
@@ -1304,11 +1662,19 @@ class OfflineResearchEngine:
                 status=TrialStatus.COMPLETED,
                 metrics={
                     "report_sha256": report.report_sha256,
-                    "session_count": len(evidence),
+                    "session_count": unique_session_count,
+                    "symbol_session_opportunity_count": len(evidence),
                     "edge_claim": report.evidence.edge_claim,
                     "base_net_pnl_proxy": (
                         scenario_by_name["base"].aggregate.net_pnl_proxy
                     ),
+                    "price_only_base_net_pnl_proxy": next(
+                        item.aggregate.net_pnl_proxy
+                        for item in baseline_scenario_reports
+                        if item.scenario == "base"
+                    ),
+                    "context_evaluation_arm_id": CONTEXT_EVALUATION_ARM_ID,
+                    "price_only_evaluation_arm_id": PRICE_ONLY_EVALUATION_ARM_ID,
                     "paper_fills_used_as_alpha_labels": False,
                 },
                 reason_codes=report.reason_codes,
@@ -1416,7 +1782,12 @@ def _unique_report_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 __all__ = [
     "EvidenceAssessment",
     "FixtureEvidence",
+    "IMPUTED_BAR_ORIGIN",
+    "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",
+    "IMPUTED_ENTRY_MARK_FORBIDDEN",
+    "IMPUTED_OUTCOME_MARK_FORBIDDEN",
     "Metrics",
+    "OBSERVED_BAR_ORIGIN",
     "OfflineResearchEngine",
     "ResearchArtifactError",
     "ResearchCausalityError",
@@ -1425,8 +1796,10 @@ __all__ = [
     "ResearchReport",
     "ResearchSentimentDecision",
     "ResearchTrade",
+    "REGULAR_SESSION_OUTCOME_UNAVAILABLE",
     "ScenarioReport",
     "SessionScenarioReport",
+    "is_imputed_bar_event",
     "load_research_report",
     "write_research_report",
 ]

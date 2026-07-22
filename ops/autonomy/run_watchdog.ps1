@@ -38,8 +38,8 @@ if (-not $dashboardHealthy) {
         Remove-Item -LiteralPath $archive.FullName -Force
     }
     $dashboardArguments = @(
-        "-m", "alpaca_bot.cli", "--state-root", $stateRoot,
-        "dashboard", "--host", "127.0.0.1", "--port", "8765"
+        "-m", "alpaca_bot.live_dashboard", "--state-root", $stateRoot,
+        "--host", "127.0.0.1", "--port", "8765"
     )
     Start-Process -FilePath $python -ArgumentList $dashboardArguments -WorkingDirectory $repoRoot `
         -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr | Out-Null

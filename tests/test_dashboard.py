@@ -38,6 +38,41 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(payload["account_id"].startswith("[REDACTED:"))
         self.assertEqual("owner_only", payload["cleanup"]["scope"])
 
+    def test_live_snapshot_loader_refreshes_each_request(self) -> None:
+        calls: list[int] = []
+
+        def load() -> dict[str, object]:
+            calls.append(len(calls) + 1)
+            return {"sequence": calls[-1], "paper_only": True}
+
+        state = DashboardState(
+            {"sequence": 0, "paper_only": True}, snapshot_loader=load
+        )
+        first = state.sanitized()
+        second = state.sanitized()
+
+        self.assertEqual(1, first["sequence"])
+        self.assertEqual(2, second["sequence"])
+        self.assertEqual("LIVE_LOCAL_SNAPSHOT", second["dashboard_refresh"]["status"])
+        self.assertIsNone(second["dashboard_refresh"]["error_type"])
+
+    def test_live_snapshot_loader_retains_last_complete_view_on_failure(self) -> None:
+        def fail() -> dict[str, object]:
+            raise RuntimeError("private path must not appear in status")
+
+        state = DashboardState(
+            {"sequence": 7, "paper_only": True}, snapshot_loader=fail
+        )
+        payload = state.sanitized()
+
+        self.assertEqual(7, payload["sequence"])
+        self.assertEqual(
+            "DEGRADED_LAST_COMPLETE_SNAPSHOT",
+            payload["dashboard_refresh"]["status"],
+        )
+        self.assertEqual("RuntimeError", payload["dashboard_refresh"]["error_type"])
+        self.assertNotIn("private path", json.dumps(payload))
+
     def test_html_escapes_untrusted_content(self) -> None:
         state = DashboardState(
             {
@@ -54,6 +89,7 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", body)
         self.assertIn("&lt;script&gt;", body)
         self.assertNotIn("onerror", body)
+        self.assertIn("http-equiv='refresh' content='5'", body)
 
     def test_artifact_shaped_status_builds_trading_operator_view(self) -> None:
         state = DashboardState(
@@ -228,7 +264,7 @@ class DashboardTests(unittest.TestCase):
                     "paper_execution_path": "VALIDATED",
                     "deterministic_canary": "READY",
                     "adaptive_shadow": "NOT_ACTIVE",
-                    "adaptive_champion": "SHADOW_ONLY",
+                    "adaptive_champion": "NO_TRADE",
                     "autonomous_scheduler": "NOT_INSTALLED",
                     "paper_order_authority": "DISABLED",
                     "live_money_authority": "STRUCTURALLY_FORBIDDEN",
@@ -340,6 +376,16 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual("UNKNOWN", view["safety"]["status"])
         self.assertEqual("NOT_RUN", view["research"]["status"])
         self.assertEqual("NOT_RUN", view["research"]["price_only"]["status"])
+        self.assertEqual("NOT_RUN", view["evaluation"]["status"])
+        self.assertEqual("NOT_RUN", view["evaluation"]["gate_result"])
+        self.assertEqual("NO_EDGE_CLAIM", view["evaluation"]["edge_claim"])
+        self.assertEqual(
+            "SHADOW_ONLY", view["evaluation"]["adaptive_model_authority"]
+        )
+        self.assertFalse(view["evaluation"]["automatic_promotion"])
+        self.assertIsNone(
+            view["evaluation"]["evaluator_implementation_sha256"]
+        )
         self.assertEqual("NOT_RUN", view["meta_training"]["status"])
         self.assertEqual("NOT_RUN", view["meta_training"]["dataset_status"])
         self.assertEqual("NOT_RUN", view["historical_capture"]["status"])
@@ -353,6 +399,68 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual("UNKNOWN", view["risk_budget"]["buying_power"])
         self.assertEqual("NOT_ACTIVE", view["risk_budget"]["decision_action"])
         self.assertEqual("NOT_ACTIVE", view["risk_budget"]["rejection_reasons"])
+
+    def test_evaluation_bundle_is_normalized_into_operator_view(self) -> None:
+        evaluation = DashboardState(
+            {
+                "evaluation": {
+                    "status": "available",
+                    "gate_result": "fail to advance",
+                    "edge_claim": "NO_EDGE_CLAIM",
+                    "adaptive_model_authority": "SHADOW_ONLY",
+                    "automatic_promotion": False,
+                    "artifact_sha256": "a" * 64,
+                    "bundle_sha256": "b" * 64,
+                    "input_manifest_sha256": "c" * 64,
+                    "evaluator_implementation_sha256": "d" * 64,
+                }
+            }
+        ).sanitized()["operator_view"]["evaluation"]
+
+        self.assertEqual("AVAILABLE", evaluation["status"])
+        self.assertEqual("FAIL_TO_ADVANCE", evaluation["gate_result"])
+        self.assertEqual("NO_EDGE_CLAIM", evaluation["edge_claim"])
+        self.assertEqual("SHADOW_ONLY", evaluation["adaptive_model_authority"])
+        self.assertFalse(evaluation["automatic_promotion"])
+        self.assertEqual("a" * 64, evaluation["artifact_sha256"])
+        self.assertEqual("b" * 64, evaluation["bundle_sha256"])
+        self.assertEqual("c" * 64, evaluation["input_manifest_sha256"])
+        self.assertEqual(
+            "d" * 64, evaluation["evaluator_implementation_sha256"]
+        )
+
+    def test_hybrid_market_authority_is_visible_in_operator_view(self) -> None:
+        view = DashboardState(
+            {
+                "market": {
+                    "mode": "HYBRID_BAR_STREAM_REST_REPAIR",
+                    "feed": "IEX",
+                    "feed_status": "REST_AUTHORITATIVE_FALLBACK",
+                    "session": "2026-07-21",
+                    "stream_status": "CONNECTING",
+                    "decision_authority": "FIXED_ORIGIN_IEX_REST",
+                    "quote_authority": "FIXED_ORIGIN_IEX_REST",
+                    "connection_evidence_level": "SDK_ATTEMPT_ONLY",
+                    "startup_bound": True,
+                    "degraded_reason": "STREAM_NOT_READY_REST_FALLBACK",
+                    "data_freshness": {
+                        "status": "REST_AUTHORITATIVE_FALLBACK",
+                        "age_seconds": None,
+                        "observed_at_utc": "2026-07-21T14:01:00+00:00",
+                    },
+                }
+            }
+        ).sanitized()["operator_view"]["market"]
+
+        self.assertEqual("HYBRID_BAR_STREAM_REST_REPAIR", view["mode"])
+        self.assertEqual("FIXED_ORIGIN_IEX_REST", view["decision_authority"])
+        self.assertEqual("FIXED_ORIGIN_IEX_REST", view["quote_authority"])
+        self.assertEqual("CONNECTING", view["stream_status"])
+        self.assertEqual("SDK_ATTEMPT_ONLY", view["connection_evidence_level"])
+        self.assertTrue(view["startup_bound"])
+        self.assertEqual(
+            "STREAM_NOT_READY_REST_FALLBACK", view["degraded_reason"]
+        )
 
     def test_v8_risk_budget_is_normalized_without_account_identity(self) -> None:
         state = DashboardState(
@@ -556,6 +664,18 @@ class DashboardTests(unittest.TestCase):
     def test_boolean_secret_disclosure_flag_remains_machine_readable(self) -> None:
         value = redact({"secret_values_included": False})
         self.assertEqual({"secret_values_included": False}, value)
+
+    def test_credential_state_flags_are_visible_but_values_remain_redacted(self) -> None:
+        value = redact(
+            {
+                "credentials_read": True,
+                "private_credentials_present": True,
+                "credential": "never-display-me",
+            }
+        )
+        self.assertTrue(value["credentials_read"])
+        self.assertTrue(value["private_credentials_present"])
+        self.assertNotIn("never-display-me", str(value["credential"]))
 
 
 if __name__ == "__main__":

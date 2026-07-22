@@ -105,6 +105,7 @@ class WindowsAutonomyContractTests(unittest.TestCase):
     def test_watchdog_dashboard_is_loopback_only_and_hidden(self) -> None:
         text = (AUTONOMY_OPS / "run_watchdog.ps1").read_text(encoding="utf-8")
         self.assertIn("127.0.0.1", text)
+        self.assertIn("alpaca_bot.live_dashboard", text)
         self.assertIn("-WindowStyle Hidden", text)
         self.assertNotIn("0.0.0.0", text)
 
@@ -116,6 +117,25 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         self.assertNotIn("inbox", text.lower())
         self.assertNotIn("Get-Content", text)
         self.assertNotIn(".env", text)
+
+    def test_research_wrappers_bind_exact_local_task_slots_before_utc_conversion(
+        self,
+    ) -> None:
+        nightly = (AUTONOMY_OPS / "run_nightly_autonomy.ps1").read_text(
+            encoding="utf-8"
+        )
+        weekly = (AUTONOMY_OPS / "run_weekly_autonomy.ps1").read_text(
+            encoding="utf-8"
+        )
+        for text in (nightly, weekly):
+            self.assertIn("[DateTime]::Today", text)
+            self.assertIn("[TimeZoneInfo]::ConvertTimeToUtc", text)
+            self.assertIn("[TimeZoneInfo]::Local", text)
+            self.assertNotIn("UtcNow.UtcDateTime.Date", text)
+            self.assertNotIn('T00:00:00Z', text)
+        self.assertIn("AddHours(18)", nightly)
+        self.assertNotIn("AddMinutes(30)", nightly)
+        self.assertIn("AddHours(18).AddMinutes(30)", weekly)
 
 
 if __name__ == "__main__":

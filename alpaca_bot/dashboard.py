@@ -12,16 +12,23 @@ import html
 import json
 import secrets
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import RLock
 from typing import Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 
 _SENSITIVE_PARTS = ("secret", "token", "credential", "api_key", "account_id")
 _SAFE_DISCLOSURE_FLAGS = frozenset(
-    {"secret_values_included", "credential_values_included"}
+    {
+        "credential_values_included",
+        "credentials_read",
+        "private_credentials_present",
+        "secret_values_included",
+    }
 )
 _UNKNOWN = "UNKNOWN"
 _NOT_RUN = "NOT_RUN"
@@ -422,6 +429,29 @@ def _normalize_research(snapshot: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def _normalize_evaluation(snapshot: Mapping[str, object]) -> dict[str, object]:
+    evaluation = _mapping(snapshot.get("evaluation"))
+    return {
+        "status": _status(evaluation.get("status"), _NOT_RUN),
+        "gate_result": _status(evaluation.get("gate_result"), _NOT_RUN),
+        "edge_claim": _first(
+            evaluation.get("edge_claim"), default="NO_EDGE_CLAIM"
+        ),
+        "adaptive_model_authority": _first(
+            evaluation.get("adaptive_model_authority"), default="SHADOW_ONLY"
+        ),
+        "automatic_promotion": _first(
+            evaluation.get("automatic_promotion"), default=False
+        ),
+        "artifact_sha256": evaluation.get("artifact_sha256"),
+        "bundle_sha256": evaluation.get("bundle_sha256"),
+        "input_manifest_sha256": evaluation.get("input_manifest_sha256"),
+        "evaluator_implementation_sha256": evaluation.get(
+            "evaluator_implementation_sha256"
+        ),
+    }
+
+
 def _normalize_meta_training(snapshot: Mapping[str, object]) -> dict[str, object]:
     source = _mapping(snapshot.get("meta_training"))
     dataset = _mapping(snapshot.get("meta_dataset"))
@@ -515,6 +545,19 @@ def _normalize_market(snapshot: Mapping[str, object]) -> dict[str, object]:
     return {
         "feed": _first(feed_name, default=_UNKNOWN),
         "feed_status": feed_status,
+        "mode": _first(market.get("mode"), default=_UNKNOWN),
+        "decision_authority": _first(
+            market.get("decision_authority"), default=_UNKNOWN
+        ),
+        "quote_authority": _first(
+            market.get("quote_authority"), default=_UNKNOWN
+        ),
+        "stream_status": _status(market.get("stream_status"), _UNKNOWN),
+        "connection_evidence_level": _first(
+            market.get("connection_evidence_level"), default=_UNKNOWN
+        ),
+        "startup_bound": market.get("startup_bound"),
+        "degraded_reason": market.get("degraded_reason"),
         "session": _status(session_status, _UNKNOWN),
         "next_open_utc": _first(clock.get("next_open_utc"), clock.get("next_open")),
         "next_close_utc": _first(clock.get("next_close_utc"), clock.get("next_close")),
@@ -577,7 +620,7 @@ def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
         ),
         "adaptive_shadow": _status(source.get("adaptive_shadow"), "NOT_ACTIVE"),
         "adaptive_champion": _status(
-            source.get("adaptive_champion"), "SHADOW_ONLY"
+            source.get("adaptive_champion"), "NO_TRADE"
         ),
         "autonomous_scheduler": _status(
             source.get("autonomous_scheduler"), "NOT_INSTALLED"
@@ -879,6 +922,7 @@ def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict
         "safety": safety,
         "models": models,
         "research": _normalize_research(snapshot),
+        "evaluation": _normalize_evaluation(snapshot),
         "historical_capture": _normalize_historical_capture(snapshot),
         "meta_training": _normalize_meta_training(snapshot),
         "pipeline": _normalize_pipeline(snapshot),
@@ -894,16 +938,64 @@ def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict
 class DashboardState:
     snapshot: dict[str, object] = field(default_factory=dict)
     killed: bool = False
+    snapshot_loader: Callable[[], Mapping[str, object]] | None = field(
+        default=None, repr=False
+    )
+    _snapshot_lock: RLock = field(default_factory=RLock, init=False, repr=False)
+    _last_refresh_at_utc: str | None = field(default=None, init=False, repr=False)
+    _last_refresh_error: str | None = field(default=None, init=False, repr=False)
+
+    def _refresh_snapshot(self) -> None:
+        """Reload the verified local snapshot without making the UI brittle.
+
+        The loader is deliberately caller-owned and local-only.  A failed
+        refresh never replaces the last complete snapshot, and only the
+        exception type is disclosed so paths/provider text cannot leak into
+        the operator response.
+        """
+
+        if self.snapshot_loader is None:
+            return
+        observed_at = datetime.now(timezone.utc).isoformat()
+        try:
+            loaded = self.snapshot_loader()
+            if not isinstance(loaded, Mapping):
+                raise TypeError("dashboard snapshot loader must return a mapping")
+            replacement = dict(loaded)
+        except Exception as exc:  # local status refresh must retain last good view
+            with self._snapshot_lock:
+                self._last_refresh_at_utc = observed_at
+                self._last_refresh_error = type(exc).__name__
+            return
+        with self._snapshot_lock:
+            self.snapshot = replacement
+            self._last_refresh_at_utc = observed_at
+            self._last_refresh_error = None
 
     def sanitized(self) -> dict[str, object]:
+        self._refresh_snapshot()
         # Keep the supplied sanitized artifacts at the top level for existing
         # machine consumers, and add a stable normalized operator view for the
         # UI and newer clients.
-        payload = redact(dict(self.snapshot))
+        with self._snapshot_lock:
+            source = dict(self.snapshot)
+            refreshed_at = self._last_refresh_at_utc
+            refresh_error = self._last_refresh_error
+        payload = redact(source)
         if not isinstance(payload, dict):  # pragma: no cover - defensive typing guard
             payload = {}
         payload.setdefault("schema_version", 1)
         payload.setdefault("cleanup", {"scope": "owner_only", "status": "not_required"})
+        if self.snapshot_loader is not None:
+            payload["dashboard_refresh"] = {
+                "status": (
+                    "LIVE_LOCAL_SNAPSHOT"
+                    if refresh_error is None
+                    else "DEGRADED_LAST_COMPLETE_SNAPSHOT"
+                ),
+                "observed_at_utc": refreshed_at,
+                "error_type": refresh_error,
+            }
         payload["operator_view"] = build_operator_view(payload, killed=self.killed)
         risk = dict(_mapping(payload.get("risk")))
         risk["kill_switch"] = self.killed
@@ -1046,10 +1138,12 @@ def _scenario_table(rows: Sequence[object]) -> str:
 
 def render_dashboard(payload: Mapping[str, object]) -> bytes:
     view = _mapping(payload.get("operator_view"))
+    refresh = _mapping(payload.get("dashboard_refresh"))
     safety = _mapping(view.get("safety"))
     models = _mapping(view.get("models"))
     champion = _mapping(models.get("champion"))
     research = _mapping(view.get("research"))
+    evaluation = _mapping(view.get("evaluation"))
     historical_capture = _mapping(view.get("historical_capture"))
     meta_training = _mapping(view.get("meta_training"))
     price = _mapping(research.get("price_only"))
@@ -1093,7 +1187,7 @@ def render_dashboard(payload: Mapping[str, object]) -> bytes:
     )
 
     body = f"""<!doctype html>
-<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='refresh' content='5'>
 <title>Alpaca Adaptive V4</title>
 <style>
 :root{{--bg:#0a1020;--panel:#121b2f;--line:#263451;--text:#edf3ff;--muted:#9eacc6;--accent:#6da8ff;--good:#2fd49b;--warn:#ffc857;--bad:#ff6b75}}
@@ -1107,7 +1201,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 .scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;border-bottom:1px solid var(--line);padding:8px;white-space:nowrap}}th{{color:var(--muted);font-size:12px}}details{{margin-top:14px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#070c16;padding:14px;border-radius:8px;color:#b9c7df}}
 @media(max-width:760px){{.card,.third{{grid-column:span 12}}header{{display:block}}.funnel{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><main>
-<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry</p></div>{_pill(safety.get('status'))}</header>
+<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry</p><p class='muted'>Snapshot {_safe(refresh.get('status'))} · {_safe(refresh.get('observed_at_utc'))}</p></div>{_pill(safety.get('status'))}</header>
 <div class='grid'>
 <section class='card'><h2>Safety &amp; runtime</h2>
 {_kv('Mode', safety.get('mode'))}{_kv('Paper only', safety.get('paper_only'))}{_kv('Live routing', safety.get('live_order_routing'))}{_kv('Kill switch', safety.get('kill_switch'))}
@@ -1142,6 +1236,10 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 <div class='third'>{_kv('Sessions', research.get('sessions'))}{_kv('Trials', research.get('trial_count'))}{_kv('Failed trials', research.get('failed_trial_count'))}{_kv('Edge claim', research.get('edge_claim'))}{_kv('Paper fills used as labels', research.get('paper_fills_used_as_alpha_labels'))}</div></div>
 {_metrics_table(_mapping(price.get('metrics')), _mapping(sentiment.get('metrics')))}
 <h3>Cost &amp; execution scenarios</h3>{_scenario_table(_items(research.get('scenarios')))}
+<h3>Frozen strategy evaluation bundle</h3><div class='grid'>
+<div class='third'>{_kv('Evaluation state', evaluation.get('status'))}{_kv('Gate result', evaluation.get('gate_result'))}{_kv('Edge claim', evaluation.get('edge_claim'))}</div>
+<div class='third'>{_kv('Adaptive authority', evaluation.get('adaptive_model_authority'))}{_kv('Automatic promotion', evaluation.get('automatic_promotion'))}</div>
+<div class='third'>{_kv('Bundle hash', evaluation.get('bundle_sha256'))}{_kv('Artifact hash', evaluation.get('artifact_sha256'))}{_kv('Input hash', evaluation.get('input_manifest_sha256'))}{_kv('Evaluator source hash', evaluation.get('evaluator_implementation_sha256'))}</div></div>
 <h3>Research blockers</h3>{_list(_items(research.get('reason_codes')), empty='No research blocker was supplied.')}</section>
 <section class='card'><h2>Historical research capture</h2>
 {_kv('Status', historical_capture.get('status'))}{_kv('Classification', historical_capture.get('classification'))}{_kv('Session', historical_capture.get('session_date'))}{_kv('Symbol', historical_capture.get('symbol'))}{_kv('Feed', historical_capture.get('feed'))}{_kv('Early close', historical_capture.get('is_early_close'))}
@@ -1155,7 +1253,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 <div class='funnel'><div class='number'><strong>{_safe(pipeline.get('candidates'))}</strong>Candidates</div><div class='number'><strong>{_safe(pipeline.get('risk_decisions'))}</strong>Risk decisions</div><div class='number'><strong>{_safe(pipeline.get('intents'))}</strong>Intents</div><div class='number'><strong>{_safe(pipeline.get('executions'))}</strong>Executions</div></div>
 {_kv('Scenario', pipeline.get('scenario'))}{_kv('Deterministic replay', pipeline.get('determinism_verified'))}</section>
   <section class='card'><h2>Market &amp; data</h2>
-  {_kv('Feed', market.get('feed'))}{_kv('Feed health', market.get('feed_status'))}{_kv('Session', market.get('session'))}{_kv('Freshness', market.get('freshness_status'))}{_kv('Data age (seconds)', market.get('age_seconds'))}{_kv('Observed at', market.get('observed_at_utc'))}</section>
+  {_kv('Mode', market.get('mode'))}{_kv('Feed', market.get('feed'))}{_kv('Feed health', market.get('feed_status'))}{_kv('Session binding', market.get('session'))}{_kv('Stream', market.get('stream_status'))}{_kv('Bar authority', market.get('decision_authority'))}{_kv('Quote authority', market.get('quote_authority'))}{_kv('Startup bound', market.get('startup_bound'))}{_kv('Freshness', market.get('freshness_status'))}{_kv('Data age (seconds)', market.get('age_seconds'))}{_kv('Connection evidence', market.get('connection_evidence_level'))}{_kv('Fallback reason', market.get('degraded_reason'))}{_kv('Observed at', market.get('observed_at_utc'))}</section>
   <section class='card wide'><h2>Autonomous paper operation</h2><div class='grid'>
   <div class='third'>{_kv('Strategy specification', autonomy.get('strategy_specification'))}{_kv('Durable state', autonomy.get('state'))}{_kv('Paper execution path', autonomy.get('paper_execution_path'))}{_kv('Deterministic canary', autonomy.get('deterministic_canary'))}</div>
   <div class='third'>{_kv('Adaptive shadow', autonomy.get('adaptive_shadow'))}{_kv('Adaptive champion', autonomy.get('adaptive_champion'))}{_kv('Scheduler', autonomy.get('autonomous_scheduler'))}{_kv('Control plane', autonomy.get('control_plane'))}</div>

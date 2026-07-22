@@ -9,12 +9,13 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from alpaca_bot.autonomy import (
     BOOTSTRAP_ACKNOWLEDGEMENT,
+    INITIAL_CANARY_PROFILE_ID,
     LIVE_MONEY_AUTHORITY,
     POLICY_HASH,
     AutonomyState,
@@ -215,6 +216,90 @@ class AutonomyServiceTests(unittest.TestCase):
             private_credentials_present=True,
         )
 
+    def enqueue_session_startup(self) -> None:
+        self.runner.enqueue(
+            TrustedPhaseResult(
+                phase="session",
+                status="TRUSTED_TRANSITION_READY",
+                reason_code="READ_ONLY_PREFLIGHT_PASSED",
+                observed_at_utc=self.now,
+                source_state=AutonomyState.READ_ONLY_PREFLIGHT,
+                target_state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                transition_facts={
+                    "read_only_preflight_passed": True,
+                    "account_binding_verified": True,
+                    "official_session_calendar_loaded": True,
+                    "data_streams_healthy": True,
+                    "reconciliation_clean": True,
+                    "broker_positions_flat": True,
+                    "open_orders_zero": True,
+                    "unresolved_intents_zero": True,
+                },
+            )
+        )
+        self.runner.enqueue(
+            TrustedPhaseResult(
+                phase="session",
+                status="TRUSTED_TRANSITION_READY",
+                reason_code="PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED",
+                observed_at_utc=self.now,
+                source_state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+                target_state=AutonomyState.DETERMINISTIC_CANARY_READY,
+                transition_facts={
+                    "paper_lifecycle_validated": True,
+                    "durable_intent_proved": True,
+                    "paper_host_verified": True,
+                    "broker_acknowledgement_proved": True,
+                    "owner_scoped_cancel_proved": True,
+                    "fill_and_partial_fill_handling_proved": True,
+                    "owned_entry_exit_proved": True,
+                    "flat_confirmed": True,
+                    "restart_reconciliation_passed": True,
+                    "zero_unowned_mutations": True,
+                },
+            )
+        )
+        self.runner.enqueue(
+            TrustedPhaseResult(
+                phase="session",
+                status="TRUSTED_SESSION_NO_TRADE",
+                reason_code="SESSION_CLOSED_WITHOUT_ENTRY",
+                observed_at_utc=self.now,
+                source_state=AutonomyState.DETERMINISTIC_CANARY_READY,
+                orders_submitted=0,
+            )
+        )
+
+    def seed_active_session_worker(self) -> None:
+        with self.service.scheduler._connection() as connection:
+            connection.execute(
+                "INSERT INTO scheduler_leases "
+                "(lane,owner,invocation_token,expires_at_utc,heartbeat_at_utc) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    "executor",
+                    "private-owner",
+                    "private-token",
+                    (self.now + timedelta(seconds=45)).isoformat(),
+                    self.now.isoformat(),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO scheduler_jobs "
+                "(job_id,job_name,lane,scheduled_for_utc,status,started_at_utc,"
+                "finished_at_utc,result_json) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "job-active-session",
+                    "autonomy_session_r3_deterministic_canary_ready",
+                    "executor",
+                    self.now.isoformat(),
+                    "running",
+                    self.now.isoformat(),
+                    None,
+                    "{}",
+                ),
+            )
+
     def test_complete_windows_task_payload_requires_every_exact_contract_field(self) -> None:
         payload = valid_windows_task_payload()
         self.assertTrue(
@@ -370,8 +455,10 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertEqual("BOOTSTRAP_REQUIRED", status["state"])
         self.assertEqual("NOT_INSTALLED", status["autonomous_scheduler"])
         self.assertEqual("NOT_PROVEN", status["full_autonomy"]["status"])
-        self.assertEqual("SHADOW_ONLY", status["adaptive_champion"])
+        self.assertEqual("NO_TRADE", status["adaptive_champion"])
+        self.assertEqual("SHADOW_ONLY", status["adaptive_model_authority"])
         self.assertEqual("NO_EDGE_CLAIM", status["edge_claim"])
+        self.assertEqual("NO_EDGE_CLAIM", status["strategy_edge_claim"])
         self.assertEqual(LIVE_MONEY_AUTHORITY, status["live_money_authority"])
         self.assertEqual("DISABLED_AUTOMATION_NOT_HEALTHY", status["paper_order_authority"])
         profiles = status["execution_profiles"]
@@ -501,6 +588,96 @@ class AutonomyServiceTests(unittest.TestCase):
         )
         self.assertEqual("DISABLED", status["paper_order_authority"])
 
+    def test_session_advances_startup_and_launches_worker_in_one_invocation(self) -> None:
+        self.install_and_acknowledge()
+        self.enqueue_session_startup()
+
+        result = self.service.run_phase("session", scheduled_for_utc=self.now)
+
+        self.assertEqual(3, self.runner.calls)
+        self.assertEqual("TRUSTED_SESSION_NO_TRADE", result["result"]["status"])
+        self.assertEqual(
+            AutonomyState.DETERMINISTIC_CANARY_READY,
+            self.service.controller.status().state,
+        )
+        self.assertTrue(result["result"]["bootstrap_advanced"])
+        self.assertEqual(0, result["orders_submitted"])
+
+    def test_watchdog_stands_down_while_fenced_session_worker_is_active(self) -> None:
+        self.install_and_acknowledge()
+        self.enqueue_session_startup()
+        self.service.run_phase("session", scheduled_for_utc=self.now)
+        calls_before_watchdog = self.runner.calls
+        self.seed_active_session_worker()
+
+        result = self.service.run_phase("watchdog", scheduled_for_utc=self.now)
+
+        self.assertEqual(calls_before_watchdog, self.runner.calls)
+        self.assertTrue(result["reused"])
+        self.assertEqual("running", result["job_status"])
+        self.assertEqual("SESSION_WORKER_HEALTHY", result["result"]["status"])
+        self.assertEqual(0, result["orders_submitted"])
+        status = self.service.status()
+        running = status["full_autonomy"]
+        self.assertEqual("RUNNING", running["status"])
+        self.assertFalse(running["durable_lifecycle_proven"])
+        self.assertTrue(running["current_session_active"])
+        self.assertFalse(
+            running["current_risk_budget_and_percentage_decision_proven"]
+        )
+        self.assertEqual("DISABLED", status["paper_order_authority"])
+        self.assertEqual(
+            "NO_ORDER_AUTHORITY",
+            status["execution_profiles"]["current_authorized_profile"],
+        )
+        self.assertFalse(
+            status["execution_profiles"]["initial_deterministic_canary"][
+                "currently_authorized"
+            ]
+        )
+
+    def test_watchdog_recovery_is_registered_as_a_session_worker(self) -> None:
+        self.install_and_acknowledge()
+        self.enqueue_session_startup()
+        self.service.run_phase("session", scheduled_for_utc=self.now)
+
+        self.service.run_phase("watchdog", scheduled_for_utc=self.now)
+
+        recovery = next(
+            row
+            for row in self.service.scheduler.jobs()
+            if str(row["job_name"]).startswith("autonomy_session_recovery_")
+        )
+        self.assertEqual("executor", recovery["lane"])
+
+    def test_status_separates_durable_lifecycle_from_current_worker_lease(self) -> None:
+        self.install_and_acknowledge()
+        self.enqueue_session_startup()
+        self.service.run_phase("session", scheduled_for_utc=self.now)
+        self.runner.latest = TrustedPhaseResult(
+            phase="session",
+            status="TRUSTED_SESSION_COMPLETE",
+            reason_code="OWNER_SCOPED_LIFECYCLE_COMPLETE",
+            observed_at_utc=self.now,
+            source_state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            durable_lifecycle_proven=True,
+            execution_profile=INITIAL_CANARY_PROFILE_ID,
+            risk_budget_snapshot_sha256="b" * 64,
+            percentage_risk_decision_sha256="d" * 64,
+            percentage_risk_authority=True,
+        ).receipt
+
+        idle = self.service.status()
+        self.assertEqual("LIFECYCLE_PROVEN", idle["full_autonomy"]["status"])
+        self.assertTrue(idle["full_autonomy"]["durable_lifecycle_proven"])
+        self.assertFalse(idle["full_autonomy"]["current_session_active"])
+
+        self.seed_active_session_worker()
+        active = self.service.status()
+        self.assertEqual("ACTIVE", active["full_autonomy"]["status"])
+        self.assertTrue(active["full_autonomy"]["current_session_active"])
+        self.assertEqual("ACTIVE", active["autonomous_scheduler"])
+
     def test_only_typed_trusted_result_can_advance_one_fixed_state(self) -> None:
         self.install_and_acknowledge()
         self.service.run_phase("premarket", scheduled_for_utc=self.now)
@@ -623,7 +800,7 @@ class AutonomyServiceTests(unittest.TestCase):
                     "executor",
                     "private-owner",
                     "private-token",
-                    self.now.replace(minute=30).isoformat(),
+                    (self.now + timedelta(seconds=45)).isoformat(),
                     self.now.isoformat(),
                 ),
             )
