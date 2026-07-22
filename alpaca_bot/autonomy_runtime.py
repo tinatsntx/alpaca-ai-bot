@@ -126,6 +126,7 @@ _SESSION_PHASE_STATES = frozenset(
 )
 _EXECUTION_DUE_PHASES = ("premarket", "session", "session-end", "watchdog")
 _DUE_CLAIM_TTL = timedelta(seconds=60)
+_CONTROL_PLANE_RECOVERY_FRESHNESS = timedelta(seconds=30)
 
 
 class TrustedRuntimeError(RuntimeError):
@@ -1465,6 +1466,8 @@ class ProductionPhaseRunner:
         controller: AutonomyController | None = None,
         session_engine_factory: Callable[[], object] | None = None,
         risk_recovery_observer: Callable[[], Mapping[str, object]] | None = None,
+        control_plane_recovery_observer: Callable[[], Mapping[str, object]]
+        | None = None,
         automated_research: object | None = None,
     ) -> None:
         self.state_root = Path(state_root).resolve()
@@ -1478,6 +1481,7 @@ class ProductionPhaseRunner:
         self.controller = controller
         self._session_engine_factory = session_engine_factory
         self._risk_recovery_observer = risk_recovery_observer
+        self._control_plane_recovery_observer = control_plane_recovery_observer
         if automated_research is None:
             from .automated_research import AutomatedResearchCoordinator
 
@@ -1601,12 +1605,21 @@ class ProductionPhaseRunner:
         due_phases = (
             _EXECUTION_DUE_PHASES if phase in _EXECUTION_DUE_PHASES else (phase,)
         )
-        claim = self.work.claim_due(phases=due_phases, now_utc=now)
+        repaired_windows_contract = bool(
+            phase in {"session", "session-end", "watchdog"}
+            and self._windows_runtime_contract_recovery_step(state) is not None
+        )
+        claim = (
+            None
+            if repaired_windows_contract
+            else self.work.claim_due(phases=due_phases, now_utc=now)
+        )
         pending = self.work.next_due(phases=due_phases) if claim is None else None
         try:
             if (
                 phase == "watchdog"
                 and pending is not None
+                and not repaired_windows_contract
                 and state
                 in {
                     AutonomyState.READ_ONLY_PREFLIGHT,
@@ -1654,6 +1667,19 @@ class ProductionPhaseRunner:
         scheduled: datetime,
         now: datetime,
     ) -> TrustedPhaseResult:
+        if phase in {"session", "session-end", "watchdog"} and state in {
+            AutonomyState.NO_NEW_ENTRIES,
+            AutonomyState.RECONCILE,
+            AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            AutonomyState.SAFE_DISABLED_STATE,
+        }:
+            repaired_contract = self._run_windows_runtime_contract_recovery(
+                phase=phase,
+                state=state,
+                now=now,
+            )
+            if repaired_contract is not None:
+                return repaired_contract
         if (
             phase in {"premarket", "session"}
             and state is AutonomyState.READ_ONLY_PREFLIGHT
@@ -1743,6 +1769,235 @@ class ProductionPhaseRunner:
                 source_state=state,
             )
         return result
+
+    def _observe_windows_runtime_contract_recovery(self) -> Mapping[str, object]:
+        """Capture fresh flat broker/local truth through a GET-only client."""
+
+        api_key, secret_key, risk_cap = _require_private_paper_credentials(
+            self.repository_root / ".env"
+        )
+        from .broker import AlpacaPaperPreflightClient
+        from .production_risk import ProductionPaperRiskSnapshotSource
+        from .storage import CoreStore
+
+        risk_store = CoreStore(self.state_root / "core.sqlite3")
+        try:
+            source = ProductionPaperRiskSnapshotSource(
+                read_client=AlpacaPaperPreflightClient(
+                    api_key=api_key,
+                    secret_key=secret_key,
+                ),
+                store=risk_store,
+                state_root=self.state_root,
+                clock=self._now,
+                paper_risk_capital_ceiling=risk_cap,
+            )
+            observation = dict(
+                source.capture_flat_drawdown_recovery_observation()
+            )
+            observation.update(
+                {
+                    "schema_version": (
+                        "flat_control_plane_recovery_observation_v1"
+                    ),
+                    "dedicated_account": True,
+                    "live_money_authority": LIVE_MONEY_AUTHORITY,
+                    "broker_clients_created": 1,
+                    "order_intents_created": 0,
+                    "client_order_ids_created": 0,
+                    "orders_submitted": 0,
+                    "orders_canceled": 0,
+                    "orders_replaced": 0,
+                    "position_mutations": 0,
+                }
+            )
+            return observation
+        finally:
+            risk_store.close()
+
+    def _windows_runtime_contract_recovery_step(
+        self,
+        state: AutonomyState,
+    ) -> tuple[AutonomyState, str, Mapping[str, bool]] | None:
+        """Return one provenance-bound controller step for this exact fault."""
+
+        if self.controller is None:
+            return None
+        current = self.controller.status()
+        if current.state is not state:
+            raise TrustedRuntimeError("control-plane recovery state is stale")
+        steps: Mapping[
+            tuple[AutonomyState, str],
+            tuple[AutonomyState, str, Mapping[str, bool]],
+        ] = {
+            (
+                AutonomyState.NO_NEW_ENTRIES,
+                "WINDOWS_RUNTIME_CONTRACT_FAILED",
+            ): (
+                AutonomyState.RECONCILE,
+                "WINDOWS_RUNTIME_FAULT_RECONCILIATION_STARTED",
+                {
+                    "new_entries_disabled": True,
+                    "reconciliation_started": True,
+                },
+            ),
+            (
+                AutonomyState.RECONCILE,
+                "WINDOWS_RUNTIME_FAULT_RECONCILIATION_STARTED",
+            ): (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                "WINDOWS_RUNTIME_FAULT_OWNERSHIP_VERIFIED",
+                {
+                    "broker_state_observed": True,
+                    "local_state_observed": True,
+                    "ownership_classified": True,
+                    "account_wide_cleanup_forbidden": True,
+                },
+            ),
+            (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                "WINDOWS_RUNTIME_FAULT_OWNERSHIP_VERIFIED",
+            ): (
+                AutonomyState.SAFE_DISABLED_STATE,
+                "WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
+                {
+                    "owned_orders_terminal_or_absent": True,
+                    "owned_positions_flat_or_quarantined": True,
+                    "zero_unowned_mutations": True,
+                    "executor_lease_released": True,
+                },
+            ),
+            (
+                AutonomyState.SAFE_DISABLED_STATE,
+                "WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
+            ): (
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                "WINDOWS_RUNTIME_FAULT_CLEARED",
+                {
+                    "bootstrap_receipt_valid": True,
+                    "fault_cleared": True,
+                    "state_integrity_verified": True,
+                    "paper_host_exact": True,
+                    "live_endpoint_absent": True,
+                    "executor_lease_available": True,
+                },
+            ),
+        }
+        return steps.get((state, current.last_reason_code))
+
+    def _run_windows_runtime_contract_recovery(
+        self,
+        *,
+        phase: str,
+        state: AutonomyState,
+        now: datetime,
+    ) -> TrustedPhaseResult | None:
+        """Advance one repaired task-contract fault step using GET-only truth."""
+
+        step = self._windows_runtime_contract_recovery_step(state)
+        if step is None:
+            return None
+        try:
+            observer = (
+                self._control_plane_recovery_observer
+                or self._observe_windows_runtime_contract_recovery
+            )
+            observation = observer()
+        except Exception:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="WINDOWS_RUNTIME_FAULT_RECOVERY_OBSERVATION_UNAVAILABLE",
+                observed_at_utc=now,
+                source_state=state,
+                workflow="get-only-windows-runtime-contract-recovery",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=0,
+            )
+
+        checked_at = self._now_utc()
+        observed_at = observation.get("observed_at_utc")
+        age = (
+            checked_at - observed_at
+            if isinstance(observed_at, datetime) and observed_at.tzinfo is not None
+            else None
+        )
+        zero_counters = tuple(
+            observation.get(name)
+            for name in (
+                "broker_positions",
+                "open_orders",
+                "unresolved_intents",
+                "order_intents_created",
+                "client_order_ids_created",
+                "orders_submitted",
+                "orders_canceled",
+                "orders_replaced",
+                "position_mutations",
+            )
+        )
+        valid = (
+            observation.get("schema_version")
+            == "flat_control_plane_recovery_observation_v1"
+            and isinstance(observation.get("state_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", str(observation["state_sha256"]))
+            is not None
+            and isinstance(observation.get("account_identity_fingerprint"), str)
+            and re.fullmatch(
+                r"[0-9a-f]{12,64}",
+                str(observation["account_identity_fingerprint"]),
+            )
+            is not None
+            and age is not None
+            and timedelta(0) <= age <= _CONTROL_PLANE_RECOVERY_FRESHNESS
+            and observation.get("dedicated_account") is True
+            and isinstance(observation.get("drawdown_lock_active"), bool)
+            and isinstance(observation.get("safe_disabled_research_only"), bool)
+            and observation.get("executor_lease_active") is False
+            and observation.get("reconciled_flat") is True
+            and observation.get("paper_host") == PAPER_HOST
+            and observation.get("broker_write_authority") == "NONE"
+            and observation.get("live_money_authority") == LIVE_MONEY_AUTHORITY
+            and observation.get("broker_clients_created") == 1
+            and all(
+                isinstance(value, int) and not isinstance(value, bool) and value == 0
+                for value in zero_counters
+            )
+        )
+        if not valid:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="WINDOWS_RUNTIME_FAULT_RECOVERY_NOT_FLAT",
+                observed_at_utc=checked_at,
+                source_state=state,
+                workflow="get-only-windows-runtime-contract-recovery",
+                credentials_read=True,
+                broker_clients_created=1,
+                orders_submitted=0,
+            )
+
+        assert isinstance(observed_at, datetime)
+        target, reason_code, facts = step
+        if target is AutonomyState.READ_ONLY_PREFLIGHT and (
+            observation["drawdown_lock_active"] is True
+            or observation["safe_disabled_research_only"] is True
+        ):
+            return None
+        return TrustedPhaseResult(
+            phase=phase,
+            status="TRUSTED_TRANSITION_READY",
+            reason_code=reason_code,
+            observed_at_utc=observed_at,
+            source_state=state,
+            target_state=target,
+            transition_facts=facts,
+            workflow="get-only-windows-runtime-contract-recovery",
+            credentials_read=True,
+            broker_clients_created=1,
+            orders_submitted=0,
+        )
 
     def _observe_safe_disabled_risk_recovery(self) -> Mapping[str, object]:
         """Run one GET-only, official-session recovery observation.

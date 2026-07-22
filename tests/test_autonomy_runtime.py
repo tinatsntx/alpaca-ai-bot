@@ -12,9 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from alpaca_bot.autonomy import (
+    BOOTSTRAP_ACKNOWLEDGEMENT,
     INITIAL_CANARY_PROFILE_ID,
     PAPER_HOST,
     STRATEGY_ID,
+    AutonomyController,
     AutonomyState,
 )
 from alpaca_bot.automated_research import (
@@ -227,6 +229,33 @@ def passing_preflight() -> dict[str, object]:
     }
 
 
+def flat_control_plane_recovery_observation() -> dict[str, object]:
+    return {
+        "schema_version": "flat_control_plane_recovery_observation_v1",
+        "state_sha256": "a" * 64,
+        "account_identity_fingerprint": "b" * 12,
+        "observed_at_utc": NOW,
+        "dedicated_account": True,
+        "drawdown_lock_active": False,
+        "safe_disabled_research_only": False,
+        "broker_positions": 0,
+        "open_orders": 0,
+        "unresolved_intents": 0,
+        "executor_lease_active": False,
+        "reconciled_flat": True,
+        "paper_host": PAPER_HOST,
+        "broker_write_authority": "NONE",
+        "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+        "broker_clients_created": 1,
+        "order_intents_created": 0,
+        "client_order_ids_created": 0,
+        "orders_submitted": 0,
+        "orders_canceled": 0,
+        "orders_replaced": 0,
+        "position_mutations": 0,
+    }
+
+
 def preserved_validation() -> dict[str, object]:
     return {
         "status": "PRESERVED_PAPER_EXECUTION_PATH_VERIFIED",
@@ -380,6 +409,8 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         adaptive_governance: object | None = None,
         session_engine_factory=None,
         risk_recovery_observer=None,
+        control_plane_recovery_observer=None,
+        controller=None,
         automated_research=None,
     ) -> ProductionPhaseRunner:
         return ProductionPhaseRunner(
@@ -390,6 +421,8 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             adaptive_governance=adaptive_governance,
             session_engine_factory=session_engine_factory,
             risk_recovery_observer=risk_recovery_observer,
+            control_plane_recovery_observer=control_plane_recovery_observer,
+            controller=controller,
             automated_research=automated_research,
         )
 
@@ -450,6 +483,300 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual("SAFE_DISABLED", result.status)
         self.assertIsNone(result.target_state)
         self.assertEqual(0, result.orders_submitted)
+
+    def test_windows_runtime_fault_recovery_is_provenance_bound_and_get_only(
+        self,
+    ) -> None:
+        cases = (
+            (
+                AutonomyState.NO_NEW_ENTRIES,
+                "WINDOWS_RUNTIME_CONTRACT_FAILED",
+                AutonomyState.RECONCILE,
+                "WINDOWS_RUNTIME_FAULT_RECONCILIATION_STARTED",
+            ),
+            (
+                AutonomyState.RECONCILE,
+                "WINDOWS_RUNTIME_FAULT_RECONCILIATION_STARTED",
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                "WINDOWS_RUNTIME_FAULT_OWNERSHIP_VERIFIED",
+            ),
+            (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                "WINDOWS_RUNTIME_FAULT_OWNERSHIP_VERIFIED",
+                AutonomyState.SAFE_DISABLED_STATE,
+                "WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
+            ),
+            (
+                AutonomyState.SAFE_DISABLED_STATE,
+                "WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                "WINDOWS_RUNTIME_FAULT_CLEARED",
+            ),
+        )
+        for state, prior_reason, target, reason in cases:
+            with self.subTest(state=state.value):
+                calls: list[str] = []
+
+                def observe() -> dict[str, object]:
+                    calls.append("GET_ONLY")
+                    return flat_control_plane_recovery_observation()
+
+                controller = SimpleNamespace(
+                    status=lambda: SimpleNamespace(
+                        state=state,
+                        last_reason_code=prior_reason,
+                    )
+                )
+                result = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=observe,
+                ).run_phase(
+                    "watchdog",
+                    state=state,
+                    scheduled_for_utc=NOW,
+                )
+
+                self.assertEqual(["GET_ONLY"], calls)
+                self.assertEqual("TRUSTED_TRANSITION_READY", result.status)
+                self.assertEqual(target, result.target_state)
+                self.assertEqual(reason, result.reason_code)
+                self.assertEqual(0, result.orders_submitted)
+                self.assertFalse(result.percentage_risk_authority)
+                self.assertEqual(
+                    "get-only-windows-runtime-contract-recovery",
+                    result.workflow,
+                )
+
+    def test_windows_runtime_fault_recovery_survives_restart_at_every_step(
+        self,
+    ) -> None:
+        database = self.state / "autonomy.sqlite3"
+        controller = AutonomyController(database, now=lambda: NOW)
+        controller.acknowledge_bootstrap(
+            exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
+            credential_rotation_confirmed=True,
+            private_credentials_present=True,
+            windows_automation_enabled=True,
+        )
+        controller.transition(
+            AutonomyState.READ_ONLY_PREFLIGHT,
+            facts={
+                "bootstrap_receipt_valid": True,
+                "credential_rotation_confirmed": True,
+                "private_credentials_present": True,
+                "windows_automation_enabled": True,
+                "paper_host_exact": True,
+                "live_endpoint_absent": True,
+            },
+            reason_code="BOOTSTRAP_GATES_PASSED",
+        )
+        controller.trip_safety(
+            reason_code="WINDOWS_RUNTIME_CONTRACT_FAILED",
+            facts={
+                "safety_failure_detected": True,
+                "windows_runtime_contract_valid": False,
+            },
+        )
+        expected_states = (
+            AutonomyState.RECONCILE,
+            AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            AutonomyState.SAFE_DISABLED_STATE,
+            AutonomyState.READ_ONLY_PREFLIGHT,
+        )
+
+        for expected in expected_states:
+            controller = AutonomyController(database, now=lambda: NOW)
+            current = controller.status()
+            result = self.runner(
+                FakeInvoker(),
+                controller=controller,
+                control_plane_recovery_observer=(
+                    flat_control_plane_recovery_observation
+                ),
+            ).run_phase(
+                "watchdog",
+                state=current.state,
+                scheduled_for_utc=NOW,
+            )
+            self.assertEqual(0, result.orders_submitted)
+            self.assertEqual(expected, result.target_state)
+            assert result.transition_facts is not None
+            status = controller.transition(
+                expected,
+                facts=result.transition_facts,
+                reason_code=result.reason_code,
+            )
+            self.assertEqual(expected, status.state)
+
+        reopened = AutonomyController(database, now=lambda: NOW)
+        final = reopened.status()
+        self.assertEqual(AutonomyState.READ_ONLY_PREFLIGHT, final.state)
+        self.assertTrue(final.bootstrap_complete)
+        self.assertEqual("DISABLED", final.paper_order_authority)
+        self.assertGreaterEqual(reopened.verify_event_chain(), 8)
+
+    def test_windows_runtime_fault_recovery_rejects_nonflat_or_mutating_truth(
+        self,
+    ) -> None:
+        for field, value in (
+            ("broker_positions", 1),
+            ("open_orders", 1),
+            ("unresolved_intents", 1),
+            ("executor_lease_active", True),
+            ("reconciled_flat", False),
+            ("drawdown_lock_active", "UNKNOWN"),
+            ("safe_disabled_research_only", None),
+            ("broker_write_authority", "ORDER_ENTRY"),
+            ("orders_submitted", 1),
+            ("paper_host", "https://api.alpaca.markets"),
+        ):
+            with self.subTest(field=field):
+                observation = flat_control_plane_recovery_observation()
+                observation[field] = value
+                controller = SimpleNamespace(
+                    status=lambda: SimpleNamespace(
+                        state=AutonomyState.NO_NEW_ENTRIES,
+                        last_reason_code="WINDOWS_RUNTIME_CONTRACT_FAILED",
+                    )
+                )
+                result = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=lambda: observation,
+                ).run_phase(
+                    "watchdog",
+                    state=AutonomyState.NO_NEW_ENTRIES,
+                    scheduled_for_utc=NOW,
+                )
+                self.assertEqual("BLOCKED_SAFE", result.status)
+                self.assertIsNone(result.target_state)
+                self.assertEqual(0, result.orders_submitted)
+
+    def test_windows_runtime_fault_hands_coincident_drawdown_to_risk_recovery(
+        self,
+    ) -> None:
+        observation = flat_control_plane_recovery_observation()
+        observation["drawdown_lock_active"] = True
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.SAFE_DISABLED_STATE,
+                last_reason_code="WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
+            )
+        )
+        result = self.runner(
+            FakeInvoker(),
+            controller=controller,
+            control_plane_recovery_observer=lambda: observation,
+            risk_recovery_observer=lambda: {
+                "status": "RECOVERY_PENDING",
+                "reason_code": "FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE",
+                "paper_host": PAPER_HOST,
+                "broker_write_authority": "NONE",
+                "next_run_at_utc": NOW,
+            },
+        ).run_phase(
+            "watchdog",
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            scheduled_for_utc=NOW,
+        )
+
+        self.assertEqual("DUE_WORK_PERSISTED", result.status)
+        self.assertEqual("FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE", result.reason_code)
+        self.assertIsNone(result.target_state)
+        self.assertEqual(0, result.orders_submitted)
+
+    def test_non_windows_fault_does_not_use_runtime_contract_recovery(self) -> None:
+        engine = FakeSessionEngine(
+            ScheduledSessionResult(
+                status=SessionStatus.NO_TRADE,
+                reason_codes=("NO_CANDIDATE",),
+                observed_at_utc=NOW,
+            )
+        )
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.NO_NEW_ENTRIES,
+                last_reason_code="DATA_FRESHNESS_FAILED",
+            )
+        )
+        result = self.runner(
+            FakeInvoker(),
+            controller=controller,
+            session_engine_factory=lambda: engine,
+            control_plane_recovery_observer=lambda: self.fail(
+                "non-Windows fault used task-contract recovery"
+            ),
+        ).run_phase(
+            "watchdog",
+            state=AutonomyState.NO_NEW_ENTRIES,
+            scheduled_for_utc=NOW,
+        )
+        self.assertEqual("TRUSTED_SESSION_NO_TRADE", result.status)
+        self.assertIsNone(result.target_state)
+        self.assertIsNone(result.orders_submitted)
+
+    def test_windows_runtime_recovery_preserves_pending_due_session_work(self) -> None:
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.NO_NEW_ENTRIES,
+                last_reason_code="WINDOWS_RUNTIME_CONTRACT_FAILED",
+            )
+        )
+        for due_at in (NOW, NOW + timedelta(hours=1)):
+            with self.subTest(due_at=due_at):
+                runner = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=(
+                        flat_control_plane_recovery_observation
+                    ),
+                )
+                runner.work.persist_due(
+                    phase="session",
+                    work_kind="AUTONOMOUS_CANARY_SESSION",
+                    scheduled_for_utc=due_at,
+                    reason_code="SESSION_DUE",
+                    now_utc=NOW,
+                )
+
+                result = runner.run_phase(
+                    "watchdog",
+                    state=AutonomyState.NO_NEW_ENTRIES,
+                    scheduled_for_utc=NOW,
+                )
+
+                self.assertEqual("TRUSTED_TRANSITION_READY", result.status)
+                self.assertEqual(AutonomyState.RECONCILE, result.target_state)
+                self.assertEqual(0, result.orders_submitted)
+                self.assertEqual(1, runner.status()["due_job_count"])
+
+    def test_windows_runtime_fault_recovery_rejects_stale_or_future_truth(self) -> None:
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.NO_NEW_ENTRIES,
+                last_reason_code="WINDOWS_RUNTIME_CONTRACT_FAILED",
+            )
+        )
+        for observed_at in (
+            NOW - timedelta(seconds=31),
+            NOW + timedelta(microseconds=1),
+        ):
+            with self.subTest(observed_at=observed_at):
+                observation = flat_control_plane_recovery_observation()
+                observation["observed_at_utc"] = observed_at
+                result = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=lambda: observation,
+                ).run_phase(
+                    "watchdog",
+                    state=AutonomyState.NO_NEW_ENTRIES,
+                    scheduled_for_utc=NOW,
+                )
+                self.assertEqual("BLOCKED_SAFE", result.status)
+                self.assertIsNone(result.target_state)
+                self.assertEqual(0, result.orders_submitted)
 
     def test_passing_fixed_preflight_produces_only_exact_next_transition(self) -> None:
         invoker = FakeInvoker(WorkflowInvocation(0, passing_preflight()))
