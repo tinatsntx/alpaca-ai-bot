@@ -890,6 +890,203 @@ def _normalize_risk_budget(snapshot: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def _normalize_premarket_watchlist(
+    snapshot: Mapping[str, object],
+) -> dict[str, object]:
+    """Normalize the separate dynamic-stock shadow lane for display only."""
+
+    source = _mapping(snapshot.get("premarket_watchlist"))
+    if not source:
+        return {
+            "status": _NOT_RUN,
+            "authority": "SHADOW_ONLY",
+            "edge_claim": "NO_EDGE_CLAIM",
+            "feed": _UNKNOWN,
+            "market_data_plan": _UNKNOWN,
+            "scanner_data_status": _UNKNOWN,
+            "promotion_eligibility": _UNKNOWN,
+            "observation_start_utc": None,
+            "freeze_timestamp_utc": None,
+            "valid_from_utc": None,
+            "expires_at_utc": None,
+            "session_date": None,
+            "base_universe_count": None,
+            "eligible_count": None,
+            "final_watchlist_count": None,
+            "retained_eligible_count": None,
+            "final_top_five_symbols": [],
+            "rejection_counts": [],
+            "provider_scan_reason_codes": [],
+            "candidates": [],
+            "artifact_sha256": None,
+            "provider_scan_artifact_sha256": None,
+            "evidence_classification": _UNKNOWN,
+            "capture_architecture": _UNKNOWN,
+            "cutoff_capture_complete": None,
+            "denominator_source": _UNKNOWN,
+            "observation_count": None,
+            "individual_stock_paper_orders": "DISABLED",
+            "live_money": "STRUCTURALLY_FORBIDDEN",
+        }
+
+    entitlement = _mapping(source.get("entitlement"))
+    execution_authority = _mapping(source.get("execution_authority"))
+    candidates: list[dict[str, object]] = []
+    for raw_candidate in _items(source.get("candidates")):
+        candidate = _mapping(raw_candidate)
+        catalyst = _mapping(candidate.get("catalyst"))
+        rejection_reasons = [
+            str(reason) for reason in _items(candidate.get("rejection_reasons"))
+        ]
+        warning_parts = [
+            str(value)
+            for value in (
+                catalyst.get("contradiction_status"),
+                catalyst.get("manipulation_risk"),
+            )
+            if value not in (None, "")
+        ]
+        no_trade_reason = _first(candidate.get("no_trade_reason"))
+        candidates.append(
+            {
+                "rank": _count(candidate.get("rank")),
+                "symbol": _first(candidate.get("symbol"), default=_UNKNOWN),
+                "feed": _first(candidate.get("feed"), source.get("feed"), default=_UNKNOWN),
+                "price": _first(
+                    candidate.get("price"),
+                    candidate.get("premarket_reference_price"),
+                    default=_UNKNOWN,
+                ),
+                "prior_official_close": _first(
+                    candidate.get("prior_official_close"), default=_UNKNOWN
+                ),
+                "premarket_reference_price": _first(
+                    candidate.get("premarket_reference_price"), default=_UNKNOWN
+                ),
+                "premarket_gap_pct": _first(
+                    candidate.get("premarket_gap_pct"), default=_UNKNOWN
+                ),
+                "premarket_share_volume": _first(
+                    candidate.get("premarket_share_volume"), default=_UNKNOWN
+                ),
+                "premarket_dollar_volume": _first(
+                    candidate.get("premarket_dollar_volume"), default=_UNKNOWN
+                ),
+                "same_time_premarket_rvol_20": _first(
+                    candidate.get("same_time_premarket_rvol_20"), default=_UNKNOWN
+                ),
+                "atr_pct_20": _first(candidate.get("atr_pct_20"), default=_UNKNOWN),
+                "spread_bps_at_cutoff": _first(
+                    candidate.get("spread_bps_at_cutoff"), default=_UNKNOWN
+                ),
+                "catalyst_event_type": _first(
+                    catalyst.get("event_type"), default=_UNKNOWN
+                ),
+                "catalyst_materiality": _first(
+                    catalyst.get("materiality"), default=_UNKNOWN
+                ),
+                "catalyst_source_tier": _first(
+                    catalyst.get("source_tier"), default=_UNKNOWN
+                ),
+                "catalyst_first_available_at_utc": _first(
+                    catalyst.get("first_available_at_utc"), default=_UNKNOWN
+                ),
+                "catalyst_headline_hash": catalyst.get("headline_hash"),
+                "catalyst_warning": (
+                    " / ".join(warning_parts) if warning_parts else _UNKNOWN
+                ),
+                "sector_cluster": " / ".join(
+                    str(value)
+                    for value in (
+                        candidate.get("sector"),
+                        candidate.get("concentration_cluster"),
+                    )
+                    if value not in (None, "")
+                )
+                or _UNKNOWN,
+                "shadow_outcome": _first(
+                    candidate.get("shadow_outcome"), default=_UNKNOWN
+                ),
+                "no_trade_or_risk_reason": (
+                    str(no_trade_reason)
+                    if no_trade_reason is not None
+                    else "; ".join(rejection_reasons) or "NONE_RECORDED"
+                ),
+            }
+        )
+    candidates.sort(
+        key=lambda item: (
+            item["rank"] if isinstance(item["rank"], int) else 999999,
+            str(item["symbol"]),
+        )
+    )
+
+    rejection_counts = [
+        {"reason": str(reason), "count": _count(count)}
+        for reason, count in sorted(
+            _mapping(source.get("rejection_counts_by_reason")).items(),
+            key=lambda item: str(item[0]),
+        )
+    ]
+    return {
+        "status": _status(source.get("status"), _UNKNOWN),
+        "authority": _status(source.get("authority"), "SHADOW_ONLY"),
+        "edge_claim": _status(source.get("edge_claim"), "NO_EDGE_CLAIM"),
+        "feed": _status(
+            _first(source.get("feed"), entitlement.get("real_time_equity_feed")),
+            _UNKNOWN,
+        ),
+        "market_data_plan": _status(
+            entitlement.get("market_data_plan"), _UNKNOWN
+        ),
+        "scanner_data_status": _status(
+            entitlement.get("scanner_data_status"), _UNKNOWN
+        ),
+        "promotion_eligibility": _status(
+            entitlement.get("promotion_eligibility"), _UNKNOWN
+        ),
+        "observation_start_utc": source.get("premarket_observation_start_utc"),
+        "freeze_timestamp_utc": source.get("watchlist_cutoff_utc"),
+        "valid_from_utc": source.get("watchlist_valid_from_utc"),
+        "expires_at_utc": source.get("watchlist_expires_at_utc"),
+        "session_date": source.get("session_date"),
+        "base_universe_count": _count(source.get("base_universe_count")),
+        "eligible_count": _count(source.get("eligible_count")),
+        "final_watchlist_count": _count(source.get("final_watchlist_count")),
+        "retained_eligible_count": _count(source.get("retained_eligible_count")),
+        "final_top_five_symbols": [
+            str(symbol) for symbol in _items(source.get("final_top_five_symbols"))
+        ],
+        "rejection_counts": rejection_counts,
+        "provider_scan_reason_codes": [
+            str(reason)
+            for reason in _items(source.get("provider_scan_reason_codes"))
+        ],
+        "candidates": candidates[:5],
+        "artifact_sha256": source.get("artifact_sha256"),
+        "provider_scan_artifact_sha256": source.get(
+            "provider_scan_artifact_sha256"
+        ),
+        "evidence_classification": _status(
+            source.get("evidence_classification"), _UNKNOWN
+        ),
+        "capture_architecture": _status(
+            source.get("capture_architecture"), _UNKNOWN
+        ),
+        "cutoff_capture_complete": source.get("cutoff_capture_complete"),
+        "denominator_source": _status(
+            source.get("denominator_source"), _UNKNOWN
+        ),
+        "observation_count": _count(source.get("observation_count")),
+        "individual_stock_paper_orders": _status(
+            execution_authority.get("individual_stock_paper_orders"), "DISABLED"
+        ),
+        "live_money": _status(
+            execution_authority.get("live_money"), "STRUCTURALLY_FORBIDDEN"
+        ),
+    }
+
+
 def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict[str, object]:
     """Normalize heterogeneous persisted artifacts into one stable UI contract."""
 
@@ -931,6 +1128,7 @@ def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict
         "autonomy": _normalize_autonomy(snapshot),
         "reconciliation": _normalize_reconciliation(snapshot),
         "risk_budget": _normalize_risk_budget(snapshot),
+        "premarket_watchlist": _normalize_premarket_watchlist(snapshot),
     }
 
 
@@ -1027,7 +1225,10 @@ def _status_class(value: object) -> str:
     label = _status(value)
     if any(part in label for part in ("PASS", "ACTIVE", "OPEN", "CLEAR", "AVAILABLE")):
         return "good"
-    if any(part in label for part in ("BLOCK", "FAIL", "ERROR", "FROZEN", "REJECT")):
+    if any(
+        part in label
+        for part in ("BLOCK", "FAIL", "ERROR", "FROZEN", "REJECT", "INVALID")
+    ):
         return "bad"
     if any(part in label for part in ("NO_TRADE", "NOT_RUN", "UNKNOWN", "OFFLINE")):
         return "neutral"
@@ -1136,6 +1337,60 @@ def _scenario_table(rows: Sequence[object]) -> str:
     )
 
 
+def _premarket_candidate_table(rows: Sequence[object]) -> str:
+    if not rows:
+        return "<p class='muted'>No final watchlist symbols were recorded.</p>"
+    rendered = "".join(
+        "<tr><td>" + _safe(_mapping(row).get("rank"))
+        + "</td><td>" + _safe(_mapping(row).get("symbol"))
+        + "</td><td>" + _safe(_mapping(row).get("price"))
+        + "</td><td>" + _safe(_mapping(row).get("prior_official_close"))
+        + "</td><td>" + _safe(_mapping(row).get("premarket_reference_price"))
+        + "</td><td>" + _safe(_mapping(row).get("premarket_gap_pct"))
+        + "</td><td>" + _safe(_mapping(row).get("premarket_share_volume"))
+        + "</td><td>" + _safe(_mapping(row).get("premarket_dollar_volume"))
+        + "</td><td>" + _safe(_mapping(row).get("same_time_premarket_rvol_20"))
+        + "</td><td>" + _safe(_mapping(row).get("atr_pct_20"))
+        + "</td><td>" + _safe(_mapping(row).get("spread_bps_at_cutoff"))
+        + "</td><td>" + _safe(_mapping(row).get("catalyst_event_type"))
+        + "</td><td>" + _safe(_mapping(row).get("catalyst_materiality"))
+        + "</td><td>" + _safe(_mapping(row).get("catalyst_source_tier"))
+        + "</td><td>" + _safe(_mapping(row).get("catalyst_first_available_at_utc"))
+        + "</td><td>" + _safe(_mapping(row).get("catalyst_warning"))
+        + "</td><td>" + _safe(_mapping(row).get("sector_cluster"))
+        + "</td><td>" + _safe(_mapping(row).get("shadow_outcome"))
+        + "</td><td>" + _safe(_mapping(row).get("no_trade_or_risk_reason"))
+        + "</td></tr>"
+        for row in rows
+    )
+    return (
+        "<div class='scroll'><table><thead><tr><th>Rank</th><th>Symbol</th>"
+        "<th>Price</th><th>Prior official close</th><th>Premarket reference</th>"
+        "<th>Gap %</th><th>Premarket shares</th><th>Premarket dollars</th>"
+        "<th>Same-time RVOL</th><th>ATR %</th><th>Spread (bps)</th>"
+        "<th>Catalyst</th><th>Materiality</th><th>Source tier</th>"
+        "<th>First available</th><th>Contradiction / manipulation</th>"
+        "<th>Sector / cluster</th><th>Shadow outcome</th>"
+        "<th>Exact no-trade / risk reason</th></tr></thead><tbody>"
+        + rendered
+        + "</tbody></table></div>"
+    )
+
+
+def _premarket_rejection_table(rows: Sequence[object]) -> str:
+    if not rows:
+        return "<p class='muted'>No rejection counts were recorded.</p>"
+    rendered = "".join(
+        "<tr><td>" + _safe(_mapping(row).get("reason")) + "</td><td>"
+        + _safe(_mapping(row).get("count")) + "</td></tr>"
+        for row in rows
+    )
+    return (
+        "<div class='scroll'><table><thead><tr><th>Reason</th><th>Count</th>"
+        "</tr></thead><tbody>" + rendered + "</tbody></table></div>"
+    )
+
+
 def render_dashboard(payload: Mapping[str, object]) -> bytes:
     view = _mapping(payload.get("operator_view"))
     refresh = _mapping(payload.get("dashboard_refresh"))
@@ -1154,6 +1409,7 @@ def render_dashboard(payload: Mapping[str, object]) -> bytes:
     autonomy = _mapping(view.get("autonomy"))
     reconciliation = _mapping(view.get("reconciliation"))
     risk_budget = _mapping(view.get("risk_budget"))
+    premarket_watchlist = _mapping(view.get("premarket_watchlist"))
 
     challenger_rows = "".join(
         "<tr><td>" + _safe(_mapping(row).get("artifact_id")) + "</td><td>"
@@ -1185,6 +1441,12 @@ def render_dashboard(payload: Mapping[str, object]) -> bytes:
         if job_rows
         else "<p class='muted'>No scheduler run has been recorded.</p>"
     )
+    premarket_candidates = _premarket_candidate_table(
+        _items(premarket_watchlist.get("candidates"))
+    )
+    premarket_rejections = _premarket_rejection_table(
+        _items(premarket_watchlist.get("rejection_counts"))
+    )
 
     body = f"""<!doctype html>
 <html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='refresh' content='5'>
@@ -1211,6 +1473,20 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 {_kv('Champion', champion.get('artifact_id'))}{_kv('Lifecycle', champion.get('lifecycle_state'))}{_kv('Source', champion.get('source'))}{_kv('Reason', champion.get('reason_code'))}
 <h3>Failed promotion gates</h3>{_list(_items(models.get('failed_gates')), empty='Gate evaluation not run or no failures supplied.')}
 <h3>Challengers</h3>{challengers}</section>
+<section class='card wide'><h2>Premarket Watchlist</h2>
+<p class='muted'>Separate dynamic-stock shadow lane · read-only · results are not combined with ETF P&amp;L</p>
+<div class='grid'><div class='third'>
+{_kv('Scanner status', premarket_watchlist.get('status'))}{_kv('Feed', premarket_watchlist.get('feed'))}{_kv('Authority', premarket_watchlist.get('authority'))}{_kv('Edge claim', premarket_watchlist.get('edge_claim'))}
+{_kv('Evidence classification', premarket_watchlist.get('evidence_classification'))}{_kv('Capture architecture', premarket_watchlist.get('capture_architecture'))}{_kv('Cutoff capture complete', premarket_watchlist.get('cutoff_capture_complete'))}
+{_kv('Stock paper orders', premarket_watchlist.get('individual_stock_paper_orders'))}{_kv('Live money', premarket_watchlist.get('live_money'))}</div>
+<div class='third'>{_kv('Market-data plan', premarket_watchlist.get('market_data_plan'))}{_kv('Scanner data', premarket_watchlist.get('scanner_data_status'))}{_kv('Promotion eligibility', premarket_watchlist.get('promotion_eligibility'))}
+{_kv('Session', premarket_watchlist.get('session_date'))}{_kv('Observation start', premarket_watchlist.get('observation_start_utc'))}{_kv('Freeze timestamp', premarket_watchlist.get('freeze_timestamp_utc'))}</div>
+<div class='third'>{_kv('Denominator source', premarket_watchlist.get('denominator_source'))}{_kv('Base universe', premarket_watchlist.get('base_universe_count'))}{_kv('Causal observations', premarket_watchlist.get('observation_count'))}{_kv('Eligible', premarket_watchlist.get('eligible_count'))}{_kv('Final watchlist', premarket_watchlist.get('final_watchlist_count'))}{_kv('Eligible retained beyond top five', premarket_watchlist.get('retained_eligible_count'))}
+{_kv('Valid from', premarket_watchlist.get('valid_from_utc'))}{_kv('Expires', premarket_watchlist.get('expires_at_utc'))}{_kv('Watchlist hash', premarket_watchlist.get('artifact_sha256'))}{_kv('Provider audit hash', premarket_watchlist.get('provider_scan_artifact_sha256'))}</div></div>
+<h3>Current scanner reasons</h3>{_list(_items(premarket_watchlist.get('provider_scan_reason_codes')), empty='No provider-scan reason was recorded.')}
+<h3>Final top-five symbols</h3>{_list(_items(premarket_watchlist.get('final_top_five_symbols')), empty='No final symbols were recorded.')}
+{premarket_candidates}
+<h3>Rejection counts by reason</h3>{premarket_rejections}</section>
 <section class='card wide'><h2>V8 percentage-equity risk budget</h2>
 <p class='muted'>Read-only causal evidence. Buying power is a final broker-availability constraint, not intended deployment.</p>
 <div class='grid'><div class='third'>

@@ -65,6 +65,71 @@ _FORBIDDEN_LAYER_IMPORTS = {
     "data.py": frozenset({"broker", "execution", "safety", "storage"}),
     "dataset.py": frozenset({"broker", "execution", "safety", "storage"}),
     "dashboard.py": frozenset({"broker", "execution"}),
+    "dynamic_market_data_adapter.py": frozenset(
+        {
+            "autonomous_session",
+            "autonomy_runtime",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
+    "dynamic_provider_scanner.py": frozenset(
+        {
+            "autonomous_session",
+            "autonomy_runtime",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
+    "dynamic_watchlist.py": frozenset(
+        {
+            "autonomous_session",
+            "autonomy_runtime",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
+    "dynamic_watchlist_runtime.py": frozenset(
+        {
+            "autonomous_session",
+            "autonomy_runtime",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
+    "dynamic_watchlist_shadow.py": frozenset(
+        {
+            "autonomous_session",
+            "autonomy_runtime",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
     "model_registry.py": frozenset({"broker", "execution"}),
     "scheduler.py": frozenset({"broker", "execution"}),
     "replay.py": frozenset({"broker", "execution"}),
@@ -80,7 +145,9 @@ _NETWORK_IMPORT_ROOTS = frozenset(
         "websocket",
     }
 )
-_APPROVED_NETWORK_MODULES = frozenset({"broker.py", "market_data_adapter.py"})
+_APPROVED_NETWORK_MODULES = frozenset(
+    {"broker.py", "market_data_adapter.py", "dynamic_market_data_adapter.py"}
+)
 
 _PROTECTED_TRANSPORT_CALLS = frozenset(
     {"_request_json", "_read_json", "_mutate_json"}
@@ -199,6 +266,15 @@ def scan_file(path: Path) -> tuple[StaticViolation, ...]:
                     f"{path.stem} cannot import {tail} authority",
                 )
             )
+        if "alpaca_bot" in path.parts and root in {"git", "github"}:
+            findings.append(
+                _violation(
+                    path,
+                    node,
+                    "SG029",
+                    "runtime GitHub write authority is forbidden",
+                )
+            )
         if root in _NETWORK_IMPORT_ROOTS and path.name not in _APPROVED_NETWORK_MODULES:
             findings.append(
                 _violation(
@@ -257,6 +333,29 @@ def scan_file(path: Path) -> tuple[StaticViolation, ...]:
         elif isinstance(node, ast.Call):
             raw_called = _name(node.func)
             called = call_aliases.get(raw_called, raw_called)
+            if "alpaca_bot" in path.parts and node.args:
+                command = node.args[0]
+                first_command: str | None = None
+                if isinstance(command, ast.Constant) and isinstance(
+                    command.value, str
+                ):
+                    parts = command.value.strip().split()
+                    first_command = parts[0].lower() if parts else None
+                elif isinstance(command, (ast.List, ast.Tuple)) and command.elts:
+                    first = command.elts[0]
+                    if isinstance(first, ast.Constant) and isinstance(
+                        first.value, str
+                    ):
+                        first_command = first.value.strip().lower()
+                if first_command in {"git", "gh"}:
+                    findings.append(
+                        _violation(
+                            path,
+                            node,
+                            "SG029",
+                            "runtime GitHub write authority is forbidden",
+                        )
+                    )
             if called in _FORBIDDEN_CALLS:
                 code, message = _FORBIDDEN_CALLS[called]
                 findings.append(_violation(path, node, code, message))

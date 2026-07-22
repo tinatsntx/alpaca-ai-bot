@@ -1,0 +1,141 @@
+{
+  "audit_id": "dynamic_universe_gap_scanner_audit_v10",
+  "audit_timestamp_utc": "2026-07-22T18:14:48.7268715Z",
+  "source_baseline_commit": "6e07c3ef0e6d8c9fac47fa6f34a7b0e76c7afe44",
+  "source_baseline_tree": "7d49cbba5938ec9df53fdadb8e4a47a5d7852974",
+  "branch": "main",
+  "fixed_etf_control": {
+    "symbols": ["SPY", "QQQ", "IWM", "DIA"],
+    "must_remain_unchanged": true,
+    "evidence": [
+      "alpaca_bot/config.py:24",
+      "alpaca_bot/strategy.py:39",
+      "alpaca_bot/autonomous_session.py:96",
+      "alpaca_bot/automated_research.py:82",
+      "alpaca_bot/production_session_market_data.py:500-544"
+    ]
+  },
+  "dynamic_individual_stock_universe_present": false,
+  "premarket_task": {
+    "current_semantics": "STARTUP_INTEGRITY_AND_READ_ONLY_PAPER_PREFLIGHT",
+    "scanner_present": false,
+    "evidence": [
+      "alpaca_bot/autonomy_service.py:52-73",
+      "ops/autonomy/install_windows_tasks.ps1:161-167",
+      "alpaca_bot/autonomy_runtime.py:2652-2775"
+    ]
+  },
+  "premarket_triggered_opportunities": {
+    "frozen_lane": "FORBIDDEN",
+    "evidence": [
+      "docs/STRATEGY_SPECIFICATION.md:64-79",
+      "docs/STRATEGY_SPECIFICATION.md:153-154",
+      "alpaca_bot/strategy.py:463-528"
+    ]
+  },
+  "rolling_five_bar_volume": {
+    "feature_version": "rolling_relative_volume_v1",
+    "semantics": "target_closed_one_minute_bar_volume_divided_by_mean_previous_five_closed_one_minute_bars",
+    "is_premarket_rvol_20": false,
+    "evidence": "alpaca_bot/strategy.py:109-176"
+  },
+  "data_feed": {
+    "production_feed": "IEX",
+    "sip_identity_supported_in_research_types": true,
+    "mixed_feeds": "FORBIDDEN",
+    "evidence": [
+      "alpaca_bot/paper_streams.py:1-5,40-41",
+      "alpaca_bot/data.py:60-82",
+      "alpaca_bot/production_session_market_data.py:56-57",
+      "alpaca_bot/autonomy_runtime.py:2540-2564"
+    ]
+  },
+  "catalyst_and_social": {
+    "point_in_time_catalyst_hierarchy_present": false,
+    "social_may_originate_or_select": false,
+    "evidence": [
+      "alpaca_bot/sentiment.py:1-12",
+      "alpaca_bot/sentiment.py:926-948",
+      "AGENTS.md:20"
+    ]
+  },
+  "eligibility_gaps": {
+    "security_type_and_ipo_age": "NOT_BOUND_TO_SCANNER",
+    "halt_luld_security_status": "NOT_IMPLEMENTED_FOR_DYNAMIC_STOCK_DECISIONS",
+    "corporate_action_availability": "REPRESENTABLE_BUT_NOT_BOUND_TO_DAILY_SCANNER",
+    "unknown_behavior_required": "FAIL_CLOSED"
+  },
+  "affected_collections": {
+    "production_modules_kept_fixed": [
+      "adaptive_governance.py", "automated_research.py", "autonomous_session.py",
+      "autonomy_runtime.py", "autonomy.py", "broker.py", "cli.py", "config.py",
+      "evaluation_bundle.py", "historical_capture.py", "market_data_adapter.py",
+      "paper_streams.py", "percent_equity_risk.py", "production_session_engine.py",
+      "production_session_market_data.py", "scalable_historical_capture.py",
+      "session_market_stream.py", "strategy.py"
+    ],
+    "fixed_universe_regression_tests": [
+      "test_automated_research.py", "test_autonomous_session.py",
+      "test_autonomy_runtime.py", "test_core_domain_config.py",
+      "test_evaluation_bundle.py", "test_meta_dataset.py",
+      "test_production_session_engine.py", "test_production_session_market_data.py",
+      "test_research_engine.py", "test_stock_stream_adapter.py"
+    ],
+    "dashboard": {
+      "finding": "SEPARATE_PREMARKET_WATCHLIST_PROJECTION_REQUIRED",
+      "baseline_evidence": [
+        "alpaca_bot/dashboard.py:496",
+        "alpaca_bot/dashboard.py:909",
+        "alpaca_bot/dashboard.py:1208-1245"
+      ]
+    },
+    "database": {
+      "finding": "NO_FIXED_WIDTH_TABLE_FOUND_SCANNER_MUST_NOT_WRITE_ORDER_OR_BROKER_TABLES",
+      "baseline_evidence": [
+        "alpaca_bot/storage.py:260-280",
+        "alpaca_bot/storage.py:303-329"
+      ]
+    },
+    "fixtures": {
+      "dynamic_scanner_fixture_present_at_baseline": false,
+      "fixed_control_fixture": "tests/fixtures/replay_session.json",
+      "baseline_evidence": [
+        "tests/fixtures/replay_session.json:20",
+        "tests/fixtures/replay_session.json:47-583"
+      ]
+    },
+    "subscriptions": {
+      "finding": "FROZEN_ETF_STREAM_REMAINS_FOUR_DYNAMIC_SHADOW_STREAM_NOT_PRESENT_AT_BASELINE",
+      "baseline_evidence": [
+        "alpaca_bot/session_market_stream.py:198",
+        "alpaca_bot/session_market_stream.py:332-335",
+        "alpaca_bot/session_market_stream.py:420-422"
+      ]
+    },
+    "evidence_schema": {
+      "finding": "SEPARATE_CONTENT_ADDRESSED_PROVIDER_AUDIT_WATCHLIST_AND_SHADOW_DECISION_REQUIRED",
+      "baseline_dynamic_schema_present": false
+    }
+  },
+  "sanitized_entitlement_baseline": {
+    "market_data_plan": "BASIC_OR_UNCONFIRMED",
+    "real_time_equity_feed": "IEX",
+    "websocket_symbol_limit": 30,
+    "screener_access": "UNVERIFIED",
+    "news_access": "UNVERIFIED",
+    "historical_limitations": "LATEST_15_MINUTES_UNAVAILABLE_ON_BASIC",
+    "scanner_data_status": "IEX_ONLY",
+    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE"
+  },
+  "implementation_boundary": {
+    "lane": "BROKER_NEUTRAL_RESEARCH_AND_LIVE_SHADOW",
+    "broker_clients": 0,
+    "order_intents": 0,
+    "client_order_ids": 0,
+    "submissions": 0,
+    "position_mutations": 0,
+    "executor_changes_allowed": false
+  },
+  "private_values_included": false,
+  "credentials_read": false
+}

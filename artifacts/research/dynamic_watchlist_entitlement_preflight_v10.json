@@ -1,0 +1,38 @@
+{
+  "schema_version": "dynamic-watchlist-entitlement-preflight-v1",
+  "observed_at_utc": "2026-07-22T18:23:06.9474609Z",
+  "provider": "ALPACA",
+  "sdk": "alpaca-py==0.43.5",
+  "probe_mode": "LOCAL_READ_ONLY_SANITIZED",
+  "market_data_plan": "BASIC_INFERRED_FROM_ENTITLEMENT_BEHAVIOR",
+  "real_time_equity_feed": "IEX",
+  "websocket_symbol_limit": {
+    "value": 30,
+    "evidence": "PROVIDER_DOCUMENTED_BASIC_PLAN_MAPPING_NOT_STRESS_TESTED"
+  },
+  "screener_access": "AVAILABLE",
+  "news_access": "AVAILABLE",
+  "historical_limitations": "SIP_DATA_MUST_END_AT_LEAST_15_MINUTES_BEFORE_REQUEST_TIME",
+  "probe_results": {
+    "iex_latest_quote": "AVAILABLE",
+    "sip_latest_or_current_window": "UNAVAILABLE",
+    "sip_bars_older_than_15_minutes": "AVAILABLE",
+    "news_get": "AVAILABLE",
+    "screener_most_actives_get": "AVAILABLE"
+  },
+  "scanner_data_status": "IEX_ONLY",
+  "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+  "most_actives_authority": "CANDIDATE_SEED_ONLY_AFTER_TIMESTAMP_VERIFICATION",
+  "market_movers_premarket_authority": "FORBIDDEN",
+  "second_stock_websocket_opened": false,
+  "provider_payloads_included": false,
+  "account_identifiers_included": false,
+  "secret_values_included": false,
+  "broker_clients_created": 0,
+  "order_intents_created": 0,
+  "client_order_ids_created": 0,
+  "orders_submitted": 0,
+  "cancellations": 0,
+  "replacements": 0,
+  "position_mutations": 0
+}

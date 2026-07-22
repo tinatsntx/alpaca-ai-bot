@@ -1,0 +1,323 @@
+{
+  "schema_version": "dynamic-catalyst-watchlist-manifest-v1",
+  "manifest_id": "alpaca-adaptive-dynamic-catalyst-watchlist-v10",
+  "strategy_id": "LIQUID_CATALYST_GAPUP_ORB30_LONG_V1",
+  "selection_policy_id": "PREMARKET_LIQUID_CATALYST_WATCHLIST_V1",
+  "entry_parent": "ORB_30M_EXPIRY_5M_V1",
+  "specification_status": "PRE_REGISTERED_V1",
+  "authority": "SHADOW_ONLY",
+  "edge_claim": "NONE",
+  "registration": {
+    "approval_origin": "HUMAN_PRE_REGISTERED",
+    "approved_at_utc": "2026-07-22T18:31:26.7878755Z",
+    "new_performance_results_used_to_select_parameters": false,
+    "lifetime_global_trial_number": 2,
+    "silent_post_result_tuning": "FORBIDDEN"
+  },
+  "source_revision": {
+    "baseline_commit": "6e07c3ef0e6d8c9fac47fa6f34a7b0e76c7afe44",
+    "baseline_tree": "7d49cbba5938ec9df53fdadb8e4a47a5d7852974",
+    "branch": "main",
+    "workflow": "DIRECT_TO_MAIN_NO_PR_PER_HUMAN_INSTRUCTION",
+    "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_V10_FILE_HASH_SET",
+    "validated_executor_run_id": "pval_20260721T135314Z_09802ddd8d06",
+    "frozen_strategy_v1_manifest_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+    "risk_policy_v8_manifest_sha256": "f9366c98bf099f125609f908aa2006eca0d330f1f32201f8ef64a33edf2069ca",
+    "production_runtime_v9_manifest_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261"
+  },
+  "preserved_baseline": {
+    "etf_control_strategy": "UNCHANGED",
+    "etf_symbols": ["SPY", "QQQ", "IWM", "DIA"],
+    "etf_paper_authority": "UNCHANGED",
+    "production_sizing": "FIXED_FRACTIONAL_STOP_RISK",
+    "adaptive_champion": "NO_TRADE",
+    "live_money": "STRUCTURALLY_FORBIDDEN"
+  },
+  "execution_authority": {
+    "dynamic_stock_watchlist": "SHADOW_ONLY",
+    "individual_stock_paper_orders": "DISABLED",
+    "shorting": "DISABLED",
+    "gap_down_execution": "DISABLED_RESEARCH_ONLY",
+    "automatic_promotion": false,
+    "signed_individual_stock_promotion_receipt": "REQUIRED_NOT_PRESENT",
+    "dynamic_stock_sizing_authority": "NONE_SHADOW_COUNTERFACTUAL_ONLY",
+    "runtime_github_authority": "NONE",
+    "broker_clients": 0,
+    "order_intents": 0,
+    "client_order_ids": 0,
+    "submissions": 0,
+    "cancellations": 0,
+    "replacements": 0,
+    "position_mutations": 0,
+    "live_endpoint": "ABSENT_OR_UNREACHABLE"
+  },
+  "fixed_parameters": {
+    "base_universe": {
+      "asset_class": "US_EXCHANGE_LISTED_COMMON_STOCK",
+      "approved_exchanges": ["NASDAQ", "NYSE", "NYSE_AMERICAN"],
+      "active_required": true,
+      "tradable_required": true,
+      "fractionable_required": true,
+      "otc": "EXCLUDED",
+      "etf_etn_cef_preferred_warrant_right_unit_spac_unit": "EXCLUDED",
+      "leveraged_or_inverse": "EXCLUDED",
+      "minimum_price_usd": "10",
+      "minimum_regular_median_dollar_volume_20": "100000000",
+      "minimum_regular_median_share_volume_20": "1000000",
+      "minimum_ipo_age_calendar_days": 60,
+      "reverse_split_exclusion_calendar_days": 60,
+      "missing_point_in_time_metadata": "FAIL_CLOSED"
+    },
+    "premarket_window": {
+      "timezone": "America/New_York",
+      "storage_timezone": "UTC",
+      "observation_start": "04:00:00",
+      "watchlist_cutoff": "09:25:00",
+      "valid_from": "09:25:00",
+      "expires_at": "OFFICIAL_REGULAR_SESSION_CLOSE",
+      "post_cutoff_inputs": "FORBIDDEN",
+      "one_immutable_snapshot_per_session": true
+    },
+    "reference_price": {
+      "primary": "LATEST_VALID_NONCROSSED_QUOTE_MIDPOINT",
+      "primary_maximum_event_age_seconds": 5,
+      "fallback": "LAST_ELIGIBLE_TRADE_DESCRIPTION_ONLY",
+      "fallback_maximum_event_age_seconds": 60,
+      "fallback_cannot_bypass_decision_grade_quote_gate": true,
+      "event_and_availability_must_be_by_cutoff": true
+    },
+    "gap": {
+      "formula": "premarket_reference_price_divided_by_split_consistent_prior_official_close_minus_one",
+      "minimum_long_gap_pct": "2.00",
+      "maximum_long_gap_pct": "15.00",
+      "actual_opening_gap": "POST_OPEN_EVALUATION_ONLY_SEPARATE_OUTCOME",
+      "gap_down": "RECORDED_RESEARCH_ONLY_NO_SHORT_OR_REVERSAL"
+    },
+    "volume_liquidity_volatility": {
+      "minimum_premarket_share_volume": "100000",
+      "minimum_premarket_dollar_volume": "5000000",
+      "minimum_same_time_premarket_rvol_20": "2.0",
+      "same_time_rvol_denominator": "MEDIAN_CUMULATIVE_0400_TO_0925_VOLUME_EXACT_PRIOR_20_ELIGIBLE_SESSIONS",
+      "same_time_rvol_lineage_schema": "premarket-rvol20-lineage-v2",
+      "same_time_rvol_evidence": "FULL_BACKWARD_OFFICIAL_SESSION_ELIGIBILITY_WALK_PLUS_EXACT_NEWEST_20_ELIGIBLE_VOLUME_ROWS",
+      "older_eligible_session_substitution": "REJECT",
+      "missing_rvol_session": "REJECT",
+      "atr_formula_id": "ATR_PCT_20_TRUE_RANGE_MEAN_V1",
+      "atr_formula": "ARITHMETIC_MEAN_20_SPLIT_CONSISTENT_REGULAR_TRUE_RANGES_DIVIDED_BY_PRIOR_OFFICIAL_CLOSE_TIMES_100",
+      "minimum_atr_pct_20": "1.5",
+      "maximum_spread_bps": "20",
+      "volume_lineage_required": true,
+      "rolling_five_bar_feature": "UNCHANGED_DISTINCT_POST_OPEN_BREAKOUT_CONTEXT"
+    },
+    "catalyst": {
+      "schema_version": "catalyst_record_v1",
+      "eligible_source_tiers": [1, 2],
+      "tier_3_social": "CORROBORATION_WARNING_OR_CONFIDENCE_REDUCTION_ONLY",
+      "materiality_scale": {"HIGH": "3", "MEDIUM": "2", "LOW": "1"},
+      "classifier_confidence_in_rank": false,
+      "positive_categories": [
+        "EARNINGS_BEAT_NONNEGATIVE_GUIDANCE",
+        "RAISED_GUIDANCE",
+        "DEFINITIVE_ACQUISITION",
+        "REGULATORY_OR_CLINICAL_APPROVAL",
+        "MATERIAL_CONTRACT_OR_CUSTOMER_AWARD",
+        "OTHER_APPROVED_POSITIVE_FUNDAMENTAL"
+      ],
+      "excluded_categories": [
+        "RUMOR_ONLY",
+        "SOCIAL_PROMOTION",
+        "DILUTIVE_FINANCING",
+        "REGISTERED_OR_DIRECT_OFFERING",
+        "REVERSE_SPLIT",
+        "BANKRUPTCY_OR_DISTRESS",
+        "STALE_OR_RECYCLED_ARTICLE",
+        "CONFLICTING_PRIMARY_SOURCES",
+        "UNEXPLAINED_GAP",
+        "ANALYST_PRICE_TARGET_CHATTER",
+        "MACRO_ONLY"
+      ],
+      "duplicate_first_availability": "INVARIANT",
+      "strict_schema_only": true,
+      "executable_trade_instruction": "FORBIDDEN"
+    },
+    "security_status": {
+      "maximum_status_age_seconds": 60,
+      "unknown": "NO_TRADE",
+      "halted": "NO_TRADE",
+      "luld_constrained": "NO_TRADE",
+      "stale": "NO_TRADE",
+      "stream_disconnected": "NO_NEW_ENTRIES",
+      "resume": "REQUIRE_FRESH_QUOTE_SPREAD_BAR_AND_RECONCILIATION",
+      "existing_partial_or_open_exposure": "OWNER_SCOPED_MANAGEMENT_ONLY"
+    },
+    "corporate_actions": {
+      "point_in_time_evidence_required": true,
+      "missing_provider_record_is_proof_of_clear": false,
+      "suspected_split_reverse_split_symbol_change_merger_distribution": "NO_WATCHLIST"
+    },
+    "rank": {
+      "method": "LEXICOGRAPHIC_NO_OPTIMIZED_WEIGHTS",
+      "keys": [
+        "source_tier_ascending",
+        "materiality_descending",
+        "premarket_dollar_volume_descending",
+        "same_time_premarket_rvol_20_descending",
+        "premarket_gap_pct_descending",
+        "spread_bps_ascending",
+        "symbol_ascending"
+      ],
+      "maximum_final_watchlist_symbols": 5,
+      "retain_lower_ranked_and_rejected": true
+    },
+    "phase_a_entry_parent": {
+      "regular_session_only": true,
+      "opening_range_minutes": 30,
+      "bar_interval_minutes": 1,
+      "fully_closed_confirmation_bar": true,
+      "signal_expiry_minutes": 5,
+      "signal_interval": "HALF_OPEN_CREATED_INCLUSIVE_EXPIRES_EXCLUSIVE",
+      "long_only": true,
+      "first_candidate_immutable": true,
+      "candidate_replacement": "FORBIDDEN",
+      "breakout_buffer_bps": "2",
+      "minimum_rolling_five_bar_relative_volume": "1.25",
+      "regime_lookback_intervals": 5,
+      "risk_on_threshold_bps": "5",
+      "stop_loss_bps": "40",
+      "take_profit_bps": "80",
+      "maximum_holding_minutes": 60,
+      "overnight": "FORBIDDEN",
+      "orb5_or_orb15": "NOT_REGISTERED_NOT_IMPLEMENTED"
+    }
+  },
+  "data_plan": {
+    "provider": "ALPACA",
+    "sdk": "alpaca-py==0.43.5",
+    "market_data_plan": "BASIC_INFERRED_FROM_ENTITLEMENT_BEHAVIOR",
+    "real_time_equity_feed": "IEX",
+    "websocket_symbol_limit": 30,
+    "websocket_limit_evidence": "PROVIDER_DOCUMENTED_NOT_STRESS_TESTED",
+    "screener_access": "AVAILABLE",
+    "news_access": "AVAILABLE",
+    "historical_limitations": "CURRENT_SIP_UNAVAILABLE_SIP_OLDER_THAN_15_MINUTES_AVAILABLE",
+    "scanner_data_status": "IEX_ONLY",
+    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+    "mixed_iex_sip": "FAIL_SNAPSHOT",
+    "second_stock_websocket": "NOT_OPENED_USE_BOUNDED_REST_FOR_INITIAL_SHADOW",
+    "market_movers_before_open": "NOT_AUTHORITATIVE"
+  },
+  "provider_composition": {
+    "candidate_denominator": "FULL_ACTIVE_US_EQUITY_ASSETS",
+    "denominator_artifact": "CONTENT_ADDRESSED_PROVIDER_SCAN_AUDIT",
+    "watchlist_pairing": "SESSION_RUNTIME_STATUS_AND_WATCHLIST_SHA256",
+    "premarket_bars": "1Min_RAW_END_EXCLUSIVE_VIA_CUTOFF_MINUS_ONE_MICROSECOND",
+    "regular_history_bars": "1Day_SPLIT_ADJUSTED",
+    "rvol_history": "IMMEDIATELY_PREVIOUS_20_CAUSALLY_ELIGIBLE_SESSIONS",
+    "rvol_history_proof": "PERSIST_FULL_ELIGIBILITY_WALK_AND_EXACT_VOLUME_ROWS_RECOMPUTE_NEWEST_20",
+    "split_inside_rvol_window": "REJECT_RAW_VOLUME_COMPARISON",
+    "alpaca_news_source_tier": 2,
+    "tier_1_primary_source_ingestion": "NOT_IMPLEMENTED",
+    "direct_sequential_rest_cutoff_capture": "BLOCKED_CAUSALLY_INCOMPLETE",
+    "required_capture_architecture": "PRESTAGED_PREFETCH_PLUS_CUTOFF_COMPLETE_CAPTURE_OR_STREAM",
+    "injected_adapter_evidence": "CONTRACT_ONLY_INJECTED_NOT_PROVIDER_VALIDATION"
+  },
+  "shadow_evidence": {
+    "schema_version": "dynamic-watchlist-shadow-decision-v2",
+    "content_addressed": true,
+    "exact_market_inputs_retained": true,
+    "watchlist_calendar_feed_entitlement_bound": true,
+    "signal_confidence_and_reason_codes_recorded": true,
+    "counterfactual_order_only": true,
+    "deterministic_replay_required": true,
+    "broker_and_order_authority": "ZERO"
+  },
+  "cost_model": {
+    "inherits_frozen_strategy_v1_scenarios": ["optimistic", "base", "stressed", "severe"],
+    "includes": [
+      "observed_adverse_spread",
+      "adverse_slippage",
+      "latency",
+      "partial_and_non_fill",
+      "rejection_and_cancellation",
+      "halt_and_gap_through_stop",
+      "participation_and_liquidity_limits",
+      "fractional_share_behavior",
+      "applicable_fees"
+    ]
+  },
+  "evaluation": {
+    "baselines": [
+      "NO_TRADE",
+      "ETF_ORB_30M_CONTROL",
+      "DYNAMIC_WATCHLIST_ORB30_PRICE_ONLY",
+      "DYNAMIC_WATCHLIST_ORB30_CATALYST_REQUIRED",
+      "SESSION_BUY_AND_HOLD",
+      "MATCHED_RANDOM_ELIGIBLE_SYMBOL"
+    ],
+    "paper_fills_as_alpha_labels": false,
+    "automatic_promotion": false,
+    "new_trial_required_for_parameter_or_feed_change": true,
+    "failed_and_abandoned_trials_retained": true
+  },
+  "provider_validation_status": {
+    "point_in_time_asset_master": "BLOCKED_NOT_PROVIDER_VALIDATED",
+    "halt_luld_initial_state_and_continuity": "BLOCKED_NOT_PROVIDER_VALIDATED",
+    "corporate_action_completeness": "BLOCKED_PROVIDER_DELAY_WARNING",
+    "tier_1_primary_catalyst_ingestion": "BLOCKED_NOT_IMPLEMENTED",
+    "causal_cutoff_capture": "BLOCKED_ARCHITECTURE_NOT_IMPLEMENTED",
+    "live_provider_scan_run": "NOT_COMPLETED",
+    "typed_fail_closed_gates": "IMPLEMENTED_AND_CONTRACT_TESTED",
+    "watchlist_promotion": "BLOCKED"
+  },
+  "operational_governance": {
+    "production_sizing_authority": "EXISTING_PERCENT_EQUITY_AND_PORTFOLIO_HEAT_CONTROLS_ONLY",
+    "dynamic_stock_sizing_authority": "NONE_SHADOW_COUNTERFACTUAL_ONLY",
+    "signed_individual_stock_promotion_receipt": "REQUIRED_NOT_PRESENT",
+    "automatic_promotion": false,
+    "runtime_github_authority": "NONE",
+    "runtime_source_pull_modify_merge": "FORBIDDEN",
+    "human_advancement_decision": "REQUIRED"
+  },
+  "document_bindings": [
+    {"path": "docs/DYNAMIC_CATALYST_WATCHLIST_V10.md", "sha256": "1cbfe3fade4108599c8d6eb44c3df48e89d8e19577a249379a5f71375b9c4987"},
+    {"path": "docs/DYNAMIC_WATCHLIST_EVALUATION_SCHEMA_V10.md", "sha256": "6a51de528df2d2370be4411e3ed6f63e9c86c4f6037e07e3b2c79b2cb425395d"},
+    {"path": "artifacts/audits/dynamic_universe_gap_scanner_audit.json", "sha256": "a6d82bbe6edccc7820a938e33bb7a716382d1af8bb9f39c41dfb951a2c85ec81"},
+    {"path": "artifacts/audits/dynamic_universe_gap_scanner_audit.md", "sha256": "80ba07880f784b27eb267e275b7e82b63d3f66f6b327f66ce60ba2771787a0ac"},
+    {"path": "artifacts/research/dynamic_watchlist_entitlement_preflight_v10.json", "sha256": "c83d2d6948bea7701d9a2e67e76866a627e4af0025096e10108710051d91857b"}
+  ],
+  "source_bindings": [
+    {"path": "alpaca_bot/dynamic_watchlist.py", "sha256": "5e1176fb9e38269091fdbc3441571b573fb5a701a4dd784e7c948066d4fb34a3"},
+    {"path": "alpaca_bot/dynamic_watchlist_shadow.py", "sha256": "896bf1acaaea16eeb013ea19179cb17d77ca090856fff1a3af0590c4dee378f7"},
+    {"path": "alpaca_bot/dynamic_watchlist_runtime.py", "sha256": "461d9fc97181a0e069887057ddb5ac956e8779d88eaa104d49e7cf6dc995487a"},
+    {"path": "alpaca_bot/dynamic_market_data_adapter.py", "sha256": "2aa4bdeffee522ff357d0822faa164c7d7ba2b8079f893ee8441b6b4f0b57572"},
+    {"path": "alpaca_bot/dynamic_provider_scanner.py", "sha256": "5bb4276f565d9c070f760b668ff15ef6708314816514418d851b39e765c180ba"},
+    {"path": "alpaca_bot/path_identity.py", "sha256": "71c2438b60fb8a1dc5681dc4e88a827ed4bf9342d4afc269174addc0c13c9357"},
+    {"path": "alpaca_bot/dashboard.py", "sha256": "2dece8b79031d302fd0b8ede336dcec7d30e28e96bb071abd9628e61212dc851"},
+    {"path": "alpaca_bot/live_dashboard.py", "sha256": "0310e13b372c8dece9cb14c93437bf3d37b9a5b8fe11ffdf6412018cf983c8a1"},
+    {"path": "alpaca_bot/static_guard.py", "sha256": "0ae2188dfe8a1fdcac57a721ea54a1b9519139ace36b890da0f0deedd502e224"}
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed_for_manifest": false,
+    "excluded_paths": [".env", "x application.txt"]
+  },
+  "known_limitations": [
+    "No strategy edge has been established.",
+    "IEX-only rankings are not consolidated-market rankings and cannot qualify for promotion.",
+    "The direct sequential REST path cannot prove exact 09:25 cutoff completeness and is blocked before provider fetch.",
+    "Injected deterministic provider and callback evidence proves composition mechanics only.",
+    "No provider-backed daily watchlist has been frozen in this implementation run.",
+    "No trusted Tier 1 primary-source catalyst ingestion or point-in-time security resolver is installed.",
+    "Authoritative halt/LULD initial state and disconnect continuity remain provider-validation blockers.",
+    "Corporate-action provider records may be delayed; suspected ambiguity fails closed.",
+    "No dynamic-stock paper sizing or execution authority exists.",
+    "No qualifying chronological shadow outcome dataset has been evaluated."
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON sorted keys separators comma and colon ensure_ascii false allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "specification_sha256": "375e14854c70f4429be9a233d0e7cacde929c7260b9e7afeb2a90de6c278bce9",
+    "content_address": "sha256:375e14854c70f4429be9a233d0e7cacde929c7260b9e7afeb2a90de6c278bce9"
+  }
+}

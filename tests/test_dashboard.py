@@ -399,6 +399,130 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual("UNKNOWN", view["risk_budget"]["buying_power"])
         self.assertEqual("NOT_ACTIVE", view["risk_budget"]["decision_action"])
         self.assertEqual("NOT_ACTIVE", view["risk_budget"]["rejection_reasons"])
+        self.assertEqual("NOT_RUN", view["premarket_watchlist"]["status"])
+        self.assertEqual(
+            "SHADOW_ONLY", view["premarket_watchlist"]["authority"]
+        )
+        self.assertEqual([], view["premarket_watchlist"]["candidates"])
+
+    def test_premarket_watchlist_has_a_separate_read_only_panel(self) -> None:
+        state = DashboardState(
+            {
+                "research": {
+                    "price_only": {"metrics": {"net_pnl": "ETF_ONLY_PNL"}}
+                },
+                "premarket_watchlist": {
+                    "status": "FROZEN",
+                    "authority": "SHADOW_ONLY",
+                    "edge_claim": "NO_EDGE_CLAIM",
+                    "feed": "IEX",
+                    "artifact_sha256": "a" * 64,
+                    "provider_scan_artifact_sha256": "b" * 64,
+                    "provider_scan_reason_codes": [
+                        "PROVIDER_SCAN_FROZEN_SHADOW_ONLY"
+                    ],
+                    "evidence_classification": "CONTRACT_ONLY_INJECTED",
+                    "capture_architecture": "INJECTED_DETERMINISTIC_COMPOSITION",
+                    "cutoff_capture_complete": False,
+                    "denominator_source": (
+                        "PROVIDER_SCAN_FULL_ACTIVE_ASSET_DENOMINATOR"
+                    ),
+                    "session_date": "2026-07-22",
+                    "premarket_observation_start_utc": "2026-07-22T08:00:00Z",
+                    "watchlist_cutoff_utc": "2026-07-22T13:25:00Z",
+                    "watchlist_valid_from_utc": "2026-07-22T13:25:00Z",
+                    "watchlist_expires_at_utc": "2026-07-22T20:00:00Z",
+                    "base_universe_count": 200,
+                    "observation_count": 80,
+                    "eligible_count": 6,
+                    "final_watchlist_count": 5,
+                    "retained_eligible_count": 1,
+                    "final_top_five_symbols": ["AAPL"],
+                    "rejection_counts_by_reason": {
+                        "PRICE_BELOW_MINIMUM": 12
+                    },
+                    "entitlement": {
+                        "market_data_plan": "BASIC",
+                        "real_time_equity_feed": "IEX",
+                        "scanner_data_status": "IEX_ONLY",
+                        "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+                    },
+                    "execution_authority": {
+                        "individual_stock_paper_orders": "DISABLED",
+                        "live_money": "STRUCTURALLY_FORBIDDEN",
+                    },
+                    "candidates": [
+                        {
+                            "rank": 1,
+                            "symbol": "AAPL",
+                            "feed": "IEX",
+                            "price": "105",
+                            "prior_official_close": "100",
+                            "premarket_reference_price": "105",
+                            "premarket_gap_pct": "5",
+                            "premarket_share_volume": "200000",
+                            "premarket_dollar_volume": "21000000",
+                            "same_time_premarket_rvol_20": "2",
+                            "atr_pct_20": "2.4",
+                            "spread_bps_at_cutoff": "9.5",
+                            "catalyst": {
+                                "event_type": "<script>bad()</script>",
+                                "materiality": "3",
+                                "source_tier": 1,
+                                "first_available_at_utc": (
+                                    "2026-07-22T13:20:00Z"
+                                ),
+                                "contradiction_status": "CLEAR",
+                                "manipulation_risk": "LOW",
+                            },
+                            "sector": "TECHNOLOGY",
+                            "concentration_cluster": "TECHNOLOGY",
+                            "shadow_outcome": "NOT_YET_SCORED",
+                            "no_trade_reason": "SHADOW_ONLY_NO_ORDER",
+                            "rejection_reasons": [],
+                        }
+                    ],
+                },
+            }
+        )
+
+        payload = state.sanitized()
+        watchlist = payload["operator_view"]["premarket_watchlist"]
+        self.assertEqual("FROZEN", watchlist["status"])
+        self.assertEqual("INELIGIBLE_DATA_COVERAGE", watchlist["promotion_eligibility"])
+        self.assertEqual(1, watchlist["retained_eligible_count"])
+        self.assertEqual(80, watchlist["observation_count"])
+        self.assertEqual(
+            "PROVIDER_SCAN_FULL_ACTIVE_ASSET_DENOMINATOR",
+            watchlist["denominator_source"],
+        )
+        self.assertEqual("SHADOW_ONLY_NO_ORDER", watchlist["candidates"][0]["no_trade_or_risk_reason"])
+        self.assertNotIn("net_pnl", watchlist)
+        self.assertEqual(
+            "ETF_ONLY_PNL",
+            payload["operator_view"]["research"]["price_only"]["metrics"]["net_pnl"],
+        )
+
+        server, _, _ = self._serve(state=state)
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{server.server_port}/", timeout=2
+        ) as response:
+            body = response.read().decode("utf-8")
+        for expected in (
+            "Premarket Watchlist",
+            "Separate dynamic-stock shadow lane",
+            "INELIGIBLE_DATA_COVERAGE",
+            "PRICE_BELOW_MINIMUM",
+            "PROVIDER_SCAN_FROZEN_SHADOW_ONLY",
+            "Provider audit hash",
+            "CONTRACT_ONLY_INJECTED",
+            "Eligible retained beyond top five",
+            "Exact no-trade / risk reason",
+            "SHADOW_ONLY_NO_ORDER",
+        ):
+            self.assertIn(expected, body)
+        self.assertNotIn("<script>bad()</script>", body)
+        self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", body)
 
     def test_evaluation_bundle_is_normalized_into_operator_view(self) -> None:
         evaluation = DashboardState(

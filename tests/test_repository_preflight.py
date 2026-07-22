@@ -59,6 +59,17 @@ class RepositoryPreflightTests(unittest.TestCase):
                 "artifacts/baselines/production_paper_runtime_v9_manifest.json"
             )
         )
+        for path in (
+            "artifacts/audits/dynamic_universe_gap_scanner_audit.json",
+            "artifacts/audits/dynamic_universe_gap_scanner_audit.md",
+            "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
+            "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
+            "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
+            "artifacts/research/dynamic_catalyst_watchlist_v10_manifest.json",
+            "artifacts/research/dynamic_watchlist_entitlement_preflight_v10.json",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(is_private_path(path))
         self.assertTrue(
             is_private_path("artifacts/baselines/unreviewed_runtime_payload.json")
         )

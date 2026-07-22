@@ -8,10 +8,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from alpaca_bot.dashboard import DashboardState
+from alpaca_bot.dynamic_watchlist import DynamicWatchlistError
 from alpaca_bot.evaluation_runner import EvaluationRunnerError
 from alpaca_bot.live_dashboard import (
     _evaluation_projection,
     _hybrid_market_projection,
+    _premarket_watchlist_projection,
     build_live_state,
     main,
 )
@@ -100,6 +102,343 @@ class LiveDashboardTests(unittest.TestCase):
         assert projection is not None
         self.assertEqual("HEALTH_EVIDENCE_INVALID", projection["feed_status"])
         self.assertNotIn("private detail", str(projection))
+
+    def test_verified_premarket_watchlist_is_narrowly_projected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            latest = root / "research" / "dynamic_watchlists" / "latest.json"
+            latest.parent.mkdir(parents=True)
+            latest.write_text("{}", encoding="utf-8")
+            verified = {
+                "schema_version": "dynamic-catalyst-watchlist-v1",
+                "status": "FROZEN",
+                "authority": "SHADOW_ONLY",
+                "edge_claim": "NO_EDGE_CLAIM",
+                "artifact_sha256": "a" * 64,
+                "session_date": "2026-07-22",
+                "premarket_observation_start_utc": "2026-07-22T08:00:00Z",
+                "watchlist_cutoff_utc": "2026-07-22T13:25:00Z",
+                "watchlist_valid_from_utc": "2026-07-22T13:25:00Z",
+                "watchlist_expires_at_utc": "2026-07-22T20:00:00Z",
+                "base_universe_count": 200,
+                "eligible_count": 6,
+                "final_watchlist_count": 5,
+                "final_top_five_symbols": ["AAPL"],
+                "rejection_counts_by_reason": {"PRICE_BELOW_MINIMUM": 12},
+                "entitlement": {
+                    "market_data_plan": "BASIC",
+                    "real_time_equity_feed": "IEX",
+                    "websocket_symbol_limit": 30,
+                    "screener_access": "VERIFIED",
+                    "news_access": "VERIFIED",
+                    "historical_limitations": "LATEST_15_MINUTES_UNAVAILABLE",
+                    "observed_at_utc": "2026-07-22T13:20:00Z",
+                    "scanner_data_status": "IEX_ONLY",
+                    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+                },
+                "candidates": [
+                    {
+                        "selected": True,
+                        "rank": 1,
+                        "symbol": "AAPL",
+                        "feed": "IEX",
+                        "prior_official_close": "100",
+                        "premarket_reference_price": "105",
+                        "premarket_gap_pct": "5",
+                        "premarket_share_volume": "200000",
+                        "premarket_dollar_volume": "21000000",
+                        "same_time_premarket_rvol_20": "2",
+                        "atr_pct_20": "2.4",
+                        "spread_bps_at_cutoff": "9.5",
+                        "catalyst": {
+                            "event_type": "RAISED_GUIDANCE",
+                            "materiality": "3",
+                            "source_tier": 1,
+                            "first_available_at_utc": "2026-07-22T13:20:00Z",
+                            "headline_hash": "b" * 64,
+                            "contradiction_status": "CLEAR",
+                            "manipulation_risk": "LOW",
+                            "source_name": "must not be projected",
+                        },
+                        "sector": "TECHNOLOGY",
+                        "concentration_cluster": "TECHNOLOGY",
+                        "shadow_outcome": "NOT_YET_SCORED",
+                        "no_trade_reason": None,
+                        "rejection_reasons": [],
+                        "raw_provider_payload": "must not be projected",
+                    }
+                ],
+                "execution_authority": {
+                    "individual_stock_paper_orders": "DISABLED",
+                    "gap_down_execution": "DISABLED_RESEARCH_ONLY",
+                    "live_money": "STRUCTURALLY_FORBIDDEN",
+                    "broker_clients": 0,
+                    "order_intents": 0,
+                    "client_order_ids": 0,
+                    "submissions": 0,
+                    "cancellations": 0,
+                    "replacements": 0,
+                    "position_mutations": 0,
+                },
+            }
+            with patch(
+                "alpaca_bot.live_dashboard.load_latest_watchlist",
+                return_value=verified,
+            ):
+                projection = _premarket_watchlist_projection(root)
+
+        self.assertIsNotNone(projection)
+        assert projection is not None
+        self.assertEqual("FROZEN", projection["status"])
+        self.assertEqual("IEX", projection["feed"])
+        self.assertEqual(1, projection["retained_eligible_count"])
+        self.assertEqual("AAPL", projection["candidates"][0]["symbol"])
+        self.assertEqual(0, projection["execution_authority"]["broker_clients"])
+        self.assertNotIn("raw_provider_payload", str(projection))
+        self.assertNotIn("must not be projected", str(projection))
+
+    def test_provider_scan_supplies_the_full_dashboard_denominator(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            watchlist_pointer = (
+                root / "research" / "dynamic_watchlists" / "latest.json"
+            )
+            provider_pointer = (
+                root / "research" / "dynamic_provider_scans" / "latest.json"
+            )
+            watchlist_pointer.parent.mkdir(parents=True)
+            provider_pointer.parent.mkdir(parents=True)
+            watchlist_pointer.write_text("{}", encoding="utf-8")
+            provider_pointer.write_text("{}", encoding="utf-8")
+            watchlist = {
+                "schema_version": "dynamic-catalyst-watchlist-v1",
+                "status": "FROZEN",
+                "authority": "SHADOW_ONLY",
+                "edge_claim": "NO_EDGE_CLAIM",
+                "artifact_sha256": "a" * 64,
+                "session_date": "2026-07-22",
+                "premarket_observation_start_utc": "2026-07-22T08:00:00Z",
+                "watchlist_cutoff_utc": "2026-07-22T13:25:00Z",
+                "watchlist_valid_from_utc": "2026-07-22T13:25:00Z",
+                "watchlist_expires_at_utc": "2026-07-22T20:00:00Z",
+                "base_universe_count": 1,
+                "eligible_count": 1,
+                "final_watchlist_count": 1,
+                "final_top_five_symbols": ["AAPL"],
+                "rejection_counts_by_reason": {},
+                "entitlement": {
+                    "market_data_plan": "BASIC",
+                    "real_time_equity_feed": "IEX",
+                    "scanner_data_status": "IEX_ONLY",
+                    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+                },
+                "candidates": [],
+                "execution_authority": {
+                    "individual_stock_paper_orders": "DISABLED",
+                    "live_money": "STRUCTURALLY_FORBIDDEN",
+                    "broker_clients": 0,
+                },
+            }
+            provider_audit = {
+                "status": "COMPLETED",
+                "session_date": "2026-07-22",
+                "watchlist_artifact_sha256": "a" * 64,
+                "reason_codes": ["PROVIDER_SCAN_FROZEN_SHADOW_ONLY"],
+                "evidence_classification": "CONTRACT_ONLY_INJECTED",
+                "capture_architecture": "INJECTED_DETERMINISTIC_COMPOSITION",
+                "cutoff_capture_complete": False,
+                "full_denominator": {
+                    "base_universe_count": 2,
+                    "observation_count": 1,
+                    "scanner_rejection_counts_by_reason": {
+                        "EXCHANGE_NOT_APPROVED": 1,
+                        "NOT_TRADABLE": 1,
+                    },
+                    "watchlist_rejection_counts_by_reason": {},
+                },
+            }
+            with (
+                patch(
+                    "alpaca_bot.live_dashboard.load_latest_watchlist",
+                    return_value=watchlist,
+                ),
+                patch(
+                    "alpaca_bot.live_dashboard.load_latest_provider_scan_audit",
+                    return_value=SimpleNamespace(
+                        audit=provider_audit,
+                        artifact_sha256="b" * 64,
+                    ),
+                ),
+            ):
+                projection = _premarket_watchlist_projection(root)
+
+        self.assertIsNotNone(projection)
+        assert projection is not None
+        self.assertEqual(2, projection["base_universe_count"])
+        self.assertEqual(1, projection["observation_count"])
+        self.assertEqual(
+            "PROVIDER_SCAN_FULL_ACTIVE_ASSET_DENOMINATOR",
+            projection["denominator_source"],
+        )
+        self.assertEqual(
+            {"EXCHANGE_NOT_APPROVED": 1, "NOT_TRADABLE": 1},
+            projection["rejection_counts_by_reason"],
+        )
+
+    def test_newer_blocked_provider_scan_supersedes_stale_watchlist(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            watchlist_pointer = (
+                root / "research" / "dynamic_watchlists" / "latest.json"
+            )
+            provider_pointer = (
+                root / "research" / "dynamic_provider_scans" / "latest.json"
+            )
+            watchlist_pointer.parent.mkdir(parents=True)
+            provider_pointer.parent.mkdir(parents=True)
+            watchlist_pointer.write_text("{}", encoding="utf-8")
+            provider_pointer.write_text("{}", encoding="utf-8")
+            stale_watchlist = {
+                "session_date": "2026-07-21",
+                "artifact_sha256": "a" * 64,
+            }
+            blocked_audit = {
+                "status": "BLOCKED",
+                "session_date": "2026-07-22",
+                "watchlist_cutoff_utc": "2026-07-22T13:25:00Z",
+                "reason_codes": [
+                    "CAUSAL_CUTOFF_CAPTURE_ARCHITECTURE_NOT_IMPLEMENTED"
+                ],
+                "evidence_classification": "OBSERVED_PROVIDER_READ_ONLY",
+                "capture_architecture": "SEQUENTIAL_ON_DEMAND_REST",
+                "cutoff_capture_complete": False,
+                "full_denominator": {
+                    "base_universe_count": 0,
+                    "observation_count": 0,
+                    "scanner_rejection_counts_by_reason": {},
+                    "watchlist_rejection_counts_by_reason": {},
+                },
+                "entitlement": {
+                    "market_data_plan": "BASIC",
+                    "real_time_equity_feed": "IEX",
+                    "scanner_data_status": "IEX_ONLY",
+                    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+                },
+                "execution_authority": {
+                    "individual_stock_paper_orders": "DISABLED",
+                    "live_money": "STRUCTURALLY_FORBIDDEN",
+                    "broker_clients_created": 0,
+                    "order_intents_created": 0,
+                    "client_order_ids_created": 0,
+                    "orders_submitted": 0,
+                    "orders_canceled": 0,
+                    "orders_replaced": 0,
+                    "position_mutations": 0,
+                },
+            }
+            with (
+                patch(
+                    "alpaca_bot.live_dashboard.load_latest_watchlist",
+                    return_value=stale_watchlist,
+                ),
+                patch(
+                    "alpaca_bot.live_dashboard.load_latest_provider_scan_audit",
+                    return_value=SimpleNamespace(
+                        audit=blocked_audit,
+                        artifact_sha256="b" * 64,
+                    ),
+                ),
+            ):
+                projection = _premarket_watchlist_projection(root)
+
+        self.assertIsNotNone(projection)
+        assert projection is not None
+        self.assertEqual("BLOCKED", projection["status"])
+        self.assertIsNone(projection["artifact_sha256"])
+        self.assertEqual([], projection["candidates"])
+        self.assertEqual(
+            ["CAUSAL_CUTOFF_CAPTURE_ARCHITECTURE_NOT_IMPLEMENTED"],
+            projection["provider_scan_reason_codes"],
+        )
+
+    def test_completed_provider_scan_must_match_watchlist_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative in (
+                Path("research/dynamic_watchlists/latest.json"),
+                Path("research/dynamic_provider_scans/latest.json"),
+            ):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}", encoding="utf-8")
+            with (
+                patch(
+                    "alpaca_bot.live_dashboard.load_latest_watchlist",
+                    return_value={
+                        "session_date": "2026-07-22",
+                        "artifact_sha256": "a" * 64,
+                    },
+                ),
+                patch(
+                    "alpaca_bot.live_dashboard.load_latest_provider_scan_audit",
+                    return_value=SimpleNamespace(
+                        artifact_sha256="c" * 64,
+                        audit={
+                            "status": "COMPLETED",
+                            "session_date": "2026-07-22",
+                            "watchlist_artifact_sha256": "b" * 64,
+                        },
+                    ),
+                ),
+            ):
+                projection = _premarket_watchlist_projection(root)
+
+        self.assertIsNotNone(projection)
+        assert projection is not None
+        self.assertEqual("EVIDENCE_INVALID", projection["status"])
+
+    def test_invalid_premarket_watchlist_is_visible_without_error_detail(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            latest = root / "research" / "dynamic_watchlists" / "latest.json"
+            latest.parent.mkdir(parents=True)
+            latest.write_text("{}", encoding="utf-8")
+            with patch(
+                "alpaca_bot.live_dashboard.load_latest_watchlist",
+                side_effect=DynamicWatchlistError("private provider response"),
+            ):
+                projection = _premarket_watchlist_projection(root)
+
+        self.assertIsNotNone(projection)
+        assert projection is not None
+        self.assertEqual("EVIDENCE_INVALID", projection["status"])
+        self.assertEqual(
+            "INELIGIBLE_EVIDENCE_INVALID",
+            projection["entitlement"]["promotion_eligibility"],
+        )
+        self.assertNotIn("private provider response", str(projection))
+
+    def test_missing_premarket_watchlist_is_not_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch(
+                "alpaca_bot.live_dashboard.load_latest_watchlist"
+            ) as loader:
+                projection = _premarket_watchlist_projection(Path(temporary))
+
+        self.assertIsNone(projection)
+        loader.assert_not_called()
+
+    def test_directory_at_premarket_pointer_is_invalid_not_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            latest = root / "research" / "dynamic_watchlists" / "latest.json"
+            latest.mkdir(parents=True)
+
+            projection = _premarket_watchlist_projection(root)
+
+        self.assertIsNotNone(projection)
+        assert projection is not None
+        self.assertEqual("EVIDENCE_INVALID", projection["status"])
 
     def test_verified_evaluation_bundle_is_projected_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -207,6 +546,9 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual("EVIDENCE_INVALID", snapshot["status"])
         self.assertEqual(
             "EVIDENCE_INVALID", snapshot["evaluation"]["status"]
+        )
+        self.assertEqual(
+            "EVIDENCE_INVALID", snapshot["premarket_watchlist"]["status"]
         )
 
 

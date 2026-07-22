@@ -1,0 +1,63 @@
+{
+  "schema_version": "dynamic-catalyst-watchlist-v10-completion-v1",
+  "recorded_at_utc": "2026-07-22T20:39:44.8118426Z",
+  "source_baseline_commit": "6e07c3ef0e6d8c9fac47fa6f34a7b0e76c7afe44",
+  "validated_executor_run_id": "pval_20260721T135314Z_09802ddd8d06",
+  "manifest_file_sha256": "890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b",
+  "strategy_specification_sha256": "375e14854c70f4429be9a233d0e7cacde929c7260b9e7afeb2a90de6c278bce9",
+  "completion_truth": {
+    "ETF_CONTROL_STRATEGY": "UNCHANGED",
+    "ETF_PAPER_AUTHORITY": "UNCHANGED",
+    "DYNAMIC_STOCK_SCANNER": "IMPLEMENTED",
+    "DYNAMIC_STOCK_SCANNER_DATA_COVERAGE": "IEX_ONLY",
+    "DYNAMIC_STOCK_WATCHLIST": "SHADOW_ONLY",
+    "INDIVIDUAL_STOCK_PAPER_AUTHORITY": "DISABLED",
+    "GAP_UP_CONTINUATION": "RESEARCH_SHADOW",
+    "GAP_DOWN_SHORT": "DISABLED",
+    "GAP_DOWN_REVERSAL": "DISABLED",
+    "CATALYST_SOURCE_HIERARCHY": "ACTIVE",
+    "HALT_LULD_GATE": "BLOCKED",
+    "CORPORATE_ACTION_GATE": "BLOCKED",
+    "PRODUCTION_SIZING": "FIXED_FRACTIONAL_STOP_RISK",
+    "ADAPTIVE_CHAMPION": "NO_TRADE",
+    "LIVE_MONEY": "STRUCTURALLY_FORBIDDEN",
+    "EDGE_CLAIM": "NONE"
+  },
+  "current_runtime_evidence": {
+    "provider_backed_watchlist": "CAUSAL_CUTOFF_CAPTURE_ARCHITECTURE_NOT_IMPLEMENTED",
+    "required_capture_architecture": "PRESTAGED_PREFETCH_PLUS_CUTOFF_COMPLETE_CAPTURE_OR_STREAM",
+    "contract_injected_provider_scan": "MECHANICS_ONLY_NOT_PROVIDER_VALIDATION",
+    "provider_backed_shadow_validation": "NOT_ACTIVE",
+    "entitlement_classification": "BASIC_INFERRED_FROM_ENTITLEMENT_BEHAVIOR",
+    "real_time_equity_feed": "IEX",
+    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE",
+    "broker_clients_created": 0,
+    "order_intents_created": 0,
+    "client_order_ids_created": 0,
+    "orders_submitted": 0,
+    "cancellations": 0,
+    "replacements": 0,
+    "position_mutations": 0
+  },
+  "verification": {
+    "unittest_discover_total": 903,
+    "unittest_discover_passed": 897,
+    "unittest_discover_skipped": 6,
+    "offline_tests_total": 905,
+    "offline_tests_passed": 899,
+    "offline_tests_skipped": 6,
+    "deterministic_replay": "PASSED",
+    "static_guard": "PASSED",
+    "ruff": "PASSED",
+    "pyright": "PASSED",
+    "dependency_check": "PASSED"
+  },
+  "statements": [
+    "The validated ETF paper executor and its authority were not changed by V10.",
+    "The dynamic-stock lane is implemented for deterministic research and read-only shadow validation only.",
+    "No provider-backed daily stock watchlist has been frozen because the direct sequential REST design cannot prove cutoff-complete availability at exactly 09:25 New York time.",
+    "Individual-stock paper orders remain disabled until the separately predeclared evidence gates pass and a human explicitly approves advancement.",
+    "No strategy edge or profitability claim is made."
+  ],
+  "secrets_or_private_values_included": false
+}

@@ -79,6 +79,8 @@ artifacts/**
 !artifacts/audits/post_rebuild_paper_lifecycle.json
 !artifacts/audits/post_rebuild_paper_lifecycle.md
 !artifacts/audits/prechange_security_scan.json
+!artifacts/audits/dynamic_universe_gap_scanner_audit.json
+!artifacts/audits/dynamic_universe_gap_scanner_audit.md
 !artifacts/baseline/
 !artifacts/baseline/environment.json
 !artifacts/baseline/source_inventory.json
@@ -100,6 +102,10 @@ artifacts/**
 !artifacts/research/strategy_edge_preregistration_v1.json
 !artifacts/research/strategy_experiment_ledger.jsonl
 !artifacts/research/strategy_specification_v1_manifest.json
+!artifacts/research/dynamic_catalyst_watchlist_v10_manifest*.json
+!artifacts/research/dynamic_watchlist_entitlement_preflight_v10.json
+!artifacts/research/dynamic_catalyst_watchlist_v10_completion.json
+!artifacts/research/dynamic_catalyst_watchlist_v10_completion.md
 reports/private/
 models/runtime/
 

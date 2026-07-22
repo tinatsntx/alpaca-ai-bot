@@ -424,14 +424,13 @@ def registered_variant_file(
     registration_payload_sha256 = parameter_variant_registration_sha256(
         **registration_values
     )
-    genesis = json.loads(
-        (
-            Path(__file__).parents[1]
-            / "artifacts"
-            / "research"
-            / "strategy_experiment_ledger.jsonl"
-        ).read_text(encoding="utf-8")
-    )
+    ledger_lines = (
+        Path(__file__).parents[1]
+        / "artifacts"
+        / "research"
+        / "strategy_experiment_ledger.jsonl"
+    ).read_text(encoding="utf-8").splitlines()
+    genesis = json.loads(ledger_lines[0])
     self_hash = genesis.pop("record_sha256")
     assert self_hash == EXPERIMENT_LEDGER_GENESIS_SHA256
     assert canonical_value_sha256(genesis) == self_hash

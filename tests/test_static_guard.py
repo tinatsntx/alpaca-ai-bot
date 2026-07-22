@@ -70,6 +70,45 @@ class StaticGuardTests(unittest.TestCase):
         codes = {item.code for item in scan_file(path)}
         self.assertIn("SG020", codes)
 
+    def test_dynamic_shadow_layers_cannot_import_mutation_authority(self) -> None:
+        package = self.root / "alpaca_bot"
+        package.mkdir()
+        for filename in (
+            "dynamic_watchlist.py",
+            "dynamic_watchlist_runtime.py",
+            "dynamic_watchlist_shadow.py",
+            "dynamic_market_data_adapter.py",
+            "dynamic_provider_scanner.py",
+        ):
+            for forbidden in (
+                "execution",
+                "percent_equity_risk",
+                "autonomy_runtime",
+                "subprocess",
+            ):
+                with self.subTest(filename=filename, forbidden=forbidden):
+                    path = package / filename
+                    path.write_text(
+                        f"from .{forbidden} import Authority\n",
+                        encoding="utf-8",
+                    )
+                    self.assertIn("SG020", {item.code for item in scan_file(path)})
+
+    def test_runtime_github_imports_and_commands_are_forbidden(self) -> None:
+        package = self.root / "alpaca_bot"
+        package.mkdir()
+        sources = (
+            "import github\n",
+            "import git\n",
+            "import subprocess\nsubprocess.run(['git', 'push'])\n",
+            "import os\nos.system('gh pr create')\n",
+        )
+        for index, source in enumerate(sources):
+            with self.subTest(index=index):
+                path = package / f"runtime_{index}.py"
+                path.write_text(source, encoding="utf-8")
+                self.assertIn("SG029", {item.code for item in scan_file(path)})
+
     def test_network_client_is_restricted_to_fixed_origin_adapters(self) -> None:
         path = self._source("learning.py", "import urllib.request\n")
         codes = {item.code for item in scan_file(path)}
