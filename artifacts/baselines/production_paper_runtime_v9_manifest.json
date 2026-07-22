@@ -1,0 +1,78 @@
+{
+  "schema_version": "production-paper-runtime-v9",
+  "manifest_id": "alpaca-adaptive-production-runtime-v9",
+  "status": "SEALED_PAPER_ONLY",
+  "approved_at_utc": "2026-07-22T15:35:50.1960158Z",
+  "approval_origin": "HUMAN_AUTHORIZED_RUNTIME_ACTIVATION_V9",
+  "source_revision": {
+    "baseline_commit": "6ba20651d8a86ebe9cec783f754ea94e7c6b7a26",
+    "revision_identity": "BASELINE_COMMIT_PLUS_EXACT_BOUND_FILE_HASH_SET",
+    "validated_paper_run_id": "pval_20260721T135314Z_09802ddd8d06"
+  },
+  "strategy_specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac",
+  "runtime_corrections": [
+    "SESSION_SCOPED_STARTUP_CALENDAR_IDENTITY",
+    "ALPACA_NULL_HISTORICAL_COLLECTION_NORMALIZATION",
+    "POST_READ_CAUSAL_UNIVERSE_DECISION_TIMESTAMP",
+    "POST_READ_DURABLE_CANDIDATE_LOCK_TIMESTAMP",
+    "POST_READ_ENTRY_CUTOFF_ENFORCEMENT"
+  ],
+  "preserved_boundaries": {
+    "validated_executor_materially_altered": false,
+    "strategy_v1_manifest_altered": false,
+    "risk_policy_v8_manifest_altered": false,
+    "automatic_strategy_promotion": false,
+    "account_wide_cleanup": false
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "FROZEN_STRATEGY_AND_PERCENTAGE_RISK_GATES_ONLY",
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "file_bindings": [
+    {
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "length_bytes": 135175,
+      "sha256": "4274f99b5ae53b3eef100f4436ce9d4b1af3fd4c14e693d292388f860158f9f9"
+    },
+    {
+      "path": "alpaca_bot/market_data_adapter.py",
+      "length_bytes": 43914,
+      "sha256": "a04293c8580d13b674cdc72ca5e9a1e9f917606ad14df94de90b0f391a331cbe"
+    },
+    {
+      "path": "alpaca_bot/production_session_engine.py",
+      "length_bytes": 6136,
+      "sha256": "79f1af975d045b5927688399574bb76785c7953ecbd376852cc45d967f451fb3"
+    },
+    {
+      "path": "alpaca_bot/production_session_market_data.py",
+      "length_bytes": 40557,
+      "sha256": "a8b2b119387bf5f1d76fe26d3539763e7cd6dfdf02dccf4b4d9aa43b4e2133b9"
+    }
+  ],
+  "data_feed_assumptions": {
+    "provider": "ALPACA",
+    "feed": "IEX",
+    "historical_empty_collection": "JSON_NULL_OR_EMPTY_ARRAY",
+    "availability": "ACTUAL_ADAPTER_RECEIPT_TIMESTAMP",
+    "calendar": "OFFICIAL_ALPACA_XNYS"
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "3c564d70ecb1d49e569f72b523275e45be8ed8916eda56b805389770bcd66003",
+    "content_address": "sha256:3c564d70ecb1d49e569f72b523275e45be8ed8916eda56b805389770bcd66003"
+  }
+}

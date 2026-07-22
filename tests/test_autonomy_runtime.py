@@ -853,6 +853,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             specification_sha256=specification_sha256,
             manifest_byte_sha256=manifest_byte_sha256,
         )
+        runtime_manifest = SimpleNamespace(
+            strategy_specification_sha256=specification_sha256,
+        )
         controller = object()
         read_client = object()
         risk_store = MagicMock(name="risk_store")
@@ -894,6 +897,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 patch(
                     "alpaca_bot.autonomy_runtime.load_frozen_strategy_manifest_binding",
                     return_value=manifest,
+                )
+            )
+            runtime_manifest_loader = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding",
+                    return_value=runtime_manifest,
                 )
             )
             read_client_constructor = patches.enter_context(
@@ -955,7 +964,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
             scheduled_engine_constructor = patches.enter_context(
                 patch(
-                    "alpaca_bot.autonomous_session.ScheduledPaperSessionEngine",
+                    "alpaca_bot.production_session_engine.ProductionCausalSessionEngine",
                     return_value=scheduled_delegate,
                 )
             )
@@ -969,6 +978,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             self.assertIs(scheduled_delegate, engine.delegate)
             credential_loader.assert_called_once_with(self.repo / ".env")
             manifest_loader.assert_called_once_with(repository_root=self.repo)
+            runtime_manifest_loader.assert_called_once_with(repository_root=self.repo)
             read_client_constructor.assert_called_once_with(
                 api_key="TEST_PAPER_KEY",
                 secret_key="TEST_PAPER_SECRET",

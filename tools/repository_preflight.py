@@ -80,6 +80,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/paper_execution_validated_20260721.json",
         "artifacts/baselines/paper_execution_validated_20260721_manifest_errata.json",
         "artifacts/baselines/paper_execution_validated_20260721_source_archive.json",
+        "artifacts/baselines/production_paper_runtime_v9_manifest.json",
         "artifacts/experiments/initial_registry.json",
         "artifacts/experiments/price_vs_sentiment.json",
         "artifacts/paper-runs/blocked_safely.json",

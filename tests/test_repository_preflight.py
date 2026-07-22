@@ -54,6 +54,14 @@ class RepositoryPreflightTests(unittest.TestCase):
         self.assertFalse(
             is_private_path("artifacts/research/strategy_experiment_ledger.jsonl")
         )
+        self.assertFalse(
+            is_private_path(
+                "artifacts/baselines/production_paper_runtime_v9_manifest.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path("artifacts/baselines/unreviewed_runtime_payload.json")
+        )
 
     def test_private_files_are_excluded_without_reading_values(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -131,6 +131,81 @@ class AlpacaReadContractTests(unittest.TestCase):
         second_query = parse_qs(urlsplit(transport.requests[1][0].url).query)
         self.assertEqual("page-two", second_query["page_token"][0])
 
+    def test_canonical_historical_null_collection_is_an_empty_batch(self) -> None:
+        transport = _FakeReadTransport(
+            [{"symbol": "SPY", "bars": None, "next_page_token": None}]
+        )
+        adapter = AlpacaMarketDataRest(
+            transport=transport,
+            clock=lambda: datetime(2026, 7, 20, 14, 0, tzinfo=UTC),
+        )
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=datetime(2026, 7, 20, 13, 59, tzinfo=UTC),
+            end_at_utc=datetime(2026, 7, 20, 14, 0, tzinfo=UTC),
+            context=_context(),
+            page_size=10,
+            max_pages=1,
+        )
+
+        self.assertTrue(batch.complete)
+        self.assertEqual(1, batch.pages_read)
+        self.assertEqual((), batch.events)
+
+    def test_canonical_historical_null_quotes_are_an_empty_batch(self) -> None:
+        transport = _FakeReadTransport(
+            [{"symbol": "SPY", "quotes": None, "next_page_token": None}]
+        )
+        adapter = AlpacaMarketDataRest(
+            transport=transport,
+            clock=lambda: datetime(2026, 7, 20, 14, 0, tzinfo=UTC),
+        )
+
+        batch = adapter.historical_quote_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=datetime(2026, 7, 20, 13, 59, tzinfo=UTC),
+            end_at_utc=datetime(2026, 7, 20, 14, 0, tzinfo=UTC),
+            context=_context(),
+            page_size=10,
+            max_pages=1,
+        )
+
+        self.assertTrue(batch.complete)
+        self.assertEqual(1, batch.pages_read)
+        self.assertEqual((), batch.events)
+
+    def test_canonical_historical_schema_and_symbol_mismatches_fail_closed(self) -> None:
+        cases = (
+            ({"symbol": "SPY", "next_page_token": None}, "schema"),
+            (
+                {"symbol": "SPY", "bars": {}, "next_page_token": None},
+                "schema",
+            ),
+            (
+                {"symbol": "QQQ", "bars": [], "next_page_token": None},
+                "symbol",
+            ),
+        )
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                adapter = AlpacaMarketDataRest(
+                    transport=_FakeReadTransport([payload]),
+                    clock=lambda: datetime(2026, 7, 20, 14, 0, tzinfo=UTC),
+                )
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    adapter.historical_bar_batch(
+                        "SPY",
+                        feed="iex",
+                        start_at_utc=datetime(2026, 7, 20, 13, 59, tzinfo=UTC),
+                        end_at_utc=datetime(2026, 7, 20, 14, 0, tzinfo=UTC),
+                        context=_context(),
+                        page_size=10,
+                        max_pages=1,
+                    )
+
     def test_canonical_latest_quote_requires_top_level_symbol_binding(self) -> None:
         transport = _FakeReadTransport(
             [

@@ -12,7 +12,11 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from alpaca_bot.data import EventEnvelope, Feed, MarketBar, MarketQuote
-from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
+from alpaca_bot.market_calendar import (
+    MarketSession,
+    OfficialSessionCalendar,
+    session_from_eastern,
+)
 from alpaca_bot.market_data_adapter import EventBatch
 from alpaca_bot.percent_equity_risk import (
     RiskBudgetSnapshot,
@@ -135,6 +139,7 @@ class FakeRestSessionSource:
         self.calendar_calls = 0
         self.bar_calls = 0
         self.quote_calls = 0
+        self.bars_value: tuple[MarketBar, ...] | None = None
         self.calendar_value = OfficialSessionCalendar(
             (SESSION,),
             covered_dates=(SESSION_DATE,),
@@ -149,6 +154,8 @@ class FakeRestSessionSource:
 
     def closed_bars(self, symbol: str, **_kwargs: Any) -> tuple[MarketBar, ...]:
         self.bar_calls += 1
+        if self.bars_value is not None:
+            return self.bars_value
         return (make_bar(0, symbol), make_bar(1, symbol))
 
     def latest_quote(self, symbol: str, **_kwargs: Any) -> MarketQuote:
@@ -160,14 +167,16 @@ class FakeRiskSource:
     def __init__(self, clock: MutableClock) -> None:
         self.clock = clock
         self.startup_calls = 0
+        self.startup_sessions: list[MarketSession] = []
         self.decision_calls = 0
         self.management_calls = 0
         self.flat_calls = 0
         self.returned_policy = paper_canary_policy()
         self.fail_startup = False
 
-    def capture_and_persist_startup(self, _session, _policy) -> RiskBudgetSnapshot:
+    def capture_and_persist_startup(self, session, _policy) -> RiskBudgetSnapshot:
         self.startup_calls += 1
+        self.startup_sessions.append(session)
         if self.fail_startup:
             raise RuntimeError("sanitized startup failure")
         return make_snapshot(self.clock, self.returned_policy)
@@ -345,6 +354,7 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             self.assertEqual(paper_canary_policy().policy_sha256, health.risk_policy_sha256)
             self.assertEqual(MANIFEST_BYTE_SHA256, health.manifest_byte_sha256)
             self.assertEqual(1, risk.startup_calls)
+            self.assertEqual([SESSION], risk.startup_sessions)
 
             coordinator.closed_bars(
                 "SPY",
@@ -354,6 +364,65 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             )
             self.assertTrue(streams.created.wait(1))
             self.assertEqual(1, len(streams.adapters))
+            coordinator.close()
+
+    def test_startup_canonicalizes_range_derived_calendar_version(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
+        range_session = MarketSession(
+            session_date=SESSION.session_date,
+            open_utc=SESSION.open_utc,
+            close_utc=SESSION.close_utc,
+            calendar_name=SESSION.calendar_name,
+            calendar_version="range-derived-calendar-version",
+            source=SESSION.source,
+            is_early_close=SESSION.is_early_close,
+        )
+        with TemporaryDirectory() as temporary:
+            coordinator, rest, risk, _market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+
+            anchor = coordinator.capture_and_persist_startup(
+                range_session, paper_canary_policy()
+            )
+
+            self.assertEqual(SESSION_DATE, anchor.session_date)
+            self.assertEqual(1, rest.calendar_calls)
+            self.assertEqual([SESSION], risk.startup_sessions)
+            bars = coordinator.closed_bars(
+                "SPY",
+                session=range_session,
+                as_of_utc=clock(),
+                run_id="range-session-lineage",
+            )
+            self.assertEqual((make_bar(0, "SPY"),), bars)
+            coordinator.close()
+
+    def test_startup_rejects_single_session_schedule_disagreement(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
+        changed_session = MarketSession(
+            session_date=SESSION.session_date,
+            open_utc=SESSION.open_utc,
+            close_utc=SESSION.close_utc - timedelta(minutes=30),
+            calendar_name=SESSION.calendar_name,
+            calendar_version=SESSION.calendar_version,
+            source=SESSION.source,
+            is_early_close=True,
+        )
+        with TemporaryDirectory() as temporary:
+            coordinator, _rest, risk, _market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+
+            with self.assertRaisesRegex(
+                ProductionSessionMarketDataError,
+                "session-scoped startup calendar disagrees",
+            ):
+                coordinator.capture_and_persist_startup(
+                    changed_session, paper_canary_policy()
+                )
+
+            self.assertEqual(0, risk.startup_calls)
             coordinator.close()
 
     def test_minute_edge_stays_rest_then_transitions_to_fresh_stream_assist(self) -> None:

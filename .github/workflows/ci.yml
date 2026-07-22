@@ -52,6 +52,7 @@ jobs:
           python -m pyright
           alpaca_bot/percent_equity_risk.py
           alpaca_bot/production_risk.py
+          alpaca_bot/production_session_engine.py
           alpaca_bot/static_guard.py
           tools/check_lock_consistency.py
           tools/offline_test_runner.py

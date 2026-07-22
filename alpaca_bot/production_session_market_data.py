@@ -727,12 +727,52 @@ class ProductionSessionMarketDataCoordinator:
         self.persist_health()
         return result
 
+    def _canonical_startup_risk_session(
+        self,
+        session: MarketSession,
+    ) -> MarketSession:
+        """Resolve the session-scoped calendar identity used by risk anchors.
+
+        Alpaca calendar response versions include the requested coverage range.
+        The session engine deliberately requests look-ahead coverage, while the
+        paper preflight anchors exactly one official session.  Resolve the same
+        one-session view here so those two read-only paths share one immutable
+        risk identity.  Every schedule field still has to agree; only the
+        range-derived calendar version is allowed to differ.
+        """
+
+        if not isinstance(session, MarketSession):
+            raise TypeError("startup session must be MarketSession")
+        calendar = self._rest_source.calendar(
+            session.session_date,
+            session.session_date,
+            deadline_at_utc=self._now() + self.rest_deadline_budget,
+        )
+        canonical = calendar.require_session(session.session_date)
+        schedule_fields = (
+            "session_date",
+            "open_utc",
+            "close_utc",
+            "calendar_name",
+            "source",
+            "is_early_close",
+        )
+        if any(
+            getattr(canonical, field) != getattr(session, field)
+            for field in schedule_fields
+        ):
+            raise ProductionSessionMarketDataError(
+                "session-scoped startup calendar disagrees with engine calendar"
+            )
+        return canonical
+
     def capture_and_persist_startup(
         self,
         session: MarketSession,
         policy: PercentEquityRiskPolicy,
     ) -> RiskBudgetSnapshot:
-        anchor = self._risk_source.capture_and_persist_startup(session, policy)
+        risk_session = self._canonical_startup_risk_session(session)
+        anchor = self._risk_source.capture_and_persist_startup(risk_session, policy)
         if not isinstance(anchor, RiskBudgetSnapshot):
             raise ProductionSessionMarketDataError(
                 "risk source returned an invalid startup anchor"

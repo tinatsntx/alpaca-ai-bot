@@ -61,6 +61,15 @@ MAX_STRATEGY_MANIFEST_BYTES = 512 * 1024
 MAX_STRATEGY_BOUND_FILES = 128
 MAX_STRATEGY_BOUND_FILE_BYTES = 4 * 1024 * 1024
 MAX_PRIVATE_ENV_BYTES = 64 * 1024
+PRODUCTION_RUNTIME_V9_MANIFEST = (
+    "artifacts/baselines/production_paper_runtime_v9_manifest.json"
+)
+PRODUCTION_RUNTIME_V9_FILES = (
+    "alpaca_bot/autonomy_runtime.py",
+    "alpaca_bot/market_data_adapter.py",
+    "alpaca_bot/production_session_engine.py",
+    "alpaca_bot/production_session_market_data.py",
+)
 NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
 PAPER_VALIDATION_PROFILE = "OWNER_SCOPED_MAX_25_BROKER_PLUMBING"
 PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260721T135314Z_09802ddd8d06"
@@ -128,6 +137,124 @@ class FrozenStrategyManifestBinding:
     specification_sha256: str
     manifest_byte_sha256: str
     path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class ProductionRuntimeV9Binding:
+    content_sha256: str
+    manifest_byte_sha256: str
+    strategy_specification_sha256: str
+    path: Path
+
+
+def load_production_runtime_v9_binding(
+    *,
+    repository_root: Path,
+) -> ProductionRuntimeV9Binding:
+    """Verify the separately sealed paper-only V9 production composition."""
+
+    root = Path(repository_root).resolve()
+    path = root.joinpath(*PurePosixPath(PRODUCTION_RUNTIME_V9_MANIFEST).parts)
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("sealed production runtime V9 manifest is unavailable")
+    raw = path.read_bytes()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
+        raise TrustedRuntimeError("sealed production runtime V9 manifest size is invalid")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError(
+            "sealed production runtime V9 manifest is invalid JSON"
+        ) from exc
+    if not isinstance(document, Mapping):
+        raise TrustedRuntimeError("sealed production runtime V9 root is invalid")
+    integrity = document.get("integrity")
+    bindings = document.get("file_bindings")
+    if not isinstance(integrity, Mapping) or not isinstance(bindings, list):
+        raise TrustedRuntimeError("sealed production runtime V9 binding is invalid")
+    claimed = str(integrity.get("content_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    authority = document.get("authority")
+    strategy_specification_sha256 = document.get("strategy_specification_sha256")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+        or hashlib.sha256(canonical).hexdigest() != claimed
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope")
+        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or document.get("schema_version") != "production-paper-runtime-v9"
+        or document.get("manifest_id") != "alpaca-adaptive-production-runtime-v9"
+        or document.get("status") != "SEALED_PAPER_ONLY"
+        or not isinstance(authority, Mapping)
+        or authority.get("paper_endpoint") != PAPER_HOST
+        or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
+        or authority.get("adaptive_champion") != "NO_TRADE"
+        or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
+        or re.fullmatch(r"[0-9a-f]{64}", str(strategy_specification_sha256))
+        is None
+    ):
+        raise TrustedRuntimeError(
+            "sealed production runtime V9 manifest integrity did not verify"
+        )
+
+    observed_paths: list[str] = []
+    for row in bindings:
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("sealed production runtime V9 file row is invalid")
+        relative_text = row.get("path")
+        expected_length = row.get("length_bytes")
+        expected_sha256 = row.get("sha256")
+        if not isinstance(relative_text, str):
+            raise TrustedRuntimeError("sealed production runtime V9 path is invalid")
+        observed_paths.append(relative_text)
+        if (
+            relative_text not in PRODUCTION_RUNTIME_V9_FILES
+            or isinstance(expected_length, bool)
+            or not isinstance(expected_length, int)
+            or not 1 <= expected_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256)) is None
+        ):
+            raise TrustedRuntimeError("sealed production runtime V9 file row is invalid")
+        candidate = root.joinpath(*PurePosixPath(relative_text).parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+            if (
+                resolved != candidate
+                or candidate.is_symlink()
+                or not candidate.is_file()
+                or candidate.stat().st_size > MAX_STRATEGY_BOUND_FILE_BYTES
+            ):
+                raise TrustedRuntimeError(
+                    "sealed production runtime V9 file is unavailable or unsafe"
+                )
+            body = candidate.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                "sealed production runtime V9 file is unavailable or unsafe"
+            ) from exc
+        if len(body) != expected_length or not secrets.compare_digest(
+            hashlib.sha256(body).hexdigest(), str(expected_sha256)
+        ):
+            raise TrustedRuntimeError(
+                "sealed production runtime V9 file integrity did not verify"
+            )
+    if tuple(observed_paths) != PRODUCTION_RUNTIME_V9_FILES:
+        raise TrustedRuntimeError("sealed production runtime V9 file set is invalid")
+    return ProductionRuntimeV9Binding(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        strategy_specification_sha256=str(strategy_specification_sha256),
+        path=path,
+    )
 
 
 def _verify_frozen_strategy_file_bindings(
@@ -2056,15 +2183,11 @@ class ProductionPhaseRunner:
 
         if self.controller is None:
             raise TrustedRuntimeError("production session controller is unavailable")
-        api_key, secret_key, risk_cap = _require_private_paper_credentials(
-            self.repository_root / ".env"
-        )
         from .autonomous_session import (
             AlpacaRestSessionDataSource,
             BoundedPaperTradeUpdatePoller,
             FROZEN_UNIVERSE,
             MODEL_ID,
-            ScheduledPaperSessionEngine,
         )
         from .broker import AlpacaPaperPreflightClient
         from .data import Feed
@@ -2078,11 +2201,25 @@ class ProductionPhaseRunner:
             ProductionSessionMarketDataCoordinator,
         )
         from .production_risk import ProductionPaperRiskSnapshotSource
+        from .production_session_engine import ProductionCausalSessionEngine
         from .session_stream_supervisor import BarCallback, BlockingSessionStream
         from .storage import CoreStore
 
+        runtime_manifest = load_production_runtime_v9_binding(
+            repository_root=self.repository_root
+        )
         manifest = load_frozen_strategy_manifest_binding(
             repository_root=self.repository_root
+        )
+        if (
+            runtime_manifest.strategy_specification_sha256
+            != manifest.specification_sha256
+        ):
+            raise TrustedRuntimeError(
+                "production runtime V9 differs from frozen Strategy V1"
+            )
+        api_key, secret_key, risk_cap = _require_private_paper_credentials(
+            self.repository_root / ".env"
         )
         read_client = AlpacaPaperPreflightClient(
             api_key=api_key,
@@ -2200,7 +2337,7 @@ class ProductionPhaseRunner:
             )
 
         return _OwnedSessionEngine(
-            delegate=ScheduledPaperSessionEngine(
+            delegate=ProductionCausalSessionEngine(
                 state_root=self.state_root,
                 controller=self.controller,
                 data_source=data_coordinator,
@@ -3158,9 +3295,12 @@ __all__ = [
     "FrozenStrategyManifestBinding",
     "NO_ORDER_PROFILE",
     "PAPER_VALIDATION_PROFILE",
+    "PRODUCTION_RUNTIME_V9_FILES",
+    "PRODUCTION_RUNTIME_V9_MANIFEST",
     "PhaseWorkStore",
     "ProductionCanaryStack",
     "ProductionPhaseRunner",
+    "ProductionRuntimeV9Binding",
     "RUNTIME_PRODUCER_ID",
     "TrustedPhaseResult",
     "TrustedRuntimeError",
@@ -3169,4 +3309,5 @@ __all__ = [
     "compose_production_canary_stack",
     "load_frozen_candidate_authority",
     "load_frozen_strategy_manifest_binding",
+    "load_production_runtime_v9_binding",
 ]

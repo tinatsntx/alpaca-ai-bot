@@ -674,13 +674,22 @@ class AlpacaMarketDataRest(_AlpacaReadBase):
                 request, deadline_at_utc=deadline_at_utc
             )
             collection_key = "bars" if kind == "bar" else "quotes"
-            if not isinstance(raw, dict) or not isinstance(raw.get(collection_key), list):
+            if not isinstance(raw, dict) or collection_key not in raw:
+                raise MarketDataAdapterError(
+                    f"historical-{collection_key} response has an invalid schema"
+                )
+            raw_records = raw[collection_key]
+            if raw_records is None:
+                # Alpaca returns JSON null, rather than an empty array, when a
+                # valid bounded interval contains no completed observations.
+                records: list[object] = []
+            elif isinstance(raw_records, list):
+                records = raw_records
+            else:
                 raise MarketDataAdapterError(
                     f"historical-{collection_key} response has an invalid schema"
                 )
             self._bind_symbol(raw, selected_symbol, strict=True)
-            records = raw[collection_key]
-            assert isinstance(records, list)
             for record in records:
                 if not isinstance(record, dict):
                     raise MarketDataAdapterError(f"historical {kind} is malformed")
