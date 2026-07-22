@@ -2,7 +2,7 @@
   "schema_version": "production-paper-runtime-v9",
   "manifest_id": "alpaca-adaptive-production-runtime-v9",
   "status": "SEALED_PAPER_ONLY",
-  "approved_at_utc": "2026-07-22T16:29:58.6683332Z",
+  "approved_at_utc": "2026-07-22T17:16:47.6306200Z",
   "approval_origin": "HUMAN_AUTHORIZED_RUNTIME_ACTIVATION_V9",
   "source_revision": {
     "baseline_commit": "6ba20651d8a86ebe9cec783f754ea94e7c6b7a26",
@@ -16,7 +16,8 @@
     "POST_READ_CAUSAL_UNIVERSE_DECISION_TIMESTAMP",
     "POST_READ_DURABLE_CANDIDATE_LOCK_TIMESTAMP",
     "POST_READ_ENTRY_CUTOFF_ENFORCEMENT",
-    "PROVENANCE_BOUND_WINDOWS_RUNTIME_CONTRACT_RECOVERY"
+    "PROVENANCE_BOUND_WINDOWS_RUNTIME_CONTRACT_RECOVERY",
+    "SYMBOL_SCOPED_DATA_GAP_NO_TRADE"
   ],
   "preserved_boundaries": {
     "validated_executor_materially_altered": false,
@@ -45,8 +46,8 @@
     },
     {
       "path": "alpaca_bot/production_session_engine.py",
-      "length_bytes": 6136,
-      "sha256": "79f1af975d045b5927688399574bb76785c7953ecbd376852cc45d967f451fb3"
+      "length_bytes": 7689,
+      "sha256": "9c134d7b30d539c17766e95fca54d9563d8f7e8cc2059c03fce6bb3519f43161"
     },
     {
       "path": "alpaca_bot/production_session_market_data.py",
@@ -73,7 +74,7 @@
     "algorithm": "sha256",
     "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
     "scope": "canonical_json_excluding_top_level_integrity",
-    "content_sha256": "15153b06f2cd6cca7051271202686bfbc40c83d5d1e90d31cbb847c283367f19",
-    "content_address": "sha256:15153b06f2cd6cca7051271202686bfbc40c83d5d1e90d31cbb847c283367f19"
+    "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd",
+    "content_address": "sha256:67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
   }
 }

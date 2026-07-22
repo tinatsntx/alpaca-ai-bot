@@ -15,7 +15,7 @@ from alpaca_bot.autonomous_session import (
     SessionStatus,
 )
 from alpaca_bot.broker import FakeBroker
-from alpaca_bot.data import Feed, MarketBar
+from alpaca_bot.data import DataIntegrityError, Feed, MarketBar
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.production_session_engine import ProductionCausalSessionEngine
 from alpaca_bot.strategy import OpeningRangeConfig, OpeningRangeMomentumStrategy
@@ -68,6 +68,8 @@ class ReceiptStampedSource:
         self.breakout_index = 30
         self.regress_on_last_read = False
         self.future_availability = False
+        self.gap_symbols: set[str] = set()
+        self.duplicate_symbols: set[str] = set()
 
     def closed_bars(
         self,
@@ -105,6 +107,10 @@ class ReceiptStampedSource:
                     sequence=index,
                 )
             )
+        if symbol in self.gap_symbols:
+            bars.pop(10)
+        if symbol in self.duplicate_symbols:
+            bars[11] = replace(bars[11], event_id=bars[10].event_id)
         return tuple(bars)
 
 
@@ -283,6 +289,89 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 session=SESSION,
                 strategy=make_strategy(),
                 run_id="future-availability-run",
+                now=requested_at,
+            )
+
+    def test_one_symbol_bar_gap_is_explicit_no_trade_not_universe_failure(
+        self,
+    ) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.gap_symbols.add("DIA")
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        selections, hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertEqual("SPY-bar-30", selections["SPY"].signal.event_id)
+        self.assertIsNone(selections["DIA"].signal)
+        self.assertEqual("bar_gap_no_trade", selections["DIA"].reason_code)
+        self.assertEqual("SPY", engine.sessions.lock_calls[0]["symbol"])
+        self.assertEqual(6, len(hashes))
+        gap_rows = [row for row in evidence.rows if row[0] == "symbol_data_no_trade"]
+        self.assertEqual(1, len(gap_rows))
+        self.assertEqual("DIA", gap_rows[0][1]["symbol"])
+        self.assertEqual("bar_gap_no_trade", gap_rows[0][1]["reason_code"])
+        self.assertEqual("evidence-4", gap_rows[0][1]["bar_batch_sha256"])
+
+    def test_gapped_tie_break_winner_cannot_hide_clean_candidate(self) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.gap_symbols.add("SPY")
+        engine = make_engine(clock, source, CapturingEvidence())
+
+        selections, _hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertIsNone(selections["SPY"].signal)
+        self.assertEqual("bar_gap_no_trade", selections["SPY"].reason_code)
+        self.assertEqual("QQQ", engine.sessions.lock_calls[0]["symbol"])
+
+    def test_all_gapped_symbols_produce_no_candidates_or_broker_stack(self) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.gap_symbols.update(FROZEN_UNIVERSE)
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        selections, hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertTrue(all(item.signal is None for item in selections.values()))
+        self.assertTrue(
+            all(item.reason_code == "bar_gap_no_trade" for item in selections.values())
+        )
+        self.assertEqual([], engine.sessions.lock_calls)
+        self.assertEqual(8, len(hashes))
+
+    def test_duplicate_events_remain_global_data_integrity_failure(self) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.duplicate_symbols.add("QQQ")
+        engine = make_engine(clock, source, CapturingEvidence())
+
+        with self.assertRaisesRegex(DataIntegrityError, "duplicate bar events"):
+            engine._scan_universe(
+                session=SESSION,
+                strategy=make_strategy(),
+                run_id="causal-production-run",
                 now=requested_at,
             )
 

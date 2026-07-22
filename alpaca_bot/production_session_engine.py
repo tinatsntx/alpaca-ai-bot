@@ -19,9 +19,8 @@ from .autonomous_session import (
     SESSION_EXIT_BUFFER,
     ScheduledPaperSessionEngine,
     SessionEngineError,
-    _gap_free,
 )
-from .data import require_utc
+from .data import DataGapError, require_utc
 from .market_calendar import MarketSession
 from .strategy import OpeningRangeMomentumStrategy, QualifyingSignalSelection
 
@@ -58,26 +57,63 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                 raise SessionEngineError(
                     "universe scan contains data unavailable at the decision clock"
                 )
-            hashes.append(
-                self.evidence.append(
-                    "bar_batch",
-                    {
-                        "run_id": run_id,
-                        "session_date": session.session_date.isoformat(),
-                        "symbol": symbol,
-                        "requested_as_of_utc": requested_at,
-                        "observed_at_utc": decision_at,
-                        "bars": bars,
-                    },
+            bar_batch_sha256 = self.evidence.append(
+                "bar_batch",
+                {
+                    "run_id": run_id,
+                    "session_date": session.session_date.isoformat(),
+                    "symbol": symbol,
+                    "requested_as_of_utc": requested_at,
+                    "observed_at_utc": decision_at,
+                    "bars": bars,
+                },
+            )
+            hashes.append(bar_batch_sha256)
+            try:
+                selections[symbol] = strategy.select_qualifying_signal(
+                    symbol=symbol,
+                    bars=bars,
+                    as_of_utc=decision_at,
                 )
-            )
-            if bars and not _gap_free(bars, session):
-                raise SessionEngineError("universe scan contains a bar gap")
-            selections[symbol] = strategy.select_qualifying_signal(
-                symbol=symbol,
-                bars=bars,
-                as_of_utc=decision_at,
-            )
+            except DataGapError:
+                opening_end = session.open_utc + strategy.config.opening_range
+                opening_bars = tuple(
+                    bar
+                    for bar in bars
+                    if session.open_utc <= bar.start_at < opening_end
+                )
+                gaps = tuple(
+                    {
+                        "left_end_at_utc": left.end_at,
+                        "right_start_at_utc": right.start_at,
+                    }
+                    for left, right in zip(bars, bars[1:])
+                    if left.end_at != right.start_at
+                )
+                hashes.append(
+                    self.evidence.append(
+                        "symbol_data_no_trade",
+                        {
+                            "run_id": run_id,
+                            "session_date": session.session_date.isoformat(),
+                            "symbol": symbol,
+                            "observed_at_utc": decision_at,
+                            "reason_code": "bar_gap_no_trade",
+                            "bar_batch_sha256": bar_batch_sha256,
+                            "gap_boundaries": gaps,
+                        },
+                    )
+                )
+                selections[symbol] = QualifyingSignalSelection(
+                    signal=None,
+                    frozen_features=(),
+                    opening_bars=opening_bars,
+                    opening_high=None,
+                    breakout_threshold=None,
+                    reason_code="bar_gap_no_trade",
+                    session=session,
+                    evaluated_at_utc=decision_at,
+                )
 
         eligible = tuple(
             (symbol, selection)
