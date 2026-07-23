@@ -131,6 +131,36 @@ sanitized runtime artifacts instead of serving a startup-only snapshot. Local
 inspection returned HTTP 200. The dashboard has no controls, broker client,
 executor composition, or order-entry path.
 
+### Compact desktop status monitor
+
+Install the small, read-only Windows monitor with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File ops\autonomy\install_status_monitor_shortcuts.ps1
+```
+
+This creates `Alpaca Bot Status` on the desktop and a second shortcut in the
+current user's Startup folder. The Startup copy opens minimized after Windows
+login; the desktop copy opens or restores the visible window. Closing the
+window minimizes it, while `Exit monitor` closes only the monitor and never
+stops the bot.
+
+The monitor reads verified local runtime evidence directly and hosts its
+detailed view on an ephemeral loopback-only port. It has no broker client,
+strategy control, order route, or live-money authority. Its lamp semantics are:
+
+- green: the active worker and fresh stream are healthy, or the control plane
+  is safely ready outside official market hours;
+- amber: the active worker is using the verified IEX REST fallback or a local
+  status refresh is being retried;
+- red: safety, task, reconciliation, session binding, or current activity
+  evidence is missing, invalid, or stale.
+
+Zero orders is not a failure. While the deterministic strategy has no
+qualifying candidate, the monitor explicitly shows `No qualifying setup yet`.
+Historical broker-plumbing validation counts are never labeled as today's
+strategy orders.
+
 Nightly strictly discovers canonical content-addressed IEX fixture/manifest
 pairs. When evidence is missing, its fixed internal `capture-history` workflow
 dispatches the adjacent `alpaca_bot.scalable_historical_capture` module; it does

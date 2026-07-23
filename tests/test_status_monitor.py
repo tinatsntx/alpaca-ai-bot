@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import unittest
+
+from alpaca_bot.status_monitor import (
+    AMBER,
+    GREEN,
+    RED,
+    CompactStatus,
+    project_compact_status,
+    refresh_failure_status,
+)
+
+
+NOW = datetime(2026, 7, 23, 17, 30, tzinfo=timezone.utc)
+
+
+def payload(
+    *,
+    feed_status: str = "STREAM_ASSISTED",
+    freshness_status: str = "STREAM_FRESH",
+    age_seconds: int = 5,
+    canary: str = "RUNNING_AWAITING_CANDIDATE",
+    full_autonomy: str = "RUNNING",
+    control_plane: str = "ACTIVE",
+    state: str = "DETERMINISTIC_CANARY_READY",
+    latest_reason: str = "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+    reconciliation_status: str = "RECONCILED_FLAT",
+) -> dict[str, object]:
+    observed = NOW - timedelta(seconds=age_seconds)
+    return {
+        "dashboard_refresh": {
+            "status": "LIVE_LOCAL_SNAPSHOT",
+            "observed_at_utc": observed.isoformat(),
+            "error_type": None,
+        },
+        "autonomy": {
+            "status": "READY",
+            "task_installation": {
+                "status": "INSTALLED",
+                "receipt_valid": True,
+                "task_contract_valid": True,
+                "private_acl_contract_valid": True,
+                "tasks_enabled": True,
+                "task_count": 6,
+            },
+        },
+        "operator_view": {
+            "safety": {
+                "paper_only": True,
+                "live_order_routing": False,
+                "kill_switch": False,
+                # Historical plumbing counts must not influence current health.
+                "orders_submitted": 999,
+                "paper_fills_observed": 999,
+            },
+            "autonomy": {
+                "state": state,
+                "paper_execution_path": "VALIDATED",
+                "deterministic_canary": canary,
+                "full_autonomy": full_autonomy,
+                "control_plane": control_plane,
+                "paper_order_authority": "DISABLED",
+                "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+                "latest_reason": latest_reason,
+            },
+            "market": {
+                "session": "2026-07-23",
+                "startup_bound": True,
+                "feed_status": feed_status,
+                "freshness_status": freshness_status,
+                "stream_status": "RUNNING",
+                "decision_authority": "FIXED_ORIGIN_IEX_REST",
+                "quote_authority": "FIXED_ORIGIN_IEX_REST",
+                "observed_at_utc": observed.isoformat(),
+            },
+            "reconciliation": {
+                "status": reconciliation_status,
+                "owned_open_orders": 0,
+                "owned_positions": 0,
+            },
+        },
+    }
+
+
+class StatusProjectionTests(unittest.TestCase):
+    def test_zero_order_active_stream_session_is_green(self) -> None:
+        status = project_compact_status(payload(), now_utc=NOW)
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("WORKING", status.headline)
+        self.assertEqual("No qualifying setup yet", status.trade_status)
+        self.assertNotIn("999", str(status.as_dict()))
+        self.assertEqual("ACTIVE_SESSION_STREAM_HEALTHY", status.reason_code)
+
+    def test_verified_rest_fallback_is_amber_not_stopped(self) -> None:
+        status = project_compact_status(
+            payload(
+                feed_status="REST_AUTHORITATIVE_FALLBACK",
+                freshness_status="REST_AUTHORITATIVE_FALLBACK",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(AMBER, status.lamp)
+        self.assertEqual("WORKING WITH BACKUP DATA", status.headline)
+        self.assertEqual("No qualifying setup yet", status.trade_status)
+        self.assertEqual("ACTIVE_SESSION_REST_FALLBACK", status.reason_code)
+
+    def test_old_blocked_watchdog_reason_is_superseded_by_active_evidence(self) -> None:
+        status = project_compact_status(
+            payload(latest_reason="AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED"),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+
+    def test_paper_authority_disabled_while_waiting_is_not_a_failure(self) -> None:
+        document = payload()
+        autonomy = document["operator_view"]["autonomy"]  # type: ignore[index]
+        autonomy["paper_order_authority"] = "DISABLED"  # type: ignore[index]
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(GREEN, status.lamp)
+
+    def test_stale_active_market_evidence_is_red(self) -> None:
+        status = project_compact_status(payload(age_seconds=61), now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("SESSION_ACTIVITY_STALE", status.reason_code)
+
+    def test_market_closed_with_healthy_control_plane_is_green_ready(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                latest_reason="OFFICIAL_SESSION_CLOSED",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("READY", status.headline)
+        self.assertIn("Market closed", status.message)
+
+    def test_live_money_prohibition_loss_is_red(self) -> None:
+        document = payload()
+        autonomy = document["operator_view"]["autonomy"]  # type: ignore[index]
+        autonomy["live_money_authority"] = "UNKNOWN"  # type: ignore[index]
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("LIVE_MONEY_LOCK_NOT_PROVEN", status.reason_code)
+
+    def test_active_worker_without_validated_paper_path_is_red(self) -> None:
+        document = payload()
+        autonomy = document["operator_view"]["autonomy"]  # type: ignore[index]
+        autonomy["paper_execution_path"] = "AWAITING_MACHINE_EVIDENCE"  # type: ignore[index]
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual(
+            "PAPER_EXECUTION_PATH_NOT_VALIDATED", status.reason_code
+        )
+
+    def test_invalid_task_contract_is_red(self) -> None:
+        document = payload()
+        task = document["autonomy"]["task_installation"]  # type: ignore[index]
+        task["tasks_enabled"] = False  # type: ignore[index]
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("WINDOWS_TASK_CONTRACT_NOT_PROVEN", status.reason_code)
+
+    def test_unresolved_reconciliation_is_red(self) -> None:
+        status = project_compact_status(
+            payload(reconciliation_status="STARTUP_RECONCILIATION_MISMATCH"),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertIn("RECONCILIATION_", status.reason_code)
+
+    def test_refresh_hysteresis_retains_then_rejects_last_good(self) -> None:
+        good = project_compact_status(payload(), now_utc=NOW)
+
+        first = refresh_failure_status(good, consecutive_failures=1)
+        third = refresh_failure_status(good, consecutive_failures=3)
+
+        self.assertEqual(AMBER, first.lamp)
+        self.assertEqual(good.broker, first.broker)
+        self.assertEqual(RED, third.lamp)
+        self.assertEqual("STATUS UNAVAILABLE", third.headline)
+
+    def test_failure_without_prior_status_is_red_and_sanitized(self) -> None:
+        status = refresh_failure_status(None, consecutive_failures=1)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertNotIn("exception", str(status.as_dict()).lower())
+        self.assertNotIn("secret", str(status.as_dict()).lower())
+
+    def test_summary_is_a_small_fixed_schema(self) -> None:
+        status = project_compact_status(payload(), now_utc=NOW)
+
+        self.assertIsInstance(status, CompactStatus)
+        self.assertEqual(
+            {
+                "lamp",
+                "headline",
+                "message",
+                "activity",
+                "data",
+                "broker",
+                "trade_status",
+                "safety",
+                "last_verified_at_utc",
+                "last_activity_age_seconds",
+                "reason_code",
+            },
+            set(status.as_dict()),
+        )
+
+    def test_shortcut_installer_uses_pythonw_and_starts_login_copy_minimized(
+        self,
+    ) -> None:
+        repository = Path(__file__).resolve().parents[1]
+        script = (
+            repository / "ops" / "autonomy" / "install_status_monitor_shortcuts.ps1"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(r".venv\Scripts\pythonw.exe", script)
+        self.assertIn("-m alpaca_bot.status_monitor", script)
+        self.assertIn('[Environment]::GetFolderPath("Desktop")', script)
+        self.assertIn('[Environment]::GetFolderPath("Startup")', script)
+        self.assertIn("--start-minimized", script)
+        self.assertNotIn(".env", script)
+
+
+if __name__ == "__main__":
+    unittest.main()
