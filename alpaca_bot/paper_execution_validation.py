@@ -712,6 +712,12 @@ class PaperExecutionValidationSession:
         now = self._authorize_cleanup()
         if self._role_intent("owned_exit") is not None:
             raise ValidationBlocked("the validation run already has an exit intent")
+        abandoned_exit_count = sum(
+            1
+            for stored in self.store.list_intents(run_id=self.authority.run_id)
+            if "owned_exit" in stored.candidate.reason_codes
+            and self._is_confirmed_zero_submit_abandonment(stored)
+        )
         owned_quantity = self.store.owned_quantity(
             self.authority.run_id, self.authority.symbol
         )
@@ -723,6 +729,7 @@ class PaperExecutionValidationSession:
             side=OrderSide.SELL,
             purpose=OrderPurpose.EXIT,
             base_quantity=owned_quantity,
+            identity_attempt=abandoned_exit_count,
         )
         quote = self._quote(now)
         context = self._risk_context(
@@ -998,14 +1005,20 @@ class PaperExecutionValidationSession:
         purpose: OrderPurpose,
         base_notional: Decimal | None = None,
         base_quantity: Decimal | None = None,
+        identity_attempt: int = 0,
     ) -> TradeCandidate:
         role = require_identifier(role, "validation role")
+        if identity_attempt < 0:
+            raise ValueError("identity_attempt cannot be negative")
+        candidate_identity: dict[str, object] = {
+            "authority_id": self.authority.authority_id,
+            "role": role,
+            "run_id": self.authority.run_id,
+        }
+        if identity_attempt:
+            candidate_identity["identity_attempt"] = identity_attempt
         candidate_id = "valcand_" + stable_digest(
-            {
-                "authority_id": self.authority.authority_id,
-                "role": role,
-                "run_id": self.authority.run_id,
-            },
+            candidate_identity,
             24,
         )
         return TradeCandidate(
@@ -1076,10 +1089,24 @@ class PaperExecutionValidationSession:
             and stored.candidate.model_id == VALIDATION_MODEL_ID
             and role in stored.candidate.reason_codes
         ]
-        if len(matches) > 1:
+        active_matches = [
+            stored
+            for stored in matches
+            if not self._is_confirmed_zero_submit_abandonment(stored)
+        ]
+        if len(active_matches) > 1:
             self._freeze_best_effort("validation_duplicate_role_intent", self._now())
             raise ValidationBlocked("multiple validation intents exist for one role")
-        return matches[0] if matches else None
+        return active_matches[0] if active_matches else None
+
+    @staticmethod
+    def _is_confirmed_zero_submit_abandonment(stored: StoredIntent) -> bool:
+        return (
+            stored.state is OrderState.REJECTED
+            and stored.submission_attempts == 0
+            and stored.broker_order_id is None
+            and stored.last_error_code == "broker_confirmed_never_submitted"
+        )
 
     def _require_validation_intent(
         self,

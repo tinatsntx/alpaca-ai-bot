@@ -54,22 +54,35 @@ MAX_ENV_BYTES = 64 * 1024
 _ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 OWNER_RECOVERY_CONFIRMATION = "PAPER_EXECUTION_OWNER_RECOVERY_ONLY"
-PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260721T135314Z_09802ddd8d06"
+PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260723T142728Z_60efb81ca65e"
 PRESERVED_PAPER_VALIDATION_BASELINE_ID = (
-    "paper_execution_validated_20260721_pval_09802ddd8d06_sha256_6bae0c231b94"
+    "paper_execution_validated_20260723_pval_60efb81ca65e"
+)
+PRESERVED_PAPER_VALIDATED_PATH = (
+    "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json"
+)
+PRESERVED_PAPER_RECONCILIATION_PATH = (
+    "artifacts/reconciliation/offline_status_20260723_pval_60efb81ca65e.json"
+)
+PRESERVED_PAPER_LIFECYCLE_PATH = (
+    "artifacts/audits/paper-lifecycles/"
+    "pval_20260723T142728Z_60efb81ca65e.json"
+)
+PRESERVED_PAPER_BASELINE_PATH = (
+    "artifacts/baselines/paper_execution_validated_20260723.json"
 )
 _PRESERVED_PAPER_VALIDATION_ARTIFACTS: Mapping[str, str] = {
-    "artifacts/paper-runs/validated.json": (
-        "bb875a708cbb9da6f8fc7d4413f8b3723372994006b93edbc3af47a16d1c5242"
+    PRESERVED_PAPER_VALIDATED_PATH: (
+        "e448b05962f26f1d34ffca7b4f5f2d7bacb32483f69d5a63af86141ac2f36c27"
     ),
-    "artifacts/reconciliation/offline_status.json": (
-        "a30f43a5c272d92ed2ecb49e1bd49a8f9d987c8a6a9a6f8fd720c03182cafc94"
+    PRESERVED_PAPER_RECONCILIATION_PATH: (
+        "cbc459b69ca0801f1d27353b24edea811ff93e13070f5b89956a3dce879b164d"
     ),
-    "artifacts/audits/post_rebuild_paper_lifecycle.json": (
-        "81bb60676f30dbc38731fab52f5d663f600517268b70bcf81943cae899b76616"
+    PRESERVED_PAPER_LIFECYCLE_PATH: (
+        "1793c856a8a0d6608a7b70b1c2239f9f01d3607812a74ae64f5432895880c1c3"
     ),
-    "artifacts/baselines/paper_execution_validated_20260721.json": (
-        "5b299a850c72f5354bef7e196f23d0fae192f866f230967fd86d2f312ce9d8d6"
+    PRESERVED_PAPER_BASELINE_PATH: (
+        "9d0b4b691ead1d8acb9bf990c506d0fb50238c25e3c6c32e7b3170d6ae448fce"
     ),
 }
 
@@ -178,10 +191,61 @@ def _write_relative_text(root: Path, relative_path: Path, text: str) -> Path:
     return destination
 
 
+def _write_content_addressed_json(
+    root: Path,
+    relative_path: Path,
+    payload: Mapping[str, object],
+) -> Path:
+    destination = root.resolve() / relative_path
+    expected = (
+        json.dumps(
+            _jsonable(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    if destination.exists():
+        if (
+            destination.is_symlink()
+            or not destination.is_file()
+            or destination.read_bytes() != expected
+        ):
+            raise ValueError("content-addressed JSON destination conflicts")
+        return destination
+    return _write_runtime_json(root, relative_path, payload)
+
+
+def _write_content_addressed_text(
+    root: Path,
+    relative_path: Path,
+    text: str,
+) -> Path:
+    destination = root.resolve() / relative_path
+    expected = (text if text.endswith("\n") else text + "\n").encode("utf-8")
+    if destination.exists():
+        if (
+            destination.is_symlink()
+            or not destination.is_file()
+            or destination.read_bytes() != expected
+        ):
+            raise ValueError("content-addressed text destination conflicts")
+        return destination
+    return _write_relative_text(root, relative_path, text)
+
+
 def _write_validated_paper_audit(payload: Mapping[str, object]) -> tuple[Path, Path]:
-    json_path = _write_runtime_json(
+    run_id = payload.get("run_id")
+    if not isinstance(run_id, str) or _IDENTIFIER.fullmatch(run_id) is None:
+        raise ValueError("validated paper audit requires a safe run_id")
+    evidence_sha256 = _canonical_sha256(payload)
+    audit_root = Path("artifacts/audits/paper-lifecycles")
+    audit_stem = f"{run_id}-{evidence_sha256}"
+    json_path = _write_content_addressed_json(
         REPOSITORY_ROOT,
-        Path("artifacts/audits/post_rebuild_paper_lifecycle.json"),
+        audit_root / f"{audit_stem}.json",
         payload,
     )
     roles = payload.get("intent_states", {})
@@ -224,9 +288,9 @@ The signed, owner-scoped paper lifecycle completed on the exact paper host and a
 
 The machine-readable report contains the sanitized stream event identities, local transition timeline, broker-identity hashes, REST reconciliation result, and restart process evidence. This validates broker plumbing only; it does not promote the adaptive champion or establish strategy edge.
 """
-    markdown_path = _write_relative_text(
+    markdown_path = _write_content_addressed_text(
         REPOSITORY_ROOT,
-        Path("artifacts/audits/post_rebuild_paper_lifecycle.md"),
+        audit_root / f"{audit_stem}.md",
         markdown,
     )
     return markdown_path, json_path
@@ -2297,19 +2361,17 @@ def _load_pinned_preserved_validation_artifacts(
         observed_hashes[relative] = actual_sha256
         documents[relative] = _strict_json(path)
 
-    validated = documents["artifacts/paper-runs/validated.json"]
-    reconciliation = documents["artifacts/reconciliation/offline_status.json"]
-    lifecycle = documents["artifacts/audits/post_rebuild_paper_lifecycle.json"]
-    baseline = documents[
-        "artifacts/baselines/paper_execution_validated_20260721.json"
-    ]
+    validated = documents[PRESERVED_PAPER_VALIDATED_PATH]
+    reconciliation = documents[PRESERVED_PAPER_RECONCILIATION_PATH]
+    lifecycle = documents[PRESERVED_PAPER_LIFECYCLE_PATH]
+    baseline = documents[PRESERVED_PAPER_BASELINE_PATH]
     expected_states = {
         "nonmarketable_probe": "canceled",
         "fillable_entry": "filled",
         "owned_exit": "filled",
     }
+    expected_recovery_states = {"owned_exit_zero_submit": "rejected"}
     validated_execution = baseline.get("validated_execution")
-    content_address = baseline.get("content_address")
     lifecycle_intents = lifecycle.get("intent_evidence")
     lifecycle_roles = (
         {
@@ -2330,11 +2392,12 @@ def _load_pinned_preserved_validation_artifacts(
         and validated.get("flat") is True
         and validated.get("broker_open_orders") == 0
         and validated.get("broker_positions") == []
-        and validated.get("local_order_intents") == 3
-        and validated.get("local_terminal_intents") == 3
+        and validated.get("local_order_intents") == 4
+        and validated.get("local_terminal_intents") == 4
         and validated.get("local_owned_open_orders") == 0
         and str(validated.get("local_owned_position_quantity")) in {"0", "0.0"}
         and validated.get("intent_states") == expected_states
+        and validated.get("recovery_intent_states") == expected_recovery_states
         and validated.get("unowned_objects_modified") == 0
         and validated.get("secret_values_included") is False
         and reconciliation.get("schema_version") == 1
@@ -2346,7 +2409,7 @@ def _load_pinned_preserved_validation_artifacts(
         and reconciliation.get("flat") is True
         and reconciliation.get("broker_open_orders") == 0
         and reconciliation.get("broker_positions") == []
-        and reconciliation.get("local_terminal_intents") == 3
+        and reconciliation.get("local_terminal_intents") == 4
         and reconciliation.get("local_owned_open_orders") == 0
         and str(reconciliation.get("local_owned_position_quantity"))
         in {"0", "0.0"}
@@ -2362,8 +2425,10 @@ def _load_pinned_preserved_validation_artifacts(
         and str(lifecycle.get("owned_position_quantity")) in {"0", "0.0"}
         and lifecycle.get("unresolved_intents") == 0
         and lifecycle.get("unowned_objects_modified") == 0
-        and lifecycle_roles == expected_states
-        and len(lifecycle_roles) == 3
+        and lifecycle.get("intent_states") == expected_states
+        and lifecycle.get("recovery_intent_states") == expected_recovery_states
+        and lifecycle_roles == {**expected_states, **expected_recovery_states}
+        and len(lifecycle_roles) == 4
         and lifecycle.get("secret_values_included") is False
         and baseline.get("schema_version") == 1
         and baseline.get("baseline_id") == PRESERVED_PAPER_VALIDATION_BASELINE_ID
@@ -2371,11 +2436,14 @@ def _load_pinned_preserved_validation_artifacts(
         and validated_execution.get("validation_run_id")
         == PRESERVED_PAPER_VALIDATION_RUN_ID
         and validated_execution.get("paper_execution_path") == "VALIDATED"
+        and validated_execution.get("terminal_intents") == 4
+        and validated_execution.get("zero_submit_recovery_intents") == 1
         and validated_execution.get("flat") is True
         and validated_execution.get("unowned_objects_modified") == 0
-        and isinstance(content_address, Mapping)
-        and content_address.get("sha256")
-        == "6bae0c231b94be1f25f878c3e66ff0e19aeb9e0bffe7489ca7e3f15cb8aa178d"
+        and baseline.get("strategy_specification_sha256")
+        == "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+        and baseline.get("risk_policy_sha256")
+        == "0c2f0bb167ac63b9d6deb776eaaf6181fb2c78402cb1f944b78f23ce16ef0e59"
         and baseline.get("secret_values_included") is False
     )
     if not fixed_truth:
@@ -2406,8 +2474,8 @@ def _verify_preserved_validation_local_truth(
         or not binding.dedicated
         or binding.account_hash != lifecycle.get("account_hash")
         or not isinstance(expected_evidence, list)
-        or len(expected_evidence) != 3
-        or len(intents) != 3
+        or len(expected_evidence) != 4
+        or len(intents) != 4
     ):
         raise CliBlocked(
             "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
@@ -2418,6 +2486,11 @@ def _verify_preserved_validation_local_truth(
         for item in expected_evidence
         if isinstance(item, Mapping)
     }
+    if len(expected_by_role) != 4:
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+            "the pinned preserved-validation intent roles are invalid",
+        )
     actual_by_role: dict[str, dict[str, object]] = {}
     for stored in intents:
         roles = tuple(
@@ -2425,7 +2498,21 @@ def _verify_preserved_validation_local_truth(
             for reason in stored.candidate.reason_codes
             if reason in {"nonmarketable_probe", "fillable_entry", "owned_exit"}
         )
-        if len(roles) != 1 or roles[0] in actual_by_role:
+        if len(roles) != 1:
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                "the local preserved-validation intent roles are invalid",
+            )
+        role = roles[0]
+        if (
+            role == "owned_exit"
+            and stored.state.value == "rejected"
+            and stored.submission_attempts == 0
+            and stored.broker_order_id is None
+            and stored.last_error_code == "broker_confirmed_never_submitted"
+        ):
+            role = "owned_exit_zero_submit"
+        if role in actual_by_role:
             raise CliBlocked(
                 "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
                 "the local preserved-validation intent roles are invalid",
@@ -2436,7 +2523,7 @@ def _verify_preserved_validation_local_truth(
             if stored.broker_order_id is None
             else hashlib.sha256(stored.broker_order_id.encode("utf-8")).hexdigest()
         )
-        actual_by_role[roles[0]] = {
+        actual = {
             "intent_id": intent.intent_id,
             "client_order_id": intent.client_order_id,
             "symbol": intent.symbol,
@@ -2448,6 +2535,12 @@ def _verify_preserved_validation_local_truth(
             "terminal_state": stored.state.value,
             "broker_order_identity_sha256": broker_identity_sha256,
         }
+        if role == "owned_exit_zero_submit":
+            actual["submission_attempts"] = stored.submission_attempts
+            actual["broker_order_confirmed_absent"] = (
+                stored.last_error_code == "broker_confirmed_never_submitted"
+            )
+        actual_by_role[role] = actual
     if set(actual_by_role) != set(expected_by_role):
         raise CliBlocked(
             "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
@@ -2456,11 +2549,33 @@ def _verify_preserved_validation_local_truth(
     for role, actual in actual_by_role.items():
         expected = expected_by_role[role]
         broker_identity = expected.get("broker_order_identity")
-        if not isinstance(broker_identity, Mapping):
+        zero_submit = role == "owned_exit_zero_submit"
+        if zero_submit:
+            if (
+                broker_identity is not None
+                or expected.get("submission_attempts") != 0
+                or expected.get("broker_order_confirmed_absent") is not True
+            ):
+                raise CliBlocked(
+                    "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                    "the zero-submit broker-absence proof is invalid",
+                )
+            broker_identity_sha256 = None
+        elif not isinstance(broker_identity, Mapping):
             raise CliBlocked(
                 "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
                 "the preserved broker identity proof is invalid",
             )
+        else:
+            broker_identity_sha256 = broker_identity.get("sha256")
+            if (
+                not isinstance(broker_identity_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", broker_identity_sha256) is None
+            ):
+                raise CliBlocked(
+                    "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                    "the preserved broker identity proof is invalid",
+                )
         expected_values = {
             "intent_id": expected.get("intent_id"),
             "client_order_id": expected.get("client_order_id"),
@@ -2471,8 +2586,11 @@ def _verify_preserved_validation_local_truth(
             "quantity": expected.get("quantity"),
             "notional": expected.get("notional"),
             "terminal_state": expected.get("terminal_state"),
-            "broker_order_identity_sha256": broker_identity.get("sha256"),
+            "broker_order_identity_sha256": broker_identity_sha256,
         }
+        if zero_submit:
+            expected_values["submission_attempts"] = 0
+            expected_values["broker_order_confirmed_absent"] = True
         if actual != expected_values:
             raise CliBlocked(
                 "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
@@ -2522,7 +2640,7 @@ def _command_verify_preserved_validation(args: argparse.Namespace) -> int:
 
     bundle = _load_pinned_preserved_validation_artifacts()
     documents = bundle["documents"]
-    lifecycle = documents["artifacts/audits/post_rebuild_paper_lifecycle.json"]
+    lifecycle = documents[PRESERVED_PAPER_LIFECYCLE_PATH]
     database = Path(args.state_root).resolve() / "core.sqlite3"
     if database.is_symlink() or not database.is_file():
         raise CliBlocked(
@@ -3125,7 +3243,11 @@ def _owner_recovery_plan(
 
     if not dedicated_account:
         blocked("the enrolled paper account is not dedicated")
-    if getattr(store, "freeze_reason", None) != "paper_validation_failed_safe":
+    freeze_reason = getattr(store, "freeze_reason", None)
+    if freeze_reason not in {
+        "paper_validation_failed_safe",
+        "dispatch_risk_rejected",
+    }:
         blocked("the exact recoverable validation freeze is not active")
     if not store.integrity_check():
         blocked("the durable store integrity check did not pass")
@@ -3152,7 +3274,7 @@ def _owner_recovery_plan(
 
     intents = store.list_intents(run_id=selected_run)
     roles = {"nonmarketable_probe", "fillable_entry", "owned_exit"}
-    by_role: dict[str, object] = {}
+    by_role: dict[str, list[object]] = {role: [] for role in roles}
     for stored in intents:
         matched = roles.intersection(stored.candidate.reason_codes)
         if (
@@ -3168,14 +3290,15 @@ def _owner_recovery_plan(
         ):
             blocked("a durable intent is outside the fixed validation identity")
         role = next(iter(matched))
-        if role in by_role:
-            blocked("the run contains duplicate role intents")
-        by_role[role] = stored
+        by_role[role].append(stored)
 
-    if set(by_role) != {"nonmarketable_probe", "fillable_entry"}:
+    if (
+        len(by_role["nonmarketable_probe"]) != 1
+        or len(by_role["fillable_entry"]) != 1
+    ):
         blocked("the run is not exactly a canceled probe followed by one filled entry")
-    probe = by_role["nonmarketable_probe"]
-    entry = by_role["fillable_entry"]
+    probe = by_role["nonmarketable_probe"][0]
+    entry = by_role["fillable_entry"][0]
     if (
         probe.intent.side is not OrderSide.BUY
         or probe.intent.purpose is not OrderPurpose.ENTRY
@@ -3197,6 +3320,89 @@ def _owner_recovery_plan(
         or entry.broker_order_id is None
     ):
         blocked("the entry is not one bounded, filled validation order")
+
+    exit_intents = by_role["owned_exit"]
+    if len(exit_intents) > 3:
+        blocked("too many zero-submit owner-recovery attempts exist")
+    latest_exit = exit_intents[-1] if exit_intents else None
+    for abandoned in exit_intents[:-1]:
+        if not (
+            abandoned.intent.side is OrderSide.SELL
+            and abandoned.intent.purpose is OrderPurpose.EXIT
+            and abandoned.intent.order_type is OrderType.MARKET
+            and abandoned.intent.quantity is not None
+            and abandoned.state is OrderState.REJECTED
+            and abandoned.submission_attempts == 0
+            and abandoned.broker_order_id is None
+            and abandoned.last_error_code == "broker_confirmed_never_submitted"
+            and abandoned.approval_snapshot.get("emergency_cleanup") is True
+        ):
+            blocked("an earlier owner-recovery exit is not a confirmed zero-submit attempt")
+    if latest_exit is not None:
+        if not (
+            latest_exit.intent.side is OrderSide.SELL
+            and latest_exit.intent.purpose is OrderPurpose.EXIT
+            and latest_exit.intent.order_type is OrderType.MARKET
+            and latest_exit.intent.quantity is not None
+            and latest_exit.submission_attempts == 0
+            and latest_exit.broker_order_id is None
+            and latest_exit.approval_snapshot.get("emergency_cleanup") is True
+        ):
+            blocked("the latest owner-recovery exit is outside zero-submit bounds")
+        if latest_exit.state is OrderState.PERSISTED:
+            if freeze_reason != "dispatch_risk_rejected":
+                blocked("a persisted recovery exit lacks the exact dispatch freeze")
+            dispatch_blocks = [
+                event
+                for event in store.audit_events("dispatch_blocked")
+                if event.run_id == selected_run
+                and event.details.get("intent_id") == latest_exit.intent.intent_id
+            ]
+            recovery_failures = [
+                event
+                for event in store.audit_events(
+                    "paper_validation_owner_recovery_failed_safe"
+                )
+                if event.run_id == selected_run
+            ]
+            if (
+                not dispatch_blocks
+                or dispatch_blocks[-1].details.get("reason")
+                != "dispatch_risk_rejected"
+                or tuple(dispatch_blocks[-1].details.get("reason_codes", ()))
+                != ("quote_stale",)
+                or not recovery_failures
+                or recovery_failures[-1].details.get("error_type")
+                != "ExecutionFrozen"
+            ):
+                blocked("the persisted recovery exit lacks exact stale-quote evidence")
+            absence = Reconciler(store=store, broker=broker).reconcile_intent(
+                latest_exit.intent.intent_id
+            )
+            if not absence.confirmed_absent:
+                blocked("the persisted recovery exit is not broker-confirmed absent")
+            try:
+                store._terminalize_zero_submit_validation_intent(
+                    latest_exit.intent.intent_id
+                )
+            except Exception:
+                blocked("the broker-absent recovery exit could not be terminalized")
+            store.append_audit(
+                "paper_validation_owner_recovery_zero_submit_terminalized",
+                selected_run,
+                {
+                    "intent_id": latest_exit.intent.intent_id,
+                    "broker_order_confirmed_absent": True,
+                    "submission_attempts": 0,
+                    "unowned_objects_modified": 0,
+                },
+            )
+        elif not (
+            latest_exit.state is OrderState.REJECTED
+            and latest_exit.last_error_code == "broker_confirmed_never_submitted"
+        ):
+            blocked("the latest owner-recovery exit is not safely retryable")
+
     if any(
         stored.state not in TERMINAL_ORDER_STATES for stored in store.list_intents()
     ):
@@ -3209,6 +3415,12 @@ def _owner_recovery_plan(
     entry_filled = store.recorded_fill_quantity(entry.intent.client_order_id)
     if owned_quantity <= 0 or entry_filled != owned_quantity:
         blocked("the filled entry does not equal the run-owned quantity")
+    if any(
+        stored.intent.quantity != owned_quantity
+        or stored.approval_snapshot.get("emergency_cleanup") is not True
+        for stored in exit_intents
+    ):
+        blocked("a recovery exit differs from the exact run-owned quantity")
 
     coordinates = {
         (stored.intent.run_id, stored.intent.symbol)
@@ -3271,6 +3483,7 @@ def _owner_recovery_plan(
         "owned_quantity": owned_quantity,
         "maximum_notional": entry.intent.notional,
         "entry_intent_id": entry.intent.intent_id,
+        "owned_exit_retry_count": len(exit_intents),
         "failed_audit_event_id": failures[-1].event_id,
     }
 
@@ -3366,6 +3579,12 @@ def _run_paper_execution_recovery_after_rotation(
             expected_account_id=binding.account_id,
             dedicated_account=True,
             arm_ttl=timedelta(seconds=args.ttl_seconds),
+            # Provider account/clock/asset/order/position reads are repeated
+            # immediately before the exact-owner SELL.  Keep the source event
+            # freshness check at five seconds above, while allowing a bounded
+            # ten-second local observation-to-dispatch window for that
+            # read-only verification latency.
+            max_quote_age=timedelta(seconds=10),
         )
         guard = PaperSafetyGuard(config, store, process_nonce=process_nonce)
         lease = SQLiteLease(
@@ -4155,14 +4374,54 @@ def _clear_recovered_validation_freeze(
     store: object,
     *,
     completed_at_utc: datetime,
+    run_id: str | None = None,
 ) -> tuple[str | None, bool]:
     """Clear only the failed lifecycle's exact freeze after restart proof."""
 
-    prior_freeze_reason = store.freeze_reason
-    if prior_freeze_reason != "paper_validation_failed_safe":
+    prior_freeze_reason, freeze_updated_at_utc = store.freeze_state
+    clearable_reason = prior_freeze_reason == "paper_validation_failed_safe"
+    if prior_freeze_reason == "dispatch_risk_rejected" and run_id is not None:
+        terminalized = [
+            event
+            for event in store.audit_events(
+                "paper_validation_owner_recovery_zero_submit_terminalized"
+            )
+            if event.run_id == run_id
+            and event.details.get("broker_order_confirmed_absent") is True
+            and event.details.get("submission_attempts") == 0
+            and event.details.get("unowned_objects_modified") == 0
+        ]
+        recovery_failures = [
+            event
+            for event in store.audit_events(
+                "paper_validation_owner_recovery_failed_safe"
+            )
+            if event.run_id == run_id
+            and event.details.get("error_type") == "ExecutionFrozen"
+            and event.details.get("unowned_objects_modified") == 0
+        ]
+        blocked_intent_id = (
+            None if not terminalized else terminalized[-1].details.get("intent_id")
+        )
+        dispatch_blocks = [
+            event
+            for event in store.audit_events("dispatch_blocked")
+            if event.run_id == run_id
+            and event.details.get("intent_id") == blocked_intent_id
+            and event.details.get("reason") == "dispatch_risk_rejected"
+            and tuple(event.details.get("reason_codes", ())) == ("quote_stale",)
+        ]
+        clearable_reason = bool(
+            terminalized
+            and recovery_failures
+            and dispatch_blocks
+            and dispatch_blocks[-1].occurred_at_utc == freeze_updated_at_utc
+        )
+    if not clearable_reason:
         return prior_freeze_reason, False
-    cleared = store.unfreeze_if_reason(
-        "paper_validation_failed_safe",
+    cleared = store.unfreeze_if_state(
+        prior_freeze_reason,
+        freeze_updated_at_utc,
         "paper_execution_path_validated",
         now_utc=completed_at_utc,
     )
@@ -4267,6 +4526,7 @@ def _command_validate_restart(args: argparse.Namespace) -> int:
             _clear_recovered_validation_freeze(
                 store,
                 completed_at_utc=completed_at,
+                run_id=args.run_id,
             )
         )
         evidence = {

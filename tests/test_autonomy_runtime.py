@@ -28,6 +28,8 @@ from alpaca_bot.autonomy_runtime import (
     AutonomyOwnedResearchWorkflowInvoker,
     FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
+    PRESERVED_PAPER_VALIDATION_RUN_ID,
+    SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionPhaseRunner,
     TrustedPhaseResult,
     TrustedRuntimeError,
@@ -259,7 +261,7 @@ def flat_control_plane_recovery_observation() -> dict[str, object]:
 def preserved_validation() -> dict[str, object]:
     return {
         "status": "PRESERVED_PAPER_EXECUTION_PATH_VERIFIED",
-        "run_id": "pval_20260721T135314Z_09802ddd8d06",
+        "run_id": PRESERVED_PAPER_VALIDATION_RUN_ID,
         "paper_host": PAPER_HOST,
         "artifact_bundle_sha256": "c" * 64,
         "local_truth_sha256": "d" * 64,
@@ -818,7 +820,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
             for row in document[group]
         ]
-        for relative in (manifest_relative, *bound_paths):
+        amendment_relative = Path(SOURCE_BINDING_AMENDMENT_MANIFEST)
+        effective_runtime_source = Path("alpaca_bot/autonomy_runtime.py")
+        for relative in (
+            manifest_relative,
+            amendment_relative,
+            effective_runtime_source,
+            *bound_paths,
+        ):
             target = copied_root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.repo / relative, target)

@@ -859,6 +859,52 @@ class CoreStore:
             )
         return cleared
 
+    def unfreeze_if_state(
+        self,
+        expected_freeze_reason: str,
+        expected_updated_at_utc: datetime,
+        reason: str,
+        *,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Atomically clear only the exact freeze snapshot that was verified."""
+
+        require_identifier(expected_freeze_reason, "expected freeze reason")
+        expected_updated = require_utc(
+            expected_updated_at_utc, "expected_updated_at_utc"
+        )
+        require_identifier(reason, "unfreeze reason")
+        now = require_utc(now_utc or utc_now(), "now_utc")
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE system_state
+                SET frozen = 0, reason = NULL, updated_at_utc = ?
+                WHERE singleton = 1
+                  AND frozen = 1
+                  AND reason = ?
+                  AND updated_at_utc = ?
+                """,
+                (
+                    _to_db_time(now),
+                    expected_freeze_reason,
+                    _to_db_time(expected_updated),
+                ),
+            )
+            cleared = cursor.rowcount == 1
+        if cleared:
+            self.append_audit(
+                "execution_unfrozen",
+                None,
+                {
+                    "reason": reason,
+                    "cleared_freeze_reason": expected_freeze_reason,
+                    "cleared_freeze_updated_at_utc": expected_updated,
+                },
+                occurred_at_utc=now,
+            )
+        return cleared
+
     @property
     def is_frozen(self) -> bool:
         row = self._fetchone("SELECT frozen FROM system_state WHERE singleton = 1")
@@ -868,6 +914,16 @@ class CoreStore:
     def freeze_reason(self) -> str | None:
         row = self._fetchone("SELECT reason FROM system_state WHERE singleton = 1")
         return row["reason"]
+
+    @property
+    def freeze_state(self) -> tuple[str | None, datetime]:
+        """Return the reason and update instant from one durable snapshot."""
+
+        row = self._fetchone(
+            "SELECT frozen, reason, updated_at_utc FROM system_state WHERE singleton = 1"
+        )
+        reason = row["reason"] if bool(row["frozen"]) else None
+        return reason, _from_db_time(row["updated_at_utc"])
 
     # ---- transactional intent and outbox -----------------------------------
 

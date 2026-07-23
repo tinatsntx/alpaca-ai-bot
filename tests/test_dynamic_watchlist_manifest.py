@@ -5,6 +5,13 @@ import json
 from pathlib import Path
 import unittest
 
+from alpaca_bot.autonomy_runtime import (
+    PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256,
+    PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
+    load_frozen_strategy_manifest_binding,
+    load_production_runtime_v9_binding,
+)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "artifacts" / "research" / "dynamic_catalyst_watchlist_v10_manifest.json"
@@ -112,22 +119,28 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         self.assertEqual({".env", "x application.txt"}, set(private["excluded_paths"]))
 
     def test_sealed_v1_and_v9_sources_still_match_their_manifests(self) -> None:
-        v1 = json.loads(
-            (ROOT / "artifacts" / "research" / "strategy_specification_v1_manifest.json").read_text(
-                encoding="utf-8"
-            )
+        v1_path = (
+            ROOT
+            / "artifacts"
+            / "research"
+            / "strategy_specification_v1_manifest.json"
         )
-        v9 = json.loads(
-            (ROOT / "artifacts" / "baselines" / "production_paper_runtime_v9_manifest.json").read_text(
-                encoding="utf-8"
-            )
+        v9_path = (
+            ROOT
+            / "artifacts"
+            / "baselines"
+            / "production_paper_runtime_v9_manifest.json"
         )
-        for binding in (*v1["source_bindings"], *v9["file_bindings"]):
-            with self.subTest(path=binding["path"]):
-                self.assertEqual(
-                    binding["sha256"],
-                    hashlib.sha256((ROOT / binding["path"]).read_bytes()).hexdigest(),
-                )
+        self.assertEqual(
+            PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
+            hashlib.sha256(v1_path.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
+            PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256,
+            hashlib.sha256(v9_path.read_bytes()).hexdigest(),
+        )
+        load_frozen_strategy_manifest_binding(repository_root=ROOT)
+        load_production_runtime_v9_binding(repository_root=ROOT)
 
 
 if __name__ == "__main__":

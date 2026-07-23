@@ -845,7 +845,7 @@ class CliTests(unittest.TestCase):
     ) -> None:
         bundle = cli._load_pinned_preserved_validation_artifacts()
         self.assertEqual(
-            "20bde9421b170453caafe62418664e5f85cf9e2e8f4be7a4640e0c2980ca5c32",
+            "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
             bundle["artifact_bundle_sha256"],
         )
         copied_root = Path(self.temp.name) / "tampered-repository"
@@ -854,7 +854,7 @@ class CliTests(unittest.TestCase):
             destination = copied_root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
-        target = copied_root / "artifacts" / "paper-runs" / "validated.json"
+        target = copied_root / cli.PRESERVED_PAPER_VALIDATED_PATH
         target.write_bytes(target.read_bytes() + b" ")
         with self.assertRaises(cli.CliBlocked) as raised:
             cli._load_pinned_preserved_validation_artifacts(copied_root)
@@ -890,7 +890,7 @@ class CliTests(unittest.TestCase):
             "_load_pinned_preserved_validation_artifacts",
             return_value={
                 "documents": {
-                    "artifacts/audits/post_rebuild_paper_lifecycle.json": lifecycle
+                    cli.PRESERVED_PAPER_LIFECYCLE_PATH: lifecycle
                 },
                 "artifact_bundle_sha256": "a" * 64,
             },

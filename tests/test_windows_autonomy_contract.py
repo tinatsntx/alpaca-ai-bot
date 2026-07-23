@@ -113,6 +113,13 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         text = (AUTONOMY_OPS / "Invoke-AutonomyPhase.ps1").read_text(encoding="utf-8")
         self.assertIn("Select-Object -Skip 20", text)
         self.assertIn("Remove-Item -LiteralPath", text)
+        self.assertIn("$savedErrorActionPreference = $ErrorActionPreference", text)
+        self.assertIn('$ErrorActionPreference = "Continue"', text)
+        self.assertIn("$phaseExit = $LASTEXITCODE", text)
+        self.assertIn(
+            "$ErrorActionPreference = $savedErrorActionPreference",
+            text,
+        )
         self.assertNotIn("--evidence-file", text)
         self.assertNotIn("inbox", text.lower())
         self.assertNotIn("Get-Content", text)

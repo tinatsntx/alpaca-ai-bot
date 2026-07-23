@@ -606,6 +606,52 @@ class PaperExecutionValidationTests(unittest.TestCase):
             exit_bundle.store.owned_quantity(exit_bundle.authority.run_id, "SPY"),
         )
 
+    def test_confirmed_zero_submit_cleanup_can_use_one_new_durable_identity(self) -> None:
+        bundle = self.make_bundle()
+        self.submit_and_cancel_probe(bundle)
+        entry = bundle.session.submit_fillable_entry(notional=Decimal("10"))
+        entry_fill = bundle.broker.fill_order(
+            entry.stored.intent.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        bundle.session.observe_trade_update(entry.stored.intent.intent_id, entry_fill)
+        bundle.session.reconcile_intent(entry.stored.intent.intent_id)
+        bundle.store.freeze("paper_validation_failed_safe", now_utc=NOW)
+        bundle.session.arm_token = "invalid-expired-cleanup-token"
+
+        with patch.object(
+            bundle.session.executor,
+            "submit_intent",
+            side_effect=ExecutionFrozen("injected pre-submit stop"),
+        ):
+            with self.assertRaises(ExecutionFrozen):
+                bundle.session.submit_owned_exit()
+
+        first_exit = next(
+            stored
+            for stored in bundle.store.list_intents(run_id=bundle.authority.run_id)
+            if "owned_exit" in stored.candidate.reason_codes
+        )
+        self.assertEqual(OrderState.PERSISTED, first_exit.state)
+        self.assertEqual(0, first_exit.submission_attempts)
+        self.assertIsNone(first_exit.broker_order_id)
+        bundle.store._terminalize_zero_submit_validation_intent(
+            first_exit.intent.intent_id,
+            occurred_at_utc=NOW,
+        )
+
+        retry = bundle.session.submit_owned_exit()
+        self.assertNotEqual(first_exit.intent.intent_id, retry.stored.intent.intent_id)
+        self.assertEqual(OrderState.NEW, retry.stored.state)
+        self.assertEqual(
+            1,
+            bundle.broker.submission_history.count(
+                retry.stored.intent.client_order_id
+            ),
+        )
+        self.assertEqual(Decimal("0.1"), retry.stored.intent.quantity)
+
     def test_stale_quote_disconnects_and_unknown_updates_fail_closed(self) -> None:
         stale = self.make_bundle(
             quote_source=StaticValidationQuoteSource(

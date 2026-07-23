@@ -48,8 +48,18 @@ $arguments = @(
 
 Push-Location -LiteralPath $repoRoot
 try {
-    & $python @arguments 2>&1 | Tee-Object -FilePath $logPath
-    $phaseExit = $LASTEXITCODE
+    # Windows PowerShell 5.1 wraps native stderr as a non-native ErrorRecord
+    # after 2>&1.  Provider SDK diagnostics are expected to be handled by the
+    # Python stream supervisor; they must not terminate this wrapper before
+    # the Python process can return its real exit code.
+    $savedErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $python @arguments 2>&1 | Tee-Object -FilePath $logPath
+        $phaseExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorActionPreference
+    }
 } finally {
     Pop-Location
 }

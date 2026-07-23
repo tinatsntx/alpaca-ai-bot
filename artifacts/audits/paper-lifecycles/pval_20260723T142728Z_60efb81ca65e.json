@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "status": "VALIDATED",
+  "historical_paper_execution": "USER_CONFIRMED",
+  "post_rebuild_paper_execution": "VALIDATED",
+  "paper_execution_infrastructure": "OPERATIONAL",
+  "adaptive_champion": "NO_TRADE",
+  "strategy_edge": "NO_EDGE_CLAIM",
+  "live_money_execution": "FORBIDDEN",
+  "run_id": "pval_20260723T142728Z_60efb81ca65e",
+  "completed_at_utc": "2026-07-23T15:16:00.655267Z",
+  "paper_host": "https://paper-api.alpaca.markets",
+  "account_hash": "4e1c22f98492",
+  "account_suffix": "9776",
+  "symbol": "SPY",
+  "maximum_notional": "10.00",
+  "flat": true,
+  "owned_open_orders": 0,
+  "owned_position_quantity": "0",
+  "unresolved_intents": 0,
+  "unowned_objects_modified": 0,
+  "intent_states": {
+    "nonmarketable_probe": "canceled",
+    "fillable_entry": "filled",
+    "owned_exit": "filled"
+  },
+  "recovery_intent_states": {
+    "owned_exit_zero_submit": "rejected"
+  },
+  "intent_evidence": [
+    {
+      "broker_order_identity": {
+        "sha256": "a47a7114d4d895090363521ed46ad3311a8861188a5850c7a52554c543a0e59f",
+        "suffix": "c9aa"
+      },
+      "client_order_id": "AAB4:47603b:b1f5a6:4b78f22c:8c734ad8e699:0",
+      "intent_id": "intent_e6a668626ff7b54546715ac7",
+      "notional": null,
+      "order_type": "limit",
+      "purpose": "entry",
+      "quantity": "0.003382",
+      "role": "nonmarketable_probe",
+      "side": "buy",
+      "symbol": "SPY",
+      "terminal_state": "canceled"
+    },
+    {
+      "broker_order_identity": {
+        "sha256": "bfd5d79f616995199393b87977a236f446e9e341061cda5d3092337992c05950",
+        "suffix": "572b"
+      },
+      "client_order_id": "AAB4:47603b:b1f5a6:4b78f22c:9c94f17fb457:0",
+      "intent_id": "intent_f8d9b75abc6a828560c0c8cf",
+      "notional": "10.00",
+      "order_type": "market",
+      "purpose": "entry",
+      "quantity": null,
+      "role": "fillable_entry",
+      "side": "buy",
+      "symbol": "SPY",
+      "terminal_state": "filled"
+    },
+    {
+      "broker_order_identity": null,
+      "client_order_id": "AAB4:47603b:b1f5a6:4b78f22c:6b7890bbf3e7:0",
+      "intent_id": "intent_35e1891d589f1d83ae58bf67",
+      "notional": null,
+      "order_type": "market",
+      "purpose": "exit",
+      "quantity": "0.013516146",
+      "role": "owned_exit_zero_submit",
+      "side": "sell",
+      "symbol": "SPY",
+      "terminal_state": "rejected",
+      "submission_attempts": 0,
+      "broker_order_confirmed_absent": true
+    },
+    {
+      "broker_order_identity": {
+        "sha256": "71986e4ad33611627c0594734da87e01d1955b0b45a3021d5be0b9ad703bcb45",
+        "suffix": "a64d"
+      },
+      "client_order_id": "AAB4:47603b:b1f5a6:4b78f22c:0946dd917175:0",
+      "intent_id": "intent_c4854a18b6080ecb5fea7a18",
+      "notional": null,
+      "order_type": "market",
+      "purpose": "exit",
+      "quantity": "0.013516146",
+      "role": "owned_exit",
+      "side": "sell",
+      "symbol": "SPY",
+      "terminal_state": "filled"
+    }
+  ],
+  "preflight_event_id": "ae_1b15ff2ac5196d66c38a7e4e",
+  "trade_update_event_ids": [
+    "trade_update_ab50414e96c42754ae016a22",
+    "trade_update_7b3c28c341cd3c9fb4a6ad18",
+    "trade_update_21381cad596cd5a1fdab9d32"
+  ],
+  "trade_update_connection_count": 1,
+  "provider_lifecycle_completed_at_utc": "2026-07-23T15:15:14.653039+00:00",
+  "prior_lifecycle_process_id": 46884,
+  "restart_process_id": 21724,
+  "restart_reconciliation_reason_codes": [],
+  "prior_freeze_reason": "dispatch_risk_rejected",
+  "validation_freeze_cleared": true,
+  "current_freeze_reason": null,
+  "zero_submit_recovery_preserved": true,
+  "secret_values_included": false
+}

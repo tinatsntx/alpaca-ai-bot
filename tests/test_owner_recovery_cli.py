@@ -51,7 +51,11 @@ class OwnerRecoveryCliTests(unittest.TestCase):
             code = cli.main(("--state-root", str(self.root / "runtime"), *arguments))
         return code, json.loads(output.getvalue())
 
-    def _failed_owned_run(self):  # noqa: ANN202
+    def _failed_owned_run(
+        self,
+        *,
+        with_zero_submit_recovery_exit: bool = False,
+    ):  # noqa: ANN202
         store = CoreStore(":memory:")
         self.addCleanup(store.close)
         AccountEnrollmentManager(
@@ -146,6 +150,42 @@ class OwnerRecoveryCliTests(unittest.TestCase):
             },
             occurred_at_utc=NOW,
         )
+        if with_zero_submit_recovery_exit:
+            session.arm_token = "invalid-expired-cleanup-token"
+            with patch.object(
+                session.executor,
+                "submit_intent",
+                side_effect=RuntimeError("injected stale quote before broker submit"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    session.submit_owned_exit()
+            recovery_exit = next(
+                stored
+                for stored in store.list_intents(run_id=run_id)
+                if "owned_exit" in stored.candidate.reason_codes
+            )
+            store.freeze("dispatch_risk_rejected", now_utc=NOW)
+            store.append_audit(
+                "dispatch_blocked",
+                run_id,
+                {
+                    "intent_id": recovery_exit.intent.intent_id,
+                    "reason": "dispatch_risk_rejected",
+                    "reason_codes": ("quote_stale",),
+                },
+                occurred_at_utc=NOW,
+            )
+            store.append_audit(
+                "paper_validation_owner_recovery_failed_safe",
+                run_id,
+                {
+                    "error_type": "ExecutionFrozen",
+                    "exact_run_id": run_id,
+                    "requested_quantity": "0.1",
+                    "unowned_objects_modified": 0,
+                },
+                occurred_at_utc=NOW,
+            )
         return store, broker, run_id, failure.event_id
 
     def test_rotation_gate_precedes_owner_recovery_composition(self) -> None:
@@ -216,6 +256,35 @@ class OwnerRecoveryCliTests(unittest.TestCase):
         self.assertEqual(prior_cancels, broker.cancel_history)
         self.assertEqual(2, len(broker.submission_history))
 
+    def test_plan_terminalizes_only_broker_absent_zero_submit_recovery_exit(
+        self,
+    ) -> None:
+        store, broker, run_id, _failure_event_id = self._failed_owned_run(
+            with_zero_submit_recovery_exit=True
+        )
+        prior_cancels = list(broker.cancel_history)
+
+        plan = cli._owner_recovery_plan(
+            store,
+            broker,
+            run_id=run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        exits = [
+            stored
+            for stored in store.list_intents(run_id=run_id)
+            if "owned_exit" in stored.candidate.reason_codes
+        ]
+        self.assertEqual(1, len(exits))
+        self.assertEqual("rejected", exits[0].state.value)
+        self.assertEqual(0, exits[0].submission_attempts)
+        self.assertIsNone(exits[0].broker_order_id)
+        self.assertEqual("broker_confirmed_never_submitted", exits[0].last_error_code)
+        self.assertEqual(1, plan["owned_exit_retry_count"])
+        self.assertEqual(prior_cancels, broker.cancel_history)
+
     def test_plan_refuses_any_open_order_without_canceling_it(self) -> None:
         store, broker, run_id, _failure_event_id = self._failed_owned_run()
         prior_cancels = list(broker.cancel_history)
@@ -263,6 +332,25 @@ class OwnerRecoveryCliTests(unittest.TestCase):
         self.assertTrue(cleared)
         self.assertIsNone(exact.freeze_reason)
 
+        recovered, broker, run_id, _failure_event_id = self._failed_owned_run(
+            with_zero_submit_recovery_exit=True
+        )
+        cli._owner_recovery_plan(
+            recovered,
+            broker,
+            run_id=run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        prior, cleared = cli._clear_recovered_validation_freeze(
+            recovered,
+            completed_at_utc=NOW + timedelta(seconds=1),
+            run_id=run_id,
+        )
+        self.assertEqual("dispatch_risk_rejected", prior)
+        self.assertTrue(cleared)
+        self.assertIsNone(recovered.freeze_reason)
+
         unrelated = CoreStore(":memory:")
         self.addCleanup(unrelated.close)
         unrelated.freeze("operator_kill_switch", now_utc=NOW)
@@ -273,6 +361,60 @@ class OwnerRecoveryCliTests(unittest.TestCase):
         self.assertEqual("operator_kill_switch", prior)
         self.assertFalse(cleared)
         self.assertEqual("operator_kill_switch", unrelated.freeze_reason)
+
+        newer_unrelated, newer_broker, older_run_id, _failure_event_id = (
+            self._failed_owned_run(with_zero_submit_recovery_exit=True)
+        )
+        cli._owner_recovery_plan(
+            newer_unrelated,
+            newer_broker,
+            run_id=older_run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        newer_unrelated.freeze(
+            "dispatch_risk_rejected",
+            now_utc=NOW + timedelta(milliseconds=1),
+        )
+        prior, cleared = cli._clear_recovered_validation_freeze(
+            newer_unrelated,
+            completed_at_utc=NOW + timedelta(seconds=1),
+            run_id=older_run_id,
+        )
+        self.assertEqual("dispatch_risk_rejected", prior)
+        self.assertFalse(cleared)
+        self.assertEqual("dispatch_risk_rejected", newer_unrelated.freeze_reason)
+
+    def test_new_validation_audit_cannot_overwrite_the_pinned_baseline(self) -> None:
+        payload = {
+            "run_id": "pval_new_account_validation",
+            "intent_states": {
+                "nonmarketable_probe": "canceled",
+                "fillable_entry": "filled",
+                "owned_exit": "filled",
+            },
+            "paper_host": PAPER_TRADING_HOST,
+            "account_suffix": "1234",
+            "account_hash": "a" * 12,
+            "symbol": "SPY",
+            "maximum_notional": "10.00",
+            "completed_at_utc": NOW,
+            "sanitized_commands": [],
+            "secret_values_included": False,
+        }
+        pinned = (
+            self.root
+            / "artifacts"
+            / "audits"
+            / "post_rebuild_paper_lifecycle.json"
+        )
+        with patch.object(cli, "REPOSITORY_ROOT", self.root):
+            markdown_path, json_path = cli._write_validated_paper_audit(payload)
+
+        self.assertFalse(pinned.exists())
+        self.assertEqual("paper-lifecycles", json_path.parent.name)
+        self.assertEqual(json_path.stem, markdown_path.stem)
+        self.assertIn(payload["run_id"], json_path.name)
 
 
 if __name__ == "__main__":

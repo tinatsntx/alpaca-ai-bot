@@ -62,6 +62,11 @@ class RepositoryPreflightTests(unittest.TestCase):
         for path in (
             "artifacts/audits/dynamic_universe_gap_scanner_audit.json",
             "artifacts/audits/dynamic_universe_gap_scanner_audit.md",
+            "artifacts/audits/paper-lifecycles/pval_20260723T142728Z_60efb81ca65e.json",
+            "artifacts/baselines/paper_execution_validated_20260723.json",
+            "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723.json",
+            "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json",
+            "artifacts/reconciliation/offline_status_20260723_pval_60efb81ca65e.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
             "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
@@ -72,6 +77,11 @@ class RepositoryPreflightTests(unittest.TestCase):
                 self.assertFalse(is_private_path(path))
         self.assertTrue(
             is_private_path("artifacts/baselines/unreviewed_runtime_payload.json")
+        )
+        self.assertTrue(
+            is_private_path(
+                "artifacts/audits/paper-lifecycles/unreviewed-lifecycle.json"
+            )
         )
 
     def test_private_files_are_excluded_without_reading_values(self) -> None:

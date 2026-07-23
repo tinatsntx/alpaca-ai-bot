@@ -1,0 +1,99 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v1",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260723",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approved_at_utc": "2026-07-23T15:57:56.5818153Z",
+  "approval_origin": "HUMAN_AUTHORIZED_FULLY_AUTONOMOUS_PAPER",
+  "reason": "BIND_JULY_23_VALIDATED_DEDICATED_PAPER_ACCOUNT_WITHOUT_REWRITING_FROZEN_STRATEGY_V1_OR_RUNTIME_V9",
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "FROZEN_STRATEGY_AND_PERCENTAGE_RISK_GATES_ONLY",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/cli.py",
+      "prior_length_bytes": 184401,
+      "prior_sha256": "766082fb1a08e6aacb5a7e26aa5cf528443aa46ab824ed7b5f24a9fbae729ba6",
+      "effective_length_bytes": 195329,
+      "effective_sha256": "eea560b59212dafd40fd4f0348b4768981fc151c4bc66876df528246f8ed7be4",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_cli.py",
+      "prior_length_bytes": 54051,
+      "prior_sha256": "380a72a9a96bd8275775f270795cea7ec21a73e57d1598cfd36729c9e1a78f04",
+      "effective_length_bytes": 54022,
+      "effective_sha256": "9d3c4d11896eb4584294de295ed1e6121d2aee12dd7faf295dd5529f23510f8f",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_strategy_manifest.py",
+      "prior_length_bytes": 2574,
+      "prior_sha256": "d04f3fcc690fa539f0c7d69885b5816640b55fccc7a37ff56b7b74cac8905cfa",
+      "effective_length_bytes": 2566,
+      "effective_sha256": "528ded59648ceb6cfcc8e8b19a953f8e5f5897aa31895e25d4e5ebf13ac83d55",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 145269,
+      "prior_sha256": "77708c47c64621189d412385adb9977813f31596dc6a7a2a20e71dd89f6fa20f",
+      "effective_length_bytes": 156875,
+      "effective_sha256": "9b8669c8f6f49b6176289a724df56306fad824b7767c8010e339c54557b7dd07",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "0ad0e667b9601da58acfea3b0dd6b377b1aabffa81c8d709f8be42516f8ef1c1",
+    "content_address": "sha256:0ad0e667b9601da58acfea3b0dd6b377b1aabffa81c8d709f8be42516f8ef1c1"
+  }
+}

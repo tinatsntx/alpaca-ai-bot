@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "baseline_id": "paper_execution_validated_20260723_pval_60efb81ca65e",
+  "created_at_utc": "2026-07-23T15:16:00.655267Z",
+  "source_revision": {
+    "branch": "main",
+    "baseline_commit": "4281721",
+    "revision_identity": "BASELINE_COMMIT_PLUS_CODE_PINNED_VALIDATION_ARTIFACT_HASHES"
+  },
+  "validated_execution": {
+    "validation_run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "validated_at_utc": "2026-07-23T15:16:00.655267Z",
+    "test_result": {
+      "tests_passed": 906,
+      "tests_skipped": 6,
+      "failures": 0,
+      "errors": 0
+    },
+    "paper_execution_infrastructure": "OPERATIONAL",
+    "paper_execution_path": "VALIDATED",
+    "strategy_edge_validated": false,
+    "adaptive_champion": "NO_TRADE",
+    "live_money_execution": "FORBIDDEN",
+    "paper_host": "https://paper-api.alpaca.markets",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "terminal_intents": 4,
+    "zero_submit_recovery_intents": 1,
+    "unowned_objects_modified": 0
+  },
+  "paper_only_invariants": [
+    "PAPER-ONLY SAFETY LOCK: ENABLED",
+    "LIVE ORDER ROUTING: FORBIDDEN",
+    "The order-capable Alpaca adapter constructs TradingClient with literal paper=True.",
+    "The only approved trading origin is https://paper-api.alpaca.markets.",
+    "Cancel and exit operations are limited to run-owned orders and quantities.",
+    "Account-wide cancellation and liquidation are forbidden.",
+    "NO_TRADE remains the fail-closed fallback."
+  ],
+  "strategy_specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac",
+  "risk_policy_sha256": "0c2f0bb167ac63b9d6deb776eaaf6181fb2c78402cb1f944b78f23ce16ef0e59",
+  "excluded_private_files": [
+    ".env",
+    "x application.txt"
+  ],
+  "secret_values_included": false
+}
