@@ -91,6 +91,19 @@ _FORBIDDEN_LAYER_IMPORTS = {
             "subprocess",
         }
     ),
+    "dynamic_cohort_capture.py": frozenset(
+        {
+            "autonomous_session",
+            "autonomy_runtime",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
     "dynamic_watchlist.py": frozenset(
         {
             "autonomous_session",
@@ -143,10 +156,16 @@ _NETWORK_IMPORT_ROOTS = frozenset(
         "urllib3",
         "socket",
         "websocket",
+        "websockets",
     }
 )
 _APPROVED_NETWORK_MODULES = frozenset(
-    {"broker.py", "market_data_adapter.py", "dynamic_market_data_adapter.py"}
+    {
+        "broker.py",
+        "market_data_adapter.py",
+        "dynamic_market_data_adapter.py",
+        "dynamic_cohort_capture.py",
+    }
 )
 
 _PROTECTED_TRANSPORT_CALLS = frozenset(

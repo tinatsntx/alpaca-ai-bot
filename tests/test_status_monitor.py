@@ -26,7 +26,10 @@ def payload(
     full_autonomy: str = "RUNNING",
     control_plane: str = "ACTIVE",
     state: str = "DETERMINISTIC_CANARY_READY",
-    latest_reason: str = "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+    latest_reason: str = "AUTONOMOUS_SESSION_CANARY_ACTIVE",
+    latest_phase: str = "session",
+    latest_phase_status: str = "TRUSTED_SESSION_COMPLETE",
+    worker_active: bool = True,
     reconciliation_status: str = "RECONCILED_FLAT",
 ) -> dict[str, object]:
     observed = NOW - timedelta(seconds=age_seconds)
@@ -38,6 +41,20 @@ def payload(
         },
         "autonomy": {
             "status": "READY",
+            "scheduler_executor_worker": {
+                "status": (
+                    "ACTIVE_SESSION_WORKER" if worker_active else "INACTIVE"
+                ),
+                "active": worker_active,
+            },
+            "phase_work": {
+                "latest_receipt": {
+                    "phase": latest_phase,
+                    "status": latest_phase_status,
+                    "reason_code": latest_reason,
+                    "observed_at_utc": observed.isoformat(),
+                },
+            },
             "task_installation": {
                 "status": "INSTALLED",
                 "receipt_valid": True,
@@ -64,6 +81,7 @@ def payload(
                 "control_plane": control_plane,
                 "paper_order_authority": "DISABLED",
                 "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+                "latest_phase": latest_phase,
                 "latest_reason": latest_reason,
             },
             "market": {
@@ -111,11 +129,76 @@ class StatusProjectionTests(unittest.TestCase):
 
     def test_old_blocked_watchdog_reason_is_superseded_by_active_evidence(self) -> None:
         status = project_compact_status(
-            payload(latest_reason="AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED"),
+            payload(
+                latest_reason="AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+                latest_phase="watchdog",
+                latest_phase_status="BLOCKED_SAFE",
+            ),
             now_utc=NOW,
         )
 
         self.assertEqual(GREEN, status.lamp)
+
+    def test_inactive_worker_with_blocked_session_engine_is_red(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="READY",
+                full_autonomy="NOT_PROVEN",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="BLOCKED_SAFE",
+                latest_reason="SESSION_ENGINE_EXCEPTION_BEFORE_BROKER_STACK",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual(
+            "SESSION_ENGINE_EXCEPTION_BEFORE_BROKER_STACK",
+            status.reason_code,
+        )
+        self.assertEqual(
+            "Autonomous session worker is inactive", status.activity
+        )
+
+    def test_inactive_ready_worker_cannot_be_amber_from_fresh_rest_data(
+        self,
+    ) -> None:
+        status = project_compact_status(
+            payload(
+                feed_status="REST_AUTHORITATIVE_FALLBACK",
+                freshness_status="REST_AUTHORITATIVE_FALLBACK",
+                canary="READY",
+                full_autonomy="NOT_PROVEN",
+                worker_active=False,
+                latest_phase="premarket",
+                latest_phase_status="DUE_WORK_PERSISTED",
+                latest_reason="READ_ONLY_PREFLIGHT_PASSED",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("AUTONOMOUS_RUNTIME_NOT_READY", status.reason_code)
+
+    def test_no_new_entries_with_zero_orders_is_red(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="NO_NEW_ENTRIES",
+                worker_active=False,
+                latest_phase="session",
+                latest_phase_status="BLOCKED_SAFE",
+                latest_reason="SESSION_ENGINE_FAILED_CLOSED",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("RUNTIME_STATE_NO_NEW_ENTRIES", status.reason_code)
+        self.assertEqual("Flat - no owned open orders", status.broker)
 
     def test_paper_authority_disabled_while_waiting_is_not_a_failure(self) -> None:
         document = payload()
@@ -139,6 +222,8 @@ class StatusProjectionTests(unittest.TestCase):
                 full_autonomy="NOT_PROVEN",
                 state="READ_ONLY_PREFLIGHT",
                 latest_reason="OFFICIAL_SESSION_CLOSED",
+                latest_phase_status="BLOCKED_SAFE",
+                worker_active=False,
             ),
             now_utc=NOW,
         )

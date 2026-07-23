@@ -61,6 +61,13 @@ _BAD_RECONCILIATION_PARTS = (
     "FROZEN",
     "UNRESOLVED",
 )
+_SESSION_PHASES = {"SESSION", "WATCHDOG"}
+_BLOCKED_PHASE_STATUSES = {
+    "BLOCKED_SAFE",
+    "BLOCKED_SAFELY",
+    "FAILED",
+    "SAFE_DISABLED",
+}
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -182,6 +189,9 @@ def project_compact_status(
     safety = _mapping(view.get("safety"))
     autonomy = _mapping(view.get("autonomy"))
     raw_autonomy = _mapping(payload.get("autonomy"))
+    executor_worker = _mapping(raw_autonomy.get("scheduler_executor_worker"))
+    phase_work = _mapping(raw_autonomy.get("phase_work"))
+    latest_receipt = _mapping(phase_work.get("latest_receipt"))
     market = _mapping(view.get("market"))
     reconciliation = _mapping(view.get("reconciliation"))
 
@@ -195,6 +205,14 @@ def project_compact_status(
     control_plane = _label(autonomy.get("control_plane"), "NOT ACTIVE")
     feed_status = _label(market.get("feed_status"), "UNKNOWN")
     freshness = _label(market.get("freshness_status"), "UNKNOWN")
+    worker_active = executor_worker.get("active") is True
+    latest_phase = _label(latest_receipt.get("phase"), "NOT RECORDED")
+    latest_phase_status = _label(
+        latest_receipt.get("status"), "NOT RECORDED"
+    )
+    latest_phase_reason = _label(
+        latest_receipt.get("reason_code"), latest_reason
+    )
     reconciliation_status = _label(
         reconciliation.get("status"), "NOT VERIFIED"
     )
@@ -235,10 +253,31 @@ def project_compact_status(
         )
 
     active_session = bool(
-        canary in _ACTIVE_CANARY_STATES
+        worker_active
+        and canary in _ACTIVE_CANARY_STATES
         and full_autonomy in _ACTIVE_AUTONOMY_STATES
         and control_plane == "ACTIVE"
     )
+    if (
+        not worker_active
+        and latest_phase in _SESSION_PHASES
+        and latest_phase_status in _BLOCKED_PHASE_STATUSES
+        and latest_phase_reason not in _HEALTHY_IDLE_REASONS
+    ):
+        return _status(
+            RED,
+            "STOPPED SAFELY",
+            "The latest trusted session attempt stopped before the worker became active.",
+            activity="Autonomous session worker is inactive",
+            data=feed_status.replace("_", " ").title(),
+            broker=broker,
+            trade_status="No new strategy order expected",
+            last_verified=latest_receipt.get("observed_at_utc") or observed_at,
+            age_seconds=_age_seconds(
+                latest_receipt.get("observed_at_utc") or observed_at, now
+            ),
+            reason_code=latest_phase_reason,
+        )
     if active_session:
         if _label(autonomy.get("paper_execution_path")) != "VALIDATED":
             return _status(
@@ -356,23 +395,6 @@ def project_compact_status(
             last_verified=refresh.get("observed_at_utc"),
             age_seconds=_age_seconds(refresh.get("observed_at_utc"), now),
             reason_code=latest_reason,
-        )
-
-    if (
-        control_plane == "ACTIVE"
-        and canary in {"READY", "RUNNING_AWAITING_CANDIDATE"}
-    ):
-        return _status(
-            AMBER,
-            "READY - SESSION STARTING",
-            "The control plane is healthy, but the active session is not yet proven.",
-            activity="Waiting for the session worker",
-            data=feed_status.replace("_", " ").title(),
-            broker=broker,
-            trade_status="No new strategy order expected yet",
-            last_verified=refresh.get("observed_at_utc"),
-            age_seconds=_age_seconds(refresh.get("observed_at_utc"), now),
-            reason_code="SESSION_WORKER_NOT_ACTIVE",
         )
 
     return _status(

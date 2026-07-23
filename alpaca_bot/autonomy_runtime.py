@@ -70,9 +70,19 @@ PRODUCTION_RUNTIME_V9_FILES = (
     "alpaca_bot/production_session_engine.py",
     "alpaca_bot/production_session_market_data.py",
 )
-SOURCE_BINDING_AMENDMENT_MANIFEST = (
+PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/"
     "strategy_v1_runtime_v9_source_amendment_20260723.json"
+)
+SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/"
+    "strategy_v1_runtime_v9_source_amendment_20260723_r2.json"
+)
+PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a"
+)
+PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "0ad0e667b9601da58acfea3b0dd6b377b1aabffa81c8d709f8be42516f8ef1c1"
 )
 PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256 = (
     "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7"
@@ -91,6 +101,7 @@ PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256 = (
 )
 SOURCE_BINDING_AMENDMENT_REPLACEMENTS = (
     ("strategy_v1", "source_bindings", "alpaca_bot/cli.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/autonomous_session.py"),
     ("strategy_v1", "test_and_fixture_bindings", "tests/test_cli.py"),
     (
         "strategy_v1",
@@ -98,6 +109,13 @@ SOURCE_BINDING_AMENDMENT_REPLACEMENTS = (
         "tests/test_strategy_manifest.py",
     ),
     ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+    ("runtime_v9", "file_bindings", "alpaca_bot/market_data_adapter.py"),
+    ("runtime_v9", "file_bindings", "alpaca_bot/production_session_engine.py"),
+    (
+        "runtime_v9",
+        "file_bindings",
+        "alpaca_bot/production_session_market_data.py",
+    ),
 )
 NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
 PAPER_VALIDATION_PROFILE = "OWNER_SCOPED_MAX_25_BROKER_PLUMBING"
@@ -206,6 +224,7 @@ def _load_source_binding_amendment(
         raise TrustedRuntimeError("source-binding amendment root is invalid")
     integrity = document.get("integrity")
     parents = document.get("immutable_parents")
+    predecessor = document.get("immutable_predecessor")
     authority = document.get("authority")
     private = document.get("private_material")
     replacements = document.get("replacements")
@@ -213,6 +232,7 @@ def _load_source_binding_amendment(
     if (
         not isinstance(integrity, Mapping)
         or not isinstance(parents, Mapping)
+        or not isinstance(predecessor, Mapping)
         or not isinstance(authority, Mapping)
         or not isinstance(private, Mapping)
         or not isinstance(replacements, list)
@@ -230,6 +250,45 @@ def _load_source_binding_amendment(
     ).encode("utf-8")
     strategy_parent = parents.get("strategy_v1")
     runtime_parent = parents.get("runtime_v9")
+    predecessor_path = root.joinpath(
+        *PurePosixPath(PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
+    try:
+        if (
+            predecessor_path.is_symlink()
+            or not predecessor_path.is_file()
+            or predecessor_path.stat().st_size > MAX_STRATEGY_MANIFEST_BYTES
+        ):
+            raise TrustedRuntimeError(
+                "source-binding amendment predecessor is unavailable"
+            )
+        predecessor_raw = predecessor_path.read_bytes()
+        predecessor_document = json.loads(predecessor_raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError(
+            "source-binding amendment predecessor is unavailable"
+        ) from exc
+    predecessor_integrity = (
+        predecessor_document.get("integrity")
+        if isinstance(predecessor_document, Mapping)
+        else None
+    )
+    predecessor_material = (
+        {
+            key: value
+            for key, value in predecessor_document.items()
+            if key != "integrity"
+        }
+        if isinstance(predecessor_document, Mapping)
+        else {}
+    )
+    predecessor_canonical = json.dumps(
+        predecessor_material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
     if (
         re.fullmatch(r"[0-9a-f]{64}", claimed) is None
         or hashlib.sha256(canonical).hexdigest() != claimed
@@ -238,12 +297,29 @@ def _load_source_binding_amendment(
         != "canonical_json_excluding_top_level_integrity"
         or integrity.get("content_address") != f"sha256:{claimed}"
         or document.get("schema_version")
-        != "strategy-v1-runtime-v9-source-amendment-v1"
+        != "strategy-v1-runtime-v9-source-amendment-v2"
         or document.get("manifest_id")
-        != "strategy-v1-runtime-v9-source-amendment-20260723"
+        != "strategy-v1-runtime-v9-source-amendment-20260723-r2"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
         or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_FULLY_AUTONOMOUS_PAPER"
+        != "HUMAN_AUTHORIZED_REPAIR"
+        or predecessor.get("path")
+        != PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST
+        or predecessor.get("manifest_byte_sha256")
+        != PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or predecessor.get("content_sha256")
+        != PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or hashlib.sha256(predecessor_raw).hexdigest()
+        != PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or not isinstance(predecessor_integrity, Mapping)
+        or predecessor_integrity.get("content_sha256")
+        != PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or hashlib.sha256(predecessor_canonical).hexdigest()
+        != PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or predecessor_document.get("schema_version")
+        != "strategy-v1-runtime-v9-source-amendment-v1"
+        or predecessor_document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260723"
         or not isinstance(strategy_parent, Mapping)
         or strategy_parent.get("path")
         != "artifacts/research/strategy_specification_v1_manifest.json"

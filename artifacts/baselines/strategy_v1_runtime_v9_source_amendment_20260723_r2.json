@@ -1,0 +1,149 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v2",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260723-r2",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approved_at_utc": "2026-07-23T19:52:00Z",
+  "approval_origin": "HUMAN_AUTHORIZED_REPAIR",
+  "reason": "BIND_SESSION_DATA_RELIABILITY_AND_TRUTHFUL_FAILURE_EVIDENCE_WITHOUT_REWRITING_FROZEN_STRATEGY_V1_OR_RUNTIME_V9",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723.json",
+    "manifest_byte_sha256": "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a",
+    "content_sha256": "0ad0e667b9601da58acfea3b0dd6b377b1aabffa81c8d709f8be42516f8ef1c1"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "FROZEN_STRATEGY_AND_PERCENTAGE_RISK_GATES_ONLY",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/cli.py",
+      "prior_length_bytes": 184401,
+      "prior_sha256": "766082fb1a08e6aacb5a7e26aa5cf528443aa46ab824ed7b5f24a9fbae729ba6",
+      "effective_length_bytes": 195329,
+      "effective_sha256": "eea560b59212dafd40fd4f0348b4768981fc151c4bc66876df528246f8ed7be4",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/autonomous_session.py",
+      "prior_length_bytes": 129435,
+      "prior_sha256": "2979757b1df1430e384f5ea60ef1c9084d9576802487256ced96fb299c8ac90d",
+      "effective_length_bytes": 131194,
+      "effective_sha256": "6f5df8d5d470bd3814abfe774b7ca582e701480c083dfbeba1487c79743c64c4",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_cli.py",
+      "prior_length_bytes": 54051,
+      "prior_sha256": "380a72a9a96bd8275775f270795cea7ec21a73e57d1598cfd36729c9e1a78f04",
+      "effective_length_bytes": 54022,
+      "effective_sha256": "9d3c4d11896eb4584294de295ed1e6121d2aee12dd7faf295dd5529f23510f8f",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_strategy_manifest.py",
+      "prior_length_bytes": 2574,
+      "prior_sha256": "d04f3fcc690fa539f0c7d69885b5816640b55fccc7a37ff56b7b74cac8905cfa",
+      "effective_length_bytes": 2566,
+      "effective_sha256": "528ded59648ceb6cfcc8e8b19a953f8e5f5897aa31895e25d4e5ebf13ac83d55",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 145269,
+      "prior_sha256": "77708c47c64621189d412385adb9977813f31596dc6a7a2a20e71dd89f6fa20f",
+      "effective_length_bytes": 160027,
+      "effective_sha256": "771572754a8d3fdbb8f4612fdc641995bb940cb2655f448f91969c983899419d",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/market_data_adapter.py",
+      "prior_length_bytes": 43914,
+      "prior_sha256": "a04293c8580d13b674cdc72ca5e9a1e9f917606ad14df94de90b0f391a331cbe",
+      "effective_length_bytes": 45559,
+      "effective_sha256": "1195febc9fa7ef3a330806e5a8483dc33197afc2bbe6465883d833f9e3739421",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/production_session_engine.py",
+      "prior_length_bytes": 7689,
+      "prior_sha256": "9c134d7b30d539c17766e95fca54d9563d8f7e8cc2059c03fce6bb3519f43161",
+      "effective_length_bytes": 10039,
+      "effective_sha256": "dd98ac882c8d310c4ec4ec148e82a7f472c77ba541f3637cfc1636ca82fee25c",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/production_session_market_data.py",
+      "prior_length_bytes": 40557,
+      "prior_sha256": "a8b2b119387bf5f1d76fe26d3539763e7cd6dfdf02dccf4b4d9aa43b4e2133b9",
+      "effective_length_bytes": 40729,
+      "effective_sha256": "f3aaf772cb0fb7eff7829c9b4a9c63141f89ea5451b8bca317b690ca28315cce",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "known_limitations": [
+    "POST_REPAIR_PAPER_SESSION_HAS_NOT_YET_BEEN_REVALIDATED_WITH_A_NEW_STRATEGY_ORDER",
+    "THE_SEPARATE_30_STOCK_IEX_COHORT_CAPTURE_REMAINS_SHADOW_ONLY_AND_DOES_NOT_EXPAND_THIS_EXECUTION_BASELINE"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "049f01ad1970f11aae232a1086cc78094c387cd7e3cf7aa8ab06b96947754e16",
+    "content_address": "sha256:049f01ad1970f11aae232a1086cc78094c387cd7e3cf7aa8ab06b96947754e16"
+  }
+}

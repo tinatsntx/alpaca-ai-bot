@@ -915,6 +915,9 @@ def _normalize_premarket_watchlist(
             "final_watchlist_count": None,
             "retained_eligible_count": None,
             "final_top_five_symbols": [],
+            "capture_shortlist_count": None,
+            "capture_shortlist_top_five_symbols": [],
+            "capture_shortlist_classification": _UNKNOWN,
             "rejection_counts": [],
             "provider_scan_reason_codes": [],
             "candidates": [],
@@ -959,6 +962,9 @@ def _normalize_premarket_watchlist(
                 ),
                 "prior_official_close": _first(
                     candidate.get("prior_official_close"), default=_UNKNOWN
+                ),
+                "prior_iex_daily_close": _first(
+                    candidate.get("prior_iex_daily_close"), default=_UNKNOWN
                 ),
                 "premarket_reference_price": _first(
                     candidate.get("premarket_reference_price"), default=_UNKNOWN
@@ -1057,6 +1063,18 @@ def _normalize_premarket_watchlist(
         "final_top_five_symbols": [
             str(symbol) for symbol in _items(source.get("final_top_five_symbols"))
         ],
+        "capture_shortlist_count": _count(
+            source.get("capture_shortlist_count")
+        ),
+        "capture_shortlist_top_five_symbols": [
+            str(symbol)
+            for symbol in _items(
+                source.get("capture_shortlist_top_five_symbols")
+            )
+        ],
+        "capture_shortlist_classification": _status(
+            source.get("capture_shortlist_classification"), _UNKNOWN
+        ),
         "rejection_counts": rejection_counts,
         "provider_scan_reason_codes": [
             str(reason)
@@ -1344,7 +1362,13 @@ def _premarket_candidate_table(rows: Sequence[object]) -> str:
         "<tr><td>" + _safe(_mapping(row).get("rank"))
         + "</td><td>" + _safe(_mapping(row).get("symbol"))
         + "</td><td>" + _safe(_mapping(row).get("price"))
-        + "</td><td>" + _safe(_mapping(row).get("prior_official_close"))
+        + "</td><td>" + _safe(
+            _first(
+                _mapping(row).get("prior_official_close"),
+                _mapping(row).get("prior_iex_daily_close"),
+                default=_UNKNOWN,
+            )
+        )
         + "</td><td>" + _safe(_mapping(row).get("premarket_reference_price"))
         + "</td><td>" + _safe(_mapping(row).get("premarket_gap_pct"))
         + "</td><td>" + _safe(_mapping(row).get("premarket_share_volume"))
@@ -1365,7 +1389,7 @@ def _premarket_candidate_table(rows: Sequence[object]) -> str:
     )
     return (
         "<div class='scroll'><table><thead><tr><th>Rank</th><th>Symbol</th>"
-        "<th>Price</th><th>Prior official close</th><th>Premarket reference</th>"
+        "<th>Price</th><th>Prior close / reference</th><th>Premarket reference</th>"
         "<th>Gap %</th><th>Premarket shares</th><th>Premarket dollars</th>"
         "<th>Same-time RVOL</th><th>ATR %</th><th>Spread (bps)</th>"
         "<th>Catalyst</th><th>Materiality</th><th>Source tier</th>"
@@ -1481,10 +1505,11 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 {_kv('Stock paper orders', premarket_watchlist.get('individual_stock_paper_orders'))}{_kv('Live money', premarket_watchlist.get('live_money'))}</div>
 <div class='third'>{_kv('Market-data plan', premarket_watchlist.get('market_data_plan'))}{_kv('Scanner data', premarket_watchlist.get('scanner_data_status'))}{_kv('Promotion eligibility', premarket_watchlist.get('promotion_eligibility'))}
 {_kv('Session', premarket_watchlist.get('session_date'))}{_kv('Observation start', premarket_watchlist.get('observation_start_utc'))}{_kv('Freeze timestamp', premarket_watchlist.get('freeze_timestamp_utc'))}</div>
-<div class='third'>{_kv('Denominator source', premarket_watchlist.get('denominator_source'))}{_kv('Base universe', premarket_watchlist.get('base_universe_count'))}{_kv('Causal observations', premarket_watchlist.get('observation_count'))}{_kv('Eligible', premarket_watchlist.get('eligible_count'))}{_kv('Final watchlist', premarket_watchlist.get('final_watchlist_count'))}{_kv('Eligible retained beyond top five', premarket_watchlist.get('retained_eligible_count'))}
+<div class='third'>{_kv('Denominator source', premarket_watchlist.get('denominator_source'))}{_kv('Base universe', premarket_watchlist.get('base_universe_count'))}{_kv('Causal observations', premarket_watchlist.get('observation_count'))}{_kv('Eligible', premarket_watchlist.get('eligible_count'))}{_kv('Final watchlist', premarket_watchlist.get('final_watchlist_count'))}{_kv('Eligible retained beyond top five', premarket_watchlist.get('retained_eligible_count'))}{_kv('Preliminary cohort shortlist', premarket_watchlist.get('capture_shortlist_count'))}{_kv('Shortlist classification', premarket_watchlist.get('capture_shortlist_classification'))}
 {_kv('Valid from', premarket_watchlist.get('valid_from_utc'))}{_kv('Expires', premarket_watchlist.get('expires_at_utc'))}{_kv('Watchlist hash', premarket_watchlist.get('artifact_sha256'))}{_kv('Provider audit hash', premarket_watchlist.get('provider_scan_artifact_sha256'))}</div></div>
 <h3>Current scanner reasons</h3>{_list(_items(premarket_watchlist.get('provider_scan_reason_codes')), empty='No provider-scan reason was recorded.')}
 <h3>Final top-five symbols</h3>{_list(_items(premarket_watchlist.get('final_top_five_symbols')), empty='No final symbols were recorded.')}
+<h3>Cohort cutoff shortlist (preliminary, not full V10)</h3>{_list(_items(premarket_watchlist.get('capture_shortlist_top_five_symbols')), empty='No preliminary cohort symbols were recorded.')}
 {premarket_candidates}
 <h3>Rejection counts by reason</h3>{premarket_rejections}</section>
 <section class='card wide'><h2>V8 percentage-equity risk budget</h2>

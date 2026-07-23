@@ -18,6 +18,15 @@ MANIFEST = ROOT / "artifacts" / "research" / "dynamic_catalyst_watchlist_v10_man
 MANIFEST_BYTE_SHA256 = "890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b"
 SPECIFICATION_SHA256 = "375e14854c70f4429be9a233d0e7cacde929c7260b9e7afeb2a90de6c278bce9"
 V10_LEDGER_RECORD_SHA256 = "906f50b41bfddcdc3d1956985ef6e854b675778a7c69c5bb3b603740a15244f3"
+CAPTURE_MANIFEST_BYTE_SHA256 = "9d478fb9061c1bc79518503f493112250bfbddd0fa411a25ccacc760f4e350d2"
+CAPTURE_SPECIFICATION_SHA256 = "6eced6b7ccca4fc8d262acffb6eb2b527cc1b18d758ae101cb7afd553f3c2b05"
+CAPTURE_LEDGER_RECORD_SHA256 = "c92e1beae3b972c52fcd73945a408054ab601c92bafee0007006ff4f3198efae"
+CAPTURE_MANIFEST = (
+    ROOT
+    / "artifacts"
+    / "research"
+    / f"basic_iex_cohort_cutoff_capture_v1_manifest-{CAPTURE_MANIFEST_BYTE_SHA256}.json"
+)
 
 
 def canonical(value: object) -> bytes:
@@ -33,6 +42,9 @@ def canonical(value: object) -> bytes:
 class DynamicWatchlistManifestTests(unittest.TestCase):
     def setUp(self) -> None:
         self.document = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.capture_manifest = json.loads(
+            CAPTURE_MANIFEST.read_text(encoding="utf-8")
+        )
 
     def test_manifest_has_expected_registered_identity_and_no_authority(self) -> None:
         self.assertEqual("LIQUID_CATALYST_GAPUP_ORB30_LONG_V1", self.document["strategy_id"])
@@ -57,10 +69,68 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         self.assertEqual(MANIFEST_BYTE_SHA256, hashlib.sha256(content_addressed.read_bytes()).hexdigest())
 
     def test_every_bound_source_and_document_matches(self) -> None:
+        replacements = {
+            item["path"]: item
+            for item in self.capture_manifest["source_binding_amendment"][
+                "replacements_for_parent_source_bindings"
+            ]
+        }
         for binding in (*self.document["source_bindings"], *self.document["document_bindings"]):
             with self.subTest(path=binding["path"]):
                 raw = (ROOT / binding["path"]).read_bytes()
-                self.assertEqual(binding["sha256"], hashlib.sha256(raw).hexdigest())
+                replacement = replacements.get(binding["path"])
+                if replacement is None:
+                    self.assertEqual(
+                        binding["sha256"], hashlib.sha256(raw).hexdigest()
+                    )
+                else:
+                    self.assertEqual(binding["sha256"], replacement["prior_sha256"])
+                    self.assertEqual(
+                        replacement["effective_sha256"],
+                        hashlib.sha256(raw).hexdigest(),
+                    )
+
+    def test_additive_capture_manifest_is_content_addressed_and_bound(self) -> None:
+        self.assertEqual(
+            CAPTURE_MANIFEST_BYTE_SHA256,
+            hashlib.sha256(CAPTURE_MANIFEST.read_bytes()).hexdigest(),
+        )
+        material = dict(self.capture_manifest)
+        integrity = material.pop("integrity")
+        self.assertEqual(
+            CAPTURE_SPECIFICATION_SHA256,
+            hashlib.sha256(canonical(material)).hexdigest(),
+        )
+        self.assertEqual(
+            CAPTURE_SPECIFICATION_SHA256,
+            integrity["specification_sha256"],
+        )
+        self.assertEqual(
+            MANIFEST_BYTE_SHA256,
+            self.capture_manifest["immutable_parent"]["manifest_byte_sha256"],
+        )
+        for binding in self.capture_manifest["source_binding_amendment"][
+            "implementation_bindings"
+        ]:
+            with self.subTest(path=binding["path"]):
+                self.assertEqual(
+                    binding["sha256"],
+                    hashlib.sha256((ROOT / binding["path"]).read_bytes()).hexdigest(),
+                )
+        self.assertEqual(
+            "HUMAN_DIRECTED_BROADENING_WITH_ENGINEERING_FIXED_COHORT",
+            self.capture_manifest["registration"]["approval_origin"],
+        )
+        self.assertFalse(
+            self.capture_manifest["registration"]["human_enumerated_exact_symbols"]
+        )
+        self.assertEqual(
+            "BLOCKED_SEPARATE_TRIAL",
+            self.capture_manifest["v10_boundary"]["full_market_v10_trial_status"],
+        )
+        self.assertEqual(
+            0, self.capture_manifest["execution_authority"]["submissions"]
+        )
 
     def test_lifetime_global_ledger_is_canonical_and_hash_chained(self) -> None:
         path = ROOT / "artifacts" / "research" / "strategy_experiment_ledger.jsonl"
@@ -87,6 +157,28 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         self.assertEqual("NOT_EVALUATED", v10["result_status"])
         self.assertEqual(MANIFEST_BYTE_SHA256, v10["manifest_byte_sha256"])
         self.assertEqual(SPECIFICATION_SHA256, v10["specification_sha256"])
+        capture_records = [
+            record
+            for record in records
+            if record.get("record_sha256") == CAPTURE_LEDGER_RECORD_SHA256
+        ]
+        self.assertEqual(1, len(capture_records))
+        capture = capture_records[0]
+        self.assertEqual(
+            "BASIC_IEX_ESTABLISHED_30_CUTOFF_CAPTURE_V1",
+            capture["trial_id"],
+        )
+        self.assertEqual("NOT_EVALUATED", capture["result_status"])
+        self.assertEqual(
+            CAPTURE_MANIFEST_BYTE_SHA256, capture["manifest_byte_sha256"]
+        )
+        self.assertEqual(
+            CAPTURE_SPECIFICATION_SHA256, capture["specification_sha256"]
+        )
+        self.assertEqual(
+            "HUMAN_DIRECTED_BROADENING_WITH_ENGINEERING_FIXED_COHORT",
+            capture["registration_origin"],
+        )
 
     def test_entitlement_is_iex_only_and_promotion_ineligible(self) -> None:
         plan = self.document["data_plan"]

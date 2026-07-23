@@ -1,0 +1,234 @@
+{
+  "schema_version": "basic-iex-cohort-cutoff-capture-manifest-v1",
+  "manifest_id": "alpaca-adaptive-basic-iex-cohort-cutoff-capture-v1",
+  "trial_id": "BASIC_IEX_ESTABLISHED_30_CUTOFF_CAPTURE_V1",
+  "selection_policy_id": "FROZEN_ESTABLISHED_COMMON_STOCK_COHORT_30_V1",
+  "specification_status": "FROZEN_ENGINEERING_CAPTURE_V1",
+  "authority": "SHADOW_ONLY",
+  "edge_claim": "NO_EDGE_CLAIM",
+  "registration": {
+    "approval_origin": "HUMAN_DIRECTED_BROADENING_WITH_ENGINEERING_FIXED_COHORT",
+    "registered_at_utc": "2026-07-23T19:38:16.289572Z",
+    "human_enumerated_exact_symbols": false,
+    "cohort_fixed_before_trial_result": true,
+    "performance_results_used_to_select_cohort_or_parameters": false,
+    "lifetime_global_trial_number": 3,
+    "result_status": "NOT_EVALUATED",
+    "failed_and_abandoned_trial_retention": "REQUIRED_PERMANENT"
+  },
+  "immutable_parent": {
+    "path": "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
+    "manifest_byte_sha256": "890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b",
+    "specification_sha256": "375e14854c70f4429be9a233d0e7cacde929c7260b9e7afeb2a90de6c278bce9",
+    "relationship": "ADDITIVE_NON_PERFORMANCE_ENGINEERING_CAPTURE_SEPARATE_FROM_BLOCKED_FULL_MARKET_V10"
+  },
+  "source_revision": {
+    "baseline_commit": "9064d6cdf46472b87437bdc6de1642ed570c3195",
+    "baseline_tree": "ebab7bef6918477daa50732c4263d120badbffff",
+    "branch": "main",
+    "workflow": "DIRECT_TO_MAIN_NO_PR_PER_HUMAN_INSTRUCTION",
+    "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_CAPTURE_FILE_HASH_SET"
+  },
+  "frozen_parameters": {
+    "cohort_symbols": [
+      "AAPL",
+      "ABBV",
+      "AMD",
+      "AMZN",
+      "AVGO",
+      "BAC",
+      "CAT",
+      "COST",
+      "CRM",
+      "CSCO",
+      "CVX",
+      "DIS",
+      "GOOGL",
+      "HD",
+      "IBM",
+      "JNJ",
+      "JPM",
+      "KO",
+      "LLY",
+      "MA",
+      "META",
+      "MSFT",
+      "NFLX",
+      "NVDA",
+      "ORCL",
+      "PEP",
+      "PG",
+      "TSLA",
+      "UNH",
+      "WMT"
+    ],
+    "cohort_count": 30,
+    "cohort_purpose": "NON_PERFORMANCE_ENGINEERING_CAPTURE_COVERAGE",
+    "etfs": "EXCLUDED",
+    "timezone": "America/New_York",
+    "premarket_observation_start": "04:00:00",
+    "cutoff_and_freeze_claim": "09:25:00",
+    "rest_stream_handoff": "NEXT_SAFE_MINUTE_BOUNDARY_PLUS_ONE_MINUTE_AFTER_COMPLETE_SUBSCRIPTION_ACK",
+    "rest_backfill_interval": "[04:00_ET,HANDOFF)",
+    "quote_maximum_event_age_seconds": 5,
+    "minimum_price_usd": "10",
+    "minimum_gap_pct": "2",
+    "maximum_gap_pct": "15",
+    "minimum_premarket_shares": "100000",
+    "minimum_premarket_dollars": "5000000",
+    "maximum_spread_bps": "20",
+    "maximum_capture_shortlist_symbols": 5,
+    "ranking": "PREMARKET_DOLLAR_VOLUME_DESC_GAP_DESC_SPREAD_ASC_SYMBOL_ASC",
+    "one_immutable_capture_per_session": true,
+    "full_v10_watchlist_status": "NO_WATCHLIST"
+  },
+  "data_feed_assumptions": {
+    "provider": "ALPACA",
+    "market_data_plan": "BASIC_COMPATIBLE_IEX_UNVERIFIED_PLAN",
+    "account_plan_entitlement": "NOT_PROBED_OR_BOUND",
+    "feed": "IEX",
+    "sdk": "alpaca-py==0.43.5",
+    "websocket_runtime": "websockets==16.1.1",
+    "websocket_origin": "wss://stream.data.alpaca.markets/v2/iex",
+    "authenticated_websocket_proxy": "DISABLED_PROXY_NONE_FIXED_ORIGIN_DIRECT_TLS",
+    "requested_channels": [
+      "trades",
+      "quotes",
+      "statuses",
+      "lulds"
+    ],
+    "automatically_acknowledged_trade_channels": [
+      "corrections",
+      "cancelErrors"
+    ],
+    "prior_close_basis": "IEX_PREVIOUS_DAILY_BAR_CLOSE_NOT_OFFICIAL_CONSOLIDATED_CLOSE",
+    "volume_basis": "MIXED_IEX_PROVIDER_MINUTE_BARS_AND_RAW_STREAM_TRADES_PRELIMINARY_ONLY",
+    "sequence_continuity": "NOT_PROVIDED_BY_FEED",
+    "full_v10_comparable": false,
+    "promotion_eligibility": "INELIGIBLE_DATA_COVERAGE"
+  },
+  "cost_model_assumptions": {
+    "capture_shortlist_cost_model": "NOT_APPLIED_CAPTURE_COVERAGE_ONLY",
+    "future_outcome_scoring": "MUST_USE_SEPARATELY_REGISTERED_CONSERVATIVE_V10_COST_SCENARIOS",
+    "paper_fills_as_alpha_labels": false
+  },
+  "fail_closed_conditions": [
+    "START_AFTER_SAFE_CUTOFF_BOUNDARY",
+    "INCOMPLETE_SUBSCRIPTION_ACKNOWLEDGEMENT",
+    "UNKNOWN_POST_AUTH_STREAM_EVENT_TYPE",
+    "DISCONNECT_OR_RECONNECT",
+    "CLOCK_REGRESSION",
+    "EVENT_BOUND_EXCEEDED",
+    "PROVIDER_CONTROL_ANOMALY",
+    "BACKFILL_LATE_INCOMPLETE_OR_PAGINATED",
+    "REST_STREAM_HANDOFF_GAP",
+    "STREAM_STOPPED_BEFORE_CUTOFF",
+    "MISSING_STALE_LATE_OR_CROSSED_DECISION_GRADE_QUOTE",
+    "AMBIGUOUS_SESSION_FREEZE_LOCK",
+    "MALFORMED_OR_TAMPERED_CONTENT_ADDRESSED_ARTIFACT"
+  ],
+  "execution_authority": {
+    "adaptive_champion": "NO_TRADE",
+    "individual_stock_paper_orders": "DISABLED",
+    "dynamic_stock_sizing_authority": "NONE",
+    "broker_clients": 0,
+    "order_intents": 0,
+    "client_order_ids": 0,
+    "submissions": 0,
+    "cancellations": 0,
+    "replacements": 0,
+    "position_mutations": 0,
+    "automatic_promotion": false,
+    "live_money": "STRUCTURALLY_FORBIDDEN"
+  },
+  "v10_boundary": {
+    "full_market_v10_trial_status": "BLOCKED_SEPARATE_TRIAL",
+    "capture_shortlist_is_full_v10_watchlist": false,
+    "security_master_gate_evaluated": false,
+    "point_in_time_corporate_action_gate_evaluated": false,
+    "catalyst_gate_evaluated": false,
+    "same_time_rvol_gate_evaluated": false,
+    "atr_gate_evaluated": false,
+    "performance_or_promotion_evidence": false
+  },
+  "source_binding_amendment": {
+    "purpose": "PRESERVE_IMMUTABLE_V10_MANIFEST_BYTES_WHILE_BINDING_ADDITIVE_CAPTURE_IMPLEMENTATION",
+    "replacements_for_parent_source_bindings": [
+      {
+        "path": "alpaca_bot/dashboard.py",
+        "prior_sha256": "2dece8b79031d302fd0b8ede336dcec7d30e28e96bb071abd9628e61212dc851",
+        "effective_sha256": "d4c6b212b51e0c4697e9638595b68fb6a89e852297fca65b045d872688af3725",
+        "scope": "READ_ONLY_PRELIMINARY_CAPTURE_PROJECTION_NO_AUTHORITY"
+      },
+      {
+        "path": "alpaca_bot/live_dashboard.py",
+        "prior_sha256": "0310e13b372c8dece9cb14c93437bf3d37b9a5b8fe11ffdf6412018cf983c8a1",
+        "effective_sha256": "ea7e284cc619631d905b33bfc9db1f591afc279e8d44cc7a4e732a06fb1f7927",
+        "scope": "READ_ONLY_VERIFIED_CAPTURE_LOADING_AND_PROJECTION_NO_AUTHORITY"
+      },
+      {
+        "path": "alpaca_bot/static_guard.py",
+        "prior_sha256": "0ae2188dfe8a1fdcac57a721ea54a1b9519139ace36b890da0f0deedd502e224",
+        "effective_sha256": "a2f84809833ca12348b27c7243444eb0d784f848c9e0227006c0592822138acb",
+        "scope": "RESTRICT_NEW_CAPTURE_MODULE_FROM_BROKER_EXECUTOR_AND_MUTATION_AUTHORITY"
+      }
+    ],
+    "implementation_bindings": [
+      {
+        "path": "alpaca_bot/dynamic_cohort_capture.py",
+        "sha256": "5ac3f1817358ec26e179412197601cb92b2ce0602ac99d2cad9565fff3c1ec9b"
+      },
+      {
+        "path": "alpaca_bot/autonomy_service.py",
+        "sha256": "272816f32baeeb6e7e3bc1220d0840c5c7e999c8bb4224c4871af2633892ef0b"
+      },
+      {
+        "path": "docs/BASIC_IEX_COHORT_CUTOFF_CAPTURE_V1.md",
+        "sha256": "93ff81a808f1b09bb4ec5001fafbd4705557979d9f1f7d002587f4f200063753"
+      },
+      {
+        "path": "ops/autonomy/run_dynamic_cohort_capture.ps1",
+        "sha256": "f55553d9e353b8552a336597b20e8fc6b947c00503ac1885d22b239da1b04120"
+      },
+      {
+        "path": "ops/autonomy/run_premarket.ps1",
+        "sha256": "8db31884241d194e010dff2dcf7743ba744426b3e415710354fce411e1c90cc7"
+      },
+      {
+        "path": "pyproject.toml",
+        "sha256": "1458648bab8d938e4731d7dc90533bf01ed80897bc113242f9e6c70042be11f6"
+      },
+      {
+        "path": "requirements.lock",
+        "sha256": "131a763b9dfb50e511d7ac5bc682f8d15bcf2eb93dab4a9993fe00228a023e73"
+      },
+      {
+        "path": "requirements-ci.lock",
+        "sha256": "56071fbaa37180b84560524822d9c35ae862bd68173742a6ca54ffc09223812c"
+      }
+    ]
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed_for_manifest": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "known_limitations": [
+    "THE_ENGINEERING_FIXED_COHORT_IS_NOT_A_FULL_POINT_IN_TIME_MARKET_DENOMINATOR",
+    "THE_HUMAN_DID_NOT_ENUMERATE_THE_EXACT_COHORT",
+    "IEX_ONLY_PRICE_AND_VOLUME_ARE_NOT_CONSOLIDATED_MARKET EVIDENCE",
+    "THE_PRELIMINARY_SHORTLIST OMITS_SECURITY_CATALYST_RVOL_ATR_AND_PROMOTION_GATES",
+    "NO_PROVIDER_BACKED_SUCCESSFUL CUTOFF_CAPTURE_WAS_COMPLETED_ON_2026_07_23_BECAUSE_THE_CUTOFF_HAD_PASSED",
+    "NO_STRATEGY_EDGE_HAS_BEEN ESTABLISHED"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON sorted keys separators comma and colon ensure_ascii false allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "specification_sha256": "6eced6b7ccca4fc8d262acffb6eb2b527cc1b18d758ae101cb7afd553f3c2b05",
+    "content_address": "sha256:6eced6b7ccca4fc8d262acffb6eb2b527cc1b18d758ae101cb7afd553f3c2b05"
+  }
+}

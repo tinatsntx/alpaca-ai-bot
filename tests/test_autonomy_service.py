@@ -11,8 +11,10 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Mapping
 from unittest.mock import patch
 
+import alpaca_bot.autonomy_service as autonomy_service_module
 from alpaca_bot.autonomy import (
     BOOTSTRAP_ACKNOWLEDGEMENT,
     INITIAL_CANARY_PROFILE_ID,
@@ -27,8 +29,10 @@ from alpaca_bot.autonomy_service import (
     TASK_PATH,
     TASK_SET_ID,
     TASK_WRAPPERS,
+    WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
     AutonomyService,
     AutonomyServiceError,
+    _verify_dynamic_cohort_capture_runtime_integrity,
     _validate_windows_task_payload,
     _watchdog_start_boundary_is_valid,
     main,
@@ -180,6 +184,7 @@ class AutonomyServiceTests(unittest.TestCase):
             task_verifier=lambda _watchdog_start: True,
             task_absence_verifier=lambda: True,
             private_acl_verifier=lambda: True,
+            dynamic_capture_integrity_verifier=lambda _repository_root: {},
         )
 
     def installation_manifest(self) -> dict[str, object]:
@@ -215,6 +220,88 @@ class AutonomyServiceTests(unittest.TestCase):
             credential_rotation_confirmed=True,
             private_credentials_present=True,
         )
+
+    def build_dynamic_capture_integrity_fixture(
+        self,
+        repository_root: Path,
+        *,
+        swap_required_implementation_path: bool = False,
+    ) -> tuple[str, str, str]:
+        source_root = Path(__file__).resolve().parents[1]
+        source_manifests = tuple(
+            (
+                source_root
+                / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+            ).glob(autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB)
+        )
+        self.assertEqual(1, len(source_manifests))
+        source_manifest = source_manifests[0]
+        document = json.loads(source_manifest.read_text(encoding="utf-8"))
+        amendment = document["source_binding_amendment"]
+        implementation_bindings = amendment["implementation_bindings"]
+        if not any(
+            row["path"] == "alpaca_bot/autonomy_service.py"
+            for row in implementation_bindings
+        ):
+            implementation_bindings.append(
+                {
+                    "path": "alpaca_bot/autonomy_service.py",
+                    "sha256": "",
+                }
+            )
+        if swap_required_implementation_path:
+            row = next(
+                row
+                for row in implementation_bindings
+                if row["path"] == "alpaca_bot/dynamic_cohort_capture.py"
+            )
+            row["path"] = "alpaca_bot/autonomy.py"
+        for group, hash_key in (
+            ("replacements_for_parent_source_bindings", "effective_sha256"),
+            ("implementation_bindings", "sha256"),
+        ):
+            for row in amendment[group]:
+                source = source_root / row["path"]
+                destination = repository_root / row["path"]
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                raw = source.read_bytes()
+                destination.write_bytes(raw)
+                row[hash_key] = hashlib.sha256(raw).hexdigest()
+        parent_relative = autonomy_service_module.DYNAMIC_COHORT_PARENT_MANIFEST
+        parent_source = source_root / parent_relative
+        parent_destination = repository_root / parent_relative
+        parent_destination.parent.mkdir(parents=True, exist_ok=True)
+        parent_destination.write_bytes(parent_source.read_bytes())
+        material = {
+            key: value for key, value in document.items() if key != "integrity"
+        }
+        specification_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        document["integrity"]["specification_sha256"] = specification_sha256
+        document["integrity"]["content_address"] = (
+            f"sha256:{specification_sha256}"
+        )
+        raw_manifest = (
+            json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)
+            + "\n"
+        ).encode("utf-8")
+        manifest_sha256 = hashlib.sha256(raw_manifest).hexdigest()
+        manifest_relative = (
+            "artifacts/research/"
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}"
+            f"{manifest_sha256}.json"
+        )
+        manifest_path = repository_root / manifest_relative
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_bytes(raw_manifest)
+        return manifest_relative, manifest_sha256, specification_sha256
 
     def enqueue_session_startup(self) -> None:
         self.runner.enqueue(
@@ -399,6 +486,74 @@ class AutonomyServiceTests(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertFalse(_watchdog_start_boundary_is_valid(value))
+
+    def test_windows_json_query_uses_the_bounded_timeout(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout='{"Valid":true}',
+            stderr="",
+        )
+        with (
+            patch("alpaca_bot.autonomy_service.os.name", "nt"),
+            patch(
+                "alpaca_bot.autonomy_service.subprocess.run",
+                return_value=completed,
+            ) as run,
+        ):
+            payload = AutonomyService._run_windows_json_query(
+                "'{}' | ConvertFrom-Json"
+            )
+
+        self.assertEqual({"Valid": True}, payload)
+        self.assertEqual(60, WINDOWS_JSON_QUERY_TIMEOUT_SECONDS)
+        self.assertEqual(
+            WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
+            run.call_args.kwargs["timeout"],
+        )
+
+    def test_windows_json_query_fails_closed_on_process_or_json_failure(self) -> None:
+        failures = (
+            subprocess.TimeoutExpired(
+                cmd="powershell.exe",
+                timeout=WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=1,
+                stdout='{"Valid":true}',
+                stderr="query failed",
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="not-json",
+                stderr="",
+            ),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                run_kwargs: dict[str, object] = (
+                    {"side_effect": failure}
+                    if isinstance(failure, BaseException)
+                    else {"return_value": failure}
+                )
+                with (
+                    patch("alpaca_bot.autonomy_service.os.name", "nt"),
+                    patch(
+                        "alpaca_bot.autonomy_service.subprocess.run",
+                        **run_kwargs,
+                    ) as run,
+                ):
+                    payload = AutonomyService._run_windows_json_query(
+                        "'{}' | ConvertFrom-Json"
+                    )
+
+                self.assertIsNone(payload)
+                self.assertEqual(
+                    WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
+                    run.call_args.kwargs["timeout"],
+                )
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell parser is required")
     def test_generated_windows_verifier_scripts_parse_without_querying_tasks(self) -> None:
@@ -587,6 +742,80 @@ class AutonomyServiceTests(unittest.TestCase):
             status["autonomous_scheduler"],
         )
         self.assertEqual("DISABLED", status["paper_order_authority"])
+
+    def test_premarket_capture_integrity_gate_runs_before_phase_work(self) -> None:
+        observed: list[Path] = []
+
+        def reject(repository_root: Path) -> Mapping[str, object]:
+            observed.append(repository_root)
+            raise AutonomyServiceError("injected capture source drift")
+
+        self.service._dynamic_capture_integrity_verifier = reject
+        with patch(
+            "alpaca_bot.dynamic_cohort_capture.read_private_env"
+        ) as read_private_env:
+            with self.assertRaisesRegex(
+                AutonomyServiceError, "capture source drift"
+            ):
+                self.service.run_phase("premarket", scheduled_for_utc=self.now)
+        read_private_env.assert_not_called()
+        self.assertEqual([autonomy_service_module.REPOSITORY_ROOT], observed)
+        self.assertEqual(0, self.runner.calls)
+
+    def test_dynamic_capture_integrity_verifier_accepts_exact_bound_bytes(
+        self,
+    ) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-repository"
+        _manifest_path, manifest_sha256, specification_sha256 = (
+            self.build_dynamic_capture_integrity_fixture(repository_root)
+        )
+        result = _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+        self.assertEqual(manifest_sha256, result["manifest_byte_sha256"])
+        self.assertEqual(specification_sha256, result["specification_sha256"])
+        self.assertEqual("SHADOW_ONLY", result["authority"])
+        self.assertEqual(11, result["verified_bound_file_count"])
+        self.assertEqual(8, result["verified_implementation_binding_count"])
+        self.assertFalse(result["credentials_read"])
+        self.assertEqual(0, result["broker_clients_created"])
+        self.assertEqual(0, result["orders_submitted"])
+        self.assertEqual("STRUCTURALLY_FORBIDDEN", result["live_money"])
+
+    def test_dynamic_capture_integrity_verifier_rejects_bound_source_drift(
+        self,
+    ) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-tamper"
+        _manifest_path, _manifest_sha256, _specification_sha256 = (
+            self.build_dynamic_capture_integrity_fixture(repository_root)
+        )
+        source = repository_root / "alpaca_bot" / "dynamic_cohort_capture.py"
+        source.write_bytes(source.read_bytes() + b"\n# tampered\n")
+        with self.assertRaisesRegex(
+            AutonomyServiceError, "bound file integrity"
+        ):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_requires_exactly_one_manifest(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-ambiguous"
+        manifest_path, _manifest_sha256, _specification_sha256 = (
+            self.build_dynamic_capture_integrity_fixture(repository_root)
+        )
+        original = repository_root / manifest_path
+        duplicate = original.with_name(
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}"
+            f"{'0' * 64}.json"
+        )
+        duplicate.write_bytes(original.read_bytes())
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_swapped_required_path(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-swapped"
+        self.build_dynamic_capture_integrity_fixture(
+            repository_root,
+            swap_required_implementation_path=True,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "binding set"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
 
     def test_session_advances_startup_and_launches_worker_in_one_invocation(self) -> None:
         self.install_and_acknowledge()

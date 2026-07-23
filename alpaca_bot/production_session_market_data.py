@@ -1078,10 +1078,14 @@ class ProductionSessionMarketDataCoordinator:
         with self._lock:
             self._closed = True
             generation = self._generation
+            self._generation = None
         if generation is not None:
             try:
                 generation.close()
             except Exception as exc:
+                with self._lock:
+                    if self._generation is None:
+                        self._generation = generation
                 self._set_degraded(
                     "STREAM_CLOSE_FAILED",
                     error_code=_error_code("STREAM_CLOSE", exc),

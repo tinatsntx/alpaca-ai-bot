@@ -569,6 +569,25 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             self.assertGreaterEqual(streams.adapters[0].stop_calls, 1)
             self.assertTrue(generation.buffer_closed)
 
+    def test_close_persists_health_without_querying_closed_buffer(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=3))
+        with TemporaryDirectory() as temporary:
+            coordinator, *_rest, streams = make_coordinator(Path(temporary), clock)
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
+            coordinator.closed_bars(
+                "SPY", session=SESSION, as_of_utc=clock(), run_id="close_health_run"
+            )
+            self.assertTrue(streams.created.wait(1))
+            self.assertTrue(streams.adapters[0].running.wait(1))
+
+            coordinator.close()
+            coordinator.close()
+
+            health = load_verified_hybrid_health(coordinator.health_artifact_path)
+            self.assertEqual("COORDINATOR_CLOSED", health.degraded_reason)
+            self.assertNotEqual("HEALTH_PROGRAMMINGERROR", health.last_error_code)
+            self.assertEqual("NOT_STARTED", health.stream_status)
+
 
 if __name__ == "__main__":
     unittest.main()

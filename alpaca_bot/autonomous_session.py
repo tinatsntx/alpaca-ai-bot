@@ -1763,6 +1763,7 @@ class ScheduledPaperSessionEngine:
                 active_risk_stage=self.risk_policy.stage.value,
             )
         stack: CanarySessionStack | None = None
+        stack_factory_invocation_started = False
         candidate: TradeCandidate | None = None
         proof: FrozenCandidateProof | None = None
         evidence_hashes: list[str] = [startup_evidence_sha256]
@@ -1936,6 +1937,7 @@ class ScheduledPaperSessionEngine:
                 # quote would change those fields despite the stable candidate
                 # ID, so restart and management always reload the stored entry.
                 if stack is None and record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"}:
+                    stack_factory_invocation_started = True
                     stack = self.stack_factory(
                         run_id=record.run_id,
                         symbol=symbol,
@@ -2041,6 +2043,7 @@ class ScheduledPaperSessionEngine:
                         # cannot invalidate V8 heat between snapshot and submit.
                         # Out-of-band broker changes remain covered by the
                         # executor's fresh pre-submit broker-truth checks.
+                        stack_factory_invocation_started = True
                         stack = self.stack_factory(
                             run_id=record.run_id,
                             symbol=symbol,
@@ -2417,7 +2420,7 @@ class ScheduledPaperSessionEngine:
                         reason="PRE_CLOSE_WORKING_ENTRY_CANCEL_REQUIRED",
                     )
                 self._sleep(self.poll_interval.total_seconds())
-        except Exception:
+        except Exception as error:
             if stack is not None:
                 return self._recover_and_receipt(
                     stack=stack,
@@ -2429,11 +2432,42 @@ class ScheduledPaperSessionEngine:
                     broker_mutations=broker_mutations,
                     reason="SESSION_ENGINE_EXCEPTION",
                 )
+            exception_class = type(error).__name__
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", exception_class):
+                exception_class = "Exception"
+            try:
+                evidence_hashes.append(
+                    self.evidence.append(
+                        "session_engine_failure",
+                        {
+                            "run_id": record.run_id,
+                            "session_date": record.session_date,
+                            "failure_boundary": (
+                                "STACK_FACTORY_INVOCATION_BEFORE_REFERENCE"
+                                if stack_factory_invocation_started
+                                else "BEFORE_STACK_FACTORY_INVOCATION"
+                            ),
+                            "exception_class": exception_class,
+                            "exception_message_recorded": False,
+                            "broker_stack_reference_acquired": False,
+                            "broker_stack_construction_status": (
+                                "NOT_CONFIRMED"
+                                if stack_factory_invocation_started
+                                else "NOT_STARTED"
+                            ),
+                            "broker_mutations": broker_mutations,
+                        },
+                    )
+                )
+            except Exception:
+                # Evidence persistence must never turn a fail-closed result
+                # into an escaping exception or create broker authority.
+                pass
             return self._blocked_receipt(
                 record,
                 session,
                 evidence_hashes,
-                "SESSION_ENGINE_EXCEPTION_BEFORE_BROKER_STACK",
+                "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED",
             )
         finally:
             if stack is not None:

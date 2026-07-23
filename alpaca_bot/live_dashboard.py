@@ -18,6 +18,10 @@ from typing import Mapping, Sequence
 
 from .cli import _status_payload
 from .dashboard import DashboardState, build_server
+from .dynamic_cohort_capture import (
+    DynamicCohortCaptureError,
+    load_latest_cohort_capture,
+)
 from .dynamic_provider_scanner import (
     DynamicProviderScanError,
     load_latest_provider_scan_audit,
@@ -78,6 +82,9 @@ def _invalid_watchlist_projection() -> Mapping[str, object]:
         "final_watchlist_count": None,
         "retained_eligible_count": None,
         "final_top_five_symbols": [],
+        "capture_shortlist_count": None,
+        "capture_shortlist_top_five_symbols": [],
+        "capture_shortlist_classification": "UNKNOWN",
         "rejection_counts_by_reason": {},
         "entitlement": {
             "market_data_plan": "UNKNOWN",
@@ -89,6 +96,175 @@ def _invalid_watchlist_projection() -> Mapping[str, object]:
         "execution_authority": {
             "individual_stock_paper_orders": "DISABLED",
             "live_money": "STRUCTURALLY_FORBIDDEN",
+        },
+    }
+
+
+def _cohort_capture_projection(
+    document: Mapping[str, object], *, artifact_sha256: str
+) -> Mapping[str, object]:
+    """Project the narrow capture without presenting it as a V10 watchlist."""
+
+    candidates = document.get("candidates", ())
+    shortlist_symbols = document.get("capture_shortlist_top_five_symbols")
+    reasons = document.get("reason_codes")
+    execution = document.get("execution_authority")
+    if (
+        document.get("status") not in {"CAPTURE_FROZEN_SHADOW_ONLY", "NO_WATCHLIST"}
+        or document.get("authority") != "SHADOW_ONLY"
+        or document.get("edge_claim") != "NO_EDGE_CLAIM"
+        or document.get("v10_watchlist_status") != "NO_WATCHLIST"
+        or document.get("capture_shortlist_is_full_v10_watchlist") is not False
+        or not isinstance(candidates, Sequence)
+        or isinstance(candidates, (str, bytes, bytearray))
+        or not isinstance(shortlist_symbols, Sequence)
+        or isinstance(shortlist_symbols, (str, bytes, bytearray))
+        or not all(isinstance(symbol, str) for symbol in shortlist_symbols)
+        or len(shortlist_symbols) > 5
+        or not isinstance(reasons, Sequence)
+        or isinstance(reasons, (str, bytes, bytearray))
+        or not all(isinstance(reason, str) for reason in reasons)
+        or not isinstance(execution, Mapping)
+    ):
+        raise DynamicWatchlistError("cohort capture projection is invalid")
+
+    projected_candidates: list[dict[str, object]] = []
+    for value in candidates:
+        if not isinstance(value, Mapping):
+            raise DynamicWatchlistError("cohort capture candidate is invalid")
+        rank = value.get("capture_shortlist_rank")
+        if rank is None:
+            continue
+        if (
+            isinstance(rank, bool)
+            or not isinstance(rank, int)
+            or not 1 <= rank <= 5
+            or value.get("symbol") not in shortlist_symbols
+        ):
+            raise DynamicWatchlistError("cohort capture shortlist rank is invalid")
+        rejection_reasons = value.get("capture_rejection_reasons", ())
+        if not isinstance(rejection_reasons, Sequence) or isinstance(
+            rejection_reasons, (str, bytes, bytearray)
+        ):
+            raise DynamicWatchlistError("cohort capture reasons are invalid")
+        projected_candidates.append(
+            {
+                "symbol": value.get("symbol"),
+                "rank": rank,
+                "feed": "IEX",
+                "price": value.get("premarket_reference_price"),
+                "prior_official_close": None,
+                "prior_iex_daily_close": value.get("prior_iex_daily_close"),
+                "premarket_reference_price": value.get(
+                    "premarket_reference_price"
+                ),
+                "premarket_gap_pct": value.get("premarket_gap_pct"),
+                "premarket_share_volume": value.get(
+                    "premarket_share_volume"
+                ),
+                "premarket_dollar_volume": value.get(
+                    "premarket_dollar_volume"
+                ),
+                "same_time_premarket_rvol_20": None,
+                "atr_pct_20": None,
+                "spread_bps_at_cutoff": value.get(
+                    "spread_bps_at_cutoff"
+                ),
+                "catalyst": {
+                    "event_type": "NOT_EVALUATED",
+                    "materiality": "NOT_EVALUATED",
+                    "source_tier": "NOT_EVALUATED",
+                    "first_available_at_utc": None,
+                    "headline_hash": None,
+                    "contradiction_status": "NOT_EVALUATED",
+                    "manipulation_risk": "NOT_EVALUATED",
+                },
+                "sector": None,
+                "concentration_cluster": None,
+                "shadow_outcome": "NOT_SCORED",
+                "no_trade_reason": "PRELIMINARY_CAPTURE_ONLY_NO_ORDER",
+                "rejection_reasons": [
+                    str(reason) for reason in rejection_reasons
+                ],
+            }
+        )
+    projected_candidates.sort(key=lambda item: int(item["rank"]))
+    if [item["symbol"] for item in projected_candidates] != list(
+        shortlist_symbols
+    ):
+        raise DynamicWatchlistError("cohort capture shortlist is inconsistent")
+
+    shortlist_count = document.get("capture_shortlist_count")
+    if (
+        isinstance(shortlist_count, bool)
+        or not isinstance(shortlist_count, int)
+        or shortlist_count != len(projected_candidates)
+    ):
+        raise DynamicWatchlistError("cohort capture shortlist count is invalid")
+    return {
+        "status": document.get("status"),
+        "authority": "SHADOW_ONLY",
+        "edge_claim": "NO_EDGE_CLAIM",
+        "feed": "IEX",
+        "artifact_sha256": artifact_sha256,
+        "provider_scan_artifact_sha256": None,
+        "provider_scan_reason_codes": list(reasons),
+        "evidence_classification": document.get("evidence_classification"),
+        "capture_architecture": document.get("capture_architecture"),
+        "cutoff_capture_complete": document.get("cutoff_capture_complete"),
+        "denominator_source": "FROZEN_ESTABLISHED_COMMON_STOCK_COHORT_30",
+        "session_date": document.get("session_date"),
+        "premarket_observation_start_utc": document.get(
+            "premarket_observation_start_utc"
+        ),
+        "watchlist_cutoff_utc": document.get("freeze_claim_at_utc"),
+        "watchlist_valid_from_utc": document.get("freeze_claim_at_utc"),
+        "watchlist_expires_at_utc": document.get("official_close_utc"),
+        "base_universe_count": document.get("base_universe_count"),
+        "observation_count": document.get("observation_count"),
+        # These remain zero because this artifact is not a full V10 watchlist.
+        "eligible_count": 0,
+        "final_watchlist_count": 0,
+        "retained_eligible_count": 0,
+        "final_top_five_symbols": [],
+        "capture_shortlist_count": shortlist_count,
+        "capture_shortlist_top_five_symbols": list(shortlist_symbols),
+        "capture_shortlist_classification": document.get(
+            "capture_shortlist_classification"
+        ),
+        "rejection_counts_by_reason": {},
+        "price_reference_basis": document.get("price_reference_basis"),
+        "premarket_volume_basis": document.get("premarket_volume_basis"),
+        "entitlement": {
+            "market_data_plan": document.get("market_data_plan"),
+            "real_time_equity_feed": "IEX",
+            "websocket_symbol_limit": 30,
+            "screener_access": "NOT_USED_FIXED_COHORT",
+            "news_access": "NOT_USED",
+            "historical_limitations": (
+                "IEX_ONLY_NOT_CONSOLIDATED_FULL_MARKET_V10_COMPARABLE"
+            ),
+            "observed_at_utc": document.get("persisted_at_utc"),
+            "scanner_data_status": (
+                "PRELIMINARY_COHORT_CAPTURE_ONLY"
+                if document.get("cutoff_capture_complete") is True
+                else "NO_WATCHLIST"
+            ),
+            "promotion_eligibility": document.get("promotion_eligibility"),
+        },
+        "candidates": projected_candidates,
+        "execution_authority": {
+            "individual_stock_paper_orders": execution.get(
+                "individual_stock_paper_orders"
+            ),
+            "live_money": execution.get("live_money"),
+            "broker_clients": execution.get("broker_clients_created"),
+            "order_intents": execution.get("order_intents_created"),
+            "client_order_ids": execution.get("client_order_ids_created"),
+            "submissions": execution.get("orders_submitted"),
+            "cancellations": execution.get("orders_canceled"),
+            "replacements": execution.get("orders_replaced"),
+            "position_mutations": execution.get("position_mutations"),
         },
     }
 
@@ -251,6 +427,9 @@ def _premarket_watchlist_projection(
     provider_pointer = (
         state_root / "research" / "dynamic_provider_scans" / "latest.json"
     )
+    cohort_pointer = (
+        state_root / "research" / "dynamic_cohort_captures" / "latest.json"
+    )
 
     def pointer_is_present(path: Path) -> bool:
         try:
@@ -266,14 +445,23 @@ def _premarket_watchlist_projection(
     try:
         has_watchlist = pointer_is_present(watchlist_pointer)
         has_provider = pointer_is_present(provider_pointer)
-        if not has_watchlist and not has_provider:
+        has_cohort = pointer_is_present(cohort_pointer)
+        if not has_watchlist and not has_provider and not has_cohort:
             return None
         document = load_latest_watchlist(state_root) if has_watchlist else None
         provider = (
             load_latest_provider_scan_audit(state_root) if has_provider else None
         )
+        cohort = (
+            load_latest_cohort_capture(state_root) if has_cohort else None
+        )
         provider_audit = None if provider is None else provider.audit
-        if document is None and provider_audit is None:
+        cohort_document = None if cohort is None else cohort.document
+        if (
+            document is None
+            and provider_audit is None
+            and cohort_document is None
+        ):
             return None
 
         watchlist_date = (
@@ -290,28 +478,56 @@ def _premarket_watchlist_projection(
                 provider_audit.get("session_date"), "latest provider session"
             )
         )
+        cohort_date = (
+            None
+            if cohort_document is None
+            else _exact_session_date(
+                cohort_document.get("session_date"), "latest cohort session"
+            )
+        )
+        # Evidence is ordered first by session and then by completeness:
+        # full V10 watchlist, fixed 30-symbol cohort capture, blocked provider
+        # audit.  A same-session provider failure must not hide a valid cohort.
+        cohort_is_current = cohort_date is not None and (
+            watchlist_date is None or cohort_date > watchlist_date
+        ) and (
+            provider_date is None
+            or cohort_date > provider_date
+            or (
+                cohort_date == provider_date
+                and provider_audit is not None
+                and provider_audit.get("status") == "BLOCKED"
+            )
+        )
+        if cohort_is_current and cohort_document is not None and cohort is not None:
+            return _cohort_capture_projection(
+                cohort_document,
+                artifact_sha256=cohort.artifact_sha256,
+            )
         provider_is_current = provider_date is not None and (
             watchlist_date is None or provider_date >= watchlist_date
         )
         if provider_is_current and provider_audit is not None:
             provider_status = provider_audit.get("status")
             if provider_status == "BLOCKED":
-                return _blocked_provider_projection(
-                    provider_audit,
-                    artifact_sha256=provider.artifact_sha256,
-                )
-            if provider_status != "COMPLETED":
+                if document is None or watchlist_date != provider_date:
+                    return _blocked_provider_projection(
+                        provider_audit,
+                        artifact_sha256=provider.artifact_sha256,
+                    )
+            elif provider_status != "COMPLETED":
                 raise DynamicWatchlistError("latest provider status is invalid")
-            if document is None or watchlist_date != provider_date:
-                raise DynamicWatchlistError(
-                    "completed provider scan has no paired watchlist"
-                )
-            if provider_audit.get("watchlist_artifact_sha256") != document.get(
-                "artifact_sha256"
-            ):
-                raise DynamicWatchlistError(
-                    "provider scan and watchlist hashes do not match"
-                )
+            else:
+                if document is None or watchlist_date != provider_date:
+                    raise DynamicWatchlistError(
+                        "completed provider scan has no paired watchlist"
+                    )
+                if provider_audit.get("watchlist_artifact_sha256") != document.get(
+                    "artifact_sha256"
+                ):
+                    raise DynamicWatchlistError(
+                        "provider scan and watchlist hashes do not match"
+                    )
 
         if document is None:
             raise DynamicWatchlistError("latest watchlist is unavailable")
@@ -421,7 +637,12 @@ def _premarket_watchlist_projection(
                 if isinstance(document.get("execution_authority"), Mapping)
             },
         }
-        if provider_is_current and provider_audit is not None and provider is not None:
+        if (
+            provider_is_current
+            and provider_audit is not None
+            and provider_audit.get("status") == "COMPLETED"
+            and provider is not None
+        ):
             denominator = provider_audit.get("full_denominator")
             reasons = provider_audit.get("reason_codes")
             if (
@@ -458,6 +679,7 @@ def _premarket_watchlist_projection(
             )
         return projection
     except (
+        DynamicCohortCaptureError,
         DynamicProviderScanError,
         DynamicWatchlistError,
         OSError,

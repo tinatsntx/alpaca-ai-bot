@@ -79,6 +79,7 @@ class StaticGuardTests(unittest.TestCase):
             "dynamic_watchlist_shadow.py",
             "dynamic_market_data_adapter.py",
             "dynamic_provider_scanner.py",
+            "dynamic_cohort_capture.py",
         ):
             for forbidden in (
                 "execution",

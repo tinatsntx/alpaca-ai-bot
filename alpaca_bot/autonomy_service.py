@@ -19,6 +19,7 @@ import json
 import ntpath
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Sequence, cast
 
 from .autonomy import (
@@ -43,6 +44,7 @@ from .autonomy import (
     active_production_paper_risk_profile,
 )
 from .percent_equity_risk import paper_canary_policy, paper_standard_policy
+from .path_identity import path_has_link_component
 from .scheduler import JobOverlap, LocalScheduler, SESSION_WORKER_LEASE_TTL
 
 
@@ -90,12 +92,50 @@ MAX_EVIDENCE_BYTES = 512 * 1024
 EXIT_BLOCKED = 3
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 FULL_AUTONOMY_HEARTBEAT_FRESHNESS = timedelta(seconds=30)
+# Recursive private-ACL proof can take over 30 seconds on a loaded Windows host.
+# Keep the query fail-closed while allowing bounded scheduling/IO jitter.
+WINDOWS_JSON_QUERY_TIMEOUT_SECONDS = 60
+DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY = "artifacts/research"
+DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_manifest-"
+)
+DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}*.json"
+)
+DYNAMIC_COHORT_PARENT_MANIFEST = (
+    "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-"
+    "890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json"
+)
+MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES = 4 * 1024 * 1024
+DYNAMIC_COHORT_REQUIRED_REPLACEMENT_PATHS = frozenset(
+    {
+        "alpaca_bot/dashboard.py",
+        "alpaca_bot/live_dashboard.py",
+        "alpaca_bot/static_guard.py",
+    }
+)
+DYNAMIC_COHORT_REQUIRED_IMPLEMENTATION_PATHS = frozenset(
+    {
+        "alpaca_bot/dynamic_cohort_capture.py",
+        "alpaca_bot/autonomy_service.py",
+        "docs/BASIC_IEX_COHORT_CUTOFF_CAPTURE_V1.md",
+        "ops/autonomy/run_dynamic_cohort_capture.ps1",
+        "ops/autonomy/run_premarket.ps1",
+        "pyproject.toml",
+        "requirements.lock",
+        "requirements-ci.lock",
+    }
+)
 _REGISTERED_DAY_RISK_POLICIES = {
     policy.stage.value: policy.policy_sha256
     for policy in (paper_canary_policy(), paper_standard_policy())
 }
 
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
+_DYNAMIC_COHORT_CAPTURE_MANIFEST_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
 _WINDOWS_SID = re.compile(r"^S-\d+(?:-\d+)+$")
 _WINDOWS_TRIGGER_BOUNDARY = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?$"
@@ -131,6 +171,264 @@ def _canonical(value: object) -> str:
 
 def _sha256(value: object) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _verified_repository_file(
+    repository_root: Path,
+    relative_path: object,
+    expected_sha256: object,
+    *,
+    name: str,
+) -> bytes:
+    root = Path(repository_root)
+    if path_has_link_component(root):
+        raise AutonomyServiceError(f"{name} repository root is unsafe")
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise AutonomyServiceError(f"{name} repository root is unavailable") from exc
+    if not isinstance(relative_path, str) or not isinstance(expected_sha256, str):
+        raise AutonomyServiceError(f"{name} binding is invalid")
+    relative = PurePosixPath(relative_path)
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+        or _HEX_64.fullmatch(expected_sha256) is None
+    ):
+        raise AutonomyServiceError(f"{name} binding is invalid")
+    candidate = resolved_root.joinpath(*relative.parts)
+    if path_has_link_component(candidate):
+        raise AutonomyServiceError(f"{name} bound path is unsafe")
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(resolved_root)
+        if resolved != candidate or not candidate.is_file():
+            raise AutonomyServiceError(f"{name} bound path is unsafe")
+        raw = candidate.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise AutonomyServiceError(f"{name} bound file is unavailable") from exc
+    if not 1 <= len(raw) <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES:
+        raise AutonomyServiceError(f"{name} bound file size is invalid")
+    if not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256):
+        raise AutonomyServiceError(f"{name} bound file integrity did not verify")
+    return raw
+
+
+def _strict_manifest_document(raw: bytes) -> Mapping[str, object]:
+    def reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        document: dict[str, object] = {}
+        for key, value in pairs:
+            if key in document:
+                raise AutonomyServiceError(
+                    "dynamic cohort capture manifest contains duplicate keys"
+                )
+            document[key] = value
+        return document
+
+    def reject_nonfinite(value: str) -> object:
+        raise AutonomyServiceError(
+            f"dynamic cohort capture manifest contains {value}"
+        )
+
+    try:
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=reject_duplicate_pairs,
+            parse_constant=reject_nonfinite,
+        )
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest is invalid JSON"
+        ) from exc
+    if not isinstance(document, Mapping):
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest root is invalid"
+        )
+    return document
+
+
+def _discover_dynamic_cohort_capture_manifest(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest directory is unsafe"
+        )
+    try:
+        candidates = tuple(directory.glob(DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB))
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed manifest"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_MANIFEST_NAME.fullmatch(candidate.name)
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture manifest",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _verify_dynamic_cohort_capture_runtime_integrity(
+    repository_root: Path,
+) -> Mapping[str, object]:
+    """Verify the frozen shadow-capture composition before private env access."""
+
+    manifest_path, manifest_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_manifest(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    amendment = document.get("source_binding_amendment")
+    parent = document.get("immutable_parent")
+    execution = document.get("execution_authority")
+    private = document.get("private_material")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(amendment, Mapping)
+        or not isinstance(parent, Mapping)
+        or not isinstance(execution, Mapping)
+        or not isinstance(private, Mapping)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest structure is invalid"
+        )
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("specification_sha256", ""))
+    if (
+        document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-manifest-v1"
+        or document.get("manifest_id")
+        != "alpaca-adaptive-basic-iex-cohort-cutoff-capture-v1"
+        or document.get("trial_id")
+        != "BASIC_IEX_ESTABLISHED_30_CUTOFF_CAPTURE_V1"
+        or document.get("specification_status")
+        != "FROZEN_ENGINEERING_CAPTURE_V1"
+        or document.get("authority") != "SHADOW_ONLY"
+        or document.get("edge_claim") != "NO_EDGE_CLAIM"
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope")
+        != "canonical_json_excluding_top_level_integrity"
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(
+            hashlib.sha256(canonical).hexdigest(), claimed
+        )
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or parent.get("path") != DYNAMIC_COHORT_PARENT_MANIFEST
+        or parent.get("manifest_byte_sha256")
+        != PurePosixPath(DYNAMIC_COHORT_PARENT_MANIFEST).stem.rsplit("-", 1)[-1]
+        or execution.get("individual_stock_paper_orders") != "DISABLED"
+        or execution.get("dynamic_stock_sizing_authority") != "NONE"
+        or execution.get("broker_clients") != 0
+        or execution.get("order_intents") != 0
+        or execution.get("client_order_ids") != 0
+        or execution.get("submissions") != 0
+        or execution.get("cancellations") != 0
+        or execution.get("replacements") != 0
+        or execution.get("position_mutations") != 0
+        or execution.get("automatic_promotion") is not False
+        or execution.get("live_money") != "STRUCTURALLY_FORBIDDEN"
+        or private.get("credential_values_included") is not False
+        or private.get("private_files_read_or_hashed_for_manifest") is not False
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture manifest integrity did not verify"
+        )
+
+    _verified_repository_file(
+        repository_root,
+        parent.get("path"),
+        parent.get("manifest_byte_sha256"),
+        name="dynamic cohort immutable parent",
+    )
+    replacements = amendment.get("replacements_for_parent_source_bindings")
+    bindings = amendment.get("implementation_bindings")
+    if not isinstance(replacements, list) or not isinstance(bindings, list):
+        raise AutonomyServiceError(
+            "dynamic cohort capture source bindings are invalid"
+        )
+    observed_paths: set[str] = set()
+    replacement_paths: set[str] = set()
+    implementation_paths: set[str] = set()
+    for row, hash_key, name in (
+        *((row, "effective_sha256", "dynamic cohort replacement") for row in replacements),
+        *((row, "sha256", "dynamic cohort implementation") for row in bindings),
+    ):
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture source binding is invalid"
+            )
+        relative_path = row.get("path")
+        if not isinstance(relative_path, str) or relative_path in observed_paths:
+            raise AutonomyServiceError(
+                "dynamic cohort capture source binding is invalid"
+            )
+        observed_paths.add(relative_path)
+        if hash_key == "sha256":
+            implementation_paths.add(relative_path)
+        else:
+            replacement_paths.add(relative_path)
+        _verified_repository_file(
+            repository_root,
+            relative_path,
+            row.get(hash_key),
+            name=name,
+        )
+    if (
+        replacement_paths != DYNAMIC_COHORT_REQUIRED_REPLACEMENT_PATHS
+        or implementation_paths != DYNAMIC_COHORT_REQUIRED_IMPLEMENTATION_PATHS
+        or observed_paths
+        != (
+            DYNAMIC_COHORT_REQUIRED_REPLACEMENT_PATHS
+            | DYNAMIC_COHORT_REQUIRED_IMPLEMENTATION_PATHS
+        )
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture source binding set is invalid"
+        )
+    return {
+        "manifest_path": manifest_path,
+        "manifest_byte_sha256": manifest_byte_sha256,
+        "specification_sha256": claimed,
+        "verified_bound_file_count": len(observed_paths),
+        "verified_implementation_binding_count": len(implementation_paths),
+        "authority": "SHADOW_ONLY",
+        "credentials_read": False,
+        "broker_clients_created": 0,
+        "orders_submitted": 0,
+        "live_money": "STRUCTURALLY_FORBIDDEN",
+    }
 
 
 def _parse_utc(value: str, name: str) -> datetime:
@@ -396,6 +694,9 @@ class AutonomyService:
         task_verifier: Callable[[str], bool] | None = None,
         task_absence_verifier: Callable[[], bool] | None = None,
         private_acl_verifier: Callable[[], bool] | None = None,
+        dynamic_capture_integrity_verifier: (
+            Callable[[Path], Mapping[str, object]] | None
+        ) = None,
     ) -> None:
         self.paths = ServicePaths(Path(state_root).resolve())
         self._now = now or (lambda: datetime.now(UTC))
@@ -409,6 +710,10 @@ class AutonomyService:
         )
         self._private_acl_verifier = (
             private_acl_verifier or self._verify_private_acl_contract
+        )
+        self._dynamic_capture_integrity_verifier = (
+            dynamic_capture_integrity_verifier
+            or _verify_dynamic_cohort_capture_runtime_integrity
         )
         if phase_runner is None:
             # Lazy import preserves a broker-free/read-only import boundary for
@@ -453,7 +758,7 @@ class AutonomyService:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
             )
             if completed.returncode != 0:
                 return None
@@ -1362,6 +1667,8 @@ class AutonomyService:
     ) -> dict[str, object]:
         if phase not in PHASES:
             raise AutonomyServiceError("autonomy phase is not allowlisted")
+        if phase == "premarket":
+            self._dynamic_capture_integrity_verifier(REPOSITORY_ROOT)
         if evidence_path is not None:
             raise AutonomyServiceError(
                 "external transition evidence is disabled; trusted workflows produce receipts"

@@ -12,6 +12,7 @@ dependencies = [
   "openai==2.46.0",
   "python-dotenv==1.2.2",
   "pydantic==2.13.4",
+  "websockets==16.1.1",
 ]
 
 [project.scripts]
@@ -28,6 +29,7 @@ include = [
   "alpaca_bot/production_risk.py",
   "alpaca_bot/static_guard.py",
   "alpaca_bot/dynamic_market_data_adapter.py",
+  "alpaca_bot/dynamic_cohort_capture.py",
   "alpaca_bot/dynamic_watchlist.py",
   "alpaca_bot/dynamic_watchlist_runtime.py",
   "alpaca_bot/dynamic_watchlist_shadow.py",

@@ -28,6 +28,7 @@ from alpaca_bot.autonomy_runtime import (
     AutonomyOwnedResearchWorkflowInvoker,
     FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
+    PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
     PRESERVED_PAPER_VALIDATION_RUN_ID,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionPhaseRunner,
@@ -821,13 +822,28 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in document[group]
         ]
         amendment_relative = Path(SOURCE_BINDING_AMENDMENT_MANIFEST)
-        effective_runtime_source = Path("alpaca_bot/autonomy_runtime.py")
-        for relative in (
-            manifest_relative,
-            amendment_relative,
-            effective_runtime_source,
-            *bound_paths,
-        ):
+        predecessor_amendment_relative = Path(
+            PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST
+        )
+        amendment_document = json.loads(
+            (self.repo / amendment_relative).read_text(encoding="utf-8")
+        )
+        effective_amendment_paths = [
+            Path(str(row["path"]))
+            for row in amendment_document["replacements"]
+        ]
+        copy_paths = tuple(
+            dict.fromkeys(
+                (
+                    manifest_relative,
+                    amendment_relative,
+                    predecessor_amendment_relative,
+                    *effective_amendment_paths,
+                    *bound_paths,
+                )
+            )
+        )
+        for relative in copy_paths:
             target = copied_root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.repo / relative, target)

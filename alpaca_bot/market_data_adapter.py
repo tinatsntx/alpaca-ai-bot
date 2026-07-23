@@ -46,10 +46,15 @@ MAX_PAGE_TOKEN_CHARS = 4096
 MAX_PROVIDER_CLOCK_SKEW = timedelta(seconds=5)
 UTC = timezone.utc
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 
 
 class MarketDataAdapterError(RuntimeError):
     """An Alpaca read response could not be safely bound to its request."""
+
+
+class MarketDataUnavailableError(MarketDataAdapterError):
+    """A transient GET transport or deadline failure prevented a safe read."""
 
 
 class MarketDataBoundExceeded(MarketDataAdapterError):
@@ -148,11 +153,29 @@ class _UrllibJsonReadTransport:
                 headers = getattr(response, "headers", None)
                 request_id = None if headers is None else headers.get("X-Request-ID")
         except urllib.error.HTTPError as exc:
-            raise MarketDataAdapterError(
+            error_type = (
+                MarketDataUnavailableError
+                if exc.code in _RETRYABLE_HTTP_STATUSES or 500 <= exc.code <= 599
+                else MarketDataAdapterError
+            )
+            raise error_type(
                 f"Alpaca read failed at {request.endpoint} (HTTP {exc.code})"
             ) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except urllib.error.URLError as exc:
+            error_type = (
+                MarketDataAdapterError
+                if isinstance(exc.reason, ssl.SSLCertVerificationError)
+                else MarketDataUnavailableError
+            )
+            raise error_type(
+                f"Alpaca read failed at {request.endpoint}"
+            ) from None
+        except ssl.SSLCertVerificationError:
             raise MarketDataAdapterError(
+                f"Alpaca read failed at {request.endpoint}"
+            ) from None
+        except (TimeoutError, ConnectionError, OSError):
+            raise MarketDataUnavailableError(
                 f"Alpaca read failed at {request.endpoint}"
             ) from None
         if len(raw) > MAX_RESPONSE_BYTES:
@@ -214,6 +237,21 @@ def _decimal(value: object, name: str, *, nonnegative: bool = False) -> Decimal:
     if not result.is_finite() or (result < 0 if nonnegative else result <= 0):
         raise MarketDataAdapterError(f"market-data {name} is outside its bound")
     return result
+
+
+def _sdk_decimal(value: object, name: str, *, nonnegative: bool = False) -> Decimal:
+    """Normalize alpaca-py's typed numeric fields at the SDK boundary.
+
+    alpaca-py's typed stock stream models expose prices, sizes, and volume as
+    ``float`` values even though the rest of this adapter preserves provider
+    JSON numbers as :class:`~decimal.Decimal`.  Converting through ``str`` keeps
+    the SDK's canonical decimal rendering without relaxing the exact-decimal
+    contract used by REST and persisted evidence.
+    """
+
+    if isinstance(value, float):
+        value = str(value)
+    return _decimal(value, name, nonnegative=nonnegative)
 
 
 def _timestamp(value: object, name: str) -> datetime:
@@ -389,7 +427,9 @@ class _AlpacaReadBase:
             deadline = require_utc(deadline_at_utc, "deadline_at_utc")
             remaining = (deadline - require_utc(self._clock(), "read start time")).total_seconds()
             if remaining <= 0:
-                raise MarketDataBoundExceeded("Alpaca read deadline already expired")
+                raise MarketDataUnavailableError(
+                    "Alpaca read deadline already expired"
+                )
             timeout = min(timeout, remaining)
         response = self._transport.get_json(request, timeout_seconds=timeout)
         parsed_final = urllib.parse.urlsplit(response.final_url)
@@ -410,7 +450,9 @@ class _AlpacaReadBase:
             raise MarketDataAdapterError("Alpaca X-Request-ID is malformed")
         received = require_utc(self._clock(), "Alpaca response receive time")
         if deadline_at_utc is not None and received > require_utc(deadline_at_utc):
-            raise MarketDataBoundExceeded("Alpaca read completed after its deadline")
+            raise MarketDataUnavailableError(
+                "Alpaca read completed after its deadline"
+            )
         return response.payload, received, request_id
 
 
@@ -1053,7 +1095,7 @@ class AlpacaStockStream:
         available = require_utc(self._clock(), "stream receive time")
         symbol = _symbol(getattr(value, "symbol", ""))
         if start + timedelta(minutes=1) > available:
-            raise MarketDataAdapterError("stream emitted an unclosed minute bar")
+            return
         bar = MarketBar(
             event_id="bar_"
             + canonical_sha256(
@@ -1063,11 +1105,13 @@ class AlpacaStockStream:
             start_at=start,
             end_at=start + timedelta(minutes=1),
             available_at=available,
-            open=_decimal(getattr(value, "open", None), "open"),
-            high=_decimal(getattr(value, "high", None), "high"),
-            low=_decimal(getattr(value, "low", None), "low"),
-            close=_decimal(getattr(value, "close", None), "close"),
-            volume=_decimal(getattr(value, "volume", "0"), "volume", nonnegative=True),
+            open=_sdk_decimal(getattr(value, "open", None), "open"),
+            high=_sdk_decimal(getattr(value, "high", None), "high"),
+            low=_sdk_decimal(getattr(value, "low", None), "low"),
+            close=_sdk_decimal(getattr(value, "close", None), "close"),
+            volume=_sdk_decimal(
+                getattr(value, "volume", "0"), "volume", nonnegative=True
+            ),
             feed=self.feed,
         )
         await self._on_bar(bar)
@@ -1076,12 +1120,12 @@ class AlpacaStockStream:
         event_at = _timestamp(getattr(value, "timestamp", None), "stream quote timestamp")
         available = require_utc(self._clock(), "stream receive time")
         symbol = _symbol(getattr(value, "symbol", ""))
-        bid = _decimal(getattr(value, "bid_price", None), "bid")
-        ask = _decimal(getattr(value, "ask_price", None), "ask")
-        bid_size = _decimal(
+        bid = _sdk_decimal(getattr(value, "bid_price", None), "bid")
+        ask = _sdk_decimal(getattr(value, "ask_price", None), "ask")
+        bid_size = _sdk_decimal(
             getattr(value, "bid_size", "0"), "bid_size", nonnegative=True
         )
-        ask_size = _decimal(
+        ask_size = _sdk_decimal(
             getattr(value, "ask_size", "0"), "ask_size", nonnegative=True
         )
         quote = MarketQuote(

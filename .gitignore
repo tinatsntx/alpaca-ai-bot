@@ -93,6 +93,7 @@ artifacts/**
 !artifacts/baselines/production_paper_runtime_v9_manifest.json
 !artifacts/baselines/paper_execution_validated_20260723.json
 !artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723.json
+!artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723_r2.json
 !artifacts/experiments/
 !artifacts/experiments/initial_registry.json
 !artifacts/experiments/price_vs_sentiment.json
@@ -112,6 +113,7 @@ artifacts/**
 !artifacts/research/dynamic_watchlist_entitlement_preflight_v10.json
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.json
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.md
+!artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-*.json
 reports/private/
 models/runtime/
 

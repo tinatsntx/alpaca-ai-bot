@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import json
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from alpaca_bot.data import FeedIntegrityError
-from alpaca_bot.market_data_adapter import AlpacaMarketDataRest, MarketDataAdapterError
+from alpaca_bot.market_data_adapter import (
+    AlpacaMarketDataRest,
+    MarketDataAdapterError,
+    MarketDataUnavailableError,
+)
 
 
 UTC = timezone.utc
@@ -38,6 +43,15 @@ class _Opener:
     def open(self, request, timeout):
         self.requests.append((request, timeout))
         return self.response
+
+
+class _FailingOpener:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def open(self, request, timeout):
+        del request, timeout
+        raise self.error
 
 
 class MarketDataAdapterTests(unittest.TestCase):
@@ -126,6 +140,56 @@ class MarketDataAdapterTests(unittest.TestCase):
         rendered = repr(adapter)
         self.assertNotIn("test-key", rendered)
         self.assertNotIn("test-secret", rendered)
+
+    def test_retryable_http_and_network_failures_have_precise_type(self) -> None:
+        url = "https://data.alpaca.markets/v2/stocks/SPY/quotes/latest?feed=iex"
+        failures = (
+            urllib.error.HTTPError(url, 429, "rate limited", None, None),
+            urllib.error.HTTPError(url, 503, "unavailable", None, None),
+            urllib.error.URLError("temporary DNS failure"),
+            TimeoutError("timed out"),
+            ConnectionError("connection reset"),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                opener = _FailingOpener(failure)
+                with patch("urllib.request.build_opener", return_value=opener):
+                    adapter = AlpacaMarketDataRest(
+                        api_key="test-key",
+                        secret_key="test-secret",
+                    )
+
+                with self.assertRaises(MarketDataUnavailableError):
+                    adapter.latest_quote("SPY", feed="iex")
+
+    def test_auth_http_failure_is_hard_not_retryable(self) -> None:
+        url = "https://data.alpaca.markets/v2/stocks/SPY/quotes/latest?feed=iex"
+        opener = _FailingOpener(
+            urllib.error.HTTPError(url, 403, "forbidden", None, None)
+        )
+        with patch("urllib.request.build_opener", return_value=opener):
+            adapter = AlpacaMarketDataRest(
+                api_key="test-key",
+                secret_key="test-secret",
+            )
+
+        with self.assertRaises(MarketDataAdapterError) as raised:
+            adapter.latest_quote("SPY", feed="iex")
+
+        self.assertNotIsInstance(raised.exception, MarketDataUnavailableError)
+
+    def test_expired_read_deadline_is_precisely_unavailable(self) -> None:
+        now = datetime(2026, 7, 20, 13, 46, 1, tzinfo=UTC)
+        adapter, opener = self._adapter({}, received_at=now)
+
+        with self.assertRaises(MarketDataUnavailableError):
+            adapter.latest_quote(
+                "SPY",
+                feed="iex",
+                deadline_at_utc=now,
+            )
+
+        self.assertEqual([], opener.requests)
 
 
 if __name__ == "__main__":

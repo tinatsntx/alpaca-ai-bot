@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -17,6 +18,11 @@ from alpaca_bot.autonomous_session import (
 from alpaca_bot.broker import FakeBroker
 from alpaca_bot.data import DataIntegrityError, Feed, MarketBar
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
+from alpaca_bot.market_data_adapter import (
+    MarketDataAdapterError,
+    MarketDataBoundExceeded,
+    MarketDataUnavailableError,
+)
 from alpaca_bot.production_session_engine import ProductionCausalSessionEngine
 from alpaca_bot.strategy import OpeningRangeConfig, OpeningRangeMomentumStrategy
 from tests.test_autonomous_session import (
@@ -70,6 +76,7 @@ class ReceiptStampedSource:
         self.future_availability = False
         self.gap_symbols: set[str] = set()
         self.duplicate_symbols: set[str] = set()
+        self.failures: dict[str, BaseException] = {}
 
     def closed_bars(
         self,
@@ -82,6 +89,9 @@ class ReceiptStampedSource:
         del run_id
         self.calls.append((symbol, as_of_utc))
         self.clock.advance(timedelta(milliseconds=1))
+        failure = self.failures.get(symbol)
+        if failure is not None:
+            raise failure
         if self.regress_on_last_read and symbol == FROZEN_UNIVERSE[-1]:
             self.clock.value = as_of_utc - timedelta(milliseconds=1)
         available_at = self.clock()
@@ -154,6 +164,11 @@ class AdvancingSessionData(FakeSessionData):
         )
         self.clock.advance(timedelta(milliseconds=1))
         return tuple(replace(bar, available_at=self.clock()) for bar in bars)
+
+
+class FailingPreBrokerSessionEngine(ProductionCausalSessionEngine):
+    def _scan_universe(self, **_kwargs: object) -> object:
+        raise DataIntegrityError("private-provider-detail-must-not-be-recorded")
 
 
 def make_engine(
@@ -373,6 +388,317 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 strategy=make_strategy(),
                 run_id="causal-production-run",
                 now=requested_at,
+            )
+
+    def test_transport_failure_is_retryable_per_symbol_and_scan_continues(
+        self,
+    ) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.failures["SPY"] = MarketDataUnavailableError(
+            "Alpaca read failed at stock_bars"
+        )
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        selections, hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertEqual(4, len(source.calls))
+        self.assertIsNone(selections["SPY"].signal)
+        self.assertEqual(
+            "market_data_availability_retry_no_trade",
+            selections["SPY"].reason_code,
+        )
+        self.assertEqual("QQQ", engine.sessions.lock_calls[0]["symbol"])
+        self.assertEqual(5, len(hashes))
+        retry_rows = [
+            payload
+            for kind, payload in evidence.rows
+            if kind == "symbol_data_no_trade"
+        ]
+        self.assertEqual(1, len(retry_rows))
+        self.assertEqual("SPY", retry_rows[0]["symbol"])
+        self.assertIs(True, retry_rows[0]["retryable"])
+        self.assertEqual(
+            "MarketDataUnavailableError",
+            retry_rows[0]["exception_class"],
+        )
+        self.assertNotIn(
+            "Alpaca read failed",
+            json.dumps(retry_rows[0], sort_keys=True, default=str),
+        )
+
+    def test_deadline_and_retryable_http_failures_are_per_symbol_no_trade(
+        self,
+    ) -> None:
+        failures = (
+            MarketDataUnavailableError("Alpaca read deadline already expired"),
+            MarketDataUnavailableError(
+                "Alpaca read failed at stock_bars (HTTP 429)"
+            ),
+            MarketDataUnavailableError(
+                "Alpaca read failed at stock_bars (HTTP 503)"
+            ),
+            TimeoutError("socket detail"),
+            ConnectionError("network detail"),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+                clock = MutableClock(requested_at)
+                source = ReceiptStampedSource(clock)
+                source.failures["DIA"] = failure
+                engine = make_engine(clock, source, CapturingEvidence())
+
+                selections, _hashes = engine._scan_universe(
+                    session=SESSION,
+                    strategy=make_strategy(),
+                    run_id="causal-production-run",
+                    now=requested_at,
+                )
+
+                self.assertIsNone(selections["DIA"].signal)
+                self.assertEqual(
+                    "market_data_availability_retry_no_trade",
+                    selections["DIA"].reason_code,
+                )
+                self.assertEqual("SPY", engine.sessions.lock_calls[0]["symbol"])
+
+    def test_all_transport_failures_leave_session_retryable_without_candidate(
+        self,
+    ) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.failures = {
+            symbol: MarketDataUnavailableError("deadline")
+            for symbol in FROZEN_UNIVERSE
+        }
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        selections, hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertTrue(all(item.signal is None for item in selections.values()))
+        self.assertTrue(
+            all(
+                item.reason_code == "market_data_availability_retry_no_trade"
+                for item in selections.values()
+            )
+        )
+        self.assertEqual([], engine.sessions.lock_calls)
+        self.assertEqual(4, len(hashes))
+
+    def test_hard_market_data_errors_still_block_the_entire_scan(self) -> None:
+        hard_failures = (
+            MarketDataAdapterError("Alpaca read failed at stock_bars (HTTP 403)"),
+            MarketDataAdapterError("Alpaca read failed at stock_bars (HTTP 503)"),
+            MarketDataBoundExceeded("stock_bars backfill hit its pagination bound"),
+            MarketDataAdapterError("Alpaca read response origin changed"),
+            MarketDataAdapterError("Alpaca stock bars payload must be an object"),
+            DataIntegrityError("duplicate bar events"),
+        )
+        for failure in hard_failures:
+            with self.subTest(failure=str(failure)):
+                requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+                clock = MutableClock(requested_at)
+                source = ReceiptStampedSource(clock)
+                source.failures["SPY"] = failure
+                engine = make_engine(clock, source, CapturingEvidence())
+
+                with self.assertRaises(type(failure)):
+                    engine._scan_universe(
+                        session=SESSION,
+                        strategy=make_strategy(),
+                        run_id="causal-production-run",
+                        now=requested_at,
+                    )
+
+                self.assertEqual(["SPY"], [symbol for symbol, _at in source.calls])
+                self.assertEqual([], engine.sessions.lock_calls)
+
+    def test_generic_pre_broker_failure_records_only_sanitized_exception_class(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=32, seconds=2)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = AdvancingSessionData(clock)
+            data.broker = broker
+            risk = FakeRiskSnapshotSource(clock, broker)
+            factory = PersistentFakeStackFactory(
+                clock=clock,
+                controller=controller,
+                root=root,
+                broker=broker,
+            )
+            try:
+                engine = FailingPreBrokerSessionEngine(
+                    state_root=root,
+                    controller=controller,
+                    data_source=data,
+                    risk_snapshot_source=risk,
+                    stack_factory=factory,
+                    trade_updates=FakeTradeUpdates(clock, broker),
+                    specification_sha256=SPECIFICATION_SHA256,
+                    manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                    now=clock,
+                    sleeper=clock.sleep,
+                )
+
+                result = engine.run(max_iterations=1)
+
+                self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+                self.assertEqual(
+                    (
+                        "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED",
+                    ),
+                    result.reason_codes,
+                )
+                self.assertEqual(0, result.broker_mutations)
+                self.assertEqual([], broker.submission_history)
+                failure_paths = list(
+                    (
+                        root
+                        / "autonomy"
+                        / "session_evidence"
+                        / "session_engine_failure"
+                    ).rglob("*.json")
+                )
+                self.assertEqual(1, len(failure_paths))
+                failure_text = failure_paths[0].read_text(encoding="utf-8")
+                failure = json.loads(failure_text)
+                self.assertEqual(
+                    "DataIntegrityError",
+                    failure["payload"]["exception_class"],
+                )
+                self.assertIs(
+                    False,
+                    failure["payload"]["exception_message_recorded"],
+                )
+                self.assertEqual(
+                    "BEFORE_STACK_FACTORY_INVOCATION",
+                    failure["payload"]["failure_boundary"],
+                )
+                self.assertIs(
+                    False,
+                    failure["payload"]["broker_stack_reference_acquired"],
+                )
+                self.assertEqual(
+                    "NOT_STARTED",
+                    failure["payload"]["broker_stack_construction_status"],
+                )
+                self.assertNotIn(
+                    "broker_stack_constructed",
+                    failure["payload"],
+                )
+                self.assertNotIn(
+                    "private-provider-detail-must-not-be-recorded",
+                    failure_text,
+                )
+            finally:
+                factory.close()
+
+    def test_stack_factory_failure_does_not_claim_construction_never_started(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=32, seconds=2)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = AdvancingSessionData(clock)
+            data.broker = broker
+            risk = FakeRiskSnapshotSource(clock, broker)
+
+            def failing_factory(**_kwargs: object) -> object:
+                raise RuntimeError(
+                    "private-construction-detail-must-not-be-recorded"
+                )
+
+            engine = ProductionCausalSessionEngine(
+                state_root=root,
+                controller=controller,
+                data_source=data,
+                risk_snapshot_source=risk,
+                stack_factory=failing_factory,
+                trade_updates=FakeTradeUpdates(clock, broker),
+                specification_sha256=SPECIFICATION_SHA256,
+                manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                now=clock,
+                sleeper=clock.sleep,
+            )
+            calendar = engine._calendar(clock())
+            session = calendar.require_session(SESSION_DATE)
+            record = engine.sessions.ensure(
+                session,
+                calendar.checksum,
+                engine.risk_policy,
+            )
+            record = engine.sessions.lock_candidate(
+                record,
+                symbol="SPY",
+                signal_event_id="bar-SPY-30",
+                signal_created_at_utc=session.open_utc + timedelta(minutes=31),
+                now_utc=clock(),
+            )
+            engine.sessions.update(
+                record,
+                state="ENTRY_ACTIVE",
+                next_run_at_utc=clock(),
+            )
+
+            result = engine.run(max_iterations=1)
+
+            self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+            self.assertEqual(
+                ("SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED",),
+                result.reason_codes,
+            )
+            self.assertEqual(0, result.broker_mutations)
+            self.assertEqual([], broker.submission_history)
+            failure_paths = list(
+                (
+                    root
+                    / "autonomy"
+                    / "session_evidence"
+                    / "session_engine_failure"
+                ).rglob("*.json")
+            )
+            self.assertEqual(1, len(failure_paths))
+            failure_text = failure_paths[0].read_text(encoding="utf-8")
+            failure = json.loads(failure_text)["payload"]
+            self.assertEqual(
+                "STACK_FACTORY_INVOCATION_BEFORE_REFERENCE",
+                failure["failure_boundary"],
+            )
+            self.assertEqual("RuntimeError", failure["exception_class"])
+            self.assertIs(False, failure["broker_stack_reference_acquired"])
+            self.assertEqual(
+                "NOT_CONFIRMED",
+                failure["broker_stack_construction_status"],
+            )
+            self.assertNotIn("broker_stack_constructed", failure)
+            self.assertNotIn(
+                "private-construction-detail-must-not-be-recorded",
+                failure_text,
             )
 
 

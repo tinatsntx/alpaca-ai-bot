@@ -11,6 +11,7 @@ the frozen engine for its existing immediate durable candidate lock.
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import datetime
 
@@ -22,7 +23,28 @@ from .autonomous_session import (
 )
 from .data import DataGapError, require_utc
 from .market_calendar import MarketSession
+from .market_data_adapter import MarketDataUnavailableError
 from .strategy import OpeningRangeMomentumStrategy, QualifyingSignalSelection
+
+
+_SAFE_EXCEPTION_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def _sanitized_exception_class(error: BaseException) -> str:
+    name = type(error).__name__
+    return name if _SAFE_EXCEPTION_CLASS.fullmatch(name) else "Exception"
+
+
+def _is_retryable_market_data_availability_failure(
+    error: BaseException,
+) -> bool:
+    """Classify only transport/deadline availability failures as retryable."""
+
+    return isinstance(
+        error,
+        (MarketDataUnavailableError, ConnectionError, TimeoutError),
+    )
+
 
 class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
     """Use actual post-read availability without changing frozen V1 code."""
@@ -36,15 +58,20 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         now: datetime,
     ) -> tuple[dict[str, QualifyingSignalSelection], tuple[str, ...]]:
         requested_at = require_utc(now, "universe scan request clock")
-        batches = {
-            symbol: self.data_source.closed_bars(
-                symbol,
-                session=session,
-                as_of_utc=requested_at,
-                run_id=run_id,
-            )
-            for symbol in FROZEN_UNIVERSE
-        }
+        batches = {}
+        availability_failures: dict[str, BaseException] = {}
+        for symbol in FROZEN_UNIVERSE:
+            try:
+                batches[symbol] = self.data_source.closed_bars(
+                    symbol,
+                    session=session,
+                    as_of_utc=requested_at,
+                    run_id=run_id,
+                )
+            except Exception as error:
+                if not _is_retryable_market_data_availability_failure(error):
+                    raise
+                availability_failures[symbol] = error
         decision_at = self._clock()
         if decision_at < requested_at:
             raise SessionEngineError("session engine clock regressed during market read")
@@ -52,6 +79,38 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         selections: dict[str, QualifyingSignalSelection] = {}
         hashes: list[str] = []
         for symbol in FROZEN_UNIVERSE:
+            availability_failure = availability_failures.get(symbol)
+            if availability_failure is not None:
+                reason_code = "market_data_availability_retry_no_trade"
+                hashes.append(
+                    self.evidence.append(
+                        "symbol_data_no_trade",
+                        {
+                            "run_id": run_id,
+                            "session_date": session.session_date.isoformat(),
+                            "symbol": symbol,
+                            "requested_as_of_utc": requested_at,
+                            "observed_at_utc": decision_at,
+                            "reason_code": reason_code,
+                            "retryable": True,
+                            "exception_class": _sanitized_exception_class(
+                                availability_failure
+                            ),
+                            "exception_message_recorded": False,
+                        },
+                    )
+                )
+                selections[symbol] = QualifyingSignalSelection(
+                    signal=None,
+                    frozen_features=(),
+                    opening_bars=(),
+                    opening_high=None,
+                    breakout_threshold=None,
+                    reason_code=reason_code,
+                    session=session,
+                    evaluated_at_utc=decision_at,
+                )
+                continue
             bars = batches[symbol]
             if any(bar.available_at > decision_at for bar in bars):
                 raise SessionEngineError(
