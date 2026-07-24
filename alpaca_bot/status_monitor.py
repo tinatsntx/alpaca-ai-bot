@@ -44,6 +44,12 @@ _HEALTHY_IDLE_REASONS = {
     "NO_QUALIFYING_BREAKOUT",
     "NO_QUALIFYING_CANDIDATE",
 }
+_HEALTHY_COMPLETED_SESSION_REASONS = {
+    "OWNER_SCOPED_LIFECYCLE_COMPLETE",
+}
+_HEALTHY_TERMINAL_RECORD_REASONS = {
+    "SESSION_TERMINAL_RECORD_REUSED",
+}
 _DANGEROUS_STATE_PARTS = (
     "SAFE_DISABLED",
     "TAMPERED",
@@ -395,6 +401,86 @@ def project_compact_status(
             last_verified=refresh.get("observed_at_utc"),
             age_seconds=_age_seconds(refresh.get("observed_at_utc"), now),
             reason_code=latest_reason,
+        )
+
+    expected_session = now.astimezone(_NEW_YORK).date().isoformat()
+    completed_observed = _parse_timestamp(latest_receipt.get("observed_at_utc"))
+    reconciliation_flat = bool(
+        reconciliation_status == "RECONCILED_FLAT"
+        and _count(reconciliation.get("owned_open_orders")) == 0
+        and _count(reconciliation.get("owned_positions")) == 0
+    )
+    completed_session_flat = bool(
+        not worker_active
+        and control_plane == "ACTIVE"
+        and full_autonomy == "LIFECYCLE_PROVEN"
+        and latest_phase == "SESSION"
+        and latest_phase_status == "TRUSTED_SESSION_COMPLETE"
+        and latest_phase_reason in _HEALTHY_COMPLETED_SESSION_REASONS
+        and latest_receipt.get("durable_lifecycle_proven") is True
+        and market.get("session") == expected_session
+        and completed_observed is not None
+        and completed_observed.astimezone(_NEW_YORK).date().isoformat()
+        == expected_session
+        and reconciliation_flat
+    )
+    if completed_session_flat:
+        return _status(
+            GREEN,
+            "SESSION COMPLETE",
+            "Today's owner-scoped paper lifecycle completed and reconciled flat.",
+            activity="Autonomous session worker completed normally",
+            data="Live session data is no longer required",
+            broker=broker,
+            trade_status="No additional trade is expected for this session",
+            last_verified=latest_receipt.get("observed_at_utc") or observed_at,
+            age_seconds=_age_seconds(
+                latest_receipt.get("observed_at_utc") or observed_at, now
+            ),
+            reason_code=latest_phase_reason,
+        )
+
+    trusted_terminal_status = bool(
+        latest_phase_status == "TRUSTED_SESSION_NO_TRADE"
+        or (
+            latest_phase_status == "TRUSTED_SESSION_COMPLETE"
+            and latest_receipt.get("durable_lifecycle_proven") is True
+        )
+    )
+    terminal_record_flat = bool(
+        not worker_active
+        and control_plane == "ACTIVE"
+        and state == "DETERMINISTIC_CANARY_READY"
+        and canary == "READY"
+        and latest_phase in _SESSION_PHASES
+        and trusted_terminal_status
+        and latest_phase_reason in _HEALTHY_TERMINAL_RECORD_REASONS
+        and autonomy.get("paper_order_authority") == "DISABLED"
+        and market.get("session") == expected_session
+        and completed_observed is not None
+        and completed_observed.astimezone(_NEW_YORK).date().isoformat()
+        == expected_session
+        and reconciliation_flat
+    )
+    if terminal_record_flat:
+        completed_trade = latest_phase_status == "TRUSTED_SESSION_COMPLETE"
+        return _status(
+            GREEN,
+            "SESSION COMPLETE",
+            "Today's terminal session record is preserved and reconciled flat.",
+            activity="Watchdog is active; no further session work is due",
+            data="Live session data is no longer required",
+            broker=broker,
+            trade_status=(
+                "Owner-scoped paper lifecycle complete; no additional order expected"
+                if completed_trade
+                else "No additional strategy order is expected today"
+            ),
+            last_verified=latest_receipt.get("observed_at_utc") or observed_at,
+            age_seconds=_age_seconds(
+                latest_receipt.get("observed_at_utc") or observed_at, now
+            ),
+            reason_code=latest_phase_reason,
         )
 
     return _status(

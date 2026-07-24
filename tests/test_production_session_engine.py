@@ -614,7 +614,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             finally:
                 factory.close()
 
-    def test_stack_factory_failure_does_not_claim_construction_never_started(
+    def test_stack_factory_failure_preserves_recovery_without_claiming_never_started(
         self,
     ) -> None:
         with TemporaryDirectory() as temporary:
@@ -667,13 +667,21 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
 
             result = engine.run(max_iterations=1)
 
-            self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+            self.assertEqual(SessionStatus.RECOVERY_DUE, result.status)
             self.assertEqual(
-                ("SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED",),
+                ("PRIOR_SESSION_RECOVERY_STACK_UNAVAILABLE",),
                 result.reason_codes,
             )
             self.assertEqual(0, result.broker_mutations)
             self.assertEqual([], broker.submission_history)
+            persisted = engine.sessions.get(SESSION_DATE)
+            self.assertIsNotNone(persisted)
+            assert persisted is not None
+            self.assertEqual("RECOVERY_DUE", persisted.state)
+            self.assertEqual(
+                "PRIOR_SESSION_RECOVERY_STACK_UNAVAILABLE",
+                persisted.terminal_reason,
+            )
             failure_paths = list(
                 (
                     root

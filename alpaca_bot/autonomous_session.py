@@ -54,6 +54,7 @@ from .domain import (
     OrderState,
     RiskProfileName,
     RuntimeMode,
+    TERMINAL_ORDER_STATES,
     TradeCandidate,
     require_utc,
 )
@@ -1444,10 +1445,7 @@ class ScheduledPaperSessionEngine:
                 active_risk_stage=self.risk_policy.stage.value,
             )
         pending_recovery = self.sessions.pending_owner_recovery()
-        if (
-            pending_recovery is not None
-            and pending_recovery.session_date != next_session.session_date.isoformat()
-        ):
+        if pending_recovery is not None:
             return self._resume_prior_session_recovery(
                 record=pending_recovery,
                 recovery_session=next_session,
@@ -1493,6 +1491,12 @@ class ScheduledPaperSessionEngine:
         # binding even if the lifetime controller has since demoted the next
         # session to PAPER_CANARY.
         self._restore_session_risk_policy(record)
+        repaired_terminal = self._repair_misclassified_completed_lifecycle(
+            record=record,
+            session=session,
+        )
+        if repaired_terminal is not None:
+            return repaired_terminal
         try:
             startup_anchor = self.risk_snapshot_source.capture_and_persist_startup(
                 session,
@@ -1578,6 +1582,264 @@ class ScheduledPaperSessionEngine:
             max_iterations=max_iterations,
         )
 
+    def _repair_misclassified_completed_lifecycle(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+    ) -> ScheduledSessionResult | None:
+        """Correct the narrowly identified filled-flat legacy terminal row.
+
+        An earlier restart sequence could persist ``SAFE_DISABLED`` after an
+        exact owner exit, recover the controller, then revisit the expired
+        candidate and overwrite the session as ``NO_TRADE``.  Repair only that
+        exact classification when fresh GET-only paper truth and the durable
+        run ledger prove a filled entry, a filled exit, and account-wide
+        flatness.  This path has no execution adapter and creates no broker
+        mutation.
+        """
+
+        if (
+            record.state != "NO_TRADE"
+            or record.terminal_reason != "LOCKED_CANDIDATE_EXPIRED_NO_TRADE"
+            or record.selected_symbol not in FROZEN_UNIVERSE
+            or record.approved_quantity is None
+        ):
+            return None
+        expected_controller_reason = (
+            "PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"
+        )
+        status_before = self.controller.status()
+        if (
+            status_before.state is not AutonomyState.DETERMINISTIC_CANARY_READY
+            or status_before.last_reason_code != expected_controller_reason
+        ):
+            return None
+        risk_reader = getattr(
+            self.risk_snapshot_source,
+            "_risk_source",
+            self.risk_snapshot_source,
+        )
+        store = getattr(risk_reader, "store", None)
+        read_client = getattr(risk_reader, "read_client", None)
+        if (
+            store is None
+            or read_client is None
+            or getattr(read_client, "trading_host", None) != PAPER_HOST
+        ):
+            return None
+        try:
+            binding = store.get_account_binding()
+            intents = tuple(store.list_intents(run_id=record.run_id))
+            account = read_client.get_account()
+            open_orders = tuple(read_client.list_open_orders())
+            positions = tuple(read_client.list_positions())
+            owned_positions = store.owned_positions(record.run_id)
+            writer_lease = store.get_lease("order_writer")
+            integrity_ok = bool(store.integrity_check())
+            store_frozen = bool(store.is_frozen)
+        except Exception:
+            return None
+        matching_entries = tuple(
+            item
+            for item in intents
+            if item.intent.run_id == record.run_id
+            and item.intent.symbol == record.selected_symbol
+            and item.intent.purpose is OrderPurpose.ENTRY
+            and item.intent.quantity == record.approved_quantity
+            and item.state is OrderState.FILLED
+        )
+        matching_exits = tuple(
+            item
+            for item in intents
+            if item.intent.run_id == record.run_id
+            and item.intent.symbol == record.selected_symbol
+            and item.intent.purpose is OrderPurpose.EXIT
+            and item.intent.quantity == record.approved_quantity
+            and item.state is OrderState.FILLED
+        )
+        status_after = self.controller.status()
+        verified = bool(
+            binding is not None
+            and binding.dedicated
+            and account.account_id == binding.account_id
+            and account.status.upper() == "ACTIVE"
+            and status_after.state is AutonomyState.DETERMINISTIC_CANARY_READY
+            and status_after.last_reason_code == expected_controller_reason
+            and status_after.revision == status_before.revision
+            and len(intents) == 2
+            and all(
+                item.intent.run_id == record.run_id
+                and item.intent.symbol == record.selected_symbol
+                and item.intent.quantity == record.approved_quantity
+                and item.intent.purpose
+                in {OrderPurpose.ENTRY, OrderPurpose.EXIT}
+                and item.state in TERMINAL_ORDER_STATES
+                for item in intents
+            )
+            and len(matching_entries) == 1
+            and len(matching_exits) == 1
+            and not open_orders
+            and not positions
+            and not owned_positions
+            and writer_lease is None
+            and integrity_ok
+            and not store_frozen
+        )
+        if not verified:
+            return None
+        proof_sha256 = self.evidence.append(
+            "terminal_classification_correction",
+            {
+                "run_id": record.run_id,
+                "session_date": record.session_date,
+                "prior_state": record.state,
+                "prior_terminal_reason": record.terminal_reason,
+                "corrected_state": "COMPLETE",
+                "corrected_terminal_reason": "OWNER_SCOPED_LIFECYCLE_COMPLETE",
+                "controller_state": status_after.state.value,
+                "controller_reason_code": status_after.last_reason_code,
+                "controller_revision": status_after.revision,
+                "exact_run_intent_count": len(intents),
+                "selected_symbol": record.selected_symbol,
+                "approved_quantity": record.approved_quantity,
+                "filled_entry_proven": True,
+                "filled_exit_proven": True,
+                "broker_open_order_count": 0,
+                "broker_position_count": 0,
+                "local_owned_position_count": 0,
+                "writer_lease_active": False,
+                "store_frozen": False,
+                "paper_host": PAPER_HOST,
+                "broker_mutations": 0,
+            },
+        )
+        return self._complete_receipt(
+            record,
+            session,
+            (proof_sha256,),
+            CanaryResult(
+                CanaryStatus.SAFE_DISABLED,
+                ("VERIFIED_FLAT_TERMINAL_CLASSIFICATION_REPAIRED",),
+                record.run_id,
+                record.selected_symbol,
+            ),
+            0,
+        )
+
+    def _converge_completed_core_cleanup(
+        self,
+        *,
+        record: SessionRecord,
+        recovery_session: MarketSession,
+        now: datetime,
+    ) -> ScheduledSessionResult | None:
+        """Persist a core-safe-disabled lifecycle after a narrow crash window.
+
+        ``ProductionCanaryStack.finalize_verified_flat_cleanup`` transitions
+        the core controller and clears its transient restart freeze before the
+        session engine writes its receipt.  A process loss between those two
+        durable operations leaves the session at ``RECOVERY_DUE`` even though
+        no cleanup stack may be reconstructed from ``SAFE_DISABLED_STATE``.
+
+        This convergence path has no mutation adapter.  It is admitted only by
+        the exact core transition reason plus fresh, GET-only dedicated-paper
+        account truth and the exact run's already-terminal ledger.
+        """
+
+        expected_reason = "AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED"
+        status_before = self.controller.status()
+        if (
+            status_before.state is not AutonomyState.SAFE_DISABLED_STATE
+            or status_before.last_reason_code != expected_reason
+        ):
+            return None
+        # The production causal coordinator implements the risk protocol by
+        # delegation.  Its private delegate is the already-injected,
+        # GET-only ProductionPaperRiskSnapshotSource; no client is constructed
+        # at this session boundary.
+        risk_reader = getattr(
+            self.risk_snapshot_source,
+            "_risk_source",
+            self.risk_snapshot_source,
+        )
+        store = getattr(risk_reader, "store", None)
+        read_client = getattr(risk_reader, "read_client", None)
+        if (
+            store is None
+            or read_client is None
+            or getattr(read_client, "trading_host", None) != PAPER_HOST
+        ):
+            return None
+        try:
+            binding = store.get_account_binding()
+            intents = tuple(store.list_intents(run_id=record.run_id))
+            account = read_client.get_account()
+            open_orders = tuple(read_client.list_open_orders())
+            positions = tuple(read_client.list_positions())
+            owned_positions = store.owned_positions(record.run_id)
+            writer_lease = store.get_lease("order_writer")
+            integrity_ok = bool(store.integrity_check())
+            store_frozen = bool(store.is_frozen)
+        except Exception:
+            return None
+        status_after = self.controller.status()
+        verified = bool(
+            binding is not None
+            and binding.dedicated
+            and account.account_id == binding.account_id
+            and account.status.upper() == "ACTIVE"
+            and status_after.state is AutonomyState.SAFE_DISABLED_STATE
+            and status_after.last_reason_code == expected_reason
+            and status_after.revision == status_before.revision
+            and intents
+            and all(
+                getattr(item, "state", None) in TERMINAL_ORDER_STATES
+                and getattr(getattr(item, "intent", None), "run_id", None)
+                == record.run_id
+                for item in intents
+            )
+            and not open_orders
+            and not positions
+            and not owned_positions
+            and writer_lease is None
+            and integrity_ok
+            and not store_frozen
+        )
+        if not verified:
+            return None
+        proof_sha256 = self.evidence.append(
+            "core_cleanup_convergence",
+            {
+                "run_id": record.run_id,
+                "session_date": record.session_date,
+                "controller_state": status_after.state.value,
+                "controller_reason_code": status_after.last_reason_code,
+                "controller_revision": status_after.revision,
+                "exact_run_intent_count": len(intents),
+                "terminal_intent_count": len(intents),
+                "broker_open_order_count": 0,
+                "broker_position_count": 0,
+                "local_owned_position_count": 0,
+                "writer_lease_active": False,
+                "store_frozen": False,
+                "paper_host": PAPER_HOST,
+                "broker_mutations": 0,
+            },
+        )
+        return self._complete_receipt(
+            record,
+            recovery_session,
+            (proof_sha256,),
+            CanaryResult(
+                CanaryStatus.SAFE_DISABLED,
+                ("VERIFIED_FLAT_CORE_FINALIZATION_CONVERGED",),
+                record.run_id,
+                record.selected_symbol,
+            ),
+            0,
+        )
+
     def _resume_prior_session_recovery(
         self,
         *,
@@ -1599,6 +1861,14 @@ class ScheduledPaperSessionEngine:
         # or immutable receipt.  Current governance may already have demoted
         # future sessions to Canary; it cannot rewrite the older run as Canary.
         self._restore_session_risk_policy(record)
+
+        converged = self._converge_completed_core_cleanup(
+            record=record,
+            recovery_session=recovery_session,
+            now=now,
+        )
+        if converged is not None:
+            return converged
 
         if not recovery_session.contains(now):
             self.sessions.persist_next_due(
@@ -1658,6 +1928,15 @@ class ScheduledPaperSessionEngine:
                 candidate_authority=authority,
                 recovery_required=True,
             )
+            flat_receipt = self._verified_flat_cleanup_receipt(
+                stack=stack,
+                record=record,
+                session=recovery_session,
+                evidence_hashes=evidence_hashes,
+                broker_mutations=0,
+            )
+            if flat_receipt is not None:
+                return flat_receipt
             entries = tuple(
                 item
                 for item in stack.store.list_intents(run_id=record.run_id)
@@ -1687,6 +1966,25 @@ class ScheduledPaperSessionEngine:
                 )
             except (MarketDataAdapterError, ValueError):
                 quote = None
+            try:
+                observation = self._observe_trade_updates(stack, record)
+                evidence_hashes.append(
+                    self.evidence.append(
+                        "trade_updates",
+                        {
+                            "run_id": record.run_id,
+                            "session_date": record.session_date,
+                            "observation": observation,
+                            "purpose": "owner_scoped_recovery",
+                        },
+                    )
+                )
+            except Exception:
+                # The stream is only an observation channel.  Exact REST
+                # reconciliation by this run's durable client-order IDs still
+                # advances a filled/canceled/rejected recovery lifecycle when
+                # the stream is unavailable or reconnecting.
+                stack.canary.synchronize_run(record.run_id)
             return self._recover_and_receipt(
                 stack=stack,
                 record=record,
@@ -1695,9 +1993,44 @@ class ScheduledPaperSessionEngine:
                 quote=quote,
                 evidence_hashes=evidence_hashes,
                 broker_mutations=0,
-                reason="PRIOR_SESSION_OWNER_RECOVERY",
+                reason=record.terminal_reason or "PRIOR_SESSION_OWNER_RECOVERY",
             )
-        except Exception:
+        except Exception as error:
+            exception_class = type(error).__name__
+            stack_reference_acquired = stack is not None
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", exception_class):
+                exception_class = "Exception"
+            try:
+                evidence_hashes.append(
+                    self.evidence.append(
+                        "session_engine_failure",
+                        {
+                            "run_id": record.run_id,
+                            "session_date": record.session_date,
+                            "failure_boundary": (
+                                "PRIOR_RECOVERY_AFTER_STACK_REFERENCE_ACQUIRED"
+                                if stack_reference_acquired
+                                else "STACK_FACTORY_INVOCATION_BEFORE_REFERENCE"
+                            ),
+                            "exception_class": exception_class,
+                            "exception_message_recorded": False,
+                            "broker_stack_reference_acquired": (
+                                stack_reference_acquired
+                            ),
+                            "broker_stack_construction_status": (
+                                "CONFIRMED"
+                                if stack_reference_acquired
+                                else "NOT_CONFIRMED"
+                            ),
+                            "recovery_required": True,
+                            "broker_mutations": 0,
+                        },
+                    )
+                )
+            except Exception:
+                # Failure evidence is best-effort and must never weaken the
+                # durable exact-run recovery state.
+                pass
             record = self.sessions.update(
                 record,
                 state="RECOVERY_DUE",
@@ -2280,7 +2613,7 @@ class ScheduledPaperSessionEngine:
                         broker_mutations=broker_mutations,
                         reason="EXECUTOR_LEASE_WATCHDOG_LOST",
                     )
-                stream = self._observe_trade_updates(stack, record, now)
+                stream = self._observe_trade_updates(stack, record)
                 evidence_hashes.append(
                     self.evidence.append(
                         "trade_updates",
@@ -2785,16 +3118,23 @@ class ScheduledPaperSessionEngine:
         return True
 
     def _observe_trade_updates(
-        self, stack: CanarySessionStack, record: SessionRecord, now: datetime
+        self, stack: CanarySessionStack, record: SessionRecord
     ) -> TradeUpdateObservation:
         ids = tuple(
             item.intent.client_order_id
             for item in stack.store.list_intents(run_id=record.run_id)
         )
+        # Entry preparation includes broker reads, durable persistence, and the
+        # submit/acknowledgement round trip.  A loop timestamp sampled before
+        # those operations can already be older than the bounded stream window
+        # by the time observation begins.  Anchor this process deadline at the
+        # observation boundary so a successful submit cannot manufacture an
+        # immediate timeout.
+        observation_started_at = self._clock()
         observation = self.trade_updates.poll(
             run_id=record.run_id,
             owned_client_order_ids=ids,
-            deadline_at_utc=now + timedelta(seconds=5),
+            deadline_at_utc=observation_started_at + timedelta(seconds=5),
         )
         if not set(observation.client_order_ids).issubset(set(ids)):
             raise SessionEngineError("trade-update stream observed an unowned order")
@@ -2817,6 +3157,22 @@ class ScheduledPaperSessionEngine:
     ) -> ScheduledSessionResult:
         now = self._clock()
         recovery_evidence = list(evidence_hashes)
+        # A restart can observe that an owner-scoped exit filled before the
+        # prior process persisted SAFE_DISABLED.  The production stack exposes
+        # this hook only when fresh GET-only broker reconciliation, exact-run
+        # terminal intents, zero owned quantity, and the exact transient
+        # restart-cleanup freeze were all verified at composition.  Finalize
+        # that already-flat lifecycle before requesting quote/bar data: market
+        # data is irrelevant when there is no remaining broker mutation.
+        flat_receipt = self._verified_flat_cleanup_receipt(
+            stack=stack,
+            record=record,
+            session=session,
+            evidence_hashes=recovery_evidence,
+            broker_mutations=broker_mutations,
+        )
+        if flat_receipt is not None:
+            return flat_receipt
         # An unexpected orchestration exception must still attempt the same
         # owner-scoped recovery path while RTH is open.  Reacquire a causal
         # quote here instead of treating the absence of a caller-supplied
@@ -2932,6 +3288,37 @@ class ScheduledPaperSessionEngine:
             stack=stack,
         )
 
+    def _verified_flat_cleanup_receipt(
+        self,
+        *,
+        stack: CanarySessionStack,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: Sequence[str],
+        broker_mutations: int,
+    ) -> ScheduledSessionResult | None:
+        """Finalize an exact restart cleanup that is already broker-flat."""
+
+        flat_finalizer = getattr(stack, "finalize_verified_flat_cleanup", None)
+        if not callable(flat_finalizer):
+            return None
+        finalized = flat_finalizer()
+        if (
+            not isinstance(finalized, CanaryResult)
+            or finalized.status is not CanaryStatus.SAFE_DISABLED
+        ):
+            return None
+        return self._complete_receipt(
+            record,
+            session,
+            (
+                *evidence_hashes,
+                self.evidence.append("canary_result", finalized),
+            ),
+            finalized,
+            broker_mutations,
+        )
+
     def _terminal_no_trade(
         self,
         record: SessionRecord,
@@ -2940,6 +3327,21 @@ class ScheduledPaperSessionEngine:
         reason: str,
     ) -> ScheduledSessionResult:
         now = self._clock()
+        if record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"}:
+            record = self.sessions.update(
+                record,
+                state="RECOVERY_DUE",
+                next_run_at_utc=min(now + self.poll_interval, session.close_utc),
+                terminal_reason=reason,
+            )
+            return self._receipt_result(
+                record,
+                session,
+                evidence_hashes,
+                SessionStatus.RECOVERY_DUE,
+                (reason, "DURABLE_OWNER_RECOVERY_RETAINED"),
+                0,
+            )
         try:
             next_run = self._next_official_open_after(
                 session,
@@ -2971,6 +3373,21 @@ class ScheduledPaperSessionEngine:
         reason: str,
     ) -> ScheduledSessionResult:
         now = self._clock()
+        if record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"}:
+            record = self.sessions.update(
+                record,
+                state="RECOVERY_DUE",
+                next_run_at_utc=min(now + self.poll_interval, session.close_utc),
+                terminal_reason=reason,
+            )
+            return self._receipt_result(
+                record,
+                session,
+                evidence_hashes,
+                SessionStatus.RECOVERY_DUE,
+                (reason, "DURABLE_OWNER_RECOVERY_RETAINED"),
+                0,
+            )
         record = self.sessions.update(
             record,
             state="BLOCKED_SAFE",

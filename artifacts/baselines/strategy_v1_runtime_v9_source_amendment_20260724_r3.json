@@ -1,0 +1,127 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v3",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260724-r3",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approved_at_utc": "2026-07-24T15:44:43.775635Z",
+  "approval_origin": "HUMAN_AUTHORIZED_REPAIR",
+  "reason": "BIND_POST_FILL_RESTART_RECOVERY_AND_VERIFIED_FLAT_FINALIZATION_WITHOUT_REWRITING_FROZEN_STRATEGY_V1_OR_RUNTIME_V9",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723_r2.json",
+    "manifest_byte_sha256": "c959c3052270f3bd9356766e75a090867dafb4d46a8478f62a01ad34bbbdd340",
+    "content_sha256": "049f01ad1970f11aae232a1086cc78094c387cd7e3cf7aa8ab06b96947754e16"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "source_revision": {
+    "baseline_commit": "394e4fee6893fb4021d04cce615ec744ddad9f7d",
+    "baseline_tree": "1a768523985da2d76093792463271613f7103a45",
+    "branch": "main",
+    "workflow": "DIRECT_TO_MAIN_NO_PR_PER_HUMAN_INSTRUCTION",
+    "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_RECOVERY_INFRASTRUCTURE_HASH_SET"
+  },
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0
+  },
+  "recovered_strategy_paper_lifecycle": {
+    "run_id": "autocanary_20260724_367ed715909a11999a85",
+    "symbol": "SPY",
+    "entry_side": "BUY",
+    "exit_side": "SELL",
+    "quantity": "0.810798",
+    "intended_entry_notional": "599.9986",
+    "entry_state": "FILLED",
+    "entry_filled_at_utc": "2026-07-24T14:58:10.690374Z",
+    "exit_state": "FILLED",
+    "exit_reconciled_at_utc": "2026-07-24T15:28:42.495368Z",
+    "recovery_scope": "EXACT_RUN_OWNER_SCOPED",
+    "broker_positions_after_recovery": 0,
+    "broker_open_orders_after_recovery": 0,
+    "local_owned_quantity_after_recovery": "0",
+    "unowned_objects_modified": 0,
+    "flat_finalization_broker_writes": 0
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "FROZEN_STRATEGY_AND_PERCENTAGE_RISK_GATES_ONLY",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/autonomous_session.py",
+      "prior_length_bytes": 131194,
+      "prior_sha256": "6f5df8d5d470bd3814abfe774b7ca582e701480c083dfbeba1487c79743c64c4",
+      "effective_length_bytes": 148679,
+      "effective_sha256": "d9488a6d4fa62ff1a74c05eb69bd0a18b173271f5464d6e67e688283e07b0d5b",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 160027,
+      "prior_sha256": "771572754a8d3fdbb8f4612fdc641995bb940cb2655f448f91969c983899419d",
+      "effective_length_bytes": 182707,
+      "effective_sha256": "137da992289b16448d933ba3b1620e9db858dcfad8ec5dbddc40f2f4509e5af1",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_autonomous_session.py",
+      "prior_length_bytes": 53918,
+      "prior_sha256": "1f73a8f3a424e31967ec91f214ca5a8941dd5f14e92b911f713e70a5da3f9775",
+      "effective_length_bytes": 84915,
+      "effective_sha256": "1d5a6c218d9ce12b52a12ae1f291640b73d16deee3799ce301d2103cda92b031",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_OR_RISK_PARAMETER_CHANGE"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "known_limitations": [
+    "THE_RECOVERED_STRATEGY_PAPER_LIFECYCLE_IS_OPERATIONAL_EVIDENCE_AND_NOT_STRATEGY_EDGE_EVIDENCE",
+    "THE_VERIFIED_FLAT_FINALIZATION_PATH_HAS_ZERO_BROKER_WRITE_AUTHORITY",
+    "THE_REPAIR_PRESERVES_OWNER_SCOPED_RECOVERY_AND_CANNOT_MUTATE_UNOWNED_BROKER_STATE",
+    "THE_SEPARATE_30_STOCK_IEX_COHORT_REMAINS_SHADOW_ONLY",
+    "NO_STRATEGY_EDGE_HAS_BEEN_ESTABLISHED"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "0e2141a46cab7f2989c682e5b0a0e83ed5d7d8f563c48f60c403871cd068190e",
+    "content_address": "sha256:0e2141a46cab7f2989c682e5b0a0e83ed5d7d8f563c48f60c403871cd068190e"
+  }
+}

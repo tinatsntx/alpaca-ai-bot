@@ -1,0 +1,71 @@
+{
+  "schema_version": "basic-iex-cohort-cutoff-capture-source-amendment-v1",
+  "manifest_id": "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-amendment-20260724-r1",
+  "status": "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY",
+  "approved_at_utc": "2026-07-24T14:59:42.279227Z",
+  "approval_origin": "HUMAN_AUTHORIZED_REPAIR",
+  "reason": "BIND_WINDOWS_PRIVATE_ACL_PROOF_REPAIR_WITHOUT_REWRITING_FROZEN_V10_OR_CAPTURE_SEMANTICS",
+  "immutable_predecessor": {
+    "path": "artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-9d478fb9061c1bc79518503f493112250bfbddd0fa411a25ccacc760f4e350d2.json",
+    "manifest_byte_sha256": "9d478fb9061c1bc79518503f493112250bfbddd0fa411a25ccacc760f4e350d2",
+    "specification_sha256": "6eced6b7ccca4fc8d262acffb6eb2b527cc1b18d758ae101cb7afd553f3c2b05"
+  },
+  "source_revision": {
+    "baseline_commit": "394e4fee6893fb4021d04cce615ec744ddad9f7d",
+    "baseline_tree": "1a768523985da2d76093792463271613f7103a45",
+    "branch": "main",
+    "workflow": "DIRECT_TO_MAIN_NO_PR_PER_HUMAN_INSTRUCTION",
+    "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_INFRASTRUCTURE_HASH_SET"
+  },
+  "authority": {
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "capture_parameters_changed": false,
+    "execution_authority_expanded": false,
+    "cohort_symbols_changed": false,
+    "data_feed_changed": false,
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "individual_stock_paper_orders": "DISABLED",
+    "broker_clients": 0,
+    "order_intents": 0,
+    "client_order_ids": 0,
+    "submissions": 0,
+    "cancellations": 0,
+    "replacements": 0,
+    "position_mutations": 0,
+    "automatic_promotion": false,
+    "live_money": "STRUCTURALLY_FORBIDDEN"
+  },
+  "replacements": [
+    {
+      "binding_group": "source_binding_amendment.implementation_bindings",
+      "path": "alpaca_bot/autonomy_service.py",
+      "prior_sha256": "272816f32baeeb6e7e3bc1220d0840c5c7e999c8bb4224c4871af2633892ef0b",
+      "effective_length_bytes": 95349,
+      "effective_sha256": "34caa8aca778194ae4110b5d5037bb3e9ba3190b97eb88ac1319c549a4f60406",
+      "scope": "INFRASTRUCTURE_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "known_limitations": [
+    "NO_STRATEGY_EDGE_HAS_BEEN_ESTABLISHED",
+    "THE_30_STOCK_IEX_COHORT_REMAINS_SHADOW_ONLY",
+    "THIS_AMENDMENT_CHANGES_ONLY_FAIL_CLOSED_WINDOWS_PRIVATE_ACL_PROOF",
+    "THE_FROZEN_V10_AND_CAPTURE_PARAMETER_MANIFESTS_REMAIN_BYTE_IDENTICAL"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON sorted keys separators comma and colon ensure_ascii false allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "92a290ffb582efe41e3319e829a1267ffd37c8163b9b2d3e0008af4464d48f4c",
+    "content_address": "sha256:92a290ffb582efe41e3319e829a1267ffd37c8163b9b2d3e0008af4464d48f4c"
+  }
+}

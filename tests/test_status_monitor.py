@@ -31,6 +31,7 @@ def payload(
     latest_phase_status: str = "TRUSTED_SESSION_COMPLETE",
     worker_active: bool = True,
     reconciliation_status: str = "RECONCILED_FLAT",
+    durable_lifecycle_proven: bool = True,
 ) -> dict[str, object]:
     observed = NOW - timedelta(seconds=age_seconds)
     return {
@@ -53,6 +54,7 @@ def payload(
                     "status": latest_phase_status,
                     "reason_code": latest_reason,
                     "observed_at_utc": observed.isoformat(),
+                    "durable_lifecycle_proven": durable_lifecycle_proven,
                 },
             },
             "task_installation": {
@@ -231,6 +233,165 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual(GREEN, status.lamp)
         self.assertEqual("READY", status.headline)
         self.assertIn("Market closed", status.message)
+
+    def test_completed_owner_lifecycle_is_green_only_when_reconciled_flat(
+        self,
+    ) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="LIFECYCLE_PROVEN",
+                worker_active=False,
+                latest_phase="session",
+                latest_phase_status="TRUSTED_SESSION_COMPLETE",
+                latest_reason="OWNER_SCOPED_LIFECYCLE_COMPLETE",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("SESSION COMPLETE", status.headline)
+        self.assertEqual(
+            "OWNER_SCOPED_LIFECYCLE_COMPLETE", status.reason_code
+        )
+        self.assertEqual("Flat - no owned open orders", status.broker)
+
+        for reconciliation_status in (
+            "RECONCILED_WITH_OWNED_EXPOSURE",
+            "STARTUP_RECONCILIATION_MISMATCH",
+        ):
+            with self.subTest(reconciliation_status=reconciliation_status):
+                unsafe = project_compact_status(
+                    payload(
+                        canary="NOT_ACTIVE",
+                        full_autonomy="LIFECYCLE_PROVEN",
+                        worker_active=False,
+                        latest_phase="session",
+                        latest_phase_status="TRUSTED_SESSION_COMPLETE",
+                        latest_reason="OWNER_SCOPED_LIFECYCLE_COMPLETE",
+                        reconciliation_status=reconciliation_status,
+                    ),
+                    now_utc=NOW,
+                )
+                self.assertEqual(RED, unsafe.lamp)
+
+    def test_untrusted_completed_reason_stays_red(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                worker_active=False,
+                latest_phase="session",
+                latest_phase_status="SAFE_DISABLED",
+                latest_reason="OWNER_SCOPED_LIFECYCLE_COMPLETE",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("OWNER_SCOPED_LIFECYCLE_COMPLETE", status.reason_code)
+
+    def test_completed_owner_lifecycle_requires_durable_current_session_proof(
+        self,
+    ) -> None:
+        not_durable = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="LIFECYCLE_PROVEN",
+                worker_active=False,
+                latest_phase="session",
+                latest_phase_status="TRUSTED_SESSION_COMPLETE",
+                latest_reason="OWNER_SCOPED_LIFECYCLE_COMPLETE",
+                durable_lifecycle_proven=False,
+            ),
+            now_utc=NOW,
+        )
+        previous_session = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="LIFECYCLE_PROVEN",
+            worker_active=False,
+            latest_phase="session",
+            latest_phase_status="TRUSTED_SESSION_COMPLETE",
+            latest_reason="OWNER_SCOPED_LIFECYCLE_COMPLETE",
+            age_seconds=86_400,
+        )
+        previous_session["operator_view"]["market"]["session"] = "2026-07-22"  # type: ignore[index]
+        stale = project_compact_status(previous_session, now_utc=NOW)
+
+        self.assertEqual(RED, not_durable.lamp)
+        self.assertEqual("AUTONOMOUS_RUNTIME_NOT_READY", not_durable.reason_code)
+        self.assertEqual(RED, stale.lamp)
+        self.assertEqual("AUTONOMOUS_RUNTIME_NOT_READY", stale.reason_code)
+
+    def test_reused_terminal_no_trade_session_is_green_only_when_flat(
+        self,
+    ) -> None:
+        status = project_compact_status(
+            payload(
+                canary="READY",
+                full_autonomy="NOT_PROVEN",
+                state="DETERMINISTIC_CANARY_READY",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="TRUSTED_SESSION_NO_TRADE",
+                latest_reason="SESSION_TERMINAL_RECORD_REUSED",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("SESSION COMPLETE", status.headline)
+        self.assertEqual("SESSION_TERMINAL_RECORD_REUSED", status.reason_code)
+        self.assertIn("No additional strategy order", status.trade_status)
+
+        not_flat = project_compact_status(
+            payload(
+                canary="READY",
+                full_autonomy="NOT_PROVEN",
+                state="DETERMINISTIC_CANARY_READY",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="TRUSTED_SESSION_NO_TRADE",
+                latest_reason="SESSION_TERMINAL_RECORD_REUSED",
+                reconciliation_status="RECONCILED_WITH_OWNED_EXPOSURE",
+            ),
+            now_utc=NOW,
+        )
+        self.assertEqual(RED, not_flat.lamp)
+
+    def test_watchdog_reused_completed_lifecycle_requires_durable_proof(
+        self,
+    ) -> None:
+        status = project_compact_status(
+            payload(
+                canary="READY",
+                full_autonomy="NOT_PROVEN",
+                state="DETERMINISTIC_CANARY_READY",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="TRUSTED_SESSION_COMPLETE",
+                latest_reason="SESSION_TERMINAL_RECORD_REUSED",
+                durable_lifecycle_proven=True,
+            ),
+            now_utc=NOW,
+        )
+        not_durable = project_compact_status(
+            payload(
+                canary="READY",
+                full_autonomy="NOT_PROVEN",
+                state="DETERMINISTIC_CANARY_READY",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="TRUSTED_SESSION_COMPLETE",
+                latest_reason="SESSION_TERMINAL_RECORD_REUSED",
+                durable_lifecycle_proven=False,
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertIn("lifecycle complete", status.trade_status)
+        self.assertEqual(RED, not_durable.lamp)
 
     def test_live_money_prohibition_loss_is_red(self) -> None:
         document = payload()

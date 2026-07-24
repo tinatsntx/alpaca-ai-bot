@@ -7,15 +7,19 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Callable
 
 from alpaca_bot.autonomous_canary import (
     AutonomousPaperCanary,
+    CanaryResult,
+    CanaryStatus,
 )
 from alpaca_bot.autonomous_session import (
     FROZEN_UNIVERSE,
     PercentageEntryOutcome,
     ScheduledPaperSessionEngine,
+    SessionRecord,
     SessionStatus,
     TradeUpdateObservation,
 )
@@ -29,6 +33,7 @@ from alpaca_bot.broker import FakeBroker
 from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
 from alpaca_bot.data import Feed, MarketBar, MarketQuote
 from alpaca_bot.domain import (
+    OrderIntent,
     OrderPurpose,
     OrderSide,
     OrderState,
@@ -36,7 +41,11 @@ from alpaca_bot.domain import (
     RuntimeMode,
 )
 from alpaca_bot.execution import OrderExecutor
-from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
+from alpaca_bot.market_calendar import (
+    MarketSession,
+    OfficialSessionCalendar,
+    session_from_eastern,
+)
 from alpaca_bot.market_data_adapter import MarketDataAdapterError
 from alpaca_bot.percent_equity_risk import (
     PercentEquityRiskPolicy,
@@ -728,6 +737,38 @@ class AutonomousSessionTests(unittest.TestCase):
             sleeper=self.clock.sleep,
         )
 
+    def completed_run_recast_as_recovery(
+        self,
+    ) -> tuple[ScheduledPaperSessionEngine, SessionRecord, MarketSession]:
+        engine = self.engine()
+        completed = engine.run(max_iterations=12)
+        self.assertEqual(SessionStatus.COMPLETE, completed.status)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        record = engine.sessions.update(
+            record,
+            state="RECOVERY_DUE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="CRASH_AFTER_CORE_SAFE_DISABLED",
+        )
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE + timedelta(days=2),
+            deadline_at_utc=self.clock() + timedelta(seconds=5),
+        )
+        session = calendar.session_on(SESSION_DATE)
+        assert session is not None
+        # Production supplies these reads through the causal coordinator's
+        # existing risk-source delegate.
+        engine.risk_snapshot_source = SimpleNamespace(
+            _risk_source=SimpleNamespace(
+                store=self.factory.store,
+                read_client=self.broker,
+            )
+        )
+        return engine, record, session
+
     def test_exact_standard_stage_is_reachable_and_reported_before_session(
         self,
     ) -> None:
@@ -1058,7 +1099,7 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(1, len(exits))
         self.assertEqual(entries[0].intent.quantity, exits[0].intent.quantity)
 
-    def test_restart_reloads_durable_candidate_and_does_not_submit_second_entry(
+    def test_restart_routes_durable_candidate_to_exact_owner_cleanup(
         self,
     ) -> None:
         self.trade_updates.fill_mode = "none"
@@ -1068,15 +1109,729 @@ class AutonomousSessionTests(unittest.TestCase):
         self.clock.value += timedelta(minutes=31)
         self.trade_updates.fill_mode = "full"
         second = self.engine().run(max_iterations=12)
-        self.assertEqual(SessionStatus.COMPLETE, second.status)
+        self.assertIn(
+            second.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        settled = (
+            self.engine().run(max_iterations=12)
+            if second.status is SessionStatus.RECOVERY_DUE
+            else second
+        )
+        self.assertEqual(SessionStatus.SAFE_DISABLED, settled.status)
         entries = tuple(
             item
-            for item in self.factory.store.list_intents(run_id=second.run_id)
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        exits = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(exits))
+        self.assertEqual([False, True, True], self.factory.recovery_flags)
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_trade_update_deadline_starts_after_slow_entry_submission(self) -> None:
+        """The stream window starts after the submit/acknowledgement round trip."""
+
+        original_submit = self.broker.submit_order
+        original_poll = self.trade_updates.poll
+        submit_finished_at: datetime | None = None
+        observed_windows: list[tuple[datetime, datetime]] = []
+
+        def slow_submit(
+            intent: OrderIntent,
+            *,
+            dispatch_proof: str,
+        ):
+            nonlocal submit_finished_at
+            self.clock.value += timedelta(seconds=6)
+            submitted = original_submit(intent, dispatch_proof=dispatch_proof)
+            submit_finished_at = self.clock()
+            return submitted
+
+        def strict_poll(
+            *,
+            run_id: str,
+            owned_client_order_ids: tuple[str, ...],
+            deadline_at_utc: datetime,
+        ) -> TradeUpdateObservation:
+            poll_started_at = self.clock()
+            observed_windows.append((poll_started_at, deadline_at_utc))
+            if deadline_at_utc <= poll_started_at:
+                raise RuntimeError("trade-update deadline was stale before poll")
+            return original_poll(
+                run_id=run_id,
+                owned_client_order_ids=owned_client_order_ids,
+                deadline_at_utc=deadline_at_utc,
+            )
+
+        self.broker.submit_order = slow_submit  # type: ignore[method-assign]
+        self.trade_updates.poll = strict_poll  # type: ignore[method-assign]
+        self.trade_updates.fill_mode = "none"
+
+        result = self.engine().run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.SCANNING, result.status)
+        self.assertEqual(1, len(observed_windows))
+        poll_started_at, deadline_at_utc = observed_windows[0]
+        self.assertIsNotNone(submit_finished_at)
+        assert submit_finished_at is not None
+        self.assertGreaterEqual(poll_started_at, submit_finished_at)
+        self.assertEqual(
+            poll_started_at + timedelta(seconds=5),
+            deadline_at_utc,
+        )
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_same_session_entry_active_recovers_before_startup_risk_capture(
+        self,
+    ) -> None:
+        self.trade_updates.fill_mode = "none"
+        engine = self.engine()
+        first = engine.run(max_iterations=1)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        self.assertEqual("ENTRY_ACTIVE", record.state)
+        self.assertIsNotNone(record.approved_quantity)
+        startup_calls = self.risk_snapshots.startup_calls
+
+        # The original five-minute candidate window is expired, and a normal
+        # startup capture is forced to fail. Recovery must still be selected
+        # first from the durable exact-run outcome.
+        assert record.selected_signal_created_at_utc is not None
+        self.clock.value = record.selected_signal_created_at_utc + timedelta(minutes=6)
+        self.risk_snapshots.fail_startup = True
+
+        resumed = engine.run(max_iterations=1)
+
+        self.assertIn(
+            resumed.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        self.assertEqual(record.run_id, resumed.run_id)
+        self.assertEqual(startup_calls, self.risk_snapshots.startup_calls)
+        self.assertEqual([False, True], self.factory.recovery_flags)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=record.run_id)
             if item.intent.purpose is OrderPurpose.ENTRY
         )
         self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_same_session_recovery_due_recovers_before_startup_risk_capture(
+        self,
+    ) -> None:
+        self.trade_updates.fill_mode = "none"
+        engine = self.engine()
+        first = engine.run(max_iterations=1)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        self.assertIsNotNone(record.approved_quantity)
+        record = engine.sessions.update(
+            record,
+            state="RECOVERY_DUE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="SIMULATED_POST_SUBMIT_PROCESS_FAILURE",
+        )
+        startup_calls = self.risk_snapshots.startup_calls
+        assert record.selected_signal_created_at_utc is not None
+        self.clock.value = record.selected_signal_created_at_utc + timedelta(minutes=6)
+        self.risk_snapshots.fail_startup = True
+
+        resumed = engine.run(max_iterations=1)
+
+        self.assertIn(
+            resumed.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        self.assertEqual(record.run_id, resumed.run_id)
+        self.assertEqual(startup_calls, self.risk_snapshots.startup_calls)
         self.assertEqual([False, True], self.factory.recovery_flags)
-        self.assertEqual(2, len(self.broker.submission_history))
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=record.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_verified_flat_restart_finalizes_before_market_data_or_order_work(
+        self,
+    ) -> None:
+        engine = self.engine()
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE + timedelta(days=2),
+            deadline_at_utc=self.clock() + timedelta(seconds=5),
+        )
+        session = calendar.session_on(SESSION_DATE)
+        assert session is not None
+        record = engine.sessions.ensure(session, calendar.checksum)
+        record = engine.sessions.lock_candidate(
+            record,
+            symbol="SPY",
+            signal_event_id="bar-SPY-30",
+            signal_created_at_utc=FIRST_DECISION - timedelta(seconds=2),
+            now_utc=self.clock(),
+        )
+        record = engine.sessions.update(
+            record,
+            state="RECOVERY_DUE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="RESTART_AFTER_EXIT_FILL",
+        )
+        finalizer_calls: list[str] = []
+        original_factory = self.factory
+
+        class FlatFinalizingStack:
+            def __init__(self, delegate: TestStack) -> None:
+                self.delegate = delegate
+
+            def __getattr__(self, name: str):
+                return getattr(self.delegate, name)
+
+            def finalize_verified_flat_cleanup(self) -> CanaryResult:
+                finalizer_calls.append(record.run_id)
+                return CanaryResult(
+                    CanaryStatus.SAFE_DISABLED,
+                    ("VERIFIED_FLAT_SAFE_DISABLED",),
+                    record.run_id,
+                    "SPY",
+                )
+
+        def flat_factory(**kwargs) -> FlatFinalizingStack:
+            return FlatFinalizingStack(original_factory(**kwargs))
+
+        market_data_calls: list[str] = []
+
+        def forbidden_quote(*args, **kwargs):
+            del args, kwargs
+            market_data_calls.append("quote")
+            raise AssertionError("verified-flat finalization requested a quote")
+
+        def forbidden_bars(*args, **kwargs):
+            del args, kwargs
+            market_data_calls.append("bars")
+            raise AssertionError("verified-flat finalization requested bars")
+
+        engine.stack_factory = flat_factory
+        self.data.latest_quote = forbidden_quote  # type: ignore[method-assign]
+        self.data.closed_bars = forbidden_bars  # type: ignore[method-assign]
+
+        result = engine.run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual(record.run_id, result.run_id)
+        self.assertEqual([record.run_id], finalizer_calls)
+        self.assertEqual([], market_data_calls)
+        self.assertEqual(0, self.trade_updates.poll_count)
+        persisted = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(record.run_id, persisted.run_id)
+        self.assertEqual("COMPLETE", persisted.state)
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual(0, len(self.factory.store.list_intents(run_id=record.run_id)))
+
+    def test_core_safe_disabled_crash_window_converges_read_only(self) -> None:
+        engine, record, _session = self.completed_run_recast_as_recovery()
+        exact_status = SimpleNamespace(
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+            revision=17,
+        )
+        engine.controller = SimpleNamespace(status=lambda: exact_status)
+        stack_factory_calls: list[str] = []
+        market_data_calls: list[str] = []
+
+        def forbidden_factory(**kwargs):
+            stack_factory_calls.append(str(kwargs["run_id"]))
+            raise AssertionError("core-safe-disabled convergence built a stack")
+
+        def forbidden_quote(*args, **kwargs):
+            del args, kwargs
+            market_data_calls.append("quote")
+            raise AssertionError("core-safe-disabled convergence requested a quote")
+
+        def forbidden_bars(*args, **kwargs):
+            del args, kwargs
+            market_data_calls.append("bars")
+            raise AssertionError("core-safe-disabled convergence requested bars")
+
+        engine.stack_factory = forbidden_factory
+        self.data.latest_quote = forbidden_quote  # type: ignore[method-assign]
+        self.data.closed_bars = forbidden_bars  # type: ignore[method-assign]
+        submissions_before = tuple(self.broker.submission_history)
+        cancellations_before = tuple(self.broker.cancel_history)
+        trade_update_polls_before = self.trade_updates.poll_count
+        intents_before = tuple(
+            self.factory.store.list_intents(run_id=record.run_id)
+        )
+        self.assertTrue(intents_before)
+        self.assertTrue(
+            all(item.state in {OrderState.FILLED, OrderState.CANCELED}
+                for item in intents_before)
+        )
+        self.assertFalse(self.factory.store.is_frozen)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+
+        result = engine.run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual(record.run_id, result.run_id)
+        self.assertIn(
+            "VERIFIED_FLAT_CORE_FINALIZATION_CONVERGED",
+            result.reason_codes,
+        )
+        self.assertEqual(0, result.broker_mutations)
+        self.assertEqual([], stack_factory_calls)
+        self.assertEqual([], market_data_calls)
+        self.assertEqual(trade_update_polls_before, self.trade_updates.poll_count)
+        self.assertEqual(submissions_before, tuple(self.broker.submission_history))
+        self.assertEqual(cancellations_before, tuple(self.broker.cancel_history))
+        self.assertEqual(
+            intents_before,
+            tuple(self.factory.store.list_intents(run_id=record.run_id)),
+        )
+        persisted = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(record.run_id, persisted.run_id)
+        self.assertEqual("COMPLETE", persisted.state)
+        convergence = tuple(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "core_cleanup_convergence"
+            ).glob("*/*.json")
+        )
+        self.assertEqual(1, len(convergence))
+
+    def test_filled_flat_lifecycle_cannot_remain_mislabeled_no_trade(
+        self,
+    ) -> None:
+        engine, record, _session = self.completed_run_recast_as_recovery()
+        record = engine.sessions.update(
+            record,
+            state="NO_TRADE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="LOCKED_CANDIDATE_EXPIRED_NO_TRADE",
+        )
+        exact_status = SimpleNamespace(
+            state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            last_reason_code=(
+                "PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"
+            ),
+            revision=54,
+        )
+        engine.controller = SimpleNamespace(status=lambda: exact_status)
+        submissions_before = tuple(self.broker.submission_history)
+        cancellations_before = tuple(self.broker.cancel_history)
+        intents_before = tuple(
+            self.factory.store.list_intents(run_id=record.run_id)
+        )
+        self.assertTrue(
+            any(
+                item.intent.purpose is OrderPurpose.ENTRY
+                and item.state is OrderState.FILLED
+                for item in intents_before
+            )
+        )
+        self.assertTrue(
+            any(
+                item.intent.purpose is OrderPurpose.EXIT
+                and item.state is OrderState.FILLED
+                for item in intents_before
+            )
+        )
+
+        result = engine.run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertIn(
+            "VERIFIED_FLAT_TERMINAL_CLASSIFICATION_REPAIRED",
+            result.reason_codes,
+        )
+        self.assertEqual(0, result.broker_mutations)
+        self.assertEqual(submissions_before, tuple(self.broker.submission_history))
+        self.assertEqual(cancellations_before, tuple(self.broker.cancel_history))
+        self.assertEqual(
+            intents_before,
+            tuple(self.factory.store.list_intents(run_id=record.run_id)),
+        )
+        persisted = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual("COMPLETE", persisted.state)
+        self.assertEqual(
+            "OWNER_SCOPED_LIFECYCLE_COMPLETE",
+            persisted.terminal_reason,
+        )
+        corrections = tuple(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "terminal_classification_correction"
+            ).glob("*/*.json")
+        )
+        self.assertEqual(1, len(corrections))
+
+    def test_misclassified_terminal_repair_rejects_mismatched_intent_binding(
+        self,
+    ) -> None:
+        engine, record, session = self.completed_run_recast_as_recovery()
+        record = engine.sessions.update(
+            record,
+            state="NO_TRADE",
+            next_run_at_utc=self.clock(),
+            terminal_reason="LOCKED_CANDIDATE_EXPIRED_NO_TRADE",
+        )
+        exact_status = SimpleNamespace(
+            state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            last_reason_code=(
+                "PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"
+            ),
+            revision=54,
+        )
+        engine.controller = SimpleNamespace(status=lambda: exact_status)
+        original_store = self.factory.store
+        original_intents = tuple(
+            original_store.list_intents(run_id=record.run_id)
+        )
+        entry_index = next(
+            index
+            for index, item in enumerate(original_intents)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+
+        class StoreView:
+            def __init__(self, intents) -> None:
+                self.intents = intents
+
+            def __getattr__(self, name: str):
+                return getattr(original_store, name)
+
+            def list_intents(self, *, run_id: str):
+                if run_id != record.run_id:
+                    raise AssertionError("repair read a different run")
+                return self.intents
+
+        mismatched_intents = {
+            "symbol": (
+                *original_intents[:entry_index],
+                replace(
+                    original_intents[entry_index],
+                    intent=replace(
+                        original_intents[entry_index].intent,
+                        symbol="QQQ",
+                    ),
+                ),
+                *original_intents[entry_index + 1 :],
+            ),
+            "quantity": (
+                *original_intents[:entry_index],
+                replace(
+                    original_intents[entry_index],
+                    intent=replace(
+                        original_intents[entry_index].intent,
+                        quantity=record.approved_quantity + Decimal("0.000001"),
+                    ),
+                ),
+                *original_intents[entry_index + 1 :],
+            ),
+        }
+        submissions_before = tuple(self.broker.submission_history)
+        cancellations_before = tuple(self.broker.cancel_history)
+
+        for mismatch, intents in mismatched_intents.items():
+            with self.subTest(mismatch=mismatch):
+                engine.risk_snapshot_source = SimpleNamespace(
+                    _risk_source=SimpleNamespace(
+                        store=StoreView(intents),
+                        read_client=self.broker,
+                    )
+                )
+                result = engine._repair_misclassified_completed_lifecycle(
+                    record=record,
+                    session=session,
+                )
+                self.assertIsNone(result)
+
+        persisted = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual("NO_TRADE", persisted.state)
+        self.assertEqual(submissions_before, tuple(self.broker.submission_history))
+        self.assertEqual(cancellations_before, tuple(self.broker.cancel_history))
+
+    def test_core_cleanup_convergence_rejects_changed_or_incomplete_proof(
+        self,
+    ) -> None:
+        engine, record, session = self.completed_run_recast_as_recovery()
+        exact_status = SimpleNamespace(
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+            revision=17,
+        )
+        terminal_intents = tuple(
+            self.factory.store.list_intents(run_id=record.run_id)
+        )
+        self.assertTrue(terminal_intents)
+
+        class StoreView:
+            def __init__(
+                self,
+                *,
+                intents=terminal_intents,
+                owned=None,
+                frozen=False,
+            ) -> None:
+                self.intents = intents
+                self.owned = {} if owned is None else owned
+                self.frozen = frozen
+
+            def __getattr__(self, name: str):
+                return getattr(self_store, name)
+
+            def list_intents(self, *, run_id: str):
+                self.assert_run(run_id)
+                return self.intents
+
+            def owned_positions(self, run_id: str):
+                self.assert_run(run_id)
+                return self.owned
+
+            @property
+            def is_frozen(self) -> bool:
+                return self.frozen
+
+            @staticmethod
+            def assert_run(run_id: str) -> None:
+                if run_id != record.run_id:
+                    raise AssertionError("convergence read a different run")
+
+        self_store = self.factory.store
+        submissions_before = tuple(self.broker.submission_history)
+        cancellations_before = tuple(self.broker.cancel_history)
+        cases = {
+            "wrong_controller_reason": (
+                SimpleNamespace(
+                    state=AutonomyState.SAFE_DISABLED_STATE,
+                    last_reason_code="SOME_OTHER_SAFE_DISABLE",
+                    revision=17,
+                ),
+                StoreView(),
+            ),
+            "empty_exact_run": (exact_status, StoreView(intents=())),
+            "nonterminal_intent": (
+                exact_status,
+                StoreView(
+                    intents=(
+                        SimpleNamespace(state=OrderState.ACCEPTED),
+                        *terminal_intents[1:],
+                    )
+                ),
+            ),
+            "local_owned_position": (
+                exact_status,
+                StoreView(owned={"SPY": Decimal("0.810798")}),
+            ),
+            "new_freeze": (exact_status, StoreView(frozen=True)),
+        }
+        for name, (status, store) in cases.items():
+            with self.subTest(case=name):
+                engine.controller = SimpleNamespace(status=lambda value=status: value)
+                engine.risk_snapshot_source = SimpleNamespace(
+                    store=store,
+                    read_client=self.broker,
+                )
+
+                result = engine._converge_completed_core_cleanup(
+                    record=record,
+                    recovery_session=session,
+                    now=self.clock(),
+                )
+
+                self.assertIsNone(result)
+                persisted = engine.sessions.get(SESSION_DATE)
+                self.assertIsNotNone(persisted)
+                assert persisted is not None
+                self.assertEqual("RECOVERY_DUE", persisted.state)
+                self.assertEqual(
+                    submissions_before,
+                    tuple(self.broker.submission_history),
+                )
+                self.assertEqual(
+                    cancellations_before,
+                    tuple(self.broker.cancel_history),
+                )
+
+    def test_terminal_no_trade_preserves_active_and_recovery_owner_lifecycle(
+        self,
+    ) -> None:
+        self.trade_updates.fill_mode = "none"
+        engine = self.engine()
+        first = engine.run(max_iterations=1)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        self.assertEqual("ENTRY_ACTIVE", record.state)
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE + timedelta(days=2),
+            deadline_at_utc=self.clock() + timedelta(seconds=5),
+        )
+        session = calendar.session_on(SESSION_DATE)
+        assert session is not None
+
+        retained_active = engine._terminal_no_trade(
+            record,
+            session,
+            (),
+            "SIMULATED_NO_TRADE_AFTER_DURABLE_ENTRY",
+        )
+        self.assertEqual(SessionStatus.RECOVERY_DUE, retained_active.status)
+        self.assertIn(
+            "DURABLE_OWNER_RECOVERY_RETAINED",
+            retained_active.reason_codes,
+        )
+        recovery_record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(recovery_record)
+        assert recovery_record is not None
+        self.assertEqual("RECOVERY_DUE", recovery_record.state)
+
+        retained_recovery = engine._terminal_no_trade(
+            recovery_record,
+            session,
+            (),
+            "SIMULATED_REPEATED_NO_TRADE",
+        )
+        self.assertEqual(SessionStatus.RECOVERY_DUE, retained_recovery.status)
+        self.assertIn(
+            "DURABLE_OWNER_RECOVERY_RETAINED",
+            retained_recovery.reason_codes,
+        )
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=record.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_blocked_receipt_preserves_active_and_recovery_owner_lifecycle(
+        self,
+    ) -> None:
+        self.trade_updates.fill_mode = "none"
+        engine = self.engine()
+        first = engine.run(max_iterations=1)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        self.assertEqual("ENTRY_ACTIVE", record.state)
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE + timedelta(days=2),
+            deadline_at_utc=self.clock() + timedelta(seconds=5),
+        )
+        session = calendar.session_on(SESSION_DATE)
+        assert session is not None
+
+        retained_active = engine._blocked_receipt(
+            record,
+            session,
+            (),
+            "SIMULATED_BLOCK_AFTER_DURABLE_ENTRY",
+        )
+        self.assertEqual(SessionStatus.RECOVERY_DUE, retained_active.status)
+        self.assertIn(
+            "DURABLE_OWNER_RECOVERY_RETAINED",
+            retained_active.reason_codes,
+        )
+        recovery_record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(recovery_record)
+        assert recovery_record is not None
+        self.assertEqual("RECOVERY_DUE", recovery_record.state)
+
+        retained_recovery = engine._blocked_receipt(
+            recovery_record,
+            session,
+            (),
+            "SIMULATED_REPEATED_BLOCK",
+        )
+        self.assertEqual(SessionStatus.RECOVERY_DUE, retained_recovery.status)
+        self.assertIn(
+            "DURABLE_OWNER_RECOVERY_RETAINED",
+            retained_recovery.reason_codes,
+        )
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=record.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_restart_recovery_never_duplicates_entry_or_mutates_unowned_state(
+        self,
+    ) -> None:
+        self.trade_updates.fill_mode = "none"
+        engine = self.engine()
+        first = engine.run(max_iterations=1)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(SessionStatus.SCANNING, first.status)
+        owned_entry_client_id = self.broker.submission_history[0]
+        external_order = self.broker.inject_external_order(
+            client_order_id="external-restart-order",
+            symbol="QQQ",
+        )
+        self.broker.inject_external_position("DIA", Decimal("2"))
+        startup_calls = self.risk_snapshots.startup_calls
+        self.risk_snapshots.fail_startup = True
+
+        resumed = engine.run(max_iterations=1)
+
+        self.assertIn(
+            resumed.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        self.assertEqual(record.run_id, resumed.run_id)
+        self.assertEqual(startup_calls, self.risk_snapshots.startup_calls)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=record.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(owned_entry_client_id, entries[0].intent.client_order_id)
+        self.assertEqual([owned_entry_client_id], self.broker.submission_history)
+        self.assertEqual([], self.broker.cancel_history)
+        preserved_order = self.broker.get_order_by_client_order_id(
+            external_order.client_order_id
+        )
+        self.assertIsNotNone(preserved_order)
+        assert preserved_order is not None
+        self.assertEqual(OrderState.NEW, preserved_order.state)
+        positions = {
+            item.symbol: item.quantity for item in self.broker.list_positions()
+        }
+        self.assertEqual(Decimal("2"), positions["DIA"])
 
     def test_restart_retains_session_frozen_standard_policy(self) -> None:
         self.trade_updates.fill_mode = "none"
@@ -1089,15 +1844,33 @@ class AutonomousSessionTests(unittest.TestCase):
         self.trade_updates.fill_mode = "full"
         resumed = self.engine().run(max_iterations=12)
 
-        self.assertEqual(SessionStatus.COMPLETE, resumed.status)
+        self.assertIn(
+            resumed.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        settled = (
+            self.engine().run(max_iterations=12)
+            if resumed.status is SessionStatus.RECOVERY_DUE
+            else resumed
+        )
+        self.assertEqual(SessionStatus.SAFE_DISABLED, settled.status)
         self.assertEqual("PAPER_STANDARD", resumed.active_risk_stage)
         self.assertEqual(standard.policy_sha256, resumed.risk_policy_sha256)
+        self.assertEqual("PAPER_STANDARD", settled.active_risk_stage)
+        self.assertEqual(standard.policy_sha256, settled.risk_policy_sha256)
         entries = tuple(
             item
             for item in self.factory.store.list_intents(run_id=resumed.run_id)
             if item.intent.purpose is OrderPurpose.ENTRY
         )
+        exits = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=resumed.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
         self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(exits))
+        self.assertEqual(2, len(self.broker.submission_history))
 
     def test_rest_catch_up_executes_still_valid_locked_candidate(self) -> None:
         self.clock.value = datetime(2026, 7, 21, 14, 5, 58, tzinfo=UTC)
@@ -1138,7 +1911,7 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(1, len(entries))
         self.assertEqual(submission_count, len(self.broker.submission_history))
 
-    def test_near_expiry_session_arm_is_rotated_before_management(self) -> None:
+    def test_near_expiry_session_arm_uses_cleanup_only_restart_path(self) -> None:
         self.trade_updates.fill_mode = "none"
         first = self.engine().run(max_iterations=1)
         self.assertEqual(SessionStatus.SCANNING, first.status)
@@ -1146,9 +1919,31 @@ class AutonomousSessionTests(unittest.TestCase):
         self.clock.value = original_expiry - timedelta(minutes=4, seconds=59)
         self.trade_updates.fill_mode = "full"
         second = self.engine().run(max_iterations=12)
-        self.assertEqual(SessionStatus.COMPLETE, second.status)
-        self.assertEqual(1, self.factory.renewal_count)
-        self.assertGreater(self.factory.token.expires_at_utc, original_expiry)
+        self.assertIn(
+            second.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        settled = (
+            self.engine().run(max_iterations=12)
+            if second.status is SessionStatus.RECOVERY_DUE
+            else second
+        )
+        self.assertEqual(SessionStatus.SAFE_DISABLED, settled.status)
+        self.assertEqual(0, self.factory.renewal_count)
+        self.assertEqual(original_expiry, self.factory.token.expires_at_utc)
+        entries = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        exits = tuple(
+            item
+            for item in self.factory.store.list_intents(run_id=first.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(exits))
+        self.assertEqual(2, len(self.broker.submission_history))
 
     def test_no_candidate_finishes_no_trade_and_schedules_next_official_session(
         self,

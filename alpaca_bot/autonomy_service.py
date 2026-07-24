@@ -102,6 +102,12 @@ DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX = (
 DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}*.json"
 )
+DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX}*.json"
+)
 DYNAMIC_COHORT_PARENT_MANIFEST = (
     "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-"
     "890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json"
@@ -126,6 +132,9 @@ DYNAMIC_COHORT_REQUIRED_IMPLEMENTATION_PATHS = frozenset(
         "requirements-ci.lock",
     }
 )
+DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PATHS = frozenset(
+    {"alpaca_bot/autonomy_service.py"}
+)
 _REGISTERED_DAY_RISK_POLICIES = {
     policy.stage.value: policy.policy_sha256
     for policy in (paper_canary_policy(), paper_standard_policy())
@@ -134,6 +143,10 @@ _REGISTERED_DAY_RISK_POLICIES = {
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 _DYNAMIC_COHORT_CAPTURE_MANIFEST_NAME = re.compile(
     rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+_DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX)}"
     r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
 )
 _WINDOWS_SID = re.compile(r"^S-\d+(?:-\d+)+$")
@@ -288,6 +301,217 @@ def _discover_dynamic_cohort_capture_manifest(
     return relative_path, byte_sha256, raw
 
 
+def _discover_dynamic_cohort_capture_source_amendment(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "source amendment"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_NAME.fullmatch(
+        candidate.name
+    )
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture source amendment",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _verify_dynamic_cohort_capture_source_amendment(
+    repository_root: Path,
+    *,
+    predecessor_path: str,
+    predecessor_byte_sha256: str,
+    predecessor_specification_sha256: str,
+    implementation_bindings: list[object],
+) -> Mapping[str, object]:
+    """Apply one exact infrastructure-only binding over the frozen capture."""
+
+    amendment_path, amendment_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_source_amendment(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    predecessor = document.get("immutable_predecessor")
+    authority = document.get("authority")
+    private = document.get("private_material")
+    replacements = document.get("replacements")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(predecessor, Mapping)
+        or not isinstance(authority, Mapping)
+        or not isinstance(private, Mapping)
+        or not isinstance(replacements, list)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment structure is invalid"
+        )
+    excluded_paths = private.get("excluded_paths")
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("content_sha256", ""))
+    if (
+        document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v1"
+        or document.get("manifest_id")
+        != "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-amendment-20260724-r1"
+        or document.get("status")
+        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_REPAIR"
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope")
+        != "canonical_json_excluding_top_level_integrity"
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(
+            hashlib.sha256(canonical).hexdigest(), claimed
+        )
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or predecessor.get("path") != predecessor_path
+        or predecessor.get("manifest_byte_sha256")
+        != predecessor_byte_sha256
+        or predecessor.get("specification_sha256")
+        != predecessor_specification_sha256
+        or authority.get("strategy_parameters_changed") is not False
+        or authority.get("risk_policy_changed") is not False
+        or authority.get("capture_parameters_changed") is not False
+        or authority.get("execution_authority_expanded") is not False
+        or authority.get("cohort_symbols_changed") is not False
+        or authority.get("data_feed_changed") is not False
+        or authority.get("adaptive_champion") != "NO_TRADE"
+        or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
+        or authority.get("individual_stock_paper_orders") != "DISABLED"
+        or authority.get("broker_clients") != 0
+        or authority.get("order_intents") != 0
+        or authority.get("client_order_ids") != 0
+        or authority.get("submissions") != 0
+        or authority.get("cancellations") != 0
+        or authority.get("replacements") != 0
+        or authority.get("position_mutations") != 0
+        or authority.get("automatic_promotion") is not False
+        or authority.get("live_money") != "STRUCTURALLY_FORBIDDEN"
+        or private.get("credential_values_included") is not False
+        or private.get("private_files_read_or_hashed") is not False
+        or not isinstance(excluded_paths, list)
+        or any(not isinstance(path, str) for path in excluded_paths)
+        or set(excluded_paths) != {".env", "x application.txt"}
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment integrity did not verify"
+        )
+
+    parent_bindings: dict[str, Mapping[str, object]] = {}
+    for row in implementation_bindings:
+        if (
+            not isinstance(row, Mapping)
+            or not isinstance(row.get("path"), str)
+            or row["path"] in parent_bindings
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture implementation binding is invalid"
+            )
+        parent_bindings[cast(str, row["path"])] = row
+
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture source amendment row is invalid"
+            )
+        relative_path = row.get("path")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        parent_binding = (
+            parent_bindings.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        if (
+            not isinstance(relative_path, str)
+            or relative_path in observed
+            or relative_path not in DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PATHS
+            or row.get("binding_group")
+            != "source_binding_amendment.implementation_bindings"
+            or not isinstance(parent_binding, Mapping)
+            or parent_binding.get("sha256") != prior_sha256
+            or _HEX_64.fullmatch(str(prior_sha256)) is None
+            or _HEX_64.fullmatch(str(effective_sha256)) is None
+            or secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES
+            or row.get("scope")
+            != (
+                "INFRASTRUCTURE_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_"
+                "OR_AUTHORITY_CHANGE"
+            )
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture source amendment row is invalid"
+            )
+        body = _verified_repository_file(
+            repository_root,
+            relative_path,
+            effective_sha256,
+            name="dynamic cohort capture amended implementation",
+        )
+        if len(body) != effective_length:
+            raise AutonomyServiceError(
+                "dynamic cohort capture amended implementation length is invalid"
+            )
+        observed[relative_path] = row
+    if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PATHS:
+        raise AutonomyServiceError(
+            "dynamic cohort capture source amendment replacement set is invalid"
+        )
+    return {
+        "path": amendment_path,
+        "manifest_byte_sha256": amendment_byte_sha256,
+        "content_sha256": claimed,
+        "replacements": observed,
+    }
+
+
 def _verify_dynamic_cohort_capture_runtime_integrity(
     repository_root: Path,
 ) -> Mapping[str, object]:
@@ -378,6 +602,17 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         raise AutonomyServiceError(
             "dynamic cohort capture source bindings are invalid"
         )
+    source_amendment = _verify_dynamic_cohort_capture_source_amendment(
+        repository_root,
+        predecessor_path=manifest_path,
+        predecessor_byte_sha256=manifest_byte_sha256,
+        predecessor_specification_sha256=claimed,
+        implementation_bindings=bindings,
+    )
+    effective_implementation_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_amendment["replacements"],
+    )
     observed_paths: set[str] = set()
     replacement_paths: set[str] = set()
     implementation_paths: set[str] = set()
@@ -399,10 +634,20 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             implementation_paths.add(relative_path)
         else:
             replacement_paths.add(relative_path)
+        expected_sha256 = row.get(hash_key)
+        if hash_key == "sha256":
+            effective = effective_implementation_replacements.get(relative_path)
+            if effective is not None:
+                if effective.get("prior_sha256") != expected_sha256:
+                    raise AutonomyServiceError(
+                        "dynamic cohort capture source amendment prior binding "
+                        "did not verify"
+                    )
+                expected_sha256 = effective.get("effective_sha256")
         _verified_repository_file(
             repository_root,
             relative_path,
-            row.get(hash_key),
+            expected_sha256,
             name=name,
         )
     if (
@@ -423,6 +668,11 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         "specification_sha256": claimed,
         "verified_bound_file_count": len(observed_paths),
         "verified_implementation_binding_count": len(implementation_paths),
+        "source_amendment_path": source_amendment["path"],
+        "source_amendment_manifest_byte_sha256": source_amendment[
+            "manifest_byte_sha256"
+        ],
+        "source_amendment_content_sha256": source_amendment["content_sha256"],
         "authority": "SHADOW_ONLY",
         "credentials_read": False,
         "broker_clients_created": 0,
@@ -852,12 +1102,6 @@ class AutonomyService:
         return isinstance(payload, Mapping) and payload.get("Absent") is True
 
     def _verify_private_acl_contract(self) -> bool:
-        security_module = (
-            Path(os.environ.get("SystemRoot", r"C:\Windows"))
-            / "System32/WindowsPowerShell/v1.0/Modules/"
-            "Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1"
-        )
-        security_module_literal = str(security_module).replace("'", "''")
         targets_json = json.dumps(
             [
                 str(self.paths.state_root),
@@ -869,7 +1113,6 @@ class AutonomyService:
         )
         script = (
             "$ErrorActionPreference='Stop';"
-            f"Import-Module -Name '{security_module_literal}' -ErrorAction Stop;"
             f"$baseTargets=ConvertFrom-Json '{targets_json}';"
             "$currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
             "$allowed=@($currentSid,'S-1-5-18','S-1-5-32-544');"
@@ -885,11 +1128,12 @@ class AutonomyService:
             "foreach($target in $targets){"
             "if(($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
             "$valid=$false;break};"
-            "$acl=Get-Acl -LiteralPath $target.FullName;"
-            "try{$ownerSid=([Security.Principal.NTAccount]::new($acl.Owner))."
-            "Translate([Security.Principal.SecurityIdentifier]).Value}"
-            "catch{try{$ownerSid=([Security.Principal.SecurityIdentifier]::new("
-            "$acl.Owner)).Value}catch{$ownerSid=''}};"
+            "$acl=if($target.PSIsContainer){"
+            "[IO.Directory]::GetAccessControl($target.FullName)}else{"
+            "[IO.File]::GetAccessControl($target.FullName)};"
+            "try{$ownerSid=$acl.GetOwner("
+            "[Security.Principal.SecurityIdentifier]).Value}"
+            "catch{$ownerSid=''};"
             "$requiresProtection=$protectedTargets.ContainsKey("
             "$target.FullName.ToLowerInvariant());"
             "if(($requiresProtection -and -not $acl.AreAccessRulesProtected) "

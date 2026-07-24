@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -24,35 +25,44 @@ from alpaca_bot.automated_research import (
     ResearchInputsUnavailable,
     ResearchWorkflowOutcome,
 )
+from alpaca_bot.autonomous_canary import CanaryStatus
 from alpaca_bot.autonomy_runtime import (
     AutonomyOwnedResearchWorkflowInvoker,
     FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
     PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
     PRESERVED_PAPER_VALIDATION_RUN_ID,
+    ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
+    ProductionCanaryStack,
     ProductionPhaseRunner,
     TrustedPhaseResult,
     TrustedRuntimeError,
     WorkflowInvocation,
     _OwnedSessionEngine,
+    compose_production_canary_stack,
     _derive_canary_stage_evidence,
     _derive_live_endpoint_reachability_from_local_config,
     load_frozen_strategy_manifest_binding,
 )
+from alpaca_bot.broker import EndpointGuardedBroker
 from alpaca_bot.autonomous_session import (
     FROZEN_UNIVERSE,
     MODEL_ID,
     ImmutableSessionEvidence,
     ScheduledSessionResult,
+    SessionStateStore,
     SessionStatus,
 )
 from alpaca_bot.data import Feed
+from alpaca_bot.domain import OrderState
+from alpaca_bot.market_calendar import MarketSession
 from alpaca_bot.percent_equity_risk import (
     can_promote_canary_to_standard,
     paper_canary_policy,
     paper_standard_policy,
 )
+from alpaca_bot.storage import CoreStore
 
 
 UTC = timezone.utc
@@ -398,6 +408,419 @@ class FixedCliWorkflowInvokerTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class ProductionCanaryStackFlatCleanupTests(unittest.TestCase):
+    def _stack(
+        self,
+        *,
+        store_freeze_state: tuple[str | None, datetime] | None = None,
+        cleanup_freeze_state: tuple[str | None, datetime] | None = None,
+        intent_states: tuple[OrderState, ...] = (
+            OrderState.FILLED,
+            OrderState.FILLED,
+        ),
+        owned_positions: dict[str, Decimal] | None = None,
+        controller_state: AutonomyState = (
+            AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED
+        ),
+        controller_reason: str = "AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY",
+    ) -> tuple[ProductionCanaryStack, SimpleNamespace]:
+        run_id = "autocanary_verified_flat_restart"
+        frozen_at = NOW - timedelta(minutes=1)
+        captured_freeze = cleanup_freeze_state or (
+            "autonomous_restart_owner_cleanup",
+            frozen_at,
+        )
+        current_freeze = (
+            captured_freeze if store_freeze_state is None else store_freeze_state
+        )
+        store = MagicMock()
+        store.get_account_binding.return_value = SimpleNamespace(
+            account_id="dedicated-paper-account",
+            dedicated=True,
+        )
+        store.integrity_check.return_value = True
+        store.freeze_state = current_freeze
+        store.list_intents.return_value = tuple(
+            SimpleNamespace(state=state) for state in intent_states
+        )
+        store.owned_positions.return_value = owned_positions or {}
+        store.unfreeze_if_state.return_value = True
+        report = SimpleNamespace(
+            ok=True,
+            account_matches=True,
+            open_order_count=0,
+            position_count=0,
+        )
+        reconciler = MagicMock()
+        reconciler.startup_reconcile.return_value = report
+        controller = MagicMock()
+        controller.status.return_value = SimpleNamespace(
+            state=controller_state,
+            last_reason_code=controller_reason,
+        )
+        lease = MagicMock()
+        broker = MagicMock()
+        stack = ProductionCanaryStack(
+            controller=controller,
+            store=store,
+            lease=lease,
+            safety_guard=MagicMock(),
+            arm_token=SimpleNamespace(run_id=run_id),
+            broker=broker,
+            executor=MagicMock(),
+            reconciler=reconciler,
+            canary=MagicMock(),
+            cleanup_only=True,
+            verified_flat_cleanup=True,
+            cleanup_freeze_state=captured_freeze,
+        )
+        return stack, SimpleNamespace(
+            run_id=run_id,
+            account_id="dedicated-paper-account",
+            freeze_state=captured_freeze,
+            store=store,
+            reconciler=reconciler,
+            controller=controller,
+            lease=lease,
+            broker=broker,
+        )
+
+    def test_verified_flat_restart_reconciles_fresh_then_safe_disables(self) -> None:
+        stack, proof = self._stack()
+
+        result = stack.finalize_verified_flat_cleanup()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIs(CanaryStatus.SAFE_DISABLED, result.status)
+        self.assertEqual(("VERIFIED_FLAT_SAFE_DISABLED",), result.reason_codes)
+        proof.reconciler.startup_reconcile.assert_called_once_with(
+            run_id=proof.run_id,
+            expected_account_id=proof.account_id,
+            dedicated_account=True,
+        )
+        proof.lease.release.assert_called_once_with()
+        proof.controller.transition.assert_called_once_with(
+            AutonomyState.SAFE_DISABLED_STATE,
+            facts={
+                "owned_orders_terminal_or_absent": True,
+                "owned_positions_flat_or_quarantined": True,
+                "zero_unowned_mutations": True,
+                "executor_lease_released": True,
+            },
+            reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+        )
+        proof.store.unfreeze_if_state.assert_called_once_with(
+            "autonomous_restart_owner_cleanup",
+            proof.freeze_state[1],
+            "verified_flat_restart_cleanup_complete",
+        )
+        proof.broker.submit_order.assert_not_called()
+        proof.broker.cancel_order.assert_not_called()
+        proof.broker.replace_order.assert_not_called()
+
+    def test_safe_disabled_crash_retry_skips_transition_and_cas_clears(self) -> None:
+        stack, proof = self._stack(
+            controller_state=AutonomyState.SAFE_DISABLED_STATE,
+            controller_reason="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+        )
+
+        result = stack.finalize_verified_flat_cleanup()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIs(CanaryStatus.SAFE_DISABLED, result.status)
+        proof.reconciler.startup_reconcile.assert_called_once_with(
+            run_id=proof.run_id,
+            expected_account_id=proof.account_id,
+            dedicated_account=True,
+        )
+        proof.lease.release.assert_called_once_with()
+        proof.controller.transition.assert_not_called()
+        proof.store.unfreeze_if_state.assert_called_once_with(
+            "autonomous_restart_owner_cleanup",
+            proof.freeze_state[1],
+            "verified_flat_restart_cleanup_complete",
+        )
+        proof.broker.submit_order.assert_not_called()
+        proof.broker.cancel_order.assert_not_called()
+        proof.broker.replace_order.assert_not_called()
+
+    def test_safe_disabled_crash_retry_requires_exact_transition_reason(self) -> None:
+        stack, proof = self._stack(
+            controller_state=AutonomyState.SAFE_DISABLED_STATE,
+            controller_reason="UNRELATED_SAFE_DISABLED_REASON",
+        )
+
+        result = stack.finalize_verified_flat_cleanup()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIs(CanaryStatus.BLOCKED_SAFE, result.status)
+        self.assertEqual(
+            ("OWNER_SCOPED_RECOVERY_STATE_REQUIRED",),
+            result.reason_codes,
+        )
+        proof.lease.release.assert_not_called()
+        proof.controller.transition.assert_not_called()
+        proof.store.unfreeze_if_state.assert_not_called()
+        proof.broker.submit_order.assert_not_called()
+        proof.broker.cancel_order.assert_not_called()
+        proof.broker.replace_order.assert_not_called()
+
+    def test_changed_or_nonflat_restart_proof_cannot_finalize_or_clear(self) -> None:
+        captured = (
+            "autonomous_restart_owner_cleanup",
+            NOW - timedelta(minutes=1),
+        )
+        cases = {
+            "wrong_freeze": {
+                "store_freeze_state": ("manual_operator_freeze", captured[1]),
+            },
+            "newer_freeze": {
+                "store_freeze_state": (
+                    "autonomous_restart_owner_cleanup",
+                    captured[1] + timedelta(seconds=1),
+                ),
+            },
+            "nonterminal_intent": {
+                "intent_states": (OrderState.FILLED, OrderState.ACCEPTED),
+            },
+            "owned_position": {
+                "owned_positions": {"SPY": Decimal("0.810798")},
+            },
+        }
+        for name, changes in cases.items():
+            with self.subTest(case=name):
+                stack, proof = self._stack(
+                    cleanup_freeze_state=captured,
+                    **changes,
+                )
+
+                result = stack.finalize_verified_flat_cleanup()
+
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertIs(CanaryStatus.BLOCKED_SAFE, result.status)
+                self.assertEqual(
+                    ("VERIFIED_FLAT_CLEANUP_PROOF_CHANGED",),
+                    result.reason_codes,
+                )
+                proof.reconciler.startup_reconcile.assert_called_once()
+                proof.lease.release.assert_not_called()
+                proof.controller.transition.assert_not_called()
+                proof.store.unfreeze_if_state.assert_not_called()
+                proof.broker.submit_order.assert_not_called()
+                proof.broker.cancel_order.assert_not_called()
+                proof.broker.replace_order.assert_not_called()
+
+    def test_flat_cleanup_composes_get_only_guarded_broker(self) -> None:
+        run_id = "autocanary_verified_flat_restart"
+        frozen_at = NOW - timedelta(minutes=1)
+        binding = SimpleNamespace(
+            account_id="dedicated-paper-account",
+            account_hash="a" * 64,
+            dedicated=True,
+        )
+        store = MagicMock()
+        store.get_account_binding.return_value = binding
+        store.integrity_check.return_value = True
+        store.freeze_state = ("autonomous_restart_owner_cleanup", frozen_at)
+        store.is_frozen = True
+        store.owned_positions.return_value = {}
+        store.owned_quantity.return_value = Decimal("0")
+        store.list_intents.return_value = (
+            SimpleNamespace(
+                state=OrderState.FILLED,
+                intent=SimpleNamespace(run_id=run_id, symbol="SPY"),
+            ),
+            SimpleNamespace(
+                state=OrderState.FILLED,
+                intent=SimpleNamespace(run_id=run_id, symbol="SPY"),
+            ),
+        )
+
+        class ReadOnlyPaperClient:
+            trading_host = PAPER_HOST
+
+            def __init__(self) -> None:
+                self.submit_order = MagicMock()
+                self.cancel_order = MagicMock()
+
+            @staticmethod
+            def get_account() -> object:
+                return SimpleNamespace(
+                    account_id=binding.account_id,
+                    status="ACTIVE",
+                )
+
+        read_client = ReadOnlyPaperClient()
+        startup_report = SimpleNamespace(
+            ok=True,
+            account_matches=True,
+            open_order_count=0,
+            position_count=0,
+        )
+        startup_reconciler = MagicMock()
+        startup_reconciler.startup_reconcile.return_value = startup_report
+        runtime_reconciler = MagicMock()
+        retry_startup_reconciler = MagicMock()
+        retry_startup_reconciler.startup_reconcile.return_value = startup_report
+        reconciler_factory = MagicMock(
+            side_effect=(
+                startup_reconciler,
+                runtime_reconciler,
+                retry_startup_reconciler,
+            )
+        )
+        guard = MagicMock()
+        guard.risk = MagicMock()
+        lease = MagicMock()
+        lease.acquire.return_value = True
+        executor = MagicMock()
+        executor.state_machine = MagicMock()
+        controller = MagicMock()
+        controller.status.return_value = SimpleNamespace(
+            bootstrap_complete=True,
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("alpaca_bot.storage.CoreStore", return_value=store),
+            patch(
+                "alpaca_bot.broker.AlpacaPaperPreflightClient",
+                return_value=read_client,
+            ),
+            patch("alpaca_bot.reconciliation.Reconciler", reconciler_factory),
+            patch("alpaca_bot.safety.PaperSafetyGuard", return_value=guard),
+            patch("alpaca_bot.storage.SQLiteLease", return_value=lease),
+            patch("alpaca_bot.execution.OrderExecutor", return_value=executor),
+            patch(
+                "alpaca_bot.autonomous_canary.compose_autonomous_canary",
+                return_value=MagicMock(),
+            ),
+            patch("alpaca_bot.broker.create_armed_paper_broker") as create_armed,
+        ):
+            stack = compose_production_canary_stack(
+                state_root=Path(temporary),
+                controller=controller,
+                api_key="test-paper-key",
+                secret_key="test-paper-secret",
+                run_id=run_id,
+                symbol="SPY",
+                candidate_authority=MagicMock(),
+                cleanup_only=True,
+                clock=lambda: NOW,
+            )
+            controller.status.return_value = SimpleNamespace(
+                bootstrap_complete=True,
+                state=AutonomyState.SAFE_DISABLED_STATE,
+                last_reason_code="UNRELATED_SAFE_DISABLED_REASON",
+                live_money_authority="STRUCTURALLY_FORBIDDEN",
+            )
+            with self.assertRaisesRegex(
+                TrustedRuntimeError,
+                "safe-disabled restart cleanup finalization is not authorized",
+            ):
+                compose_production_canary_stack(
+                    state_root=Path(temporary),
+                    controller=controller,
+                    api_key="test-paper-key",
+                    secret_key="test-paper-secret",
+                    run_id=run_id,
+                    symbol="SPY",
+                    candidate_authority=MagicMock(),
+                    cleanup_only=True,
+                    clock=lambda: NOW,
+                )
+
+        self.assertTrue(stack.cleanup_only)
+        self.assertTrue(stack.verified_flat_cleanup)
+        self.assertIsInstance(stack.broker, EndpointGuardedBroker)
+        self.assertIs(read_client, stack.broker._delegate)
+        create_armed.assert_not_called()
+        read_client.submit_order.assert_not_called()
+        read_client.cancel_order.assert_not_called()
+        startup_reconciler.startup_reconcile.assert_called_once_with(
+            run_id=run_id,
+            expected_account_id=binding.account_id,
+            dedicated_account=True,
+        )
+        retry_startup_reconciler.startup_reconcile.assert_called_once_with(
+            run_id=run_id,
+            expected_account_id=binding.account_id,
+            dedicated_account=True,
+        )
+
+    def test_flat_cleanup_rejects_an_empty_exact_run(self) -> None:
+        store = MagicMock()
+        store.get_account_binding.return_value = SimpleNamespace(
+            account_id="dedicated-paper-account",
+            account_hash="a" * 64,
+            dedicated=True,
+        )
+        store.integrity_check.return_value = True
+        store.freeze_state = (
+            "autonomous_restart_owner_cleanup",
+            NOW - timedelta(minutes=1),
+        )
+        store.is_frozen = True
+        store.list_intents.return_value = ()
+        store.owned_positions.return_value = {}
+        read_client = SimpleNamespace(
+            trading_host=PAPER_HOST,
+            get_account=lambda: SimpleNamespace(
+                account_id="dedicated-paper-account",
+                status="ACTIVE",
+            ),
+        )
+        reconciler = MagicMock()
+        reconciler.startup_reconcile.return_value = SimpleNamespace(
+            ok=True,
+            account_matches=True,
+            open_order_count=0,
+            position_count=0,
+        )
+        controller = MagicMock()
+        controller.status.return_value = SimpleNamespace(
+            bootstrap_complete=True,
+            state=AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("alpaca_bot.storage.CoreStore", return_value=store),
+            patch(
+                "alpaca_bot.broker.AlpacaPaperPreflightClient",
+                return_value=read_client,
+            ),
+            patch("alpaca_bot.reconciliation.Reconciler", return_value=reconciler),
+            patch("alpaca_bot.broker.create_armed_paper_broker") as create_armed,
+            self.assertRaisesRegex(
+                TrustedRuntimeError,
+                "requires durable owned exposure",
+            ),
+        ):
+            compose_production_canary_stack(
+                state_root=Path(temporary),
+                controller=controller,
+                api_key="test-paper-key",
+                secret_key="test-paper-secret",
+                run_id="autocanary_empty_restart",
+                symbol="SPY",
+                candidate_authority=MagicMock(),
+                cleanup_only=True,
+                clock=lambda: NOW,
+            )
+
+        create_armed.assert_not_called()
+        store.close.assert_called_once_with()
+
+
 class ProductionPhaseRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -515,6 +938,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 AutonomyState.READ_ONLY_PREFLIGHT,
                 "WINDOWS_RUNTIME_FAULT_CLEARED",
             ),
+            (
+                AutonomyState.SAFE_DISABLED_STATE,
+                "AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                "AUTONOMOUS_RESTART_CLEANUP_CLEARED",
+            ),
         )
         for state, prior_reason, target, reason in cases:
             with self.subTest(state=state.value):
@@ -550,6 +979,112 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     "get-only-windows-runtime-contract-recovery",
                     result.workflow,
                 )
+
+    def test_watchdog_finishes_crash_left_cleanup_freeze_before_fast_recovery(
+        self,
+    ) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        core = CoreStore(self.state / "core.sqlite3")
+        try:
+            core.freeze(
+                "autonomous_restart_owner_cleanup",
+                now_utc=NOW - timedelta(minutes=1),
+            )
+        finally:
+            core.close()
+        engine = FakeSessionEngine(
+            ScheduledSessionResult(
+                status=SessionStatus.SAFE_DISABLED,
+                reason_codes=("VERIFIED_FLAT_SAFE_DISABLED",),
+                observed_at_utc=NOW,
+                run_id="autocanary_verified_flat_restart",
+                session_date=NOW.date().isoformat(),
+                broker_mutations=0,
+            )
+        )
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.SAFE_DISABLED_STATE,
+                last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+            )
+        )
+
+        result = self.runner(
+            FakeInvoker(),
+            controller=controller,
+            session_engine_factory=lambda: engine,
+            control_plane_recovery_observer=lambda: self.fail(
+                "fast recovery ran before the transient cleanup freeze was cleared"
+            ),
+        ).run_phase(
+            "watchdog",
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            scheduled_for_utc=NOW,
+        )
+
+        self.assertEqual([None], engine.calls)
+        self.assertEqual("SAFE_DISABLED", result.status)
+        self.assertEqual("VERIFIED_FLAT_SAFE_DISABLED", result.reason_code)
+        self.assertEqual(0, result.orders_submitted or 0)
+
+    def test_watchdog_converges_pending_session_receipt_before_fast_recovery(
+        self,
+    ) -> None:
+        sessions = SessionStateStore(
+            self.state / "autonomy" / "session_engine.sqlite3"
+        )
+        session = MarketSession(
+            session_date=NOW.date(),
+            open_utc=NOW - timedelta(minutes=31),
+            close_utc=NOW + timedelta(hours=6),
+            calendar_name="XNYS",
+            calendar_version="test-v1",
+            source="TEST_FIXTURE",
+        )
+        record = sessions.ensure(session, "a" * 64)
+        sessions.update(
+            record,
+            state="RECOVERY_DUE",
+            next_run_at_utc=NOW,
+            terminal_reason="SIMULATED_CORE_FINALIZED_BEFORE_SESSION_RECEIPT",
+        )
+        engine = FakeSessionEngine(
+            ScheduledSessionResult(
+                status=SessionStatus.SAFE_DISABLED,
+                reason_codes=("VERIFIED_FLAT_CORE_FINALIZATION_CONVERGED",),
+                observed_at_utc=NOW,
+                run_id=record.run_id,
+                session_date=record.session_date,
+                broker_mutations=0,
+            )
+        )
+        controller = SimpleNamespace(
+            status=lambda: SimpleNamespace(
+                state=AutonomyState.SAFE_DISABLED_STATE,
+                last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+            )
+        )
+
+        result = self.runner(
+            FakeInvoker(),
+            controller=controller,
+            session_engine_factory=lambda: engine,
+            control_plane_recovery_observer=lambda: self.fail(
+                "fast recovery ran before the pending session receipt converged"
+            ),
+        ).run_phase(
+            "watchdog",
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            scheduled_for_utc=NOW,
+        )
+
+        self.assertEqual([None], engine.calls)
+        self.assertEqual("SAFE_DISABLED", result.status)
+        self.assertEqual(
+            "VERIFIED_FLAT_CORE_FINALIZATION_CONVERGED",
+            result.reason_code,
+        )
+        self.assertEqual(0, result.orders_submitted or 0)
 
     def test_windows_runtime_fault_recovery_survives_restart_at_every_step(
         self,
@@ -659,35 +1194,43 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
     def test_windows_runtime_fault_hands_coincident_drawdown_to_risk_recovery(
         self,
     ) -> None:
-        observation = flat_control_plane_recovery_observation()
-        observation["drawdown_lock_active"] = True
-        controller = SimpleNamespace(
-            status=lambda: SimpleNamespace(
-                state=AutonomyState.SAFE_DISABLED_STATE,
-                last_reason_code="WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
-            )
-        )
-        result = self.runner(
-            FakeInvoker(),
-            controller=controller,
-            control_plane_recovery_observer=lambda: observation,
-            risk_recovery_observer=lambda: {
-                "status": "RECOVERY_PENDING",
-                "reason_code": "FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE",
-                "paper_host": PAPER_HOST,
-                "broker_write_authority": "NONE",
-                "next_run_at_utc": NOW,
-            },
-        ).run_phase(
-            "watchdog",
-            state=AutonomyState.SAFE_DISABLED_STATE,
-            scheduled_for_utc=NOW,
-        )
+        for prior_reason in (
+            "WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
+            "AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+        ):
+            with self.subTest(prior_reason=prior_reason):
+                observation = flat_control_plane_recovery_observation()
+                observation["drawdown_lock_active"] = True
+                controller = SimpleNamespace(
+                    status=lambda: SimpleNamespace(
+                        state=AutonomyState.SAFE_DISABLED_STATE,
+                        last_reason_code=prior_reason,
+                    )
+                )
+                result = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=lambda: observation,
+                    risk_recovery_observer=lambda: {
+                        "status": "RECOVERY_PENDING",
+                        "reason_code": "FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE",
+                        "paper_host": PAPER_HOST,
+                        "broker_write_authority": "NONE",
+                        "next_run_at_utc": NOW,
+                    },
+                ).run_phase(
+                    "watchdog",
+                    state=AutonomyState.SAFE_DISABLED_STATE,
+                    scheduled_for_utc=NOW,
+                )
 
-        self.assertEqual("DUE_WORK_PERSISTED", result.status)
-        self.assertEqual("FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE", result.reason_code)
-        self.assertIsNone(result.target_state)
-        self.assertEqual(0, result.orders_submitted)
+                self.assertEqual("DUE_WORK_PERSISTED", result.status)
+                self.assertEqual(
+                    "FIVE_CLEAN_SESSIONS_NOT_YET_COMPLETE",
+                    result.reason_code,
+                )
+                self.assertIsNone(result.target_state)
+                self.assertEqual(0, result.orders_submitted)
 
     def test_non_windows_fault_does_not_use_runtime_contract_recovery(self) -> None:
         engine = FakeSessionEngine(
@@ -803,6 +1346,73 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             binding.path.name,
         )
 
+    def test_r3_source_binding_amendment_is_content_addressed_and_chained(
+        self,
+    ) -> None:
+        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        self.assertEqual(
+            "f23d039b673df44be00067108f6a6b0bc123ea06fa9d11d76d345fa9fb52434e",
+            hashlib.sha256(raw).hexdigest(),
+        )
+        material = {
+            key: value for key, value in document.items() if key != "integrity"
+        }
+        content_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(
+            "0e2141a46cab7f2989c682e5b0a0e83ed5d7d8f563c48f60c403871cd068190e",
+            content_sha256,
+        )
+        self.assertEqual(
+            content_sha256, document["integrity"]["content_sha256"]
+        )
+        predecessor = document["immutable_predecessor"]
+        self.assertEqual(
+            PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            predecessor["path"],
+        )
+        self.assertEqual(
+            "c959c3052270f3bd9356766e75a090867dafb4d46a8478f62a01ad34bbbdd340",
+            predecessor["manifest_byte_sha256"],
+        )
+        replacements = {
+            row["path"]: row for row in document["replacements"]
+        }
+        self.assertEqual(
+            {
+                "alpaca_bot/autonomous_session.py",
+                "alpaca_bot/autonomy_runtime.py",
+                "tests/test_autonomous_session.py",
+            },
+            set(replacements),
+        )
+        for relative_path, row in replacements.items():
+            with self.subTest(path=relative_path):
+                body = (self.repo / relative_path).read_bytes()
+                self.assertEqual(len(body), row["effective_length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(),
+                    row["effective_sha256"],
+                )
+        authority = document["authority"]
+        self.assertFalse(authority["strategy_parameters_changed"])
+        self.assertFalse(authority["risk_policy_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual("NO_TRADE", authority["adaptive_champion"])
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual(
+            "STRUCTURALLY_FORBIDDEN", authority["live_money_execution"]
+        )
+
     def test_frozen_strategy_manifest_rejects_bound_source_drift_at_runtime(
         self,
     ) -> None:
@@ -825,12 +1435,20 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         predecessor_amendment_relative = Path(
             PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST
         )
+        root_amendment_relative = Path(ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST)
         amendment_document = json.loads(
             (self.repo / amendment_relative).read_text(encoding="utf-8")
         )
+        predecessor_amendment_document = json.loads(
+            (self.repo / predecessor_amendment_relative).read_text(encoding="utf-8")
+        )
         effective_amendment_paths = [
             Path(str(row["path"]))
-            for row in amendment_document["replacements"]
+            for document in (
+                predecessor_amendment_document,
+                amendment_document,
+            )
+            for row in document["replacements"]
         ]
         copy_paths = tuple(
             dict.fromkeys(
@@ -838,6 +1456,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     manifest_relative,
                     amendment_relative,
                     predecessor_amendment_relative,
+                    root_amendment_relative,
                     *effective_amendment_paths,
                     *bound_paths,
                 )

@@ -11,7 +11,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 from unittest.mock import patch
 
 import alpaca_bot.autonomy_service as autonomy_service_module
@@ -224,8 +224,6 @@ class AutonomyServiceTests(unittest.TestCase):
     def build_dynamic_capture_integrity_fixture(
         self,
         repository_root: Path,
-        *,
-        swap_required_implementation_path: bool = False,
     ) -> tuple[str, str, str]:
         source_root = Path(__file__).resolve().parents[1]
         source_manifests = tuple(
@@ -238,27 +236,9 @@ class AutonomyServiceTests(unittest.TestCase):
         source_manifest = source_manifests[0]
         document = json.loads(source_manifest.read_text(encoding="utf-8"))
         amendment = document["source_binding_amendment"]
-        implementation_bindings = amendment["implementation_bindings"]
-        if not any(
-            row["path"] == "alpaca_bot/autonomy_service.py"
-            for row in implementation_bindings
-        ):
-            implementation_bindings.append(
-                {
-                    "path": "alpaca_bot/autonomy_service.py",
-                    "sha256": "",
-                }
-            )
-        if swap_required_implementation_path:
-            row = next(
-                row
-                for row in implementation_bindings
-                if row["path"] == "alpaca_bot/dynamic_cohort_capture.py"
-            )
-            row["path"] = "alpaca_bot/autonomy.py"
-        for group, hash_key in (
-            ("replacements_for_parent_source_bindings", "effective_sha256"),
-            ("implementation_bindings", "sha256"),
+        for group in (
+            "replacements_for_parent_source_bindings",
+            "implementation_bindings",
         ):
             for row in amendment[group]:
                 source = source_root / row["path"]
@@ -266,16 +246,59 @@ class AutonomyServiceTests(unittest.TestCase):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 raw = source.read_bytes()
                 destination.write_bytes(raw)
-                row[hash_key] = hashlib.sha256(raw).hexdigest()
         parent_relative = autonomy_service_module.DYNAMIC_COHORT_PARENT_MANIFEST
         parent_source = source_root / parent_relative
         parent_destination = repository_root / parent_relative
         parent_destination.parent.mkdir(parents=True, exist_ok=True)
         parent_destination.write_bytes(parent_source.read_bytes())
+        manifest_relative = source_manifest.relative_to(source_root).as_posix()
+        manifest_destination = repository_root / manifest_relative
+        manifest_destination.parent.mkdir(parents=True, exist_ok=True)
+        raw_manifest = source_manifest.read_bytes()
+        manifest_destination.write_bytes(raw_manifest)
+        source_amendments = tuple(
+            (
+                source_root
+                / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+            ).glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB
+            )
+        )
+        self.assertEqual(1, len(source_amendments))
+        source_amendment = source_amendments[0]
+        source_amendment_destination = (
+            repository_root / source_amendment.relative_to(source_root)
+        )
+        source_amendment_destination.parent.mkdir(parents=True, exist_ok=True)
+        source_amendment_destination.write_bytes(source_amendment.read_bytes())
+        return (
+            manifest_relative,
+            hashlib.sha256(raw_manifest).hexdigest(),
+            document["integrity"]["specification_sha256"],
+        )
+
+    def rewrite_dynamic_capture_source_amendment(
+        self,
+        repository_root: Path,
+        mutate: Callable[[dict[str, object]], None],
+    ) -> Path:
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        candidates = tuple(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB
+            )
+        )
+        self.assertEqual(1, len(candidates))
+        original = candidates[0]
+        document = json.loads(original.read_text(encoding="utf-8"))
+        mutate(document)
         material = {
             key: value for key, value in document.items() if key != "integrity"
         }
-        specification_sha256 = hashlib.sha256(
+        content_sha256 = hashlib.sha256(
             json.dumps(
                 material,
                 sort_keys=True,
@@ -284,24 +307,20 @@ class AutonomyServiceTests(unittest.TestCase):
                 allow_nan=False,
             ).encode("utf-8")
         ).hexdigest()
-        document["integrity"]["specification_sha256"] = specification_sha256
-        document["integrity"]["content_address"] = (
-            f"sha256:{specification_sha256}"
-        )
-        raw_manifest = (
+        document["integrity"]["content_sha256"] = content_sha256
+        document["integrity"]["content_address"] = f"sha256:{content_sha256}"
+        raw = (
             json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)
             + "\n"
         ).encode("utf-8")
-        manifest_sha256 = hashlib.sha256(raw_manifest).hexdigest()
-        manifest_relative = (
-            "artifacts/research/"
-            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}"
-            f"{manifest_sha256}.json"
+        byte_sha256 = hashlib.sha256(raw).hexdigest()
+        replacement = original.with_name(
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX}"
+            f"{byte_sha256}.json"
         )
-        manifest_path = repository_root / manifest_relative
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_bytes(raw_manifest)
-        return manifest_relative, manifest_sha256, specification_sha256
+        original.unlink()
+        replacement.write_bytes(raw)
+        return replacement
 
     def enqueue_session_startup(self) -> None:
         self.runner.enqueue(
@@ -576,7 +595,14 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertIn("$ownerSid", scripts[2])
         self.assertIn("$protectedTargets", scripts[2])
         self.assertIn("$requiresProtection", scripts[2])
-        self.assertIn("Microsoft.PowerShell.Security.psd1", scripts[2])
+        self.assertIn("[IO.Directory]::GetAccessControl", scripts[2])
+        self.assertIn("[IO.File]::GetAccessControl", scripts[2])
+        self.assertIn(
+            "$acl.GetOwner([Security.Principal.SecurityIdentifier])",
+            scripts[2],
+        )
+        self.assertNotIn("Get-Acl", scripts[2])
+        self.assertNotIn("Security.Principal.NTAccount", scripts[2])
         parser = (
             "$source=[Console]::In.ReadToEnd();$tokens=$null;$errors=$null;"
             "[void][Management.Automation.Language.Parser]::ParseInput("
@@ -775,6 +801,10 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertEqual("SHADOW_ONLY", result["authority"])
         self.assertEqual(11, result["verified_bound_file_count"])
         self.assertEqual(8, result["verified_implementation_binding_count"])
+        self.assertEqual(
+            "92a290ffb582efe41e3319e829a1267ffd37c8163b9b2d3e0008af4464d48f4c",
+            result["source_amendment_content_sha256"],
+        )
         self.assertFalse(result["credentials_read"])
         self.assertEqual(0, result["broker_clients_created"])
         self.assertEqual(0, result["orders_submitted"])
@@ -810,11 +840,120 @@ class AutonomyServiceTests(unittest.TestCase):
 
     def test_dynamic_capture_integrity_rejects_swapped_required_path(self) -> None:
         repository_root = Path(self.temporary.name) / "capture-integrity-swapped"
-        self.build_dynamic_capture_integrity_fixture(
-            repository_root,
-            swap_required_implementation_path=True,
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        source = Path(__file__).resolve().parents[1] / "alpaca_bot" / "autonomy.py"
+        destination = repository_root / "alpaca_bot" / "autonomy.py"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(source.read_bytes())
+
+        def swap_path(document: dict[str, object]) -> None:
+            replacements = document["replacements"]
+            assert isinstance(replacements, list)
+            row = replacements[0]
+            assert isinstance(row, dict)
+            row["path"] = "alpaca_bot/autonomy.py"
+            row["effective_length_bytes"] = destination.stat().st_size
+            row["effective_sha256"] = hashlib.sha256(
+                destination.read_bytes()
+            ).hexdigest()
+
+        self.rewrite_dynamic_capture_source_amendment(
+            repository_root, swap_path
         )
-        with self.assertRaisesRegex(AutonomyServiceError, "binding set"):
+        with self.assertRaisesRegex(AutonomyServiceError, "amendment row"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_requires_exactly_one_source_amendment(
+        self,
+    ) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-amendment-ambiguous"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        original = next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB
+            )
+        )
+        duplicate = original.with_name(
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX}"
+            f"{'0' * 64}.json"
+        )
+        duplicate.write_bytes(original.read_bytes())
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_requires_source_amendment(
+        self,
+    ) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-amendment-missing"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB
+            )
+        ).unlink()
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_amendment_byte_tamper(
+        self,
+    ) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-amendment-byte-tamper"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        amendment = next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB
+            )
+        )
+        amendment.write_bytes(amendment.read_bytes() + b"\n")
+        with self.assertRaisesRegex(AutonomyServiceError, "bound file integrity"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_wrong_amendment_predecessor(
+        self,
+    ) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-amendment-predecessor"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+
+        def replace_predecessor(document: dict[str, object]) -> None:
+            predecessor = document["immutable_predecessor"]
+            assert isinstance(predecessor, dict)
+            predecessor["manifest_byte_sha256"] = "0" * 64
+
+        self.rewrite_dynamic_capture_source_amendment(
+            repository_root,
+            replace_predecessor,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "integrity did not verify"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_amended_source_drift(self) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-amended-tamper"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        source = repository_root / "alpaca_bot" / "autonomy_service.py"
+        source.write_bytes(source.read_bytes() + b"\n# tampered\n")
+        with self.assertRaisesRegex(AutonomyServiceError, "bound file integrity"):
             _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
 
     def test_session_advances_startup_and_launches_worker_in_one_invocation(self) -> None:
