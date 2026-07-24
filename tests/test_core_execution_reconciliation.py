@@ -1004,6 +1004,120 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
             unfrozen[0].details["cleared_freeze_reason"],
         )
 
+    def test_verified_full_match_clears_transient_startup_read_error(
+        self,
+    ) -> None:
+        with patch.object(
+            self.broker,
+            "get_account",
+            side_effect=BrokerError("simulated transient read failure"),
+        ):
+            failed = self.reconciler.startup_reconcile(
+                run_id="run-1",
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+            )
+        self.assertFalse(failed.ok)
+        self.assertEqual(("broker_read_failed",), failed.reason_codes)
+        self.assertEqual("startup_reconciliation_error", self.store.freeze_reason)
+
+        recovered = self.reconciler.clear_freeze_after_verified_match(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+
+        self.assertTrue(recovered.ok)
+        self.assertFalse(self.store.is_frozen)
+        unfrozen = self.store.audit_events("execution_unfrozen")
+        self.assertEqual(1, len(unfrozen))
+        self.assertEqual(
+            "startup_reconciliation_error",
+            unfrozen[0].details["cleared_freeze_reason"],
+        )
+
+    def test_startup_read_error_remains_frozen_when_recheck_mismatches(
+        self,
+    ) -> None:
+        with patch.object(
+            self.broker,
+            "get_account",
+            side_effect=BrokerError("simulated transient read failure"),
+        ):
+            self.reconciler.startup_reconcile(
+                run_id="run-1",
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+            )
+        self.broker.inject_external_position("SPY", Decimal("1"))
+        still_mismatched = self.reconciler.clear_freeze_after_verified_match(
+            run_id="run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertFalse(still_mismatched.ok)
+        self.assertIn(
+            "position_ownership_mismatch", still_mismatched.reason_codes
+        )
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual("startup_reconciliation_mismatch", self.store.freeze_reason)
+        self.assertEqual((), self.store.audit_events("execution_unfrozen"))
+
+    def test_repeated_startup_read_error_remains_frozen(self) -> None:
+        with patch.object(
+            self.broker,
+            "get_account",
+            side_effect=BrokerError("simulated transient read failure"),
+        ):
+            first_failure = self.reconciler.startup_reconcile(
+                run_id="run-1",
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+            )
+            repeated_failure = self.reconciler.clear_freeze_after_verified_match(
+                run_id="run-1",
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+            )
+
+        self.assertFalse(first_failure.ok)
+        self.assertFalse(repeated_failure.ok)
+        self.assertEqual(("broker_read_failed",), repeated_failure.reason_codes)
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual("startup_reconciliation_error", self.store.freeze_reason)
+        self.assertEqual((), self.store.audit_events("execution_unfrozen"))
+
+    def test_verified_match_cannot_clear_newer_same_reason_freeze(self) -> None:
+        freeze_reason = "startup_reconciliation_error"
+        self.store.freeze(freeze_reason, now_utc=self.now)
+        account = self.broker.get_account()
+
+        def refresh_freeze_before_returning_account():
+            self.store.freeze(
+                freeze_reason,
+                now_utc=self.now + timedelta(seconds=1),
+            )
+            return account
+
+        with patch.object(
+            self.broker,
+            "get_account",
+            side_effect=refresh_freeze_before_returning_account,
+        ):
+            matched = self.reconciler.clear_freeze_after_verified_match(
+                run_id="run-1",
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+            )
+
+        self.assertTrue(matched.ok)
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual(
+            (freeze_reason, self.now + timedelta(seconds=1)),
+            self.store.freeze_state,
+        )
+        self.assertEqual((), self.store.audit_events("execution_unfrozen"))
+
     def test_verified_match_never_clears_or_converts_operator_freeze(self) -> None:
         self.store.freeze("operator_kill_switch", now_utc=self.now)
         self.broker.inject_external_position("SPY", Decimal("1"))

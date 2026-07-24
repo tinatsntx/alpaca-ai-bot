@@ -23,6 +23,13 @@ from .storage import CoreStore, StorageError, StoredIntent
 
 
 _RECOVERABLE_STARTUP_FREEZE = "startup_reconciliation_mismatch"
+_RECOVERABLE_STARTUP_ERROR_FREEZE = "startup_reconciliation_error"
+_RECOVERABLE_STARTUP_FREEZES = frozenset(
+    {
+        _RECOVERABLE_STARTUP_FREEZE,
+        _RECOVERABLE_STARTUP_ERROR_FREEZE,
+    }
+)
 _RECOVERABLE_ZERO_SUBMIT_FREEZE = "paper_validation_failed_safe"
 _ZERO_SUBMIT_RECOVERY_ERROR = "broker_confirmed_never_submitted"
 _VALIDATION_STRATEGY_ID = "paper_execution_validation"
@@ -315,7 +322,7 @@ class Reconciler:
         expected_account_id: str,
         dedicated_account: bool,
     ) -> StartupReconciliationReport:
-        prior_freeze_reason = self.store.freeze_reason
+        prior_freeze_reason, prior_freeze_updated_at_utc = self.store.freeze_state
         report = self.startup_reconcile(
             run_id=run_id,
             expected_account_id=expected_account_id,
@@ -331,18 +338,19 @@ class Reconciler:
             return report
         if (
             prior_freeze_reason is not None
-            and prior_freeze_reason != _RECOVERABLE_STARTUP_FREEZE
+            and prior_freeze_reason not in _RECOVERABLE_STARTUP_FREEZES
         ):
             # Reconciliation may detect and persist another fault while it
             # verifies broker truth.  A pre-existing operator/integrity freeze
-            # still owns the execution lock and cannot be converted into the
-            # one automatically recoverable reason.
+            # still owns the execution lock and cannot be converted into an
+            # automatically recoverable startup reason.
             if self.store.freeze_reason != prior_freeze_reason:
                 self.store.freeze(prior_freeze_reason)
             return report
-        if report.ok and prior_freeze_reason == _RECOVERABLE_STARTUP_FREEZE:
-            self.store.unfreeze_if_reason(
-                _RECOVERABLE_STARTUP_FREEZE,
+        if report.ok and prior_freeze_reason in _RECOVERABLE_STARTUP_FREEZES:
+            self.store.unfreeze_if_state(
+                prior_freeze_reason,
+                prior_freeze_updated_at_utc,
                 "full_reconciliation_match",
             )
         return report
