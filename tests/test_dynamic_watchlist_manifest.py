@@ -132,6 +132,17 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
             0, self.capture_manifest["execution_authority"]["submissions"]
         )
 
+    def test_bound_sources_have_a_portable_checkout_eol_contract(self) -> None:
+        attributes = {
+            line.strip()
+            for line in (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertIn("*.ps1 text eol=lf", attributes)
+        self.assertIn("requirements.lock text eol=crlf", attributes)
+        self.assertIn("requirements-ci.lock -text whitespace=cr-at-eol", attributes)
+        self.assertNotIn("*.ps1 text eol=crlf", attributes)
+
     def test_lifetime_global_ledger_is_canonical_and_hash_chained(self) -> None:
         path = ROOT / "artifacts" / "research" / "strategy_experiment_ledger.jsonl"
         previous = None
