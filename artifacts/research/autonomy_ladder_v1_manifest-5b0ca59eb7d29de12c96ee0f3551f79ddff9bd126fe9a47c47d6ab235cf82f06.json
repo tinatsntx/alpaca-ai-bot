@@ -1,0 +1,827 @@
+{
+  "schema_version": "autonomy-ladder-manifest-v1",
+  "manifest_id": "alpaca-adaptive-autonomy-ladder-v1",
+  "policy_id": "AUTONOMY_LADDER_V1",
+  "specification_status": "FROZEN_V1",
+  "result_status": "NOT_EVALUATED",
+  "registration": {
+    "approval_origin": "HUMAN_OWNER_PREAUTHORIZED_AUTOMATION",
+    "owner_approval": "Freeze Autonomy Ladder V1",
+    "approved_at_local": "2026-07-23T18:07:46.355599-05:00",
+    "approved_time_zone": "America/Chicago",
+    "approved_at_utc": "2026-07-23T23:07:46.355599Z",
+    "qualifying_results_evaluated_before_freeze": false,
+    "silent_post_result_tuning": "FORBIDDEN",
+    "failed_and_abandoned_policy_retention": "REQUIRED_PERMANENT"
+  },
+  "source_revision": {
+    "pre_freeze_baseline_commit": "52743cf009fc28083728e4bdb6f763485b109ac4",
+    "branch": "main",
+    "revision_identity": "PRE_FREEZE_BASELINE_COMMIT_PLUS_EXACT_BOUND_POLICY_BYTE_HASH_SET"
+  },
+  "repository_boundary": {
+    "current_repository_authority": "PAPER_ONLY",
+    "paper_only_safety_lock": "ENABLED",
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_endpoint": "ABSENT",
+    "live_credentials": "ABSENT_AND_NOT_ACCEPTED",
+    "live_route": "ABSENT_AND_FORBIDDEN",
+    "live_account_binding": "ABSENT",
+    "live_execution_adapter": "ABSENT",
+    "live_activation_governor": "ABSENT",
+    "live_money_execution": "FORBIDDEN",
+    "current_runtime_activation": "STRUCTURALLY_IMPOSSIBLE",
+    "evaluator_authority": "CLASSIFICATION_RECEIPTS_ONLY",
+    "evaluator_broker_clients": 0,
+    "evaluator_order_intents": 0,
+    "evaluator_order_submissions": 0,
+    "orders_authorized_by_manifest": 0,
+    "runtime_github_authority": "NONE"
+  },
+  "immutable_bindings": [
+    {
+      "role": "AUTONOMY_LADDER_POLICY_DOCUMENT",
+      "path": "docs/AUTONOMY_LADDER_V1.md",
+      "length_bytes": 35904,
+      "sha256": "14e96c22c30462394c436a0c4f1bd29540c0dc3e570bfded2594fb22e22d6557"
+    },
+    {
+      "role": "PURE_DETERMINISTIC_POLICY_EVALUATOR",
+      "path": "alpaca_bot/autonomy_ladder.py",
+      "length_bytes": 160342,
+      "sha256": "b1cd563706d45eb71d0f8583227ef773c1838556928cda62cbf4de7c7855e3d1"
+    },
+    {
+      "role": "PURE_DETERMINISTIC_POLICY_EVALUATOR_TESTS",
+      "path": "tests/test_autonomy_ladder.py",
+      "length_bytes": 104091,
+      "sha256": "6c2d9e6fe565946f7c6a1be147f59079d0dec47b47a1dca8d0da4c5a506dbcab"
+    },
+    {
+      "role": "REPOSITORY_OPERATING_CONTRACT",
+      "path": "AGENTS.md",
+      "length_bytes": 7023,
+      "sha256": "54b0d4a931939798bb26c00c2cf37628d3eda89be835b244d41763a89e64845d"
+    },
+    {
+      "role": "FROZEN_STRATEGY_SPECIFICATION_V1",
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "length_bytes": 22294,
+      "sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "declared_specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    {
+      "role": "PERCENTAGE_EQUITY_RISK_POLICY_V8",
+      "path": "artifacts/research/percentage_equity_risk_policy_v8_manifest.json",
+      "length_bytes": 4680,
+      "sha256": "f9366c98bf099f125609f908aa2006eca0d330f1f32201f8ef64a33edf2069ca",
+      "declared_manifest_sha256": "6c190fa370aa0ea135d966477691ac2e9c5a6550344309d8f838a8ff1fcd6ddb"
+    },
+    {
+      "role": "PRODUCTION_PAPER_RUNTIME_V9",
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "length_bytes": 3086,
+      "sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "declared_content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    },
+    {
+      "role": "STRATEGY_V1_RUNTIME_V9_SOURCE_AMENDMENT_R2",
+      "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723_r2.json",
+      "length_bytes": 6886,
+      "sha256": "c959c3052270f3bd9356766e75a090867dafb4d46a8478f62a01ad34bbbdd340",
+      "declared_content_sha256": "049f01ad1970f11aae232a1086cc78094c387cd7e3cf7aa8ab06b96947754e16"
+    },
+    {
+      "role": "DYNAMIC_CATALYST_WATCHLIST_V10_RESEARCH_POLICY",
+      "path": "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
+      "length_bytes": 15404,
+      "sha256": "890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b",
+      "declared_specification_sha256": "375e14854c70f4429be9a233d0e7cacde929c7260b9e7afeb2a90de6c278bce9"
+    },
+    {
+      "role": "BASIC_IEX_COHORT_CUTOFF_CAPTURE_V1",
+      "path": "artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-9d478fb9061c1bc79518503f493112250bfbddd0fa411a25ccacc760f4e350d2.json",
+      "length_bytes": 9061,
+      "sha256": "9d478fb9061c1bc79518503f493112250bfbddd0fa411a25ccacc760f4e350d2",
+      "declared_specification_sha256": "6eced6b7ccca4fc8d262acffb6eb2b527cc1b18d758ae101cb7afd553f3c2b05"
+    },
+    {
+      "role": "STRATEGY_EDGE_ADVANCEMENT_CRITERIA_V1",
+      "path": "docs/ADVANCEMENT_CRITERIA.md",
+      "length_bytes": 15311,
+      "sha256": "082f385aaa2e6422c9d2236cad5ece52aca3f62c5420897f20498795347edabc"
+    }
+  ],
+  "evaluator_equivalence": {
+    "module_constant": "AUTONOMY_LADDER_V1_POLICY_SHA256",
+    "policy_sha256": "38b8848fc0be07e55fccb5ac6150d6f7cee92335d944a8ec2d41b0737887e38b",
+    "relationship": "MANIFEST_STAGE_RISK_GATE_DEMOTION_AND_CAPABILITY_BOUNDARIES_BIND_THE_SAME_FROZEN_POLICY",
+    "exact_hash_equality_required": true
+  },
+  "frozen_policy": {
+    "governing_principles": [
+      "AUTONOMY_IS_EARNED_IN_SMALL_REVERSIBLE_STAGES",
+      "EVERY_REQUIRED_GATE_IS_CONJUNCTIVE",
+      "MISSING_STALE_AMBIGUOUS_CONFLICTING_OR_FAILED_EVIDENCE_DOES_NOT_PROMOTE",
+      "AUTHORITY_DECREASES_FASTER_THAN_IT_INCREASES",
+      "ONLY_ONE_ADJACENT_PROMOTION_AT_A_TIME",
+      "NO_AUTOMATED_PROMOTION_ABOVE_LIVE_AUTONOMOUS_CEILING",
+      "EVIDENCE_DOES_NOT_TRANSFER_ACROSS_MATERIAL_STRATEGY_UNIVERSE_COST_FEED_RISK_OR_POLICY_CHANGES"
+    ],
+    "stage_order": [
+      "NO_TRADE",
+      "LIVE_SHADOW",
+      "PAPER_CANARY",
+      "PAPER_STANDARD",
+      "LIVE_CANARY_ELIGIBLE",
+      "LIVE_MICRO",
+      "LIVE_CANARY",
+      "LIVE_BOUNDED",
+      "LIVE_AUTONOMOUS_CEILING"
+    ],
+    "stages": [
+      {
+        "stage": "NO_TRADE",
+        "minimum_advancement_evidence": "STARTING_STATE_OR_ANY_FAILED_MISSING_STALE_AMBIGUOUS_OR_DEMOTED_GATE",
+        "authority_class": "RESEARCH_ONLY_NO_STRATEGY_ORDER_AUTHORITY",
+        "risk": {
+          "risk_per_trade_pct": "0",
+          "max_position_notional_pct": "0",
+          "gross_exposure_pct": "0",
+          "max_total_open_risk_pct": "0",
+          "hard_daily_loss_pct": null,
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 0,
+          "max_round_trips_per_session": null,
+          "max_order_notional": null
+        }
+      },
+      {
+        "stage": "LIVE_SHADOW",
+        "minimum_advancement_evidence": "HISTORICAL_GATE_1_PASSES",
+        "authority_class": "HYPOTHETICAL_DECISIONS_ONLY_NO_BROKER_WRITES",
+        "risk": {
+          "risk_per_trade_pct": "0",
+          "max_position_notional_pct": "0",
+          "gross_exposure_pct": "0",
+          "max_total_open_risk_pct": "0",
+          "hard_daily_loss_pct": null,
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 0,
+          "max_round_trips_per_session": null,
+          "max_order_notional": null
+        }
+      },
+      {
+        "stage": "PAPER_CANARY",
+        "minimum_advancement_evidence": "20_CONSECUTIVE_PLANNED_SHADOW_SESSIONS_AND_100_TERMINAL_DECISIONS_AND_ALL_HISTORICAL_AND_SHADOW_GATES",
+        "authority_class": "PAPER_POLICY_ONLY",
+        "risk": {
+          "risk_per_trade_pct": "0.0010",
+          "max_position_notional_pct": "0.0200",
+          "gross_exposure_pct": "0.0200",
+          "max_total_open_risk_pct": "0.0010",
+          "hard_daily_loss_pct": "0.0025",
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 1,
+          "max_round_trips_per_session": null,
+          "max_order_notional": "V8_FIXED_FRACTIONAL_STOP_RISK"
+        }
+      },
+      {
+        "stage": "PAPER_STANDARD",
+        "minimum_advancement_evidence": "20_CLEAN_PAPER_CANARY_SESSIONS_AND_30_RETAINED_CLOSED_TRADES_PLUS_NO_TRADE_SESSIONS_AND_ALL_V8_CANARY_COMPLETION_CLAUSES",
+        "authority_class": "PAPER_POLICY_ONLY",
+        "risk": {
+          "risk_per_trade_pct": "0.0025",
+          "max_position_notional_pct": "0.0500",
+          "gross_exposure_pct": "0.1000",
+          "max_total_open_risk_pct": "0.0050",
+          "hard_daily_loss_pct": "0.0100",
+          "soft_daily_loss_pct": "0.0075",
+          "max_open_positions": 2,
+          "max_round_trips_per_session": null,
+          "max_order_notional": "V8_FIXED_FRACTIONAL_STOP_RISK"
+        }
+      },
+      {
+        "stage": "LIVE_CANARY_ELIGIBLE",
+        "minimum_advancement_evidence": "40_TOTAL_CLEAN_PAPER_SESSIONS_WITH_20_CANARY_AND_20_STANDARD_AND_100_RECONCILED_PAPER_LIFECYCLES_AND_ALL_PRIOR_GATES",
+        "authority_class": "ELIGIBILITY_RESULT_ONLY_NO_LIVE_ORDER_AUTHORITY",
+        "risk": {
+          "risk_per_trade_pct": "0",
+          "max_position_notional_pct": "0",
+          "gross_exposure_pct": "0",
+          "max_total_open_risk_pct": "0",
+          "hard_daily_loss_pct": null,
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 0,
+          "max_round_trips_per_session": null,
+          "max_order_notional": null
+        }
+      },
+      {
+        "stage": "LIVE_MICRO",
+        "minimum_advancement_evidence": "LIVE_CANARY_ELIGIBLE_REMAINS_VALID_PLUS_SEPARATE_FUTURE_OWNER_ENROLLMENT_OF_DEDICATED_ISOLATED_LIVE_RUNTIME",
+        "authority_class": "DORMANT_LIVE_POLICY_ONLY",
+        "risk": {
+          "risk_per_trade_pct": "0.0001",
+          "max_position_notional_pct": "0.0025",
+          "gross_exposure_pct": "0.0025",
+          "max_total_open_risk_pct": "0.0001",
+          "hard_daily_loss_pct": "0.0005",
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 1,
+          "max_round_trips_per_session": 1,
+          "max_order_notional": "LESSER_OF_25_USD_OR_0.0025_EQUITY"
+        }
+      },
+      {
+        "stage": "LIVE_CANARY",
+        "minimum_advancement_evidence": "20_CLEAN_LIVE_SESSIONS_AND_20_RECONCILED_LIVE_LIFECYCLES_SINCE_LIVE_MICRO_AND_ALL_CONTINUING_GATES",
+        "authority_class": "DORMANT_LIVE_POLICY_ONLY",
+        "risk": {
+          "risk_per_trade_pct": "0.00025",
+          "max_position_notional_pct": "0.0050",
+          "gross_exposure_pct": "0.0050",
+          "max_total_open_risk_pct": "0.00025",
+          "hard_daily_loss_pct": "0.0010",
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 1,
+          "max_round_trips_per_session": 1,
+          "max_order_notional": "0.0050_EQUITY"
+        }
+      },
+      {
+        "stage": "LIVE_BOUNDED",
+        "minimum_advancement_evidence": "60_CUMULATIVE_CLEAN_LIVE_SESSIONS_AND_70_CUMULATIVE_RECONCILED_LIVE_LIFECYCLES_AND_ALL_CONTINUING_GATES",
+        "authority_class": "DORMANT_LIVE_POLICY_ONLY",
+        "risk": {
+          "risk_per_trade_pct": "0.0005",
+          "max_position_notional_pct": "0.0100",
+          "gross_exposure_pct": "0.0200",
+          "max_total_open_risk_pct": "0.0010",
+          "hard_daily_loss_pct": "0.0025",
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 2,
+          "max_round_trips_per_session": 2,
+          "max_order_notional": "0.0100_EQUITY"
+        }
+      },
+      {
+        "stage": "LIVE_AUTONOMOUS_CEILING",
+        "minimum_advancement_evidence": "120_CUMULATIVE_CLEAN_LIVE_SESSIONS_AND_170_CUMULATIVE_RECONCILED_LIVE_LIFECYCLES_AND_ALL_CEILING_GATES",
+        "authority_class": "DORMANT_LIVE_POLICY_ONLY_FINAL_AUTOMATED_CEILING",
+        "risk": {
+          "risk_per_trade_pct": "0.0010",
+          "max_position_notional_pct": "0.0200",
+          "gross_exposure_pct": "0.0400",
+          "max_total_open_risk_pct": "0.0020",
+          "hard_daily_loss_pct": "0.0050",
+          "soft_daily_loss_pct": null,
+          "max_open_positions": 2,
+          "max_round_trips_per_session": 3,
+          "max_order_notional": "0.0200_EQUITY"
+        }
+      }
+    ],
+    "shared_execution_constraints": {
+      "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+      "fixed_etf_universe": [
+        "SPY",
+        "QQQ",
+        "IWM",
+        "DIA"
+      ],
+      "dynamic_v10_watchlist_authority": "RESEARCH_CAPTURE_ONLY",
+      "basic_iex_30_stock_cohort_authority": "RESEARCH_CAPTURE_ONLY",
+      "long_only": true,
+      "official_regular_market_hours_only": true,
+      "extended_hours_orders": false,
+      "overnight_holding": false,
+      "shorting": false,
+      "maximum_leverage": "1.0",
+      "single_cluster": "US_EQUITY_INDEX",
+      "buying_power_reserve_factor": "0.90",
+      "risk_denominator": "ACCOUNT_EQUITY_NOT_BUYING_POWER",
+      "sizing_method": "FIXED_FRACTIONAL_STOP_RISK",
+      "cluster_notional_ceiling": "STAGE_GROSS_EXPOSURE_PCT",
+      "cluster_open_risk_ceiling": "STAGE_TOTAL_OPEN_RISK_PCT",
+      "optional_paper_risk_capital_ceiling": "MAY_ONLY_REDUCE_EFFECTIVE_RISK_EQUITY",
+      "effective_order_caps": {
+        "LIVE_MICRO": "MINIMUM_OF_25_USD_AND_0.0025_TIMES_EQUITY_CROSSOVER_10000_USD",
+        "LIVE_CANARY": "0.005_TIMES_EQUITY",
+        "LIVE_BOUNDED": "0.010_TIMES_EQUITY",
+        "LIVE_AUTONOMOUS_CEILING": "0.020_TIMES_EQUITY",
+        "independent_position_and_gross_exposure_caps": true
+      },
+      "lesser_applicable_limit_always_controls": true
+    },
+    "evidence_semantics": {
+      "clean_session": "CONTENT_ADDRESSED_COMPLETE_UNCHANGED_BINDINGS_ALL_DENOMINATORS_AT_LEAST_0.99_PLANNED_MINUTE_COVERAGE_AT_LEAST_0.995_FRESH_QUOTE_COVERAGE_ZERO_UNRESOLVED_VIOLATIONS_AND_ALL_OWNED_STATE_TERMINAL",
+      "no_trade_session_may_be_clean": true,
+      "completely_reconciled_lifecycle": "IMMUTABLE_OWNER_SCOPED_INTENT_AND_CLIENT_ID_ALL_AVAILABLE_BROKER_TRANSITIONS_TERMINAL_ENTRY_TERMINAL_OWNED_EXIT_OR_CANCEL_EXACT_LOCAL_BROKER_AGREEMENT_ZERO_UNRESOLVED_OR_UNOWNED_QUANTITY",
+      "lifecycle_counted_once_in_origin_authority_stage": true,
+      "counts_cumulative_only_for_exact_strategy_universe_cost_feed_risk_and_ladder_hashes": true,
+      "material_binding_change_resets_affected_counts": true,
+      "required_count_binding_hashes": [
+        "STRATEGY",
+        "UNIVERSE",
+        "COST_MODEL",
+        "FEED_POLICY",
+        "V8_RISK_POLICY",
+        "AUTONOMY_LADDER",
+        "ACTIVATION_STAGE"
+      ],
+      "role_specific_source_hashes": [
+        "MOST_RECENT_PLANNED_SESSION_IDENTITY_AND_CLOSE",
+        "LATEST_IMMUTABLE_SESSION_REPORT",
+        "LATEST_RECONCILIATION",
+        "OPERATIONAL_HEALTH",
+        "OFFICIAL_CALENDAR",
+        "COMPLETE_DAILY_LOSS_STATE",
+        "DRAWDOWN_RECOVERY_STATE",
+        "ANOMALY_REPORT"
+      ],
+      "independent_evidence_authority_attestation_required": true,
+      "classification_evaluator_is_not_evidence_authority": true,
+      "operational_health_bound_to_current_stage": true,
+      "operational_health_maximum_age_minutes": 15,
+      "general_health_inputs_fail_closed_at_every_stage": [
+        "ACCOUNT_STATUS",
+        "BUYING_POWER",
+        "INTRADAY_MARGIN",
+        "CREDENTIAL_SCOPE_ISOLATION"
+      ],
+      "live_target_fields_become_immediate_hard_health_at_live_stage": true,
+      "shadow_paper_and_live_observations_not_interchangeable": true,
+      "broker_plumbing_not_strategy_evidence": true,
+      "evaluation_inputs_finite_consistent_content_addressed_and_reproducible": true,
+      "latest_session_bundle_fresh_through_most_recent_planned_session": true,
+      "live_transition_preflight_maximum_age_minutes": 15,
+      "wrapper_reseal_cannot_refresh_underlying_observation_time": true,
+      "missing_hash_timestamp_denominator_or_value": "FAIL_CLOSED"
+    },
+    "receipt_chain_continuity": {
+      "chain_id_required": true,
+      "integer_chain_sequence_required": true,
+      "authoritative_head_receipt_hash_required": true,
+      "source_bound_continuity_checkpoint_required": true,
+      "trusted_genesis": {
+        "stage": "NO_TRADE",
+        "chain_sequence": 0,
+        "authoritative_head": "ZERO_SHA256_SENTINEL",
+        "previous_receipt": null
+      },
+      "non_genesis_requires_complete_prior_receipt": true,
+      "hash_only_prior_receipt_forbidden": true,
+      "prior_receipt_verification": [
+        "CONTENT_HASH",
+        "POLICY_HASH",
+        "CHAIN_ID",
+        "RESULTING_STAGE",
+        "EVALUATION_TIME",
+        "ZERO_CAPABILITY_POSTURE"
+      ],
+      "next_sequence": "PRIOR_SEQUENCE_PLUS_ONE",
+      "authoritative_head": "PRIOR_RECEIPT_HASH",
+      "prior_resulting_stage_must_equal_current_stage": true,
+      "prior_evaluation_may_not_postdate_new_evidence_or_evaluation": true,
+      "failed_continuity_receipt_authority": "CLASSIFICATION_ONLY_NOT_VALID_FUTURE_HEAD",
+      "receipt_content_addressed": true,
+      "any_true_capability_flag": "REJECT_CONSTRUCTION"
+    },
+    "v8_projected_daily_loss": {
+      "formula_components": [
+        "REALIZED_LOSS_AMOUNT",
+        "UNREALIZED_LOSS_AMOUNT",
+        "TOTAL_ACCOUNT_OPEN_RISK_AMOUNT",
+        "PENDING_ORDER_RISK_AMOUNT",
+        "EXECUTION_COST_RESERVE_AMOUNT"
+      ],
+      "components_nonnegative_typed_content_addressed_and_source_bound": true,
+      "equity_basis": "OFFICIAL_SESSION_START_EFFECTIVE_EQUITY",
+      "decimal_context_independent": true,
+      "hard_breach_operator": "GREATER_THAN_OR_EQUAL",
+      "hard_breach_threshold": "DAILY_LOSS_RISK_EQUITY_TIMES_STAGE_HARD_DAILY_LOSS_FRACTION",
+      "hard_breach_receipt_fields": [
+        "OFFICIAL_SESSION_ID",
+        "SOURCE_EVIDENCE_HASH",
+        "OFFICIAL_CLOSE_TIMESTAMP"
+      ],
+      "hard_lock_clears": "EXACT_SOURCE_ATTESTED_OFFICIAL_CLOSE_ONLY",
+      "prior_receipt_session_or_close_omission_or_change": "FAIL_CONTINUITY",
+      "paper_standard_soft_threshold": "0.0075_INCLUSIVE_BLOCK_CURRENT_ENTRY_NO_HARD_LATCH",
+      "paper_standard_hard_threshold": "0.0100_INCLUSIVE_SESSION_LATCH"
+    },
+    "gates": {
+      "historical_strategy_evidence": {
+        "inherited_criteria": "strategy-edge-gates-v1_GATE_0_AND_GATE_1_ALL_CONJUNCTIVE",
+        "minimum_oos_sessions": 60,
+        "minimum_untouched_sessions": 20,
+        "minimum_chronological_folds": 3,
+        "minimum_symbol_session_opportunities": 120,
+        "minimum_distinct_fixed_universe_symbols": 3,
+        "minimum_hypothetical_trades_each_of_base_stressed_severe": 30,
+        "net_expectancy_each_of_base_stressed_severe": "STRICTLY_POSITIVE",
+        "multiplicity_adjusted_stressed_all_opportunity_lower_95": "STRICTLY_POSITIVE",
+        "paired_stressed_daily_incremental_lower_95_vs_price_only_parent": "STRICTLY_POSITIVE",
+        "exact_matched_random_seed_count": 1000,
+        "matched_random_required_percentile": "STRICTLY_ABOVE_95",
+        "profit_factor_minimums": {
+          "base": "1.20",
+          "stressed": "1.10",
+          "severe": "STRICTLY_GREATER_THAN_1.00"
+        },
+        "maximum_stressed_drawdown_fraction": "0.05",
+        "required_baselines": [
+          "NO_TRADE",
+          "RANDOM_MATCHED_HOLD",
+          "BUY_HOLD_SESSION",
+          "SIMPLE_MOMENTUM_OR_PRICE_ONLY",
+          "SIMPLE_RANGE_MEAN_REVERSION"
+        ],
+        "candidate_not_dominated": true,
+        "maximum_single_session_positive_contribution": "0.20",
+        "maximum_top_five_sessions_positive_contribution": "0.60",
+        "maximum_single_symbol_positive_contribution": "0.60",
+        "positive_after_removing_best_session": true,
+        "minimum_populated_slice_trades": 15,
+        "minimum_populated_slice_profit_factor": "0.80",
+        "minimum_positive_regime_slices": 2,
+        "false_positive_break_even_upper_bound_test": "PASS_REQUIRED",
+        "latency_sensitivity_event_delays": [
+          2,
+          3
+        ],
+        "fixed_fill_reject_partial_assumptions": "PASS_REQUIRED_UNCHANGED",
+        "one_at_a_time_parameter_perturbations": [
+          "-10%",
+          "+10%"
+        ],
+        "minimum_positive_perturbation_ratio": "0.80",
+        "median_perturbation_expectancy": "STRICTLY_POSITIVE",
+        "post_result_parameter_filter_threshold_universe_stop_target_expiry_cost_or_rule_change": "FORBIDDEN"
+      },
+      "real_time_shadow_evidence": {
+        "minimum_consecutive_planned_sessions": 20,
+        "minimum_terminal_decisions": 100,
+        "minimum_distinct_fixed_universe_symbols": 3,
+        "deterministic_replay_ratio": "1.0",
+        "fresh_decision_grade_quote_ratio_minimum": "0.995",
+        "planned_minute_coverage_ratio_minimum": "0.99",
+        "decision_latency_p95_seconds_maximum": "2",
+        "decision_latency_p99_seconds_maximum": "5",
+        "minimum_restart_recovery_drills": 3,
+        "stressed_and_severe_expectancy": "STRICTLY_POSITIVE",
+        "paired_stressed_daily_incremental_expectancy_vs_price_only_parent": "STRICTLY_POSITIVE",
+        "minimum_populated_slice_trades": 15,
+        "minimum_populated_slice_profit_factor": "0.80",
+        "historical_concentration_limits_retained": true,
+        "missing_decisions": 0,
+        "duplicate_opportunities": 0,
+        "unresolved_data_gaps": 0,
+        "credential_disclosures": 0,
+        "broker_clients": 0,
+        "broker_order_ids": 0,
+        "order_submissions": 0,
+        "cancellations": 0,
+        "replacements": 0,
+        "position_mutations": 0
+      },
+      "paper_canary_to_standard": {
+        "minimum_clean_canary_sessions": 20,
+        "minimum_retained_closed_trades_plus_no_trade_sessions": 30,
+        "complete_immutable_session_reports": true,
+        "unresolved_integrity_violations": 0,
+        "canary_hard_daily_limit_breaches": 0,
+        "deterministic_strategy_specification_unchanged": true,
+        "paper_and_stressed_shadow_results_separate": true,
+        "known_paper_lifecycle_validated": true,
+        "live_endpoint_absent_and_unreachable": true,
+        "every_historical_and_shadow_gate_remains_valid": true
+      },
+      "paper_standard_to_live_canary_eligible": {
+        "minimum_total_clean_paper_sessions": 40,
+        "minimum_canary_sessions": 20,
+        "minimum_standard_sessions": 20,
+        "minimum_reconciled_owner_scoped_lifecycles": 100,
+        "duplicate_orders": 0,
+        "unowned_orders_or_positions": 0,
+        "unresolved_intents": 0,
+        "unexplained_reconciliation_differences": 0,
+        "owner_scoped_exit_ratio": "1.0",
+        "risk_limit_violations": 0,
+        "endpoint_violations": 0,
+        "minimum_mid_position_restart_recovery_drills": 3,
+        "maximum_single_symbol_positive_contribution": "0.40",
+        "positive_after_removing_best_three_sessions": true,
+        "all_prior_gates_remain_valid": true
+      },
+      "live_canary_eligible_to_live_micro": {
+        "current_repository_availability": "STRUCTURALLY_UNAVAILABLE",
+        "dedicated_live_account_manually_enrolled": true,
+        "live_and_paper_accounts_credentials_databases_leases_and_processes_isolated": true,
+        "minimum_credential_scope": true,
+        "account_unrestricted_and_flat": true,
+        "buying_power_positive": true,
+        "open_orders": 0,
+        "unresolved_intents": 0,
+        "latest_reconciliation_exact": true,
+        "fixed_live_endpoint_proven": true,
+        "lease_healthy": true,
+        "underlying_preflight_observed_within_minutes": 15,
+        "aggregate_wrapper_timestamp_cannot_refresh_preflight": true,
+        "all_prior_gates_remain_valid": true
+      },
+      "live_promotions": {
+        "LIVE_CANARY": {
+          "minimum_cumulative_clean_live_sessions": 20,
+          "minimum_cumulative_reconciled_live_lifecycles": 20,
+          "stressed_profit_factor_minimum": "1.10",
+          "maximum_live_drawdown_fraction": "0.0050"
+        },
+        "LIVE_BOUNDED": {
+          "minimum_cumulative_clean_live_sessions": 60,
+          "minimum_cumulative_reconciled_live_lifecycles": 70,
+          "stressed_profit_factor_minimum": "1.10",
+          "maximum_live_drawdown_fraction": "0.0100"
+        },
+        "LIVE_AUTONOMOUS_CEILING": {
+          "minimum_cumulative_clean_live_sessions": 120,
+          "minimum_cumulative_reconciled_live_lifecycles": 170,
+          "stressed_profit_factor_minimum": "1.20",
+          "maximum_live_drawdown_fraction": "0.0200"
+        },
+        "common_conjunctive_requirements": [
+          "STRESSED_AND_SEVERE_NET_EXPECTANCY_STRICTLY_POSITIVE",
+          "ONE_SIDED_95_DAY_BLOCK_BOOTSTRAP_LOWER_BOUND_STRICTLY_POSITIVE",
+          "SINGLE_SESSION_POSITIVE_CONTRIBUTION_NO_MORE_THAN_0.20",
+          "TOP_FIVE_SESSION_POSITIVE_CONTRIBUTION_NO_MORE_THAN_0.60",
+          "SINGLE_SYMBOL_POSITIVE_CONTRIBUTION_NO_MORE_THAN_0.40",
+          "NET_LIVE_PNL_POSITIVE_AFTER_REMOVING_BEST_THREE_SESSIONS",
+          "ZERO_DUPLICATE_UNOWNED_UNRESOLVED_RECONCILIATION_OWNERSHIP_ENDPOINT_CREDENTIAL_OR_HARD_RISK_VIOLATIONS",
+          "OWNER_SCOPED_EXIT_RATIO_1.0_AND_EXACT_TERMINAL_LOCAL_BROKER_AGREEMENT",
+          "SLIPPAGE_LATENCY_REJECT_CANCEL_AND_PARTIAL_FILL_WITHIN_SEVERE_COST_ENVELOPE",
+          "FRESH_ACCOUNT_RESTRICTION_BUYING_POWER_FLAT_MARGIN_ENDPOINT_CREDENTIAL_AND_RECONCILIATION_CHECKS",
+          "EVERY_EARLIER_GATE_CURRENT_INTACT_CONTENT_ADDRESSED_AND_REPRODUCIBLE"
+        ]
+      }
+    },
+    "automatic_promotion": {
+      "evidence": "IMMUTABLE_CONTENT_ADDRESSED",
+      "evaluation": "DETERMINISTIC_REPRODUCIBLE_FROZEN_POLICY",
+      "lineage_and_exact_stage_sample_counts": "REQUIRED",
+      "receipt_fields": [
+        "PRIOR_STAGE",
+        "REQUESTED_TARGET",
+        "RESULTING_STAGE",
+        "EVALUATED_METRICS",
+        "APPLICABLE_CRITERION_PASS_FAIL_RESULTS",
+        "EVIDENCE_HASHES",
+        "SOURCE_AND_BINDING_HASHES",
+        "POLICY_VERSION",
+        "DECISION_TIMESTAMP",
+        "OFFICIAL_EVALUATION_SESSION_IDENTITY",
+        "OFFICIAL_EVALUATION_SESSION_CLOSE",
+        "ACTIVE_ENTRY_LOCK_SESSION",
+        "PRIOR_RECEIPT_HASH",
+        "AUTHORITATIVE_HEAD_HASH",
+        "CONTINUITY_CHECKPOINT",
+        "ACTIVE_DRAWDOWN_EPISODE",
+        "EFFECTIVE_RISK_MULTIPLIER"
+      ],
+      "criterion_result_categories": [
+        "CONTINUITY",
+        "INTEGRITY",
+        "HARD_HEALTH",
+        "PAPER_DRAWDOWN",
+        "LIVE_DRAWDOWN",
+        "ROLLING_PERFORMANCE",
+        "DEGRADATION",
+        "DRAWDOWN_RECOVERY",
+        "HARD_DAILY_LOSS",
+        "SOFT_DAILY_LOSS",
+        "RISK_MULTIPLIER",
+        "REQUESTED_TARGET",
+        "ANOMALY_VETO",
+        "REQUIRED_FIELD",
+        "TARGET_GATE"
+      ],
+      "missing_stale_nonfinite_ambiguous_inconsistent_or_below_threshold": "REJECT",
+      "maximum_stage_advance": 1,
+      "ai_may_recommend": true,
+      "ai_may_veto_documented_anomaly": true,
+      "ai_may_override_failed_hard_gate": false,
+      "receipt_grants_runtime_authority": false,
+      "orders_authorized": 0
+    },
+    "automatic_demotion": {
+      "evaluated_before_promotion": true,
+      "unknown_order_unexplained_position_ownership_reconciliation_hard_risk_credential_scope_or_endpoint_uncertainty": {
+        "target": "NO_TRADE",
+        "new_entries": "DISABLED",
+        "recommendation_when_owned_exposure_proven": "EXIT_PROVEN_OWNED_EXPOSURE_ONLY",
+        "recommendation_when_ownership_proof_false_or_missing": "NONE",
+        "recommendation_grants_broker_write_authority": false
+      },
+      "hard_daily_loss_limit": "STOP_ENTRIES_FOR_REMAINDER_OF_OFFICIAL_SESSION_NO_SAME_DAY_AUTOMATIC_REACTIVATION",
+      "hard_daily_loss_session_latch": "RECEIPT_CARRIES_OFFICIAL_SESSION_IDENTITY_SOURCE_HASH_AND_CLOSE_UNTIL_EXACT_SOURCE_ATTESTED_OFFICIAL_CLOSE",
+      "session_swap_before_locked_close": "FAIL_CONTINUITY",
+      "live_drawdown_demotion": {
+        "LIVE_MICRO": {
+          "at_or_above": "0.0050",
+          "target": "LIVE_CANARY_ELIGIBLE"
+        },
+        "LIVE_CANARY": {
+          "at_or_above": "0.0100",
+          "target": "LIVE_MICRO"
+        },
+        "LIVE_BOUNDED": {
+          "at_or_above": "0.0200",
+          "target": "LIVE_CANARY"
+        },
+        "LIVE_AUTONOMOUS_CEILING": {
+          "at_or_above": "0.0200",
+          "target": "LIVE_BOUNDED"
+        }
+      },
+      "paper_v8_drawdown": {
+        "at_or_above_0.02": "RISK_MULTIPLIER_0.50",
+        "at_or_above_0.03": "BLOCK_NEW_ENTRIES_AND_OPEN_RECEIPT_CARRIED_RECOVERY_EPISODE",
+        "at_or_above_0.05": "NO_TRADE",
+        "recovery_episode_latched_below_0.03_until_cleared": true,
+        "clearance_requirements": {
+          "distinct_strictly_later_source_attested_clean_reconciled_closed_sessions": 5,
+          "chronological_order": true,
+          "current_drawdown_below": "0.03"
+        },
+        "reset_truncation_duplicate_reorder_same_session_credit_or_nonpaper_advancement": "FAIL_CLOSED",
+        "carried_on_every_outcome_including_stronger_demotion": true
+      },
+      "rolling_performance": {
+        "minimum_matured_live_lifecycles_before_test": 10,
+        "window": "MOST_RECENT_30_OR_ALL_SINCE_STAGE_ACTIVATION_IF_FEWER",
+        "expectancy_less_than_or_equal_to_zero": "LIVE_SHADOW",
+        "profit_factor_below_1.00": "LIVE_SHADOW",
+        "positive_gross_profit_and_zero_gross_loss": "POSITIVE_INFINITY_FOR_THIS_DEMOTION_TEST_ONLY",
+        "undefined_or_nonfinite": "FAIL_CLOSED"
+      },
+      "missing_stale_corrupt_conflicting_or_unverifiable_evidence": "NO_TRADE",
+      "degraded_session_definition": [
+        "PLANNED_MINUTE_COVERAGE_BELOW_0.99",
+        "FRESH_QUOTE_COVERAGE_BELOW_0.995",
+        "REPLAY_AGREEMENT_BELOW_1.0",
+        "ANY_UNRESOLVED_DATA_GAP",
+        "DECISION_LATENCY_P95_ABOVE_2_SECONDS",
+        "DECISION_LATENCY_P99_ABOVE_5_SECONDS"
+      ],
+      "three_consecutive_degraded_sessions_mapping": {
+        "LIVE_SHADOW": "NO_TRADE",
+        "PAPER_CANARY": "LIVE_SHADOW",
+        "PAPER_STANDARD": "PAPER_CANARY",
+        "LIVE_CANARY_ELIGIBLE": "PAPER_STANDARD",
+        "LIVE_MICRO": "LIVE_CANARY_ELIGIBLE",
+        "LIVE_CANARY": "LIVE_MICRO",
+        "LIVE_BOUNDED": "LIVE_CANARY",
+        "LIVE_AUTONOMOUS_CEILING": "LIVE_BOUNDED"
+      },
+      "material_feed_failure": "NO_TRADE",
+      "account_restriction_buying_power_margin_lease_or_preflight_anomaly": "NO_TRADE",
+      "hard_safety_violation": "NO_TRADE",
+      "fixed_precedence": [
+        "MISSING_STALE_CORRUPT_CONFLICTING_UNVERIFIABLE_OR_BINDING_INVALID_EVIDENCE",
+        "HARD_SAFETY_OWNERSHIP_ENDPOINT_ACCOUNT_CREDENTIAL_LEASE_RECONCILIATION_OR_MATERIAL_FEED_FAILURE",
+        "PAPER_DRAWDOWN_AT_OR_ABOVE_0.05",
+        "LIVE_STAGE_DRAWDOWN_THEN_FAILED_ROLLING_LIVE_PERFORMANCE",
+        "THREE_CONSECUTIVE_DEGRADED_SESSIONS",
+        "PAPER_DRAWDOWN_AT_OR_ABOVE_0.03_WITHOUT_FIVE_LATER_CLEAN_SESSIONS",
+        "OFFICIAL_SESSION_HARD_DAILY_LOSS_LOCK",
+        "ORDINARY_SINGLE_SESSION_DATA_DEGRADATION",
+        "PAPER_DRAWDOWN_RISK_MULTIPLIER_AT_OR_ABOVE_0.02",
+        "REQUESTED_TARGET_VALIDATION_AND_PROMOTION"
+      ],
+      "restoration_after_demotion": "FRESH_COMPLETE_GATE_REQUIRED_NO_PERMANENT_ENTITLEMENT"
+    },
+    "ai_and_automation": {
+      "permitted_roles": [
+        "PROPOSE_NEW_STRATEGIES_CAUSAL_FEATURES_MODELS_AND_PARAMETER_TRIALS",
+        "REGISTER_EACH_TRIAL_BEFORE_VIEWING_RESULTS",
+        "RUN_CHRONOLOGICAL_HISTORICAL_LIVE_SHADOW_AND_PAPER_COMPARISONS",
+        "TRAIN_BOUNDED_CHALLENGER_MODELS_FROM_ELIGIBLE_CAUSAL_EVIDENCE",
+        "DIAGNOSE_DRIFT_DATA_QUALITY_AND_EXECUTION_PROBLEMS",
+        "RECOMMEND_PROMOTION",
+        "VETO_PROMOTION_FOR_DOCUMENTED_INVALIDATING_ANOMALY",
+        "REPLACE_CHAMPION_WITH_PREREGISTERED_CHALLENGER_ONLY_AFTER_ALL_FIXED_GATES_PASS",
+        "TRIGGER_AUTOMATIC_DEMOTION_OR_SHUTDOWN_FOR_FROZEN_RULE_VIOLATION",
+        "CONTINUE_RESEARCH_AFTER_PROMOTION_OR_DEMOTION_WITHOUT_BROKER_MUTATION_AUTHORITY"
+      ],
+      "hard_prohibitions": [
+        "WEAKEN_REINTERPRET_BYPASS_DELETE_OR_SILENTLY_TUNE_PROMOTION_CRITERIA",
+        "DISCARD_REWRITE_OR_CONCEAL_FAILED_OR_ABANDONED_EXPERIMENTS",
+        "PROMOTE_FROM_WIN_RATE_PAPER_PROFIT_ONE_TICKER_ONE_TRADE_ONE_PERIOD_OR_AI_CONFIDENCE_ALONE",
+        "EDIT_PRODUCTION_EXECUTOR_OR_DEPLOY_SELF_MODIFYING_TRADING_CODE",
+        "CREATE_DISCOVER_REVEAL_RELOCATE_ROTATE_OR_BROADEN_CREDENTIALS",
+        "ADD_OR_SELECT_A_LIVE_ENDPOINT",
+        "CONVERT_PAPER_ACCOUNT_OR_CREDENTIAL_TO_LIVE_AUTHORITY",
+        "OVERRIDE_A_FAILED_HARD_GATE",
+        "INCREASE_RISK_EXPOSURE_POSITIONS_FREQUENCY_INSTRUMENTS_LEVERAGE_SHORTING_OVERNIGHT_OR_CEILING",
+        "SUBMIT_ORDER_IN_NO_TRADE_LIVE_SHADOW_OR_LIVE_CANARY_ELIGIBLE",
+        "USE_BROKER_FILLS_AS_ALPHA_LABELS",
+        "EQUATE_SYNTHETIC_FIXTURE_RECONSTRUCTED_PAPER_OR_AI_EVIDENCE_WITH_OBSERVED_LIVE_EXECUTION",
+        "MODIFY_SOURCE_PULL_PUSH_MERGE_AUTO_MERGE_OR_USE_GITHUB_AS_RUNTIME_AUTHORITY"
+      ]
+    },
+    "data_assumptions": {
+      "strategy_specification_binding": "FROZEN_STRATEGY_SPECIFICATION_V1",
+      "market_data_rules": "POINT_IN_TIME_CAUSAL_SAME_FEED",
+      "current_execution_feed": "ALPACA_IEX",
+      "historical_iex_availability": "HISTORICAL_RECONSTRUCTION_ONLY",
+      "observed_shadow_paper_and_future_live_lineage": [
+        "PROVIDER_EVENT_TIME",
+        "LOCAL_RECEIPT_TIME_WHERE_AVAILABLE",
+        "EXACT_FEED",
+        "ENTITLEMENT",
+        "SOURCE_IDS",
+        "SOURCE_HASHES"
+      ],
+      "session_failures": [
+        "MIXED_FEEDS",
+        "DELAYED_OR_SILENTLY_SUBSTITUTED_FEEDS",
+        "UNVERSIONED_CORRECTIONS",
+        "SEQUENCE_GAPS",
+        "FUTURE_INPUTS",
+        "UNKNOWN_AVAILABILITY"
+      ],
+      "feed_policy_change": "RESET_AFFECTED_COUNTS_AND_REQUIRE_NEW_REGISTERED_TRIAL"
+    },
+    "cost_assumptions": {
+      "model_id": "research_conservative_equity_v1",
+      "required_scenarios": [
+        "optimistic",
+        "base",
+        "stressed",
+        "severe"
+      ],
+      "included_friction": [
+        "ADVERSE_SIDE_SPREAD",
+        "SLIPPAGE",
+        "LATENCY",
+        "PARTIAL_FILLS",
+        "NON_FILLS",
+        "REJECTS",
+        "CANCELLATIONS",
+        "FRACTIONAL_SHARE_ROUNDING",
+        "APPLICABLE_FEES"
+      ],
+      "observed_execution_may_make_modeled_outcome_worse": true,
+      "observed_execution_may_make_frozen_model_more_favorable": false,
+      "cost_or_fee_policy_change": "REQUIRE_SEPARATELY_REGISTERED_TRIAL"
+    },
+    "known_limitations": [
+      "NO_QUALIFYING_RESULT_EVALUATED_UNDER_THIS_LADDER",
+      "STRATEGY_EDGE_REMAINS_NO_EDGE_CLAIM",
+      "PAPER_PROFIT_AND_HISTORICAL_USER_CONFIRMED_TRADE_ARE_NOT_INDEPENDENT_EDGE_VALIDATION",
+      "ADAPTIVE_CHAMPION_REMAINS_NO_TRADE",
+      "NO_LIVE_ENDPOINT_CREDENTIAL_ENROLLMENT_ACCOUNT_BINDING_EXECUTION_ADAPTER_OR_ACTIVATION_GOVERNOR",
+      "EVALUATOR_RECORDS_CLASSIFICATION_ONLY_AND_CANNOT_ENFORCE_FUTURE_LIVE_TRANSITION",
+      "FUTURE_ISOLATED_RUNTIME_REQUIRES_SEPARATE_PREREGISTRATION_REVIEW_TESTING_AND_MANUAL_ENROLLMENT",
+      "PROMOTION_CRITERIA_DO_NOT_GUARANTEE_PROFITABILITY_OR_PREVENT_MARKET_LOSS"
+    ],
+    "human_boundary": {
+      "repeated_human_promotion_approval_after_future_enrollment": "NOT_REQUIRED",
+      "manual_owner_actions": [
+        "CREATE_AND_FUND_DEDICATED_LIVE_ACCOUNT",
+        "OBTAIN_LIVE_API_CREDENTIALS",
+        "ENTER_CREDENTIALS_THROUGH_FUTURE_SECURE_ISOLATED_ENROLLMENT",
+        "REVOKE_CREDENTIALS_OR_CLOSE_ACCOUNT",
+        "ADOPT_NEW_POLICY_ABOVE_FROZEN_CEILING"
+      ],
+      "current_live_stage_availability": "STRUCTURALLY_UNAVAILABLE"
+    }
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed_for_manifest": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "ledger_registration": {
+    "ledger_path": "artifacts/research/strategy_experiment_ledger.jsonl",
+    "record_id": "strategy_experiment_record_000004",
+    "record_type": "POLICY_REGISTERED",
+    "previous_record_sha256": "c92e1beae3b972c52fcd73945a408054ab601c92bafee0007006ff4f3198efae",
+    "result_status": "NOT_EVALUATED",
+    "record_hash_scope": "canonical_json_excluding_record_sha256"
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "specification_sha256": "a3852292357bf921c410184092ff98bc8d2f8d1019a07f313bf69725ec3235cb",
+    "evaluator_policy_sha256": "38b8848fc0be07e55fccb5ac6150d6f7cee92335d944a8ec2d41b0737887e38b"
+  }
+}

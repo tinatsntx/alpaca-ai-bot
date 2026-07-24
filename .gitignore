@@ -114,6 +114,7 @@ artifacts/**
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.json
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.md
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-*.json
+!artifacts/research/autonomy_ladder_v1_manifest-*.json
 reports/private/
 models/runtime/
 
