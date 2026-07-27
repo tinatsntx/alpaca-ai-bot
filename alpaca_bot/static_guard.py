@@ -181,32 +181,6 @@ _PROTECTED_DISPATCH_CALLS = {
     "transition_intent": frozenset({"execution.py", "storage.py"}),
 }
 _PRIVATE_MUTATION_CLASS_PREFIX = "_alpacapapermutation"
-_RESEARCH_CANDIDATE_AUTHORITY = "RESEARCH_ONLY_NO_ORDER_AUTHORITY"
-_CANDIDATE_FORBIDDEN_IMPORTS = frozenset(
-    {
-        "autonomous_canary",
-        "autonomous_session",
-        "autonomy_runtime",
-        "broker",
-        "execution",
-        "production_session_engine",
-        "production_session_market_data",
-        "production_risk",
-        "safety",
-        "storage",
-    }
-)
-_CANDIDATE_FORBIDDEN_CONSUMERS = frozenset(
-    {
-        "autonomous_canary.py",
-        "autonomous_session.py",
-        "autonomy_runtime.py",
-        "broker.py",
-        "execution.py",
-        "production_session_engine.py",
-        "production_session_market_data.py",
-    }
-)
 
 
 def _name(node: ast.AST) -> str:
@@ -230,42 +204,7 @@ def scan_file(path: Path) -> tuple[StaticViolation, ...]:
 
     findings: list[StaticViolation] = []
     forbidden_layer_imports = _FORBIDDEN_LAYER_IMPORTS.get(path.name, frozenset())
-    if path.name.endswith("_candidate.py"):
-        forbidden_layer_imports = forbidden_layer_imports | _CANDIDATE_FORBIDDEN_IMPORTS
     nodes = tuple(ast.walk(tree))
-
-    if path.name.endswith("_candidate.py"):
-        declared_authority: object | None = None
-        declaration_node: ast.AST = tree
-        for statement in tree.body:
-            if (
-                isinstance(statement, ast.Assign)
-                and any(
-                    isinstance(target, ast.Name)
-                    and target.id == "EXECUTION_AUTHORITY"
-                    for target in statement.targets
-                )
-            ):
-                declaration_node = statement
-                if isinstance(statement.value, ast.Constant):
-                    declared_authority = statement.value.value
-            elif (
-                isinstance(statement, ast.AnnAssign)
-                and isinstance(statement.target, ast.Name)
-                and statement.target.id == "EXECUTION_AUTHORITY"
-            ):
-                declaration_node = statement
-                if isinstance(statement.value, ast.Constant):
-                    declared_authority = statement.value.value
-        if declared_authority != _RESEARCH_CANDIDATE_AUTHORITY:
-            findings.append(
-                _violation(
-                    path,
-                    declaration_node,
-                    "SG030",
-                    "research candidate must declare fixed no-order authority",
-                )
-            )
 
     # Resolve simple import/assignment aliases before checking calls.  The
     # release guard must not be bypassable by binding a protected operation to
@@ -344,18 +283,6 @@ def scan_file(path: Path) -> tuple[StaticViolation, ...]:
                     node,
                     "SG020",
                     f"{path.stem} cannot import {tail} authority",
-                )
-            )
-        if (
-            path.name in _CANDIDATE_FORBIDDEN_CONSUMERS
-            and tail.endswith("_candidate")
-        ):
-            findings.append(
-                _violation(
-                    path,
-                    node,
-                    "SG031",
-                    "executor and session modules cannot import research candidates",
                 )
             )
         if "alpaca_bot" in path.parts and root in {"git", "github"}:

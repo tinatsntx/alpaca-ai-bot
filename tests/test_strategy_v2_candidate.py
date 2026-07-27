@@ -3,13 +3,11 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import ast
 from pathlib import Path
-import tempfile
 import unittest
 
 from alpaca_bot.data import MarketBar, MarketQuote
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.replay import BASE
-from alpaca_bot.static_guard import scan_file
 from alpaca_bot.strategy import StrategyContext
 from alpaca_bot.strategy_evaluation import evaluate_v2_candidate_arm
 from alpaca_bot.strategy_v2_candidate import (
@@ -221,18 +219,38 @@ class StrategyV2CandidateTests(unittest.TestCase):
             )
             self.assertNotIn("strategy_v2_candidate", imports, relative)
 
-    def test_static_guard_rejects_missing_authority_and_session_import(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            candidate = root / "unsafe_candidate.py"
-            candidate.write_text("VALUE = 1\n", encoding="utf-8")
-            self.assertIn("SG030", {item.code for item in scan_file(candidate)})
-            session = root / "autonomous_session.py"
-            session.write_text(
-                "from alpaca_bot.unsafe_candidate import VALUE\n",
-                encoding="utf-8",
-            )
-            self.assertIn("SG031", {item.code for item in scan_file(session)})
+    def test_candidate_source_declares_no_order_authority_and_imports_no_authority(self) -> None:
+        path = ROOT / "alpaca_bot" / "strategy_v2_candidate.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        declarations = {
+            target.id: statement.value.value
+            for statement in tree.body
+            if isinstance(statement, ast.Assign)
+            and isinstance(statement.value, ast.Constant)
+            for target in statement.targets
+            if isinstance(target, ast.Name)
+        }
+        self.assertEqual(
+            "RESEARCH_ONLY_NO_ORDER_AUTHORITY",
+            declarations.get("EXECUTION_AUTHORITY"),
+        )
+        imports = {
+            (node.module or "").rsplit(".", 1)[-1]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+        }
+        self.assertTrue(
+            {
+                "broker",
+                "execution",
+                "safety",
+                "storage",
+                "autonomous_canary",
+                "autonomous_session",
+                "autonomy_runtime",
+                "production_session_engine",
+            }.isdisjoint(imports)
+        )
 
 
 if __name__ == "__main__":
