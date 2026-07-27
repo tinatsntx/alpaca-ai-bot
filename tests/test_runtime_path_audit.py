@@ -28,6 +28,13 @@ class RuntimePathAuditTests(unittest.TestCase):
 
             self.assertEqual("REPORT_ONLY", report["mode"])
             self.assertEqual(2, report["finding_count"])
+            self.assertEqual(
+                {
+                    "NESTED_DUPLICATE_STATE_DIRECTORY",
+                    "SIBLING_DUPLICATE_STORE",
+                },
+                {item["kind"] for item in report["findings"]},
+            )
             self.assertTrue(all(item["content_equal"] for item in report["findings"]))
             self.assertTrue(inner.exists())
             self.assertTrue((root / "core.db").exists())
@@ -152,6 +159,29 @@ class RuntimePathAuditTests(unittest.TestCase):
         finding = report["findings"][0]
         self.assertEqual("PATH_SPELLING_DIVERGENCE", finding["kind"])
         self.assertFalse(finding["repairable"])
+
+    def test_equivalent_alias_spelling_is_not_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            selected = base / "RUNNER~1"
+            canonical = base / "runneradmin"
+            selected.mkdir()
+            canonical.mkdir()
+
+            with (
+                patch(
+                    "tools.runtime_path_audit.canonical_path",
+                    return_value=canonical,
+                ),
+                patch(
+                    "tools.runtime_path_audit.paths_equivalent",
+                    return_value=True,
+                ),
+            ):
+                report = audit_runtime_paths(selected)
+
+        self.assertEqual(0, report["finding_count"])
+        self.assertEqual([], report["findings"])
 
 
 if __name__ == "__main__":

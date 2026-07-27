@@ -6,7 +6,6 @@ import tempfile
 import unittest
 
 from alpaca_bot.path_identity import (
-    absolute_path,
     canonical_path,
     paths_equivalent,
 )
@@ -31,10 +30,15 @@ class PathIdentityTests(unittest.TestCase):
         self.assertEqual(canonical_path(state_root), canonical_path(canonical_path(state_root)))
 
     def test_nonexistent_tail_is_preserved_under_the_existing_state_root(self) -> None:
-        missing = self.root / "runtime" / "autonomy" / "future" / "core.sqlite3"
+        state_root = self.root / "runtime" / "autonomy"
+        state_root.mkdir(parents=True)
+        missing = state_root / "future" / "core.sqlite3"
 
-        self.assertEqual(missing, canonical_path(missing))
-        self.assertEqual(absolute_path(missing), canonical_path(missing))
+        self.assertEqual(
+            canonical_path(state_root) / "future" / "core.sqlite3",
+            canonical_path(missing),
+        )
+        self.assertTrue(paths_equivalent(missing, canonical_path(missing)))
 
     def test_short_name_alias_expands_when_the_volume_exposes_one(self) -> None:
         loader = getattr(ctypes, "WinDLL", None)

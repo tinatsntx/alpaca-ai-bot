@@ -13,6 +13,7 @@ from alpaca_bot.fixture_manifest import (
     write_fixture_manifest,
 )
 from alpaca_bot.meta_dataset import build_meta_dataset
+from alpaca_bot.path_identity import canonical_path
 from tests.test_meta_dataset import mature_fixture
 
 
@@ -36,9 +37,16 @@ class FixtureManifestTests(unittest.TestCase):
             loaded = load_fixture_manifest(manifest)
 
         self.assertEqual(241, len(loaded.entries))
+        expected_paths = tuple(
+            sorted(
+                (canonical_path(path) for path in fixtures),
+                key=lambda path: str(path),
+            )
+        )
+        observed_paths = tuple(canonical_path(path) for path in loaded.fixture_paths)
         self.assertEqual(
-            tuple(sorted(fixtures, key=lambda item: str(item.resolve()))),
-            loaded.fixture_paths,
+            expected_paths,
+            observed_paths,
         )
 
     def test_one_tampered_entry_rejects_the_whole_manifest(self) -> None:

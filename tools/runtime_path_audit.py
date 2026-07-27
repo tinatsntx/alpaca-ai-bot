@@ -140,9 +140,7 @@ def _finding(
 
 
 def _alias_finding(selected: Path, canonical: Path) -> dict[str, object] | None:
-    selected_key = os.path.normcase(os.path.normpath(os.fspath(selected)))
-    canonical_key = os.path.normcase(os.path.normpath(os.fspath(canonical)))
-    if selected_key == canonical_key:
+    if paths_equivalent(selected, canonical):
         return None
     return _finding(
         finding_id="alias-root",
