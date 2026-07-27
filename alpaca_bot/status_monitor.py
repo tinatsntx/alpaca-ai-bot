@@ -20,7 +20,8 @@ from typing import Callable, Mapping, Sequence
 import webbrowser
 from zoneinfo import ZoneInfo
 
-from .dashboard import build_server
+from .clock_skew_monitor import analyze_clock_skew
+from .dashboard import DashboardState, build_server
 from .live_dashboard import build_live_state
 
 
@@ -807,11 +808,32 @@ def _release_mutex(handle: object | None) -> None:
         return
 
 
+def build_status_state(state_root: Path) -> DashboardState:
+    """Add UNKNOWN-honest clock-skew detail to the read-only monitor state."""
+
+    state = build_live_state(state_root)
+    original_snapshot = dict(state.snapshot)
+    original_loader = state.snapshot_loader
+
+    def load() -> dict[str, object]:
+        base = (
+            dict(original_loader())
+            if original_loader is not None
+            else dict(original_snapshot)
+        )
+        base["clock_skew"] = analyze_clock_skew(state_root).to_dict()
+        return base
+
+    state.snapshot = load()
+    state.snapshot_loader = load
+    return state
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if not 1 <= args.refresh_seconds <= 300:
         raise SystemExit("--refresh-seconds must be between 1 and 300")
-    state = build_live_state(args.state_root)
+    state = build_status_state(args.state_root)
     if args.snapshot_only:
         print(
             json.dumps(
@@ -869,6 +891,7 @@ __all__ = [
     "GREEN",
     "RED",
     "CompactStatus",
+    "build_status_state",
     "main",
     "project_compact_status",
     "refresh_failure_status",

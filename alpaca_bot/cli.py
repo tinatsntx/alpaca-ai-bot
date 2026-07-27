@@ -28,6 +28,7 @@ from typing import Mapping, Sequence
 
 from .dashboard import DashboardState, build_server
 from .fixture_io import load_replay_fixture
+from .fixture_manifest import load_fixture_manifest
 from .ladder_evidence import evaluate_and_record
 from .learning import AppendOnlyTrialRegistry, ResearchPlan, TrialSpec
 from .meta_dataset import FEATURE_SCHEMA as META_FEATURE_SCHEMA
@@ -761,6 +762,16 @@ def _run_replay(fixture: Path) -> tuple[object, object]:
     return loaded, result
 
 
+def _fixture_input_paths(args: argparse.Namespace) -> tuple[Path, ...]:
+    fixture_manifest = getattr(args, "fixture_manifest", None)
+    fixture_values = getattr(args, "fixture", None)
+    if fixture_manifest is not None:
+        if fixture_values:
+            raise ValueError("--fixture and --fixture-manifest are mutually exclusive")
+        return load_fixture_manifest(Path(fixture_manifest)).fixture_paths
+    return tuple(Path(path) for path in (fixture_values or ()))
+
+
 def _research_sentiment_decisions(path: Path | None) -> tuple[ResearchSentimentDecision, ...] | None:
     if path is None:
         return None
@@ -1191,7 +1202,7 @@ def _execute_offline_research(
 def _command_research(args: argparse.Namespace) -> int:
     report, report_path, latest = _execute_offline_research(
         state_root=Path(args.state_root),
-        fixture_paths=tuple(Path(path) for path in args.fixture),
+        fixture_paths=_fixture_input_paths(args),
         cycle_id=args.cycle_id,
         trial_id=args.trial_id,
         test_start=_parse_utc(args.test_start),
@@ -1227,7 +1238,7 @@ def _command_research(args: argparse.Namespace) -> int:
 def _command_build_meta_dataset(args: argparse.Namespace) -> int:
     result, latest = _execute_meta_dataset(
         state_root=Path(args.state_root),
-        fixture_paths=tuple(Path(path) for path in args.fixture),
+        fixture_paths=_fixture_input_paths(args),
         dataset_id=args.dataset_id,
         as_of=_parse_utc(args.as_of),
     )
@@ -2106,17 +2117,18 @@ def _command_scheduler(args: argparse.Namespace) -> int:
     research_request: Mapping[str, object] | None = None
     label_request: Mapping[str, object] | None = None
     meta_request: Mapping[str, object] | None = None
-    if args.command == "nightly" and args.fixture:
+    fixture_paths = _fixture_input_paths(args)
+    if args.command == "nightly" and fixture_paths:
         label_request = {
-            "fixture_paths": tuple(args.fixture),
+            "fixture_paths": fixture_paths,
             "dataset_id": args.dataset_id,
             "as_of": _parse_utc(args.as_of),
         }
-    if args.command == "weekly" and args.fixture:
+    if args.command == "weekly" and fixture_paths:
         if args.test_start is None or args.test_end is None:
             raise ValueError("weekly research requires --test-start and --test-end")
         research_request = {
-            "fixture_paths": tuple(args.fixture),
+            "fixture_paths": fixture_paths,
             "cycle_id": args.cycle_id,
             "trial_id": args.trial_id,
             "test_start": _parse_utc(args.test_start),
@@ -4660,7 +4672,9 @@ def build_parser() -> argparse.ArgumentParser:
     research = subparsers.add_parser(
         "research", help="run one preregistered offline price/sentiment trial"
     )
-    research.add_argument("--fixture", action="append", required=True)
+    research_fixture = research.add_mutually_exclusive_group(required=True)
+    research_fixture.add_argument("--fixture", action="append")
+    research_fixture.add_argument("--fixture-manifest")
     research.add_argument("--cycle-id", required=True)
     research.add_argument("--trial-id", required=True)
     research.add_argument("--test-start", required=True)
@@ -4673,7 +4687,9 @@ def build_parser() -> argparse.ArgumentParser:
         "build-meta-dataset",
         help="finalize causal market-data outcomes into trainer-compatible JSONL",
     )
-    meta_dataset.add_argument("--fixture", action="append", required=True)
+    dataset_fixture = meta_dataset.add_mutually_exclusive_group(required=True)
+    dataset_fixture.add_argument("--fixture", action="append")
+    dataset_fixture.add_argument("--fixture-manifest")
     meta_dataset.add_argument("--dataset-id", required=True)
     meta_dataset.add_argument(
         "--as-of",
@@ -4744,10 +4760,14 @@ def build_parser() -> argparse.ArgumentParser:
             help="stable scheduled UTC slot; retries must reuse this exact value",
         )
         if name == "nightly":
-            job.add_argument("--fixture", action="append")
+            nightly_fixture = job.add_mutually_exclusive_group()
+            nightly_fixture.add_argument("--fixture", action="append")
+            nightly_fixture.add_argument("--fixture-manifest")
             job.add_argument("--dataset-id")
         if name == "weekly":
-            job.add_argument("--fixture", action="append")
+            weekly_fixture = job.add_mutually_exclusive_group()
+            weekly_fixture.add_argument("--fixture", action="append")
+            weekly_fixture.add_argument("--fixture-manifest")
             job.add_argument("--cycle-id")
             job.add_argument("--trial-id")
             job.add_argument("--test-start")

@@ -33,6 +33,7 @@ from .evaluation_runner import (
     run_evaluation,
 )
 from .fixture_io import MAX_FIXTURE_BYTES, LoadedReplay, load_replay_fixture
+from .fixture_manifest import publish_fixture_manifest
 from .historical_capture import (
     AVAILABILITY_ASSUMPTION_VERSION,
     BAR_INTERVAL,
@@ -86,7 +87,8 @@ CAPTURE_SCENARIO = "base"
 CAPTURE_SEED = 17
 CAPTURE_DEADLINE_SECONDS = 900
 MAX_CAPTURE_LOOKBACK_DAYS = 10
-MAX_RESEARCH_FIXTURES = 240
+MAX_ARGV_RESEARCH_FIXTURES = 240
+MAX_RESEARCH_FIXTURES = 512
 MAX_AUTOMATED_WORKFLOW_ARGUMENTS = 500
 MAX_AUTOMATED_WORKFLOW_ARGUMENT_CHARS = 24_000
 MAX_FIXTURE_DIRECTORY_ENTRIES = 1_024
@@ -1757,6 +1759,32 @@ def _bounded_arguments(arguments: Sequence[str]) -> tuple[str, ...]:
     return result
 
 
+def _fixture_transport_arguments(
+    fixture_paths: Sequence[Path],
+    *,
+    state_root: Path,
+    reserved_arguments: Sequence[str] = (),
+) -> tuple[str, ...]:
+    argv: list[str] = []
+    for path in fixture_paths:
+        argv.extend(("--fixture", str(path)))
+    if (
+        len(fixture_paths) <= MAX_ARGV_RESEARCH_FIXTURES
+        and len(argv) + len(reserved_arguments)
+        <= MAX_AUTOMATED_WORKFLOW_ARGUMENTS
+        and sum(len(item) + 1 for item in (*argv, *reserved_arguments))
+        <= MAX_AUTOMATED_WORKFLOW_ARGUMENT_CHARS
+    ):
+        return tuple(argv)
+    manifest = publish_fixture_manifest(
+        fixture_paths,
+        _absolute_without_links(state_root)
+        / "research"
+        / "fixture-input-manifests",
+    )
+    return ("--fixture-manifest", str(manifest))
+
+
 def _dataset_id(inventory: FixtureInventory, as_of_utc: datetime) -> str:
     return _stable_id(
         "dataset",
@@ -2305,9 +2333,15 @@ class AutomatedResearchCoordinator:
                 raise ResearchInputsUnavailable("NIGHTLY_VERIFIED_FIXTURES_MISSING")
             dataset_id = _dataset_id(inventory, scheduled)
             arguments: list[str] = ["--as-of", scheduled.isoformat()]
-            for path in inventory.fixture_paths:
-                arguments.extend(("--fixture", str(path)))
-            arguments.extend(("--dataset-id", dataset_id))
+            suffix = ("--dataset-id", dataset_id)
+            arguments.extend(
+                _fixture_transport_arguments(
+                    inventory.fixture_paths,
+                    state_root=self.state_root,
+                    reserved_arguments=(*arguments, *suffix),
+                )
+            )
+            arguments.extend(suffix)
             material = {
                 "schema_version": AUTOMATED_RESEARCH_SCHEMA,
                 "workflow": workflow,
@@ -2369,28 +2403,32 @@ class AutomatedResearchCoordinator:
             item.last_available_at_utc for item in inventory.fixtures
         ) + timedelta(seconds=1)
         arguments = ["--as-of", scheduled.isoformat()]
-        for path in inventory.fixture_paths:
-            arguments.extend(("--fixture", str(path)))
+        suffix = [
+            "--cycle-id",
+            cycle_id,
+            "--trial-id",
+            trial_id,
+            "--test-start",
+            test_start.isoformat(),
+            "--test-end",
+            test_end.isoformat(),
+            "--seed",
+            str(CAPTURE_SEED),
+            "--observations",
+            str(dataset.path),
+            "--meta-cycle-id",
+            meta_cycle_id,
+        ]
+        for feature in dataset.feature_schema:
+            suffix.extend(("--feature", feature))
         arguments.extend(
-            (
-                "--cycle-id",
-                cycle_id,
-                "--trial-id",
-                trial_id,
-                "--test-start",
-                test_start.isoformat(),
-                "--test-end",
-                test_end.isoformat(),
-                "--seed",
-                str(CAPTURE_SEED),
-                "--observations",
-                str(dataset.path),
-                "--meta-cycle-id",
-                meta_cycle_id,
+            _fixture_transport_arguments(
+                inventory.fixture_paths,
+                state_root=self.state_root,
+                reserved_arguments=(*arguments, *suffix),
             )
         )
-        for feature in dataset.feature_schema:
-            arguments.extend(("--feature", feature))
+        arguments.extend(suffix)
         return PreparedResearchWorkflow(
             workflow=workflow,
             arguments=_bounded_arguments(arguments),
@@ -2600,6 +2638,7 @@ __all__ = [
     "CAPTURE_SEED",
     "FIXED_RESEARCH_UNIVERSE",
     "FixtureInventory",
+    "MAX_ARGV_RESEARCH_FIXTURES",
     "MAX_CAPTURE_LOOKBACK_DAYS",
     "MAX_AUTOMATED_WORKFLOW_ARGUMENTS",
     "MAX_AUTOMATED_WORKFLOW_ARGUMENT_CHARS",
