@@ -118,6 +118,7 @@ artifacts/**
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.md
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-*.json
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-*.json
+!artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260727_r2-1efb8db7c60dd7a921a05748995bf8567a694d4c23b3cf022ea5ad907f43d66d.json
 !artifacts/research/autonomy_ladder_v1_manifest-*.json
 !artifacts/research/autonomy_ladder_v1_source_amendment-1d15314983587340d99fc5b4b9323fa91779a720a0ac7967907a4c7a59b8c737.json
 reports/private/

@@ -1,0 +1,115 @@
+{
+  "schema_version": "basic-iex-cohort-cutoff-capture-source-amendment-v2",
+  "manifest_id": "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-amendment-20260727-r2",
+  "status": "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY",
+  "approved_at_utc": "2026-07-27T17:40:32.2856756Z",
+  "approval_origin": "HUMAN_AUTHORIZED_SOURCE_BINDING_MINI_PHASE",
+  "reason": "BIND_FINAL_OFFLINE_QUALITY_AND_READ_ONLY_DASHBOARD_SOURCE_BYTES_WITHOUT_REWRITING_THE_FROZEN_V10_CAPTURE_MANIFEST_OR_R1_AMENDMENT",
+  "immutable_predecessor": {
+    "path": "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3.json",
+    "manifest_byte_sha256": "eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3",
+    "content_sha256": "92a290ffb582efe41e3319e829a1267ffd37c8163b9b2d3e0008af4464d48f4c"
+  },
+  "source_revision": {
+    "baseline_commit": "1c2f0b56a35050f8269861127f45494056abc44d",
+    "baseline_tree": "e9ddd8b684bae74ae31b942bebe3dc324d256753",
+    "branch": "main",
+    "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+    "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_SUCCESSOR_HASH_SET"
+  },
+  "authority": {
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "capture_parameters_changed": false,
+    "execution_authority_expanded": false,
+    "cohort_symbols_changed": false,
+    "data_feed_changed": false,
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "individual_stock_paper_orders": "DISABLED",
+    "broker_clients": 0,
+    "order_intents": 0,
+    "client_order_ids": 0,
+    "submissions": 0,
+    "cancellations": 0,
+    "replacements": 0,
+    "position_mutations": 0,
+    "automatic_promotion": false,
+    "live_money": "STRUCTURALLY_FORBIDDEN"
+  },
+  "replacements": [
+    {
+      "binding_group": "source_binding_amendment.replacements_for_parent_source_bindings",
+      "path": "alpaca_bot/dashboard.py",
+      "prior_sha256": "d4c6b212b51e0c4697e9638595b68fb6a89e852297fca65b045d872688af3725",
+      "effective_length_bytes": 81384,
+      "effective_sha256": "bf8067a6ee141f48a6f1f164c9cc50c29f9511d20675de5869b5d30875bddd41",
+      "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+    },
+    {
+      "binding_group": "source_binding_amendment.replacements_for_parent_source_bindings",
+      "path": "alpaca_bot/live_dashboard.py",
+      "prior_sha256": "ea7e284cc619631d905b33bfc9db1f591afc279e8d44cc7a4e732a06fb1f7927",
+      "effective_length_bytes": 36027,
+      "effective_sha256": "7adff2bfd20333f078896f869f89c5989e6b707a42c46e19bc9dea125c570263",
+      "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+    },
+    {
+      "binding_group": "source_binding_amendment.implementation_bindings",
+      "path": "pyproject.toml",
+      "prior_sha256": "1458648bab8d938e4731d7dc90533bf01ed80897bc113242f9e6c70042be11f6",
+      "effective_length_bytes": 1523,
+      "effective_sha256": "01162b1b0ebec9d4da9f9dfb2f8fd292eee8920f57725a71ef93c20e43d9a42c",
+      "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+    },
+    {
+      "binding_group": "source_binding_amendment.implementation_bindings",
+      "path": "requirements-ci.lock",
+      "prior_sha256": "56071fbaa37180b84560524822d9c35ae862bd68173742a6ca54ffc09223812c",
+      "effective_length_bytes": 840,
+      "effective_sha256": "3db69113543443ec3f2eefa585e3c83eda273fc19ea9846fd75f0742b8898c65",
+      "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+    },
+    {
+      "binding_group": "source_binding_amendment.replacements",
+      "path": "alpaca_bot/autonomy_service.py",
+      "prior_sha256": "34caa8aca778194ae4110b5d5037bb3e9ba3190b97eb88ac1319c549a4f60406",
+      "effective_length_bytes": 107778,
+      "effective_sha256": "a546f12bb4f72d10599c7373209188db93ba8cd9d7f5ca115588f8a1ff76708d",
+      "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+    }
+  ],
+  "percentage_risk_audit_mapping": {
+    "retained_audit_path": "artifacts/audits/percentage_equity_risk_audit.json",
+    "retained_snapshot_sha256": "6eb3611cdbf1de70f126484e00a20a3358bc2de20f2f8c80c5d1ea359470084e",
+    "current_source_path": "alpaca_bot/adaptive_governance.py",
+    "current_source_sha256_at_review": "b35b6f0816c51098066c9af133f0b52beb5ca8adde41883de5a8e58cb080d86e",
+    "hash_matches_retained_snapshot": false,
+    "separate_successor_required_for_current_source_attestation": true,
+    "retained_audit_rewritten": false,
+    "current_source_attestation": "NOT_CLAIMED_BY_THIS_AMENDMENT",
+    "finding": "THE_RETAINED_AUDIT_IS_AN_EXACT_HISTORICAL_SNAPSHOT; CURRENT ADAPTIVE GOVERNANCE ADDS REPORT_ONLY MACHINE_EVIDENCE VERIFICATION AND HELD_SHADOW_BEHAVIOR, SO CURRENT-SOURCE ATTESTATION REQUIRES A SEPARATE REVIEWED SUCCESSOR"
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "known_limitations": [
+    "NO_STRATEGY_EDGE_HAS_BEEN_ESTABLISHED",
+    "THE_30_STOCK_IEX_COHORT_REMAINS_SHADOW_ONLY",
+    "THIS_AMENDMENT CHANGES SOURCE BINDINGS ONLY",
+    "THE_FROZEN_V10_CAPTURE_MANIFEST_AND_R1_AMENDMENT_REMAIN_BYTE_IDENTICAL",
+    "THE_PERCENTAGE_RISK_AUDIT_REMAINS AN IMMUTABLE HISTORICAL SNAPSHOT AND DOES NOT ATTEST CURRENT ADAPTIVE_GOVERNANCE BYTES"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON sorted keys separators comma and colon ensure_ascii false allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "7a280352da60a913a6bf2100b3625b2293d4e6eeb0ec16cdcc66ed2c162d34d2",
+    "content_address": "sha256:7a280352da60a913a6bf2100b3625b2293d4e6eeb0ec16cdcc66ed2c162d34d2"
+  }
+}
