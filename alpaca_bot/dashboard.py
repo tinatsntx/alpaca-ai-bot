@@ -1105,6 +1105,40 @@ def _normalize_premarket_watchlist(
     }
 
 
+def _normalize_advancement_evidence(snapshot: Mapping[str, object]) -> dict[str, object]:
+    """Keep advancement artifacts informational and explicit when absent."""
+
+    source = _mapping(snapshot.get("advancement_evidence"))
+    ladder = _mapping(source.get("ladder_evaluation"))
+    clock_skew = _mapping(source.get("clock_skew"))
+    soak = _mapping(source.get("soak_evidence"))
+    return {
+        "ladder_evaluation": {
+            "status": _status(ladder.get("status"), _NOT_RUN),
+            "decision": _status(ladder.get("decision"), _NOT_RUN),
+            "age_seconds": _lookup((ladder,), ("age_seconds",), missing=_UNKNOWN),
+            "receipt_hash_prefix": _lookup(
+                (ladder,), ("receipt_hash_prefix",), missing=_UNKNOWN
+            ),
+        },
+        "clock_skew": {
+            "status": _status(clock_skew.get("status"), _UNKNOWN),
+            "last_observation_age_seconds": _lookup(
+                (clock_skew,), ("last_observation_age_seconds",), missing=_UNKNOWN
+            ),
+            "breach_count": _lookup(
+                (clock_skew,), ("breach_count",), missing=_UNKNOWN
+            ),
+        },
+        "soak_evidence": {
+            "status": _status(soak.get("status"), _NOT_RUN),
+            "report_date_utc": _lookup(
+                (soak,), ("report_date_utc",), missing=_NOT_RUN
+            ),
+        },
+    }
+
+
 def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict[str, object]:
     """Normalize heterogeneous persisted artifacts into one stable UI contract."""
 
@@ -1147,6 +1181,7 @@ def build_operator_view(snapshot: Mapping[str, object], *, killed: bool) -> dict
         "reconciliation": _normalize_reconciliation(snapshot),
         "risk_budget": _normalize_risk_budget(snapshot),
         "premarket_watchlist": _normalize_premarket_watchlist(snapshot),
+        "advancement_evidence": _normalize_advancement_evidence(snapshot),
     }
 
 
@@ -1434,6 +1469,10 @@ def render_dashboard(payload: Mapping[str, object]) -> bytes:
     reconciliation = _mapping(view.get("reconciliation"))
     risk_budget = _mapping(view.get("risk_budget"))
     premarket_watchlist = _mapping(view.get("premarket_watchlist"))
+    advancement_evidence = _mapping(view.get("advancement_evidence"))
+    ladder_evaluation = _mapping(advancement_evidence.get("ladder_evaluation"))
+    clock_skew = _mapping(advancement_evidence.get("clock_skew"))
+    soak_evidence = _mapping(advancement_evidence.get("soak_evidence"))
 
     challenger_rows = "".join(
         "<tr><td>" + _safe(_mapping(row).get("artifact_id")) + "</td><td>"
@@ -1470,6 +1509,11 @@ def render_dashboard(payload: Mapping[str, object]) -> bytes:
     )
     premarket_rejections = _premarket_rejection_table(
         _items(premarket_watchlist.get("rejection_counts"))
+    )
+    ladder_empty = (
+        "<p class='muted'>No ladder evaluation has been recorded.</p>"
+        if ladder_evaluation.get("status") == _NOT_RUN
+        else ""
     )
 
     body = f"""<!doctype html>
@@ -1560,6 +1604,11 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
   <div class='third'>{_kv('Adaptive shadow', autonomy.get('adaptive_shadow'))}{_kv('Adaptive champion', autonomy.get('adaptive_champion'))}{_kv('Scheduler', autonomy.get('autonomous_scheduler'))}{_kv('Control plane', autonomy.get('control_plane'))}</div>
   <div class='third'>{_kv('Paper order authority', autonomy.get('paper_order_authority'))}{_kv('Live-money authority', autonomy.get('live_money_authority'))}{_kv('Edge claim', autonomy.get('edge_claim'))}{_kv('Full autonomy proof', autonomy.get('full_autonomy'))}</div></div>
   {_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
+  <section class='card'><h2>Advancement evidence</h2>
+  {_kv('Ladder evaluation', ladder_evaluation.get('status'))}{_kv('Decision', ladder_evaluation.get('decision'))}{_kv('Receipt age (seconds)', ladder_evaluation.get('age_seconds'))}{_kv('Receipt hash prefix', ladder_evaluation.get('receipt_hash_prefix'))}
+  {_kv('Clock-skew status', clock_skew.get('status'))}{_kv('Last observation age (seconds)', clock_skew.get('last_observation_age_seconds'))}{_kv('Last-ten breach count', clock_skew.get('breach_count'))}
+  {_kv('Soak evidence', soak_evidence.get('status'))}{_kv('Last soak report date (UTC)', soak_evidence.get('report_date_utc'))}
+  {ladder_empty}</section>
   <section class='card'><h2>Scheduler</h2>{_kv('Status', scheduler.get('status'))}{_kv('Recorded jobs', scheduler.get('job_count'))}{jobs}</section>
 <section class='card'><h2>Reconciliation &amp; owned exposure</h2>
 {_kv('Status', reconciliation.get('status'))}{_kv('Runtime ledger', reconciliation.get('runtime_ledger_created'))}{_kv('Broker truth queried', reconciliation.get('broker_truth_queried'))}{_kv('Owned open orders', reconciliation.get('owned_open_orders'))}{_kv('Owned positions', reconciliation.get('owned_positions'))}{_kv('Owned quantity', reconciliation.get('owned_quantity'))}{_kv('Owned gross exposure', reconciliation.get('owned_gross_exposure'))}{_kv('Reason', reconciliation.get('reason_code'))}</section>

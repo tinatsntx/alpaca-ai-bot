@@ -231,3 +231,54 @@ Runtime GitHub authority is `NONE`. No trading, research, scheduler, dashboard, 
 8. Rerun the narrow regression, full offline suite, static guard, replay, and the affected read-only integration before considering re-enablement.
 
 The correct response to stale data, a halt, account mismatch, ownership conflict, provider redirect, registry tamper, impossible transition, or uncertain submit is a typed safe stop, never a bypass.
+
+## 11. Ladder-evaluation receipts
+
+After the merge window, make the first real evaluation a dry run against the retained local
+session evidence, with a deliberate UTC instant. Review every missing-field reason and keep an
+`INSUFFICIENT_EVIDENCE` / `NO_TRADE` result as-is; it is not permission to relax a gate.
+
+```powershell
+.\.venv\Scripts\python.exe -m alpaca_bot.cli ladder-evaluate --evidence-root runtime\autonomy\session_evidence --receipts-root runtime\autonomy\ladder_receipts --evaluated-at <UTC> --dry-run
+```
+
+For the routine append, repeat the reviewed command without `--dry-run` and retain the immutable
+receipt. The dashboard's Advancement evidence card shows only the verified decision, age, and
+hash prefix; the status monitor's linked detailed view shows the same read-only projection. It
+does not alter runtime health or authorization.
+
+## 12. Soak, clock-skew, and path evidence
+
+During an eligible open session, assemble the evidence-only soak report, then inspect it before
+claiming either backlog item is satisfied. It records no provider proof or strategy result by
+itself. Publish clock-skew status only from already-captured local evidence; do not widen its
+five-second bound. Run the path audit report-only first.
+
+```powershell
+.\.venv\Scripts\python.exe tools\soak_report.py --state-root runtime --output runtime\autonomy\soak-evidence.json
+.\.venv\Scripts\python.exe -m alpaca_bot.clock_skew_monitor --state-root runtime --output-root runtime\autonomy\clock-skew-status
+.\.venv\Scripts\python.exe tools\runtime_path_audit.py --state-root runtime
+```
+
+Repair is exceptional: stop writers under the existing procedure, make and verify a manual copy,
+then run only against that copy with `--repair --acknowledge-manual-backup-taken`. For different
+copies, provide the exact reviewed `--keep` path. Never repair the active runtime in place.
+
+## 13. Coverage-baseline discipline
+
+`tools\coverage_gate.py --update-baseline` is an intentional, reviewed baseline update, not a
+routine green-making command. Run the full offline suite first, capture its output, inspect all
+module changes, and commit the content-addressed baseline only when it reflects deliberate new
+coverage. A failed or absent baseline remains a documented follow-up; do not lower a threshold.
+
+## 14. Fixture manifests
+
+For fixture populations that exceed bounded argv transport, build and retain the exact manifest,
+then pass it with `--fixture-manifest` to the supported offline research, dataset, nightly, or
+weekly command. The manifest binds paths, sizes, and SHA-256s; a changed entry rejects the whole
+input rather than truncating it.
+
+```powershell
+.\.venv\Scripts\python.exe tools\build_fixture_manifest.py --fixture-root runtime\research\fixtures --output runtime\research\fixture-input-manifests\operator.json
+.\.venv\Scripts\python.exe -m alpaca_bot.cli nightly --as-of <UTC> --fixture-manifest runtime\research\fixture-input-manifests\operator.json --dataset-id <id>
+```

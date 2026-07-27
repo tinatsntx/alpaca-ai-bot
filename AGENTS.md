@@ -50,3 +50,14 @@ Historical capture must remain GET-only, single-session/single-symbol, bounded, 
 The frozen deterministic price strategy is `ORB_30M_EXPIRY_5M_V1`: exactly thirty contiguous one-minute intervals beginning at the official regular-session open define the opening range. The first fully closed post-range bar that passes the fixed breakout, relative-volume, and regime gates is the immutable anchor and creates a half-open five-minute eligibility window. Later bars cannot replace it, refresh its price/features, or restart expiry; only a causally available decision-grade quote before exact expiry may complete the same opportunity. There is at most one candidate per symbol/session, and missing, stale, or late data ends in explicit `NO_TRADE`.
 
 Windows automation may be generated and may be installed only as the permitted one-time bootstrap action. Never fabricate the bootstrap acknowledgment or install/enable tasks while it is absent. After valid bootstrap, ordinary preflight, paper lifecycle, session operation, restart/recovery, nightly learning, weekly training, and fixed-gate promotion/demotion must not require recurring human approval. A future private source repository is an operator-controlled development boundary, never runtime authority; verify the tracked set excludes credentials and mutable runtime data before any authorized publication.
+
+## External agent task handoff
+
+External implementation work uses `docs/codex/MASTER_BRIEF.md`, one scoped phase file,
+and append-only phase reports under `docs/codex/reports/` as its work order and return format.
+Work only in the assigned isolated clone; the live checkout and its scheduled tasks are off limits.
+Read the master brief, phase file, prior reports, and this contract before editing.
+Do not bypass a frozen/pinned file, offline boundary, or missing runtime resource: use the
+master brief's BLOCKED/PARTIAL protocol and name the smallest operator change that unblocks it.
+Phase reports must record status, touched paths, actual verification, deviations, findings,
+operator follow-ups, and the required safety attestation. Never substitute a verbal summary for it.

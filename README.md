@@ -86,6 +86,11 @@ python -m alpaca_bot.cli research --fixture tests\fixtures\replay_session.json -
 python -m alpaca_bot.cli build-meta-dataset --fixture <immutable-session-1.json> --fixture <immutable-session-2.json> --dataset-id dataset_example --as-of <UTC-evidence-cutoff>
 python -m alpaca_bot.cli train-meta --observations runtime\meta-training\datasets\dataset_example.jsonl --cycle-id cycle_meta_example --feature breakout_distance_bps --feature minutes_from_open --feature opening_range_width_bps --feature relative_volume --feature spread_bps --as-of <UTC-evidence-cutoff>
 python -m alpaca_bot.cli dashboard --host 127.0.0.1 --port 8765
+python -m alpaca_bot.cli ladder-evaluate --evidence-root runtime\autonomy\session_evidence --receipts-root runtime\autonomy\ladder_receipts --evaluated-at <UTC> --dry-run
+python tools\build_fixture_manifest.py --fixture-root runtime\research\fixtures --output runtime\research\fixture-input-manifests\operator.json
+python tools\coverage_gate.py
+python tools\soak_report.py --state-root runtime --output runtime\autonomy\soak-evidence.json
+python tools\runtime_path_audit.py --state-root runtime
 ```
 
 Fixture shadow is an offline counterfactual and reports `historical_replay`; it is not presented as live-data shadow. `research` preregisters one bounded trial, appends the attempt before its result, evaluates every declared execution-cost scenario using later immutable market observations, and writes content-addressed reports under the ignored runtime state. Repeat `--fixture` to supply multiple sessions. An optional `--sentiment-decisions` file must use the strict causal overlay schema; omitting it runs the price-only control. Paper fills are never alpha labels.
@@ -95,6 +100,13 @@ Fixture shadow is an offline counterfactual and reports `historical_replay`; it 
 `train-meta` consumes that strict causal JSONL (or another observation file with a preregistered schema), applies purged chronological splits and train-only normalization, evaluates the fixed four-trial logistic grid, and writes an immutable `ACCEPT`/`VETO`/`REDUCE`/`ABSTAIN` research overlay plus report. Repeat `--feature` for every feature in the preregistered schema. Minimum row/class/split gates remain explicit; insufficient evidence cannot become an active overlay. The command has no network or broker authority. Any automatic lifecycle progression is a separate durable governance operation that requires independently verified, content-addressed machine evidence.
 
 The dashboard is a loopback-only, read-only operator view. The installed watchdog health-checks `127.0.0.1:8765` and starts the hidden `alpaca_bot.live_dashboard` process when it is absent. Each request rebuilds its view from sanitized local runtime artifacts; it does not retain a startup-only snapshot. It renders the safety state, champion/challengers and failed gates, historical-capture classification/counts/hash, latest research metrics and cost scenarios, meta-dataset/meta-training state, replay/decision funnel, feed/session/freshness state when available, scheduler history, and reconciliation status. Missing evidence is shown as `UNKNOWN` or `NOT_RUN`. Local verification returned HTTP 200, but the dashboard is not an executor console and exposes no controls or order-entry action.
+
+The ladder, manifest, coverage, soak, and path-audit commands above are evidence and hygiene
+tools, not authorization. First ladder use is a reviewed dry run; only a separately reviewed
+repeat without `--dry-run` persists its immutable receipt. Soak and clock-skew evidence must come
+from a real retained runtime tree, and fixture manifests reject any altered input. The dashboard's
+Advancement evidence section reports verified receipt summaries, clock-skew observation age and
+breaches, and soak-report freshness without changing the GREEN/AMBER/RED lamp.
 
 The broker-neutral research scheduler mechanics can also be exercised safely:
 

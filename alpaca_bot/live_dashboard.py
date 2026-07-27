@@ -16,6 +16,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from .advancement_evidence import load_advancement_evidence
 from .cli import _status_payload
 from .dashboard import DashboardState, build_server
 from .dynamic_cohort_capture import (
@@ -805,6 +806,7 @@ def build_live_state(state_root: Path) -> DashboardState:
 
     def load() -> dict[str, object]:
         payload = _status_payload(root)
+        payload["advancement_evidence"] = load_advancement_evidence(root)
         market = _hybrid_market_projection(root)
         if market is not None:
             payload["market"] = dict(market)
