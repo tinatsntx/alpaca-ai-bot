@@ -28,6 +28,7 @@ from typing import Mapping, Sequence
 
 from .dashboard import DashboardState, build_server
 from .fixture_io import load_replay_fixture
+from .ladder_evidence import evaluate_and_record
 from .learning import AppendOnlyTrialRegistry, ResearchPlan, TrialSpec
 from .meta_dataset import FEATURE_SCHEMA as META_FEATURE_SCHEMA
 from .meta_dataset import build_meta_dataset
@@ -1111,6 +1112,27 @@ def _command_replay(args: argparse.Namespace) -> int:
     )
     payload["runtime_report"] = str(report)
     _emit(payload)
+    return 0
+
+
+def _command_ladder_evaluate(args: argparse.Namespace) -> int:
+    evaluated_at = (
+        datetime.now(UTC)
+        if args.evaluated_at is None
+        else _parse_utc(args.evaluated_at)
+    )
+    receipts_root = (
+        Path(args.receipts_root)
+        if args.receipts_root is not None
+        else Path(args.state_root) / "autonomy" / "ladder_receipts"
+    )
+    result = evaluate_and_record(
+        Path(args.evidence_root),
+        receipts_root=receipts_root,
+        now_utc=evaluated_at,
+        dry_run=args.dry_run,
+    )
+    _emit(result.to_dict())
     return 0
 
 
@@ -4618,6 +4640,22 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--fixture", required=True)
     replay.add_argument("--verify-determinism", action="store_true")
     replay.set_defaults(handler=_command_replay)
+
+    ladder = subparsers.add_parser(
+        "ladder-evaluate",
+        help="assemble durable session evidence and evaluate frozen Autonomy Ladder V1",
+    )
+    ladder.add_argument("--evidence-root", required=True)
+    ladder.add_argument("--receipts-root")
+    ladder.add_argument(
+        "--evaluated-at",
+        help=(
+            "injected UTC evaluation clock; retries must reuse the exact value "
+            "for byte-identical receipts"
+        ),
+    )
+    ladder.add_argument("--dry-run", action="store_true")
+    ladder.set_defaults(handler=_command_ladder_evaluate)
 
     research = subparsers.add_parser(
         "research", help="run one preregistered offline price/sentiment trial"

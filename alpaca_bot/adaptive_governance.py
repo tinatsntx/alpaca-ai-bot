@@ -585,6 +585,170 @@ class MachineEvidenceAuthority(Protocol):
         ...
 
 
+MACHINE_EVIDENCE_ACK_SCHEMA = "adaptive_governance_machine_evidence_ack_v1"
+MACHINE_EVIDENCE_ACK_TEXT = (
+    "ENABLE_CONTENT_ADDRESSED_MACHINE_EVIDENCE_REVERIFICATION_REPORT_ONLY"
+)
+
+
+class ContentAddressedMachineEvidenceAuthority:
+    """Independently re-verify report lineage from immutable local JSON bytes.
+
+    Construction requires a one-time, operator-authored acknowledgment whose
+    filename and internal digest bind the exact evidence root.  This phase is
+    intentionally report-only: successful verification returns a real
+    attestation, while ``automatic_advancement_enabled`` remains false.
+    """
+
+    authority_id = "content_addressed_machine_evidence_v1"
+    automatic_advancement_enabled = False
+
+    def __init__(self, evidence_root: Path, acknowledgment_path: Path) -> None:
+        self.evidence_root = Path(evidence_root).resolve()
+        self.acknowledgment_path = Path(acknowledgment_path).resolve()
+        self._verify_acknowledgment()
+
+    @staticmethod
+    def acknowledgment_unsigned(
+        evidence_root: Path, *, created_at_utc: datetime
+    ) -> dict[str, object]:
+        """Return the exact fields an operator must deliberately acknowledge."""
+
+        return {
+            "schema_version": MACHINE_EVIDENCE_ACK_SCHEMA,
+            "authority_id": ContentAddressedMachineEvidenceAuthority.authority_id,
+            "acknowledgment": MACHINE_EVIDENCE_ACK_TEXT,
+            "evidence_root": str(Path(evidence_root).resolve()),
+            "created_at_utc": _require_utc(
+                created_at_utc, "acknowledgment created_at_utc"
+            ),
+            "automatic_advancement": "HELD_SHADOW_ONLY",
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+        }
+
+    @classmethod
+    def acknowledgment_document(
+        cls, evidence_root: Path, *, created_at_utc: datetime
+    ) -> dict[str, object]:
+        """Return the exact content-addressed document for deliberate review."""
+
+        unsigned = cls.acknowledgment_unsigned(
+            evidence_root, created_at_utc=created_at_utc
+        )
+        normalized = json.loads(_canonical(unsigned))
+        assert isinstance(normalized, dict)
+        return {**normalized, "acknowledgment_sha256": _sha256(unsigned)}
+
+    def _verify_acknowledgment(self) -> None:
+        if (
+            not self.evidence_root.exists()
+            or not self.evidence_root.is_dir()
+            or self.evidence_root.is_symlink()
+        ):
+            raise EvidenceRejected("machine evidence root must be one real directory")
+        if (
+            not self.acknowledgment_path.is_file()
+            or self.acknowledgment_path.is_symlink()
+        ):
+            raise EvidenceRejected("machine evidence acknowledgment is missing")
+        try:
+            raw = self.acknowledgment_path.read_text(encoding="utf-8")
+            document = json.loads(raw, object_pairs_hook=_strict_object)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            raise EvidenceRejected(
+                "machine evidence acknowledgment is not strict JSON"
+            ) from exc
+        if not isinstance(document, dict):
+            raise EvidenceRejected("machine evidence acknowledgment must be an object")
+        expected = {
+            "schema_version",
+            "authority_id",
+            "acknowledgment",
+            "evidence_root",
+            "created_at_utc",
+            "automatic_advancement",
+            "live_money_authority",
+            "acknowledgment_sha256",
+        }
+        if set(document) != expected:
+            raise EvidenceRejected("machine evidence acknowledgment schema is not exact")
+        digest = document.get("acknowledgment_sha256")
+        unsigned = {
+            key: value
+            for key, value in document.items()
+            if key != "acknowledgment_sha256"
+        }
+        if (
+            document.get("schema_version") != MACHINE_EVIDENCE_ACK_SCHEMA
+            or document.get("authority_id") != self.authority_id
+            or document.get("acknowledgment") != MACHINE_EVIDENCE_ACK_TEXT
+            or document.get("evidence_root") != str(self.evidence_root)
+            or document.get("automatic_advancement") != "HELD_SHADOW_ONLY"
+            or document.get("live_money_authority") != LIVE_MONEY_AUTHORITY
+            or not isinstance(document.get("created_at_utc"), str)
+            or not isinstance(digest, str)
+            or not secrets.compare_digest(_sha256(unsigned), digest)
+            or self.acknowledgment_path.stem != digest
+        ):
+            raise EvidenceRejected(
+                "machine evidence acknowledgment content address is invalid"
+            )
+        _require_utc(
+            datetime.fromisoformat(str(document["created_at_utc"])),
+            "acknowledgment created_at_utc",
+        )
+
+    def _artifact_bytes(self, digest: str) -> bytes:
+        _require_sha256(digest, "lineage_sha256")
+        candidates = [
+            path
+            for path in self.evidence_root.rglob(f"{digest}.json")
+            if path.is_file()
+        ]
+        if len(candidates) != 1:
+            raise EvidenceRejected(
+                "machine evidence lineage has a missing or ambiguous artifact"
+            )
+        path = candidates[0]
+        if path.is_symlink():
+            raise EvidenceRejected("machine evidence links are forbidden")
+        try:
+            path.resolve().relative_to(self.evidence_root)
+        except ValueError as exc:
+            raise EvidenceRejected("machine evidence path escapes its root") from exc
+        raw = path.read_bytes()
+        if not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), digest):
+            raise EvidenceRejected("machine evidence artifact hash mismatch")
+        try:
+            parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            raise EvidenceRejected("machine evidence artifact is not strict JSON") from exc
+        if not isinstance(parsed, dict):
+            raise EvidenceRejected("machine evidence artifact must be an object")
+        return raw
+
+    def verify(
+        self, report: MachineEvidenceReport, *, now_utc: datetime
+    ) -> MachineEvidenceAttestation:
+        report.verify()
+        now = _require_utc(now_utc, "now_utc")
+        if not report.created_at_utc <= now <= report.valid_until_utc:
+            raise EvidenceRejected("machine evidence is stale or future-dated")
+        lineage = tuple(report.source_report_sha256s)
+        gates = tuple(report.gate_report_sha256s.values())
+        if len(lineage) != len(report.source_run_ids) or len(lineage) != len(
+            set(lineage)
+        ):
+            raise EvidenceRejected("machine evidence source lineage has a gap")
+        for digest in tuple(dict.fromkeys((*lineage, *gates))):
+            self._artifact_bytes(digest)
+        return MachineEvidenceAttestation.create(
+            report,
+            authority_id=self.authority_id,
+            attested_at_utc=now,
+        )
+
+
 class ResearchTrialOutcome(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
@@ -1445,6 +1609,18 @@ class AutomaticAdaptiveGovernance:
                         outcome = EvaluationOutcome.DEMOTED_TO_SHADOW
                     else:
                         outcome = EvaluationOutcome.HELD_INSUFFICIENT_EVIDENCE
+                elif (
+                    not health
+                    and attestation is not None
+                    and getattr(
+                        self._authority,
+                        "automatic_advancement_enabled",
+                        True,
+                    )
+                    is False
+                ):
+                    reasons = ("AUTOMATIC_ADVANCEMENT_HELD_SHADOW_ONLY",)
+                    outcome = EvaluationOutcome.HELD_INSUFFICIENT_EVIDENCE
                 else:
                     gate_failures = self._failed_gate_codes(report)
                     if gate_failures:

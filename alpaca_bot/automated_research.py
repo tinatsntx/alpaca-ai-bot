@@ -53,6 +53,7 @@ from .historical_capture import (
     STRATEGY_ID,
 )
 from .live_shadow import REGIME_FEATURE_VERSION, RELATIVE_VOLUME_FEATURE_VERSION
+from .ladder_evidence import report_only_nightly_hook
 from .path_identity import absolute_path, canonical_path, path_has_link_component
 from .research import load_research_report
 from .scalable_historical_capture import (
@@ -2293,9 +2294,13 @@ class AutomatedResearchCoordinator:
     ) -> PreparedResearchWorkflow:
         scheduled = _require_utc(scheduled_for_utc, "scheduled research slot")
         if workflow == "nightly":
-            inventory, capture_sha256 = self._acquire_latest_prior_session(
-                scheduled_for_utc=scheduled
-            )
+            try:
+                inventory, capture_sha256 = self._acquire_latest_prior_session(
+                    scheduled_for_utc=scheduled
+                )
+            except ResearchInputsUnavailable:
+                self._append_ladder_report_only(scheduled)
+                raise
             if not inventory.fixtures:
                 raise ResearchInputsUnavailable("NIGHTLY_VERIFIED_FIXTURES_MISSING")
             dataset_id = _dataset_id(inventory, scheduled)
@@ -2481,6 +2486,9 @@ class AutomatedResearchCoordinator:
             )
             if dataset.dataset_id != plan.dataset_id:
                 raise AutomatedResearchError("nightly finalized a different dataset")
+            self._append_ladder_report_only(
+                _require_utc(scheduled_for_utc, "nightly cutoff")
+            )
             evidence = {
                 "workflow_input_sha256": plan.input_sha256,
                 "dataset_sha256": dataset.dataset_sha256,
@@ -2569,6 +2577,17 @@ class AutomatedResearchCoordinator:
             evaluation_bundle_sha256=evaluation.bundle_sha256,
             evaluation_gate_result=evaluation.gate_result,
         )
+
+    def _append_ladder_report_only(self, evaluated_at_utc: datetime) -> None:
+        """Best-effort reporting must never change a nightly verdict or reason."""
+
+        try:
+            report_only_nightly_hook(
+                state_root=self.state_root,
+                evaluated_at_utc=evaluated_at_utc,
+            )
+        except Exception:
+            return
 
 
 __all__ = [
