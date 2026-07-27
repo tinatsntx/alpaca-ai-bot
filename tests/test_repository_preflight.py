@@ -74,6 +74,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/research/autonomy_ladder_v1_source_amendment-1d15314983587340d99fc5b4b9323fa91779a720a0ac7967907a4c7a59b8c737.json",
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-9d478fb9061c1bc79518503f493112250bfbddd0fa411a25ccacc760f4e350d2.json",
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3.json",
+            "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260727_r2-1efb8db7c60dd7a921a05748995bf8567a694d4c23b3cf022ea5ad907f43d66d.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
             "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
