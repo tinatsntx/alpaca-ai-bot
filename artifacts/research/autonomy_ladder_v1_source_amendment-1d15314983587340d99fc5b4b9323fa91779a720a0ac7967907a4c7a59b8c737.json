@@ -1,0 +1,64 @@
+{
+  "schema_version": "autonomy-ladder-v1-source-amendment-v1",
+  "manifest_id": "alpaca-adaptive-autonomy-ladder-v1-source-amendment-20260727-r1",
+  "status": "SEALED_ADDITIVE_DOCUMENT_BINDING_ONLY",
+  "approved_at_utc": "2026-07-27T17:40:32.2856756Z",
+  "approval_origin": "HUMAN_AUTHORIZED_SOURCE_BINDING_MINI_PHASE",
+  "reason": "BIND_THE_FINAL_REPOSITORY_OPERATING_CONTRACT_BYTES_WITHOUT_REWRITING_THE_FROZEN_AUTONOMY_LADDER_V1_MANIFEST_OR_POLICY",
+  "immutable_predecessor": {
+    "path": "artifacts/research/autonomy_ladder_v1_manifest-5b0ca59eb7d29de12c96ee0f3551f79ddff9bd126fe9a47c47d6ab235cf82f06.json",
+    "manifest_byte_sha256": "5b0ca59eb7d29de12c96ee0f3551f79ddff9bd126fe9a47c47d6ab235cf82f06",
+    "specification_sha256": "a3852292357bf921c410184092ff98bc8d2f8d1019a07f313bf69725ec3235cb"
+  },
+  "source_revision": {
+    "baseline_commit": "1c2f0b56a35050f8269861127f45494056abc44d",
+    "branch": "main",
+    "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+    "revision_identity": "BASELINE_COMMIT_PLUS_FINAL_OPERATING_CONTRACT_BYTE_HASH"
+  },
+  "authority": {
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "ladder_policy_changed": false,
+    "execution_authority_expanded": false,
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "broker_clients": 0,
+    "order_intents": 0,
+    "submissions": 0,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "runtime_github_authority": "NONE"
+  },
+  "replacements": [
+    {
+      "binding_group": "immutable_bindings",
+      "role": "REPOSITORY_OPERATING_CONTRACT",
+      "path": "AGENTS.md",
+      "prior_length_bytes": 7023,
+      "prior_sha256": "54b0d4a931939798bb26c00c2cf37628d3eda89be835b244d41763a89e64845d",
+      "effective_length_bytes": 7777,
+      "effective_sha256": "bb8987daa9c6271fcc9f99bf472e7270527393eb0827d7d529f897f455d55d8a",
+      "scope": "OPERATING_CONTRACT_DOCUMENT_ONLY_NO_LADDER_POLICY_RISK_STRATEGY_OR_EXECUTION_AUTHORITY_CHANGE"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt"
+    ]
+  },
+  "known_limitations": [
+    "THE_FROZEN_AUTONOMY_LADDER_V1_MANIFEST_AND_POLICY_REMAIN_BYTE_IDENTICAL",
+    "THIS_DOCUMENT_BINDING_AMENDMENT_DOES_NOT_CONSTITUTE_LADDER_ADVANCEMENT_EVIDENCE",
+    "NO_STRATEGY_EDGE_HAS_BEEN_ESTABLISHED"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "dd00f62cdd2dc69bc4a29d5f902f5b349382b196be83a61c66f3ad02f408ae1d",
+    "content_address": "sha256:dd00f62cdd2dc69bc4a29d5f902f5b349382b196be83a61c66f3ad02f408ae1d"
+  }
+}

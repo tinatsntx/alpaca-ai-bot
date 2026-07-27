@@ -5,6 +5,7 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 from alpaca_bot import autonomy_ladder
@@ -40,6 +41,26 @@ MANIFEST = (
     / "artifacts"
     / "research"
     / f"autonomy_ladder_v1_manifest-{MANIFEST_BYTE_SHA256}.json"
+)
+LADDER_SOURCE_AMENDMENT_BYTE_SHA256 = (
+    "1d15314983587340d99fc5b4b9323fa91779a720a0ac7967907a4c7a59b8c737"
+)
+LADDER_SOURCE_AMENDMENT_CONTENT_SHA256 = (
+    "dd00f62cdd2dc69bc4a29d5f902f5b349382b196be83a61c66f3ad02f408ae1d"
+)
+LADDER_SOURCE_AMENDMENT = (
+    ROOT
+    / "artifacts"
+    / "research"
+    / (
+        "autonomy_ladder_v1_source_amendment-"
+        f"{LADDER_SOURCE_AMENDMENT_BYTE_SHA256}.json"
+    )
+)
+LADDER_SOURCE_AMENDMENT_GLOB = "autonomy_ladder_v1_source_amendment-*.json"
+FINAL_OPERATING_CONTRACT_LENGTH_BYTES = 7777
+FINAL_OPERATING_CONTRACT_SHA256 = (
+    "bb8987daa9c6271fcc9f99bf472e7270527393eb0827d7d529f897f455d55d8a"
 )
 
 EXPECTED_BINDINGS = {
@@ -180,9 +201,66 @@ def canonical(value: object) -> bytes:
     ).encode("utf-8")
 
 
+def load_ladder_source_amendment(repository_root: Path) -> dict[str, object]:
+    directory = repository_root / "artifacts" / "research"
+    expected_path = directory / LADDER_SOURCE_AMENDMENT.name
+    candidates = sorted(directory.glob(LADDER_SOURCE_AMENDMENT_GLOB))
+    if candidates != [expected_path]:
+        raise ValueError("exactly one known ladder source amendment is required")
+    raw = expected_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != LADDER_SOURCE_AMENDMENT_BYTE_SHA256:
+        raise ValueError("ladder source amendment byte integrity did not verify")
+    document = json.loads(raw)
+    material = dict(document)
+    integrity = material.pop("integrity", None)
+    if not isinstance(integrity, dict):
+        raise ValueError("ladder source amendment integrity is required")
+    if (
+        hashlib.sha256(canonical(material)).hexdigest()
+        != LADDER_SOURCE_AMENDMENT_CONTENT_SHA256
+        or integrity.get("content_sha256") != LADDER_SOURCE_AMENDMENT_CONTENT_SHA256
+        or integrity.get("content_address")
+        != f"sha256:{LADDER_SOURCE_AMENDMENT_CONTENT_SHA256}"
+    ):
+        raise ValueError("ladder source amendment content integrity did not verify")
+    predecessor = document.get("immutable_predecessor")
+    if predecessor != {
+        "path": str(MANIFEST.relative_to(ROOT)).replace("\\", "/"),
+        "manifest_byte_sha256": MANIFEST_BYTE_SHA256,
+        "specification_sha256": SPECIFICATION_SHA256,
+    }:
+        raise ValueError("ladder source amendment predecessor did not verify")
+    if hashlib.sha256((repository_root / predecessor["path"]).read_bytes()).hexdigest() != MANIFEST_BYTE_SHA256:
+        raise ValueError("ladder source amendment predecessor bytes did not verify")
+    replacements = document.get("replacements")
+    if not isinstance(replacements, list) or len(replacements) != 1:
+        raise ValueError("ladder source amendment requires exactly one replacement")
+    replacement = replacements[0]
+    if not isinstance(replacement, dict) or replacement != {
+        "binding_group": "immutable_bindings",
+        "role": "REPOSITORY_OPERATING_CONTRACT",
+        "path": "AGENTS.md",
+        "prior_length_bytes": 7023,
+        "prior_sha256": EXPECTED_BINDINGS["AGENTS.md"],
+        "effective_length_bytes": FINAL_OPERATING_CONTRACT_LENGTH_BYTES,
+        "effective_sha256": FINAL_OPERATING_CONTRACT_SHA256,
+        "scope": "OPERATING_CONTRACT_DOCUMENT_ONLY_NO_LADDER_POLICY_RISK_STRATEGY_OR_EXECUTION_AUTHORITY_CHANGE",
+    }:
+        raise ValueError("ladder source amendment replacement did not verify")
+    final_bytes = (repository_root / replacement["path"]).read_bytes()
+    if (
+        len(final_bytes) != FINAL_OPERATING_CONTRACT_LENGTH_BYTES
+        or hashlib.sha256(final_bytes).hexdigest()
+        != FINAL_OPERATING_CONTRACT_SHA256
+    ):
+        raise ValueError("ladder source amendment effective bytes did not verify")
+    return document
+
+
 class AutonomyLadderManifestTests(unittest.TestCase):
     def setUp(self) -> None:
         self.document = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.source_amendment = load_ladder_source_amendment(ROOT)
 
     def test_exactly_one_manifest_has_exact_byte_content_address(self) -> None:
         candidates = sorted(
@@ -217,11 +295,105 @@ class AutonomyLadderManifestTests(unittest.TestCase):
             EXPECTED_BINDINGS,
             {path: item["sha256"] for path, item in bindings.items()},
         )
+        replacement = self.source_amendment["replacements"][0]
         for path, expected in EXPECTED_BINDINGS.items():
             with self.subTest(path=path):
                 raw = (ROOT / path).read_bytes()
-                self.assertEqual(expected, hashlib.sha256(raw).hexdigest())
-                self.assertEqual(len(raw), bindings[path]["length_bytes"])
+                if path == replacement["path"]:
+                    self.assertEqual(expected, replacement["prior_sha256"])
+                    self.assertEqual(
+                        bindings[path]["length_bytes"],
+                        replacement["prior_length_bytes"],
+                    )
+                    self.assertEqual(
+                        FINAL_OPERATING_CONTRACT_SHA256,
+                        hashlib.sha256(raw).hexdigest(),
+                    )
+                    self.assertEqual(
+                        FINAL_OPERATING_CONTRACT_LENGTH_BYTES, len(raw)
+                    )
+                else:
+                    self.assertEqual(expected, hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(len(raw), bindings[path]["length_bytes"])
+
+    def test_source_amendment_is_content_addressed_and_cannot_expand_authority(
+        self,
+    ) -> None:
+        raw = LADDER_SOURCE_AMENDMENT.read_bytes()
+        self.assertEqual(
+            LADDER_SOURCE_AMENDMENT_BYTE_SHA256,
+            hashlib.sha256(raw).hexdigest(),
+        )
+        material = dict(self.source_amendment)
+        integrity = material.pop("integrity")
+        self.assertEqual(
+            LADDER_SOURCE_AMENDMENT_CONTENT_SHA256,
+            hashlib.sha256(canonical(material)).hexdigest(),
+        )
+        self.assertEqual(
+            LADDER_SOURCE_AMENDMENT_CONTENT_SHA256,
+            integrity["content_sha256"],
+        )
+        self.assertEqual(
+            f"sha256:{LADDER_SOURCE_AMENDMENT_CONTENT_SHA256}",
+            integrity["content_address"],
+        )
+        self.assertEqual(
+            {
+                "path": str(MANIFEST.relative_to(ROOT)).replace("\\", "/"),
+                "manifest_byte_sha256": MANIFEST_BYTE_SHA256,
+                "specification_sha256": SPECIFICATION_SHA256,
+            },
+            self.source_amendment["immutable_predecessor"],
+        )
+        authority = self.source_amendment["authority"]
+        self.assertFalse(authority["strategy_parameters_changed"])
+        self.assertFalse(authority["risk_policy_changed"])
+        self.assertFalse(authority["ladder_policy_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual("NO_TRADE", authority["adaptive_champion"])
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual(0, authority["broker_clients"])
+        self.assertEqual(0, authority["order_intents"])
+        self.assertEqual(0, authority["submissions"])
+        self.assertEqual("STRUCTURALLY_FORBIDDEN", authority["live_money_execution"])
+        self.assertEqual("NONE", authority["runtime_github_authority"])
+        self.assertIn(
+            f"!{LADDER_SOURCE_AMENDMENT.relative_to(ROOT).as_posix()}",
+            (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines(),
+        )
+
+    def _copy_ladder_source_amendment_fixture(self, repository_root: Path) -> Path:
+        for source in (MANIFEST, LADDER_SOURCE_AMENDMENT, ROOT / "AGENTS.md"):
+            destination = repository_root / source.relative_to(ROOT)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+        return repository_root / LADDER_SOURCE_AMENDMENT.relative_to(ROOT)
+
+    def test_source_amendment_rejects_byte_tamper(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository_root = Path(temporary)
+            amendment = self._copy_ladder_source_amendment_fixture(repository_root)
+            amendment.write_bytes(amendment.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "byte integrity"):
+                load_ladder_source_amendment(repository_root)
+
+    def test_source_amendment_rejects_missing_or_ambiguous_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository_root = Path(temporary)
+            amendment = self._copy_ladder_source_amendment_fixture(repository_root)
+            amendment.unlink()
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                load_ladder_source_amendment(repository_root)
+        with tempfile.TemporaryDirectory() as temporary:
+            repository_root = Path(temporary)
+            amendment = self._copy_ladder_source_amendment_fixture(repository_root)
+            duplicate = amendment.with_name(
+                "autonomy_ladder_v1_source_amendment-" + "0" * 64 + ".json"
+            )
+            duplicate.write_bytes(amendment.read_bytes())
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                load_ladder_source_amendment(repository_root)
 
     def test_frozen_approval_baseline_and_evaluator_hash_are_exact(self) -> None:
         registration = self.document["registration"]

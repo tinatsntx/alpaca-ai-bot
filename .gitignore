@@ -119,6 +119,7 @@ artifacts/**
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-*.json
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-*.json
 !artifacts/research/autonomy_ladder_v1_manifest-*.json
+!artifacts/research/autonomy_ladder_v1_source_amendment-1d15314983587340d99fc5b4b9323fa91779a720a0ac7967907a4c7a59b8c737.json
 reports/private/
 models/runtime/
 
