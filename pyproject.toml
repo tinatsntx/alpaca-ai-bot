@@ -21,12 +21,21 @@ aab4 = "alpaca_bot.cli:main"
 [tool.setuptools.packages.find]
 include = ["alpaca_bot*"]
 
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "PLE"]
+
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
+# Ratchet only modules that pass independently. Add a module after its direct
+# check is clean; retain failures outside this list until they are corrected.
 include = [
   "alpaca_bot/percent_equity_risk.py",
   "alpaca_bot/production_risk.py",
+  "alpaca_bot/production_session_engine.py",
   "alpaca_bot/static_guard.py",
   "alpaca_bot/dynamic_market_data_adapter.py",
   "alpaca_bot/dynamic_cohort_capture.py",
@@ -34,6 +43,11 @@ include = [
   "alpaca_bot/dynamic_watchlist_runtime.py",
   "alpaca_bot/dynamic_watchlist_shadow.py",
   "alpaca_bot/dynamic_provider_scanner.py",
+  "alpaca_bot/autonomy.py",
+  "alpaca_bot/autonomy_service.py",
+  "alpaca_bot/evaluation_bundle.py",
+  "alpaca_bot/path_identity.py",
+  "alpaca_bot/status_monitor.py",
   "tools/check_lock_consistency.py",
   "tools/offline_test_runner.py",
   "tools/repository_preflight.py",

@@ -12,7 +12,15 @@ import tomllib
 
 EXACT_PIN = re.compile(r"^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==[^\s;]+$")
 CI_ONLY_PACKAGES = frozenset(
-    {"nodeenv", "nodejs-wheel-binaries", "pyright", "ruff", "setuptools"}
+    {
+        # coverage is an offline CI gate; it is not required by the runtime.
+        "coverage",
+        "nodeenv",
+        "nodejs-wheel-binaries",
+        "pyright",
+        "ruff",
+        "setuptools",
+    }
 )
 
 

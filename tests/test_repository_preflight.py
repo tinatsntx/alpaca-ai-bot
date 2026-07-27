@@ -103,8 +103,9 @@ class RepositoryPreflightTests(unittest.TestCase):
     def test_secret_shape_reports_only_path_rule_and_line(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            token_prefix = "token=sk-"
             (root / "bad.txt").write_text(
-                "token=sk-" "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
+                token_prefix + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
             )
             report = scan_repository(root)
         self.assertEqual("FAILED", report["status"])

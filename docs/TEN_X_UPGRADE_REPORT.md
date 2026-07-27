@@ -1,5 +1,14 @@
 # 10x runtime upgrade report
 
+## Status addendum 2026-07-27
+
+The calibrated table below is retained as the historical pre-July-24 snapshot. Current runtime
+state is **`DETERMINISTIC_CANARY_READY`**: an active session-worker lifecycle and completed
+autonomous sessions were observed from 2026-07-24 through 2026-07-27. This corrects the stale
+`READ_ONLY_PREFLIGHT` / inactive-worker description only. Adaptive-model authority remains
+**`SHADOW_ONLY`**, the adaptive champion remains **`NO_TRADE`**, strategy evidence remains
+**`NO_EDGE_CLAIM`**, and live-money execution remains **`STRUCTURALLY_FORBIDDEN`**.
+
 ## Calibrated status
 
 | Status | Current evidence |

@@ -17,7 +17,7 @@ class LockConsistencyTests(unittest.TestCase):
         ci_locked: str | None = None,
     ) -> None:
         (root / "pyproject.toml").write_text(
-            "[project]\n" f'dependencies = ["{dependency}"]\n',
+            f'[project]\ndependencies = ["{dependency}"]\n',
             encoding="utf-8",
         )
         (root / "requirements.lock").write_text(
