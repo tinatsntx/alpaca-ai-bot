@@ -434,6 +434,21 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual(RED, status.lamp)
         self.assertIn("RECONCILIATION_", status.reason_code)
 
+    def test_hard_fail_fields_never_render_green(self) -> None:
+        for path, value in (
+            (("operator_view", "safety", "kill_switch"), True),
+            (("autonomy", "status"), "TAMPERED_FAIL_CLOSED"),
+            (("operator_view", "reconciliation", "status"), "STARTUP_RECONCILIATION_MISMATCH"),
+        ):
+            with self.subTest(path=path):
+                document = payload()
+                selected = document
+                for key in path[:-1]:
+                    selected = selected[key]  # type: ignore[index]
+                selected[path[-1]] = value  # type: ignore[index]
+                status = project_compact_status(document, now_utc=NOW)
+                self.assertNotEqual(GREEN, status.lamp)
+
     def test_refresh_hysteresis_retains_then_rejects_last_good(self) -> None:
         good = project_compact_status(payload(), now_utc=NOW)
 
