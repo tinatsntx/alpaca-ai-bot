@@ -27,6 +27,7 @@ from alpaca_bot.evaluation_bundle import (
     RANDOM_SEED_COUNT,
     REQUIRED_SENSITIVITY_PARAMETERS,
     RegisteredParameterVariant,
+    V2_EVALUATION_ARM_ID,
     _buy_hold_signal,
     _decision_row,
     _first_mark,
@@ -742,7 +743,15 @@ class EvaluationBundleTests(unittest.TestCase):
             second = build_evaluation_bundle((loaded,))
 
             self.assertEqual(first.bundle_sha256, second.bundle_sha256)
-            self.assertEqual(20, len(first.arm_evaluations))
+            self.assertEqual(24, len(first.arm_evaluations))
+            self.assertEqual(
+                tuple(SCENARIOS),
+                tuple(
+                    item.scenario_id
+                    for item in first.arm_evaluations
+                    if item.evaluation_arm_id == V2_EVALUATION_ARM_ID
+                ),
+            )
             self.assertEqual(tuple(SCENARIOS), tuple(
                 item.scenario_id for item in first.random_distributions
             ))
@@ -779,6 +788,7 @@ class EvaluationBundleTests(unittest.TestCase):
                     NO_TRADE_ARM_ID,
                     BUY_HOLD_ARM_ID,
                     PRICE_ONLY_EVALUATION_ARM_ID,
+                    V2_EVALUATION_ARM_ID,
                     MEAN_REVERSION_ARM_ID,
                 },
                 arm_ids,

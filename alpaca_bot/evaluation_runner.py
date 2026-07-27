@@ -108,6 +108,8 @@ _EVALUATOR_SOURCE_FILENAMES = (
     "strategy.py",
     "strategy_edge.py",
     "strategy_evaluation.py",
+    "strategy_v2_candidate.py",
+    "strategy_v2_research.py",
 )
 
 

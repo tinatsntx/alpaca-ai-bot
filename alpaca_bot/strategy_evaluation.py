@@ -18,6 +18,12 @@ from .strategy import (
     PriceOnlyOpeningRangeStrategy,
     StrategyContext,
 )
+from .strategy_v2_candidate import (
+    MODEL_ID as V2_MODEL_ID,
+    STRATEGY_ID as V2_STRATEGY_ID,
+    STRATEGY_VERSION as V2_STRATEGY_VERSION,
+    default_strategy_v2,
+)
 
 
 CONTEXT_STRATEGY_ID = "ORB_30M_EXPIRY_5M_V1"
@@ -26,6 +32,7 @@ CONTEXT_MODEL_ID = "CONTEXT_GATED_ORB_FROZEN_V1"
 CONTEXT_EVALUATION_ARM_ID = "CONTEXT_GATED_ORB_FROZEN_V1"
 PRICE_ONLY_MODEL_ID = "PRICE_ONLY_CONTROL_V1"
 PRICE_ONLY_EVALUATION_ARM_ID = "PRICE_ONLY_ORB_30M_EXPIRY_5M_BASELINE_V1"
+V2_EVALUATION_ARM_ID = "ORB_ATR_EXIT_V2_RESEARCH_ARM"
 
 
 class StrategyParityError(ValueError):
@@ -182,6 +189,31 @@ def evaluate_price_only_arm(
     )
 
 
+def evaluate_v2_candidate_arm(
+    loaded: LoadedReplay, scenario: ExecutionScenario
+) -> StrategyArmReplay:
+    """Evaluate the preregistered V2 candidate with no selection authority."""
+
+    context_strategy = _require_frozen_context_source(loaded)
+    strategy = default_strategy_v2(
+        expected_feed=context_strategy.config.expected_feed,
+        calendar=context_strategy.calendar,
+        universe=context_strategy.config.universe,
+    )
+    if (
+        strategy.config.strategy_id != V2_STRATEGY_ID
+        or strategy.config.strategy_version != V2_STRATEGY_VERSION
+    ):
+        raise StrategyParityError("Strategy V2 preregistration identity changed")
+    return _evaluate_arm(
+        loaded,
+        scenario,
+        strategy=strategy,
+        evaluation_arm_id=V2_EVALUATION_ARM_ID,
+        model_id=V2_MODEL_ID,
+    )
+
+
 def require_arm_identity_parity(
     reference: StrategyArmIdentity, observed: StrategyArmIdentity
 ) -> None:
@@ -200,11 +232,16 @@ __all__ = [
     "CONTEXT_STRATEGY_VERSION",
     "PRICE_ONLY_EVALUATION_ARM_ID",
     "PRICE_ONLY_MODEL_ID",
+    "V2_EVALUATION_ARM_ID",
+    "V2_MODEL_ID",
+    "V2_STRATEGY_ID",
+    "V2_STRATEGY_VERSION",
     "StrategyArmIdentity",
     "StrategyArmReplay",
     "StrategyParityError",
     "candidate_opportunity_sha256",
     "evaluate_context_arm",
     "evaluate_price_only_arm",
+    "evaluate_v2_candidate_arm",
     "require_arm_identity_parity",
 ]

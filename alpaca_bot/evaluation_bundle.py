@@ -36,6 +36,7 @@ from .strategy import (
     StrategyContext,
     derive_causal_features,
 )
+from .strategy_v2_candidate import default_strategy_v2
 from .strategy_edge import (
     DecisionAction,
     DecisionRow,
@@ -55,11 +56,14 @@ from .strategy_evaluation import (
     CONTEXT_EVALUATION_ARM_ID,
     CONTEXT_STRATEGY_ID,
     PRICE_ONLY_EVALUATION_ARM_ID,
+    V2_EVALUATION_ARM_ID,
+    V2_STRATEGY_ID,
     StrategyArmIdentity,
     StrategyArmReplay,
     candidate_opportunity_sha256,
     evaluate_context_arm,
     evaluate_price_only_arm,
+    evaluate_v2_candidate_arm,
     require_arm_identity_parity,
 )
 
@@ -553,6 +557,7 @@ class EvaluationBundle:
                 NO_TRADE_ARM_ID,
                 BUY_HOLD_ARM_ID,
                 PRICE_ONLY_EVALUATION_ARM_ID,
+                V2_EVALUATION_ARM_ID,
                 MEAN_REVERSION_ARM_ID,
             )
             for scenario in SCENARIOS
@@ -3109,20 +3114,27 @@ def build_evaluation_bundle(
     policies = _scenario_policies(protocol)
     context_arms: list[StrategyArmReplay] = []
     parent_arms: list[StrategyArmReplay] = []
+    v2_arms: list[StrategyArmReplay] = []
     journals: list[str] = []
     parity_verified = True
     transport_config_hashes: list[str] = []
     population_config_hashes: set[str] = set()
+    v2_config_hashes: set[str] = set()
     for loaded in sessions:
         context_reference = evaluate_context_arm(loaded, BASE)
         parent_reference = evaluate_price_only_arm(loaded, BASE)
+        v2_reference = evaluate_v2_candidate_arm(loaded, BASE)
         if (
             context_reference.identity.journal_sha256
             != parent_reference.identity.journal_sha256
+            or context_reference.identity.journal_sha256
+            != v2_reference.identity.journal_sha256
             or context_reference.identity.source_config_sha256
             != parent_reference.identity.source_config_sha256
+            or context_reference.identity.source_config_sha256
+            != v2_reference.identity.source_config_sha256
         ):
-            raise EvaluationBundleError("context and price-only arms differ in source journal")
+            raise EvaluationBundleError("strategy arms differ in immutable source journal")
         for scenario in SCENARIOS.values():
             require_arm_identity_parity(
                 context_reference.identity,
@@ -3132,8 +3144,13 @@ def build_evaluation_bundle(
                 parent_reference.identity,
                 evaluate_price_only_arm(loaded, scenario).identity,
             )
+            require_arm_identity_parity(
+                v2_reference.identity,
+                evaluate_v2_candidate_arm(loaded, scenario).identity,
+            )
         context_arms.append(context_reference)
         parent_arms.append(parent_reference)
+        v2_arms.append(v2_reference)
         journals.append(context_reference.identity.journal_sha256)
         transport_config_hashes.append(context_reference.identity.strategy_config_sha256)
         population_config_hashes.add(
@@ -3142,11 +3159,26 @@ def build_evaluation_bundle(
                 active_symbol=_active_symbol(loaded),
             )
         )
+        v2_config_hashes.add(
+            _normalized_population_config_sha256(
+                default_strategy_v2(
+                    expected_feed=loaded.engine.strategy.config.expected_feed,
+                    calendar=loaded.engine.strategy.calendar,
+                    universe=loaded.engine.strategy.config.universe,
+                ).config,
+                active_symbol=_active_symbol(loaded),
+            )
+        )
     if len(population_config_hashes) != 1:
         raise EvaluationBundleError(
             "non-universe frozen strategy parameters differ across the evaluation population"
         )
     population_config_hash = next(iter(population_config_hashes))
+    if len(v2_config_hashes) != 1:
+        raise EvaluationBundleError(
+            "Strategy V2 preregistered parameters differ across the population"
+        )
+    v2_config_hash = next(iter(v2_config_hashes))
 
     dataset_sha256 = canonical_sha256(
         {
@@ -3154,6 +3186,7 @@ def build_evaluation_bundle(
             "journal_sha256s": tuple(journals),
             "population_strategy_config_sha256": population_config_hash,
             "transport_strategy_config_sha256s": tuple(transport_config_hashes),
+            "v2_strategy_config_sha256": v2_config_hash,
             "normalized_universe": FROZEN_RESEARCH_UNIVERSE,
             "criteria_sha256": criteria_hash,
             "protocol_sha256": protocol_hash,
@@ -3172,6 +3205,13 @@ def build_evaluation_bundle(
             population_config_hash,
         )
         for loaded, arm in zip(sessions, parent_arms, strict=True)
+    )
+    v2_signals = tuple(
+        _with_population_parameter_hash(
+            _signal_from_strategy_arm(loaded, arm, required_baseline_id=None),
+            v2_config_hash,
+        )
+        for loaded, arm in zip(sessions, v2_arms, strict=True)
     )
     buy_hold_signals = tuple(_buy_hold_signal(loaded) for loaded in sessions)
     mean_reversion_results = tuple(
@@ -3196,6 +3236,14 @@ def build_evaluation_bundle(
             "price_only_no_qualifying_candidate",
         )
         for loaded, arm in zip(sessions, parent_arms, strict=True)
+    )
+    v2_no_trade_reasons = tuple(
+        _strategy_arm_no_trade_reason(
+            loaded,
+            arm,
+            "v2_no_qualifying_candidate",
+        )
+        for loaded, arm in zip(sessions, v2_arms, strict=True)
     )
     no_trade_signals: tuple[None, ...] = tuple(None for _ in sessions)
     center_config_hash = population_config_hash
@@ -3248,6 +3296,14 @@ def build_evaluation_bundle(
             parent_signals,
             population_config_hash,
             price_only_no_trade_reasons,
+        ),
+        (
+            V2_EVALUATION_ARM_ID,
+            None,
+            V2_STRATEGY_ID,
+            v2_signals,
+            v2_config_hash,
+            v2_no_trade_reasons,
         ),
         (
             MEAN_REVERSION_ARM_ID,
@@ -3367,6 +3423,7 @@ def build_evaluation_bundle(
         "random_seed_results_are_retained_as_a_full_distribution_not_selected",
         "random_matched_hold_gate_not_evaluable_until_realized_candidate_holding_vector_is_bound",
         "sensitivity_trials_are_diagnostic_and_cannot_replace_frozen_v1",
+        "v2_candidate_is_research_only_and_has_no_order_authority",
         "parameter_sensitivity_gate_not_evaluable_until_bundle_verifies_lifetime_ledger_bytes",
         "cross_path_parity_executor_isolation_and_shadow_safety_evidence_not_supplied",
         "baseline_implementation_status_artifact_not_supplied",
@@ -3437,6 +3494,7 @@ __all__ = [
     "RandomScenarioDistribution",
     "RandomSeedEvaluation",
     "PRICE_ONLY_EVALUATION_ARM_ID",
+    "V2_EVALUATION_ARM_ID",
     "RegisteredParameterVariant",
     "SCHEMA_VERSION",
     "build_evaluation_bundle",
