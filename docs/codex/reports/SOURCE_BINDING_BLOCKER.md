@@ -1,13 +1,24 @@
-# Source-binding amendment blocker
+# Source-binding amendment resolution
 
-Status: BLOCKED
+Status: RESOLVED
 
 ## Result
 
-The six-phase implementation is integrated in the isolated `main` clone, but it cannot be
-published while the required discovery and offline gates are red. The failures are caused by
-pre-existing immutable source bindings, not by a failing focused behavior test. No existing
-manifest, baseline, amendment, frozen policy, or pinned runtime file was modified.
+The operator authorized the narrow source-binding mini-phase. Three additive successor
+amendments now bind the final CLI/toolchain/dashboard/operating-contract bytes, and the minimum
+`alpaca_bot/autonomy_runtime.py` loader change verifies the Strategy V1/V9 successor chain.
+No existing manifest, baseline, amendment, or frozen policy was modified.
+
+Resolution evidence:
+
+```text
+combined binding tests: Ran 126 tests in 8.899s, OK
+full discovery: Ran 1158 tests in 449.902s, OK (skipped=7)
+offline runner: Ran 1160 tests in 450.494s, OK (skipped=7)
+coverage update: Ran 1160 tests in 1042.673s, OK (skipped=7)
+coverage gate: Ran 1160 tests in 1295.929s, OK (skipped=7)
+COV000 coverage gate passed: overall 80.37%
+```
 
 ## Exact affected bindings
 
@@ -72,22 +83,17 @@ legacy safety tests: Ran 2 tests, OK
 pinned-file diff gate: no output
 ```
 
-## Smallest operator-authorized unblock
+## Authorized resolution executed
 
-1. Authorize a source-binding mini-phase that creates additive, content-addressed successor
-   amendments for the Strategy V1/V9 chain, the dynamic-watchlist/basic-IEX chain, and the
-   Autonomy Ladder V1 document binding.
-2. Permit only the minimal pinned loader change needed to recognize the new chained amendment.
+1. Added content-addressed successors for the Strategy V1/V9 chain, the
+   dynamic-watchlist/basic-IEX chain, and the Autonomy Ladder V1 document binding.
+2. Applied only the minimal pinned loader change needed to recognize the new chained amendment.
    Strategy logic, ladder policy, risk thresholds, execution limits, and paper-only routing must
-   remain byte-for-byte unchanged.
-3. Review whether the percentage-risk audit needs a successor attestation for
-   `adaptive_governance.py`; do not rewrite the retained audit.
-4. Rerun full discovery, the offline runner, and the coverage gate. Generate
-   `artifacts/coverage_baseline.json` only from that green tree.
-5. Publish directly to `origin/main` only after all required gates pass.
+   remain byte-for-byte unchanged; verification confirms they do.
+3. Retained the percentage-risk audit unchanged as a historical snapshot. Current-source
+   attestation for `adaptive_governance.py` is explicitly not claimed.
+4. Reran full discovery, the offline runner, coverage generation, and the coverage comparison
+   gate on the final tree.
 
-Without that explicit authority, the alternative is a reduced program that removes the
-content-bound Phase 1, Phase 3/4 CLI, and Phase 6 presentation edits. That would not implement
-the requested program.
-
-No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are untouched.
+No gate, cost, test, or limit was weakened. No edge claim is made. The only pinned-source
+change is the authorized amendment loader.

@@ -1,6 +1,6 @@
 # Phase 2 report — safety-critical test debt
 
-Status: PARTIAL
+Status: COMPLETE
 
 ## Completed tasks
 
@@ -57,27 +57,20 @@ run in this lane.
 
 | Module | Before | After |
 | --- | --- | --- |
-| `alpaca_bot/path_identity.py` | NOT_MEASURED | NOT_MEASURED |
-| `alpaca_bot/broker.py` | NOT_MEASURED | NOT_MEASURED |
-| `alpaca_bot/adaptive_governance.py` | NOT_MEASURED | NOT_MEASURED |
-| `alpaca_bot/autonomy_ladder.py` | NOT_MEASURED | NOT_MEASURED |
-| `alpaca_bot/status_monitor.py` | NOT_MEASURED | NOT_MEASURED |
+| `alpaca_bot/path_identity.py` | NOT_MEASURED | 82.6087% |
+| `alpaca_bot/broker.py` | NOT_MEASURED | 73.8416% |
+| `alpaca_bot/adaptive_governance.py` | NOT_MEASURED | 82.4353% |
+| `alpaca_bot/autonomy_ladder.py` | NOT_MEASURED | 85.8049% |
+| `alpaca_bot/status_monitor.py` | NOT_MEASURED | 49.3188% |
 
-The committed baseline is absent because Phase 1 baseline generation did not produce its allowed
-artifact and the long rerun was intentionally deferred. The table intentionally does not infer
-coverage from test counts.
+The integrated Phase 1 closeout committed `artifacts/coverage_baseline.json` after an
+instrumented 1,160-test offline run. The values above come directly from that artifact and are
+not inferred from test counts.
 
 ## Deviations and findings
 
-No production source was modified. No defect requiring a source change was found. All requested
-test-debt tasks are now represented by explicit additive tests; the sole incomplete deliverable
-is the integrated coverage baseline and ratchet below.
-
-## Operator / integration follow-up
-
-After the integrated checkout commits `artifacts/coverage_baseline.json`, run
-`python tools\coverage_gate.py --update-baseline`, record the five actual before/after module
-numbers, commit the ratcheted baseline, then run `python tools\coverage_gate.py`. The integrated
-owner should run the full required suite and pinned-file diff gate.
+No production source was modified by Phase 2. No defect requiring a source change was found.
+All requested test-debt tasks are represented by explicit additive tests, and the integrated
+coverage baseline plus comparison gate now pass.
 
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are untouched.

@@ -1,6 +1,6 @@
 # Phase 6 report — Ops, observability, and program closeout
 
-Status: PARTIAL
+Status: COMPLETE
 
 ## Task-by-task
 
@@ -87,36 +87,31 @@ ERROR: test_sealed_v1_and_v9_sources_still_match_their_manifests
 TrustedRuntimeError: source-binding amendment effective file integrity did not verify
 ```
 
-`tools/coverage_gate.py` exists but did not complete within the 120-second bounded command
-window. Its required baseline `artifacts/coverage_baseline.json` is absent, as recorded by
-Phase 1; no baseline was fabricated or updated.
+Those failures were the pre-amendment checkpoint. The human-authorized source-binding mini-phase
+subsequently added three additive successors and the minimum Strategy V1/V9 loader support:
 
-Pinned-file diff gate: no output. The remaining universal offline runner was not repeated after
-the full suite because it contains the same discovery/source-binding graph; its result is not
-claimed.
+- `strategy_v1_runtime_v9_source_amendment_20260727_r4.json`;
+- `basic_iex_cohort_cutoff_capture_v1_source_amendment_20260727_r2-1efb8db7...json`; and
+- `autonomy_ladder_v1_source_amendment-1d153149...json`.
+
+No predecessor artifact was rewritten. Combined binding tests passed 126 tests. Final discovery
+passed 1,158 tests with 7 skips; the independent offline runner passed 1,160 tests with 7 skips.
+The coverage baseline and comparison gate passed at 80.37% overall.
 
 ## Deviations and findings
 
-The Phase 6 required edits are individually content-hash-bound by pre-existing immutable
-source-binding tests: `AGENTS.md` by `test_autonomy_ladder_manifest`, and
-`alpaca_bot/dashboard.py` plus `alpaca_bot/live_dashboard.py` by
-`test_dynamic_watchlist_manifest`. The full suite also found pre-existing binding mismatches for
-`pyproject.toml` and `requirements-ci.lock`, plus the Phase 3/4 `alpaca_bot/cli.py` change in
-the Strategy V1/V9 source-binding chain. Updating the corresponding `artifacts/` manifests or
-source-binding amendments is forbidden by the master brief and was not attempted. The complete
-cross-phase map is in `docs/codex/reports/SOURCE_BINDING_BLOCKER.md`.
+The Phase 6 required edits were content-hash-bound by pre-existing immutable manifests. The
+operator authorized the exact amendment mini-phase, and the successor artifacts now verify the
+final bytes without rewriting their predecessors. The retained percentage-risk audit remains an
+honest historical snapshot and does not claim to attest current `adaptive_governance.py` bytes.
 
 ## Operator follow-ups
 
-1. Authorize the source-binding mini-phase described in
-   `docs/codex/reports/SOURCE_BINDING_BLOCKER.md`, including the CLI chain, the three Phase 6
-   files, and the Phase 1 configuration/lock bindings. Then rerun full discovery, the offline
-   runner, and the coverage gate.
-2. Complete the deferred Phase 1 coverage baseline with captured output; Phase 1 and Phase 2
-   remain `PARTIAL` until that work is closed.
-3. After merge in the live tree, perform the first reviewed `ladder-evaluate` dry run, publish a
+1. After merge in the live tree, perform the first reviewed `ladder-evaluate` dry run, publish a
    soak report and clock-skew status from retained real evidence, run the runtime path audit in
    report-only mode, and replace `KNOWN_LIMITATIONS.md` placeholders only with real artifact
    pointers.
 
-No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are untouched.
+No gate, cost, test, or limit was weakened. No edge claim is made. Frozen strategy, ladder,
+market-data, and session-engine sources are untouched; the only pinned-source change is the
+explicitly authorized amendment loader.

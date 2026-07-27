@@ -1,6 +1,6 @@
 # Phase 1 report — toolchain, CI truth, doc integrity
 
-Status: PARTIAL
+Status: COMPLETE
 
 ## Completed tasks
 
@@ -97,25 +97,31 @@ All checks passed!
 0 errors, 0 warnings, 0 informations
 ```
 
-The remaining universal commands were not re-run in this partial lane checkpoint; the starting
+The remaining universal commands were not re-run in the original lane checkpoint; the starting
 baseline recorded them green before Phase 1. The pinned-file diff gate remained empty for this
 phase because no `alpaca_bot/` source file was modified.
 
-## Deviation and findings
+## Integration closeout
 
-`tools/coverage_gate.py --update-baseline` ran the full offline suite under coverage but did not
-produce `artifacts/coverage_baseline.json`; its initial diagnostic output was not retained.
-Per operator direction, the long command was not retried. Therefore the baseline file, the
-baseline comparison pass, and the Phase 1 coverage-gate completion condition remain incomplete.
+The authorized integration run completed the deferred coverage work on the final green tree:
 
-Wheel hashes remain deferred because regenerating them requires network access. The `B` and `UP`
-families remain deferred for the bounded reasons above.
+```text
+python tools/coverage_gate.py --root . --update-baseline
+Ran 1160 tests in 1042.673s
+OK (skipped=7)
+COV000 baseline updated: artifacts\coverage_baseline.json
 
-## Operator / integration follow-up
+python tools/coverage_gate.py --root .
+Ran 1160 tests in 1295.929s
+OK (skipped=7)
+COV000 coverage gate passed: overall 80.37%
+```
 
-Run `python tools\coverage_gate.py --update-baseline` with captured stdout/stderr, inspect any
-failure, commit the resulting `artifacts/coverage_baseline.json`, then run
-`python tools\coverage_gate.py` against that committed baseline. The integrated owner should
-also run the full universal suite after Phase 2 merges.
+The committed schema-v1 baseline measures 66 modules at 80.3685% overall. Full discovery,
+the independent offline runner, and every universal fast gate also passed on the integrated
+tree. Wheel hashes remain outside this phase because regenerating them requires a separately
+networked lock workflow. The bounded `B` and `UP` Ruff families remain deferred for the reasons
+recorded above.
 
-No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are untouched.
+No gate, cost, test, or limit was weakened. No edge claim is made. Phase 1 did not modify a
+pinned source; the later human-authorized binding mini-phase changed only the amendment loader.
