@@ -15,14 +15,17 @@ Status: PARTIAL
    instance. It never constructs `AlpacaPaperExecutionAdapter`.
 3. Extended `tests/test_status_monitor.py` with a table-driven hard-failure projection test for
    kill-switch, tampered-autonomy, and bad-reconciliation evidence.
-4. Ran the existing targeted governance and frozen-ladder suites. They already exercise the
-   requested machine-evidence fail-closed authority, held shadow-only state, registered-artifact
-   demotion, corrupt journal integrity failure, shadow-only `EvidenceRejected` path, receipt
-   continuity, insufficient-evidence holds, hard-safety demotion, adjacent promotion, and all
-   zero-broker-writes flags.
+4. Added `tests/test_adaptive_governance_failclosed.py` with explicit tests for an unconfigured
+   machine-evidence authority holding the registered artifact `SHADOW_ONLY`, registered-artifact
+   demotion, corrupt and missing journal integrity failure, and the exact shadow-only
+   `EvidenceRejected` path.
+5. Added `tests/test_autonomy_ladder_failclosed.py` with explicit tests for tampered/reordered
+   prior-receipt continuity rejection, insufficient-evidence `HELD`, hard-safety demotion to
+   `NO_TRADE`, adjacent-only promotion, and all mandatory zero-broker-writes fields.
 
 Files added or modified: `tests/test_path_identity.py`, `tests/test_broker.py`, and
-`tests/test_status_monitor.py`.
+`tests/test_status_monitor.py`, `tests/test_adaptive_governance_failclosed.py`, and
+`tests/test_autonomy_ladder_failclosed.py`.
 
 ## Verification
 
@@ -36,6 +39,13 @@ All checks passed!
 
 python -m pyright
 0 errors, 0 warnings, 0 informations
+
+python -m unittest tests.test_adaptive_governance_failclosed tests.test_autonomy_ladder_failclosed -v
+Ran 7 tests in 0.196s
+OK
+
+python -m ruff check tests/test_adaptive_governance_failclosed.py tests/test_autonomy_ladder_failclosed.py
+All checks passed!
 ```
 
 The normal pre-commit hook ran successfully for both Phase 2 commits, including repository
@@ -59,10 +69,9 @@ coverage from test counts.
 
 ## Deviations and findings
 
-No production source was modified. No defect requiring a source change was found. Existing
-governance and frozen-ladder tests already contained the requested fail-closed cases, so this
-phase added focused coverage for the two previously missing modules and status projection while
-executing the established authority/ladder cases as narrow verification.
+No production source was modified. No defect requiring a source change was found. All requested
+test-debt tasks are now represented by explicit additive tests; the sole incomplete deliverable
+is the integrated coverage baseline and ratchet below.
 
 ## Operator / integration follow-up
 
