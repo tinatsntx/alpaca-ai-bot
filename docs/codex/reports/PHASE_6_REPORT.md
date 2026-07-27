@@ -80,6 +80,13 @@ Ran 1145 tests in 483.937s
 FAILED (failures=6, errors=11, skipped=7)
 ```
 
+The full-suite error cluster also includes the cross-phase `alpaca_bot/cli.py` binding:
+
+```text
+ERROR: test_sealed_v1_and_v9_sources_still_match_their_manifests
+TrustedRuntimeError: source-binding amendment effective file integrity did not verify
+```
+
 `tools/coverage_gate.py` exists but did not complete within the 120-second bounded command
 window. Its required baseline `artifacts/coverage_baseline.json` is absent, as recorded by
 Phase 1; no baseline was fabricated or updated.
@@ -94,14 +101,16 @@ The Phase 6 required edits are individually content-hash-bound by pre-existing i
 source-binding tests: `AGENTS.md` by `test_autonomy_ladder_manifest`, and
 `alpaca_bot/dashboard.py` plus `alpaca_bot/live_dashboard.py` by
 `test_dynamic_watchlist_manifest`. The full suite also found pre-existing binding mismatches for
-`pyproject.toml` and `requirements-ci.lock`. Updating the corresponding `artifacts/` manifests
-or source-binding amendments is forbidden by the master brief and was not attempted.
+`pyproject.toml` and `requirements-ci.lock`, plus the Phase 3/4 `alpaca_bot/cli.py` change in
+the Strategy V1/V9 source-binding chain. Updating the corresponding `artifacts/` manifests or
+source-binding amendments is forbidden by the master brief and was not attempted. The complete
+cross-phase map is in `docs/codex/reports/SOURCE_BINDING_BLOCKER.md`.
 
 ## Operator follow-ups
 
-1. In the integration/merge window, authorize and produce the smallest required source-binding
-   amendment for the three Phase 6 files, while separately resolving the existing
-   `pyproject.toml`/`requirements-ci.lock` binding drift. Then rerun full discovery, the offline
+1. Authorize the source-binding mini-phase described in
+   `docs/codex/reports/SOURCE_BINDING_BLOCKER.md`, including the CLI chain, the three Phase 6
+   files, and the Phase 1 configuration/lock bindings. Then rerun full discovery, the offline
    runner, and the coverage gate.
 2. Complete the deferred Phase 1 coverage baseline with captured output; Phase 1 and Phase 2
    remain `PARTIAL` until that work is closed.

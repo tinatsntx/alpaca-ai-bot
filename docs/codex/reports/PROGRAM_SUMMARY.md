@@ -15,9 +15,11 @@ amendment. No result is an edge claim or live-trading authorization.
 
 ## Consolidated operator follow-up
 
-1. Use the approved merge window to resolve the existing content-binding drift and authorize the
-   smallest amendment covering Phase 6 presentation files; rerun full discovery, offline runner,
-   and coverage gate afterward.
+1. Authorize the human-reviewed source-binding mini-phase specified in
+   `docs/codex/reports/SOURCE_BINDING_BLOCKER.md`. It must cover the Phase 3/4 CLI chain, Phase 1
+   configuration/lock bindings, and Phase 6 presentation bindings without changing strategy,
+   ladder policy, risk, limits, or paper-only routing. Rerun full discovery, offline runner, and
+   coverage gate afterward.
 2. Generate and commit the Phase 1 coverage baseline only after reviewing captured results. Until
    then, retain Phase 1 and Phase 2 as `PARTIAL`.
 3. On the live tree only, first run `ladder-evaluate` with `--dry-run`, review its
