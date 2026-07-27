@@ -30,8 +30,11 @@ from alpaca_bot.autonomy_runtime import (
     AutonomyOwnedResearchWorkflowInvoker,
     FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
+    PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
     PRESERVED_PAPER_VALIDATION_RUN_ID,
+    R3_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -828,6 +831,52 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.repo = Path(__file__).resolve().parents[1]
         self.state = Path(self.temporary.name) / "runtime"
 
+    def copy_source_binding_repository(self, name: str) -> Path:
+        copied_root = Path(self.temporary.name) / name
+        manifest_relative = Path(
+            "artifacts/research/strategy_specification_v1_manifest.json"
+        )
+        manifest_document = json.loads(
+            (self.repo / manifest_relative).read_text(encoding="utf-8")
+        )
+        bound_paths = [
+            Path(str(row["path"]))
+            for group in (
+                "document_bindings",
+                "source_bindings",
+                "test_and_fixture_bindings",
+            )
+            for row in manifest_document[group]
+        ]
+        amendment_paths = (
+            Path(ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R3_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
+        )
+        effective_amendment_paths = [
+            Path(str(row["path"]))
+            for amendment_path in amendment_paths
+            for row in json.loads(
+                (self.repo / amendment_path).read_text(encoding="utf-8")
+            )["replacements"]
+        ]
+        copy_paths = tuple(
+            dict.fromkeys(
+                (
+                    manifest_relative,
+                    *amendment_paths,
+                    *effective_amendment_paths,
+                    *bound_paths,
+                )
+            )
+        )
+        for relative in copy_paths:
+            target = copied_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.repo / relative, target)
+        return copied_root
+
     def runner(
         self,
         invoker: FakeInvoker,
@@ -1346,14 +1395,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             binding.path.name,
         )
 
-    def test_r3_source_binding_amendment_is_content_addressed_and_chained(
+    def test_r4_source_binding_amendment_is_content_addressed_and_chained(
         self,
     ) -> None:
         path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
         raw = path.read_bytes()
         document = json.loads(raw)
         self.assertEqual(
-            "f23d039b673df44be00067108f6a6b0bc123ea06fa9d11d76d345fa9fb52434e",
+            "c2a32eb4b02668aecfcab214033cd853981a68f527b62d2787f75e4a315b3a5c",
             hashlib.sha256(raw).hexdigest(),
         )
         material = {
@@ -1369,7 +1418,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             ).encode("utf-8")
         ).hexdigest()
         self.assertEqual(
-            "0e2141a46cab7f2989c682e5b0a0e83ed5d7d8f563c48f60c403871cd068190e",
+            "30289749147ca833eb0da79473976dfe5576d670901fd453dca503df46855ca7",
             content_sha256,
         )
         self.assertEqual(
@@ -1377,21 +1426,30 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         predecessor = document["immutable_predecessor"]
         self.assertEqual(
-            PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            R3_SOURCE_BINDING_AMENDMENT_MANIFEST,
             predecessor["path"],
         )
         self.assertEqual(
-            "c959c3052270f3bd9356766e75a090867dafb4d46a8478f62a01ad34bbbdd340",
+            PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
             predecessor["manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            predecessor["content_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            hashlib.sha256(
+                (self.repo / R3_SOURCE_BINDING_AMENDMENT_MANIFEST).read_bytes()
+            ).hexdigest(),
         )
         replacements = {
             row["path"]: row for row in document["replacements"]
         }
         self.assertEqual(
             {
-                "alpaca_bot/autonomous_session.py",
+                "alpaca_bot/cli.py",
                 "alpaca_bot/autonomy_runtime.py",
-                "tests/test_autonomous_session.py",
             },
             set(replacements),
         )
@@ -1403,6 +1461,32 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     hashlib.sha256(body).hexdigest(),
                     row["effective_sha256"],
                 )
+        r2_document = json.loads(
+            (self.repo / PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r3_document = json.loads(
+            (self.repo / R3_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        predecessor_heads = {
+            row["path"]: row
+            for predecessor_document in (r2_document, r3_document)
+            for row in predecessor_document["replacements"]
+        }
+        for relative_path, row in replacements.items():
+            with self.subTest(predecessor=relative_path):
+                predecessor_head = predecessor_heads[relative_path]
+                self.assertEqual(
+                    predecessor_head["effective_length_bytes"],
+                    row["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    predecessor_head["effective_sha256"],
+                    row["prior_sha256"],
+                )
         authority = document["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])
         self.assertFalse(authority["risk_policy_changed"])
@@ -1412,60 +1496,90 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(
             "STRUCTURALLY_FORBIDDEN", authority["live_money_execution"]
         )
+        verification_scope = document["verification_scope"]
+        self.assertEqual(
+            "SOURCE_BINDING_INTEGRITY_ONLY",
+            verification_scope["scope"],
+        )
+        self.assertFalse(
+            verification_scope["strategy_runtime_behavior_revalidated"]
+        )
+        self.assertFalse(verification_scope["paper_execution_revalidated"])
+
+    def test_r4_source_binding_rejects_resealed_tamper_and_broken_lineage(
+        self,
+    ) -> None:
+        def reseal(document: dict[str, object]) -> None:
+            material = {
+                key: value for key, value in document.items() if key != "integrity"
+            }
+            content_sha256 = hashlib.sha256(
+                json.dumps(
+                    material,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            integrity = document["integrity"]
+            assert isinstance(integrity, dict)
+            integrity["content_sha256"] = content_sha256
+            integrity["content_address"] = f"sha256:{content_sha256}"
+
+        mutators = {
+            "authority_expansion": lambda document: document["authority"].__setitem__(
+                "execution_authority_expanded", True
+            ),
+            "predecessor_hash": lambda document: document[
+                "immutable_predecessor"
+            ].__setitem__("content_sha256", "0" * 64),
+            "cli_prior_hash": lambda document: document["replacements"][
+                0
+            ].__setitem__("prior_sha256", "0" * 64),
+        }
+        for name, mutate in mutators.items():
+            with self.subTest(name=name):
+                copied_root = self.copy_source_binding_repository(
+                    f"tampered-{name}"
+                )
+                amendment = copied_root / SOURCE_BINDING_AMENDMENT_MANIFEST
+                document = json.loads(amendment.read_text(encoding="utf-8"))
+                mutate(document)
+                reseal(document)
+                amendment.write_text(
+                    json.dumps(document, indent=2) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                with self.assertRaisesRegex(
+                    TrustedRuntimeError,
+                    "integrity|lineage",
+                ):
+                    load_frozen_strategy_manifest_binding(
+                        repository_root=copied_root
+                    )
+        copied_root = self.copy_source_binding_repository(
+            "tampered-r3-predecessor"
+        )
+        predecessor_path = copied_root / R3_SOURCE_BINDING_AMENDMENT_MANIFEST
+        predecessor_document = json.loads(
+            predecessor_path.read_text(encoding="utf-8")
+        )
+        predecessor_document["authority"]["risk_policy_changed"] = True
+        reseal(predecessor_document)
+        predecessor_path.write_text(
+            json.dumps(predecessor_document, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        with self.assertRaisesRegex(TrustedRuntimeError, "integrity"):
+            load_frozen_strategy_manifest_binding(repository_root=copied_root)
 
     def test_frozen_strategy_manifest_rejects_bound_source_drift_at_runtime(
         self,
     ) -> None:
-        copied_root = Path(self.temporary.name) / "copied-repository"
-        manifest_relative = Path(
-            "artifacts/research/strategy_specification_v1_manifest.json"
-        )
-        source_manifest = self.repo / manifest_relative
-        document = json.loads(source_manifest.read_text(encoding="utf-8"))
-        bound_paths = [
-            Path(str(row["path"]))
-            for group in (
-                "document_bindings",
-                "source_bindings",
-                "test_and_fixture_bindings",
-            )
-            for row in document[group]
-        ]
-        amendment_relative = Path(SOURCE_BINDING_AMENDMENT_MANIFEST)
-        predecessor_amendment_relative = Path(
-            PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST
-        )
-        root_amendment_relative = Path(ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST)
-        amendment_document = json.loads(
-            (self.repo / amendment_relative).read_text(encoding="utf-8")
-        )
-        predecessor_amendment_document = json.loads(
-            (self.repo / predecessor_amendment_relative).read_text(encoding="utf-8")
-        )
-        effective_amendment_paths = [
-            Path(str(row["path"]))
-            for document in (
-                predecessor_amendment_document,
-                amendment_document,
-            )
-            for row in document["replacements"]
-        ]
-        copy_paths = tuple(
-            dict.fromkeys(
-                (
-                    manifest_relative,
-                    amendment_relative,
-                    predecessor_amendment_relative,
-                    root_amendment_relative,
-                    *effective_amendment_paths,
-                    *bound_paths,
-                )
-            )
-        )
-        for relative in copy_paths:
-            target = copied_root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.repo / relative, target)
+        copied_root = self.copy_source_binding_repository("copied-repository")
 
         load_frozen_strategy_manifest_binding(repository_root=copied_root)
         strategy = copied_root / "alpaca_bot/strategy.py"
