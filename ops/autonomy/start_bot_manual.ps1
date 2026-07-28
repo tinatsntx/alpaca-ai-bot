@@ -9,6 +9,22 @@ $ErrorActionPreference = "Stop"
 $taskPath = "\AlpacaAdaptivePaperV4\"
 $taskName = "Watchdog"
 
+function Request-StatusMonitor {
+    $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
+    $pythonw = Join-Path $repositoryRoot ".venv\Scripts\pythonw.exe"
+    $stateRoot = Join-Path $repositoryRoot "runtime"
+    if (-not (Test-Path -LiteralPath $pythonw -PathType Leaf)) {
+        throw "The project Python windowed launcher is unavailable."
+    }
+    if (-not (Test-Path -LiteralPath $stateRoot -PathType Container)) {
+        throw "The bot runtime directory is unavailable."
+    }
+
+    $arguments = "-m alpaca_bot.status_monitor --state-root `"$stateRoot`""
+    Start-Process -FilePath $pythonw -ArgumentList $arguments `
+        -WorkingDirectory $repositoryRoot -WindowStyle Normal
+}
+
 function Show-LauncherMessage {
     param(
         [Parameter(Mandatory = $true)]
@@ -65,12 +81,27 @@ try {
         "Scheduler code $($after.LastTaskResult)"
     }
 
+    $monitorStatus = "MONITOR_OPEN_OR_RESTORE_REQUESTED"
+    try {
+        Request-StatusMonitor
+    }
+    catch {
+        $monitorStatus = "MONITOR_OPEN_OR_RESTORE_FAILED"
+    }
+    $monitorText = if ($monitorStatus -eq "MONITOR_OPEN_OR_RESTORE_REQUESTED") {
+        "Monitor: opening now, or restored if it was already running"
+    }
+    else {
+        "Monitor: could not open automatically; use the Alpaca Bot Status desktop shortcut"
+    }
+
     $message = @"
 Alpaca paper bot start request accepted.
 
 Watchdog: $($taskAfter.State) and enabled
 Last check: $lastCheck
 Last result: $resultText
+$monitorText
 
 The watchdog runs briefly and then returns to Ready; that is normal. The bot remains paper-only and submits an order only when every market, strategy, and risk gate passes.
 "@
@@ -82,6 +113,7 @@ The watchdog runs briefly and then returns to Ready; that is normal. The bot rem
         task_state = [string]$taskAfter.State
         last_run_time = $after.LastRunTime.ToString("o")
         last_task_result = [long]$after.LastTaskResult
+        monitor_status = $monitorStatus
     }
 
     if ($NoDialog) {

@@ -109,6 +109,30 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         self.assertIn("-WindowStyle Hidden", text)
         self.assertNotIn("0.0.0.0", text)
 
+    def test_manual_start_opens_or_restores_read_only_status_monitor(self) -> None:
+        text = (AUTONOMY_OPS / "start_bot_manual.ps1").read_text(
+            encoding="utf-8"
+        )
+        monitor = (
+            REPOSITORY_ROOT / "alpaca_bot" / "status_monitor.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(r".venv\Scripts\pythonw.exe", text)
+        self.assertIn("-m alpaca_bot.status_monitor", text)
+        self.assertIn("Request-StatusMonitor", text)
+        self.assertIn("MONITOR_OPEN_OR_RESTORE_REQUESTED", text)
+        self.assertIn("MONITOR_OPEN_OR_RESTORE_FAILED", text)
+        self.assertIn("-WindowStyle Normal", text)
+        self.assertNotIn("--start-minimized", text)
+        self.assertLess(
+            text.index("Start-ScheduledTask"),
+            text.rindex("Request-StatusMonitor"),
+        )
+        self.assertIn(r"Local\\AlpacaPaperBotStatusV1", monitor)
+        self.assertIn("_restore_existing_window()", monitor)
+        self.assertNotIn(".env", text)
+        self.assertNotIn("https://api.alpaca.markets", text)
+
     def test_phase_runner_has_bounded_log_rotation_and_no_credential_reads(self) -> None:
         text = (AUTONOMY_OPS / "Invoke-AutonomyPhase.ps1").read_text(encoding="utf-8")
         self.assertIn("Select-Object -Skip 20", text)
