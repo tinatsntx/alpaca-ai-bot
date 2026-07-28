@@ -1358,6 +1358,32 @@ class AutonomousPaperCanary:
                 broker_mutations=mutations,
             )
 
+        # A dispatch-stage freeze can strand a prior cleanup exit in
+        # PERSISTED with an expired approval; its durable reservation then
+        # collides with every fresh recovery exit (observed 2026-07-28).
+        # Retire such never-submitted intents through the executor's
+        # broker-confirmed path before building a replacement.
+        stale_exits = tuple(
+            item
+            for item in self.store.list_intents(run_id=run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+            and item.intent.symbol == symbol
+            and item.state is OrderState.PERSISTED
+            and item.submission_attempts == 0
+        )
+        for stale in stale_exits:
+            try:
+                self.executor.retire_unsubmitted_expired_exit(
+                    stale.intent.intent_id
+                )
+            except (ExecutionError, StorageError, ValueError) as exc:
+                return self._uncertain_result(
+                    run_id,
+                    symbol,
+                    "STALE_PERSISTED_EXIT_RETIREMENT_UNCERTAIN",
+                    error=exc,
+                )
+
         market_reasons = self._market_data_rejection_reasons(
             context, risk_reduction_exit=True
         )
@@ -1430,6 +1456,14 @@ class AutonomousPaperCanary:
                 CanaryStatus.BLOCKED_SAFE,
                 ("OWNER_SCOPED_CLEANUP_REQUIRED",),
                 run_id,
+            )
+        # The dispatch-stage freeze that mandated this recovery may be
+        # cleared now: fresh GET-only broker truth and the durable ledger
+        # both verify a flat account with zero open orders.
+        if self.store.freeze_reason == "dispatch_risk_rejected":
+            self.store.unfreeze_if_reason(
+                "dispatch_risk_rejected",
+                "verified_flat_owner_scoped_recovery_complete",
             )
         try:
             status = self.controller.status()

@@ -1131,6 +1131,62 @@ class OrderExecutor:
             arm_token=arm_token,
         )
 
+    def retire_unsubmitted_expired_exit(self, intent_id: str) -> StoredIntent:
+        """Terminally reject an owned exit intent that expired unsubmitted.
+
+        A dispatch-stage freeze can strand an emergency-cleanup exit in
+        ``PERSISTED`` with an already-expired fifteen-second approval; every
+        later recovery attempt then collides with its durable reservation and
+        the position stays open (observed 2026-07-28).  Retirement is only
+        allowed when nothing could have reached the broker: exact ownership,
+        ``PERSISTED`` state, an exit purpose, zero submission attempts, no
+        broker order id, an expired approval, and reconciler-confirmed
+        absence of the client order id at the broker.
+        """
+
+        stored = self._require_owned_intent(intent_id)
+        now = require_utc(self.clock(), "clock")
+        if (
+            stored.state is not OrderState.PERSISTED
+            or stored.intent.purpose is not OrderPurpose.EXIT
+            or stored.submission_attempts != 0
+            or stored.broker_order_id is not None
+        ):
+            raise ExecutionError(
+                "only an unsubmitted persisted exit intent can be retired"
+            )
+        if now < stored.approval_expires_at_utc:
+            raise ExecutionError("exit intent approval has not expired")
+        if self.reconciler is None:
+            raise ExecutionError("intent retirement requires a reconciler")
+        outcome = self.reconciler.reconcile_intent(intent_id)
+        stored = self._require_owned_intent(intent_id)
+        if stored.state is not OrderState.PERSISTED:
+            # Reconciliation discovered live broker truth; never override it.
+            return stored
+        if outcome.found or not outcome.confirmed_absent:
+            raise ExecutionError(
+                "broker state must confirm the retired exit is absent"
+            )
+        self.state_machine.transition(
+            intent_id,
+            OrderState.REJECTED,
+            source="retire_unsubmitted_expired_exit",
+            occurred_at_utc=now,
+            last_error_code="approval_expired_before_submission",
+        )
+        self.store.append_audit(
+            "unsubmitted_expired_exit_retired",
+            stored.intent.run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "approval_expires_at_utc": stored.approval_expires_at_utc,
+            },
+            occurred_at_utc=now,
+        )
+        return self._require_owned_intent(intent_id)
+
     def _evaluate_emergency_cleanup_exit(
         self,
         candidate: TradeCandidate,

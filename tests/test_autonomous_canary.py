@@ -23,6 +23,7 @@ from alpaca_bot.broker import FakeBroker
 from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
 from alpaca_bot.data import Feed, MarketBar, MarketQuote
 from alpaca_bot.domain import (
+    OrderPurpose,
     OrderSide,
     OrderState,
     RiskProfileName,
@@ -973,6 +974,137 @@ class AutonomousCanaryTests(unittest.TestCase):
         )
         self.assertEqual(CanaryStatus.NO_TRADE, result.status)
         self.assertEqual(0, len(self.broker.submission_history))
+
+    def test_recovery_retires_stale_persisted_exit_then_flattens(self) -> None:
+        """A stranded PERSISTED exit with an expired approval must not wedge
+        recovery forever with IntentCollision (2026-07-28 incident, layer 2).
+        """
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.canary.synchronize_run(candidate.run_id)
+        stale_exit = replace(
+            candidate,
+            stable_id="candidate_exit_stale_recovery",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        decision, intent = self.executor.approve_and_persist(
+            stale_exit,
+            self.context(
+                startup_flat=False,
+                current_positions=1,
+                current_gross_notional=Decimal("10"),
+                owned_quantity=Decimal("0.1"),
+                allow_size_reduction=True,
+            ),
+            self.token,
+        )
+        self.assertIsNotNone(intent)
+        self.clock.value = self.clock.value + timedelta(minutes=31)
+        # The FakeBroker stamps asset snapshots at construction; refresh so
+        # only the intent approval is expired, mirroring the live incident.
+        self.broker._assets["SPY"] = replace(
+            self.broker._assets["SPY"], observed_at_utc=self.clock()
+        )
+        self.assertTrue(self.lease.acquire())
+        self.store.freeze("dispatch_risk_rejected")
+        self.controller.trip_safety(
+            reason_code="TEST_STALE_EXIT_RECOVERY",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        recovery = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(
+                startup_flat=False,
+                kill_switch_active=True,
+                run_deadline_at_utc=self.clock() + timedelta(minutes=25),
+            ),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, recovery.status)
+        retired = self.store.get_intent(intent.intent_id)
+        self.assertEqual(OrderState.REJECTED, retired.state)
+
+    def test_retire_unsubmitted_expired_exit_requires_expiry(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.canary.synchronize_run(candidate.run_id)
+        stale_exit = replace(
+            candidate,
+            stable_id="candidate_exit_unexpired",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        _, intent = self.executor.approve_and_persist(
+            stale_exit,
+            self.context(
+                startup_flat=False,
+                current_positions=1,
+                current_gross_notional=Decimal("10"),
+                owned_quantity=Decimal("0.1"),
+                allow_size_reduction=True,
+            ),
+            self.token,
+        )
+        self.assertIsNotNone(intent)
+        from alpaca_bot.execution import ExecutionError as _ExecutionError
+
+        with self.assertRaisesRegex(_ExecutionError, "has not expired"):
+            self.executor.retire_unsubmitted_expired_exit(intent.intent_id)
+
+    def test_safe_disable_clears_dispatch_freeze_only_when_flat(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.canary.synchronize_run(candidate.run_id)
+        exit_result = self.canary.manage_position(
+            candidate,
+            self.context(
+                quote_bid=Decimal("101.01"),
+                quote_ask=Decimal("101.02"),
+                startup_flat=False,
+            ),
+            self.token,
+            session_close_utc=self.clock() + timedelta(hours=5),
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, exit_result.status)
+        self.broker.fill_order(
+            exit_result.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("101.01"),
+        )
+        self.canary.synchronize_run(candidate.run_id)
+        self.store.freeze("dispatch_risk_rejected")
+        self.controller.trip_safety(
+            reason_code="TEST_FLAT_UNFREEZE",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        result = self.canary.safe_disable_if_flat(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+        )
+        self.assertEqual(CanaryStatus.SAFE_DISABLED, result.status)
+        self.assertFalse(self.store.is_frozen)
 
     def test_uncertain_result_records_sanitized_exception_class(self) -> None:
         result = self.canary._uncertain_result(

@@ -186,17 +186,16 @@ Remaining steps, in order:
 Design decided after mapping every constraint; follow it unless you find a
 concrete defect in it:
 
-- **Modules (new files, unbound, may already exist on main if the parallel
-  subagent finished — check first):** `alpaca_bot/swing_strategy.py`
+- **Modules — DONE, landed on `main`:** `alpaca_bot/swing_strategy.py`
   (Connors-style daily-bar engine: long entry iff close > SMA200 and
   RSI(2) < 10; exit on RSI(2) > 70, close > SMA5, 2×ATR(14) stop breach,
-  trend loss, or 10-session time stop) and `alpaca_bot/swing_risk.py`
-  (`SwingRiskPolicy`: 0.40% risk/trade, 5% position, 15% gross, 1.20% open
-  risk, max 3 concurrent, long-only, overnight allowed, live money
-  forbidden — inside the `swing_v1_status()` upper limits already declared
-  in `percent_equity_risk.py`), plus `tests/test_swing_strategy.py`,
-  `tests/test_swing_risk.py`. If absent, the full specification is in the
-  WIP session log; recreate to that spec.
+  trend loss, or 10-session time stop; Wilder RSI/ATR implementations) and
+  `alpaca_bot/swing_risk.py` (`SwingRiskPolicy`: 0.40% risk/trade, 5%
+  position, 15% gross, 1.20% open risk, max 3 concurrent, long-only,
+  overnight allowed, live money forbidden — inside the `swing_v1_status()`
+  upper limits already declared in `percent_equity_risk.py`), with
+  `tests/test_swing_strategy.py` and `tests/test_swing_risk.py` (53 tests,
+  green). They are deliberately broker-free; only the wiring below remains.
 - **Execution wiring:** a new `swing-run` CLI command in `alpaca_bot/cli.py`
   (cli.py is the SG022-approved composition root). Daily-evaluated, no
   resting GTC orders in v1: once per session (invoke from
