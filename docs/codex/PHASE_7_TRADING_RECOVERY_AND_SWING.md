@@ -251,11 +251,22 @@ concrete defect in it:
    Watchdog task recovers the session in a fresh process within ~5 minutes
    using the fixed code and flattens through the owner-scoped recovery
    path. Verify the flatten in the account afterward.
-2. The nightly capture keeps failing `FOUR_SYMBOL_CAPTURE_INCOMPLETE` and
+2. As of 2026-07-28 ~18:15Z the incident position was flattened by the
+   watchdog running the fixed code (entry `filled`, stranded exit
+   `rejected`, fresh emergency exit `filled`; account flat at $30,004.59),
+   but the `dispatch_risk_rejected` store freeze had not yet cleared and the
+   controller sat in `OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED`. The
+   verified-flat unfreeze in `safe_disable_if_flat` should clear it on a
+   subsequent watchdog tick. **Before the next session open, confirm**
+   `runtime/core.sqlite3` `system_state.frozen == 0`; if the freeze
+   persists, diagnose why the watchdog recovery is not reaching
+   `safe_disable_if_flat` (check the newest `canary_result` reason codes —
+   they now include the exception class) rather than clearing it by hand.
+3. The nightly capture keeps failing `FOUR_SYMBOL_CAPTURE_INCOMPLETE` and
    weekly is stale (`WEEKLY_EXACT_DATASET_STALE`) for the same IEX
    bar-gap reason as §0.2 — known, separate backlog; do not conflate with
    Task A/B verification failures.
-3. Do not edit `docs/STRATEGY_SPECIFICATION.md`,
+4. Do not edit `docs/STRATEGY_SPECIFICATION.md`,
    `artifacts/research/strategy_specification_v1_manifest.json`, or
    `artifacts/baselines/production_paper_runtime_v9_manifest.json` — the
    amendment chain exists precisely so those stay byte-frozen.
