@@ -33,6 +33,13 @@ LEVERAGE_CAP = Decimal("1.0")
 DEFAULT_MAX_SNAPSHOT_AGE = timedelta(seconds=5)
 SWING_EXECUTION_AUTHORITY = "DISABLED_RESEARCH_ONLY"
 LIVE_MONEY_AUTHORITY = "STRUCTURALLY_FORBIDDEN"
+# Entry sizing reserves a small fraction of every exposure-denominated cap so
+# an approved fill cannot immediately breach the strict post-fill invariants
+# through cents-level mark drift or an equity tick between decision and fill.
+# The 2026-07-28 session sized an entry to exactly 100% of the notional cap;
+# a $0.016 mark move then forced a mandated hard-stop exit seconds after the
+# fill.  The registered policy limits themselves are unchanged.
+EXECUTION_DRIFT_HEADROOM_FACTOR = Decimal("0.995")
 
 
 class PercentEquityRiskError(ValueError):
@@ -899,40 +906,41 @@ def size_percent_equity_entry(
     risk_equity = snapshot.risk_equity
     risk_per_share = request.risk_per_share
     worst_price = request.worst_case_entry_price
+    headroom = EXECUTION_DRIFT_HEADROOM_FACTOR
     position_notional_capacity = max(
         Decimal("0"),
-        risk_equity * policy.max_position_notional_pct
+        risk_equity * policy.max_position_notional_pct * headroom
         - snapshot.symbol_gross_exposure
         - snapshot.pending_symbol_notional,
     )
     gross_capacity = max(
         Decimal("0"),
-        risk_equity * policy.max_total_gross_exposure_pct
+        risk_equity * policy.max_total_gross_exposure_pct * headroom
         - snapshot.total_account_gross_exposure
         - snapshot.pending_entry_notional,
     )
     leverage_capacity = max(
         Decimal("0"),
-        risk_equity * policy.leverage_cap
+        risk_equity * policy.leverage_cap * headroom
         - snapshot.total_account_gross_exposure
         - snapshot.pending_entry_notional,
     )
     cluster_notional_capacity = max(
         Decimal("0"),
-        risk_equity * policy.max_cluster_notional_pct
+        risk_equity * policy.max_cluster_notional_pct * headroom
         - snapshot.cluster_gross_exposure
         - snapshot.pending_cluster_notional,
     )
     total_open_risk_capacity = max(
         Decimal("0"),
-        risk_equity * policy.max_total_open_risk_pct
+        risk_equity * policy.max_total_open_risk_pct * headroom
         - snapshot.total_account_open_risk
         - snapshot.pending_order_risk
         - snapshot.execution_cost_reserve,
     )
     cluster_open_risk_capacity = max(
         Decimal("0"),
-        risk_equity * policy.max_cluster_open_risk_pct
+        risk_equity * policy.max_cluster_open_risk_pct * headroom
         - snapshot.cluster_open_risk
         - snapshot.pending_cluster_risk
         - snapshot.execution_cost_reserve,

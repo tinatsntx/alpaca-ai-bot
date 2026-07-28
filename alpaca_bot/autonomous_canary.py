@@ -20,6 +20,7 @@ from decimal import Decimal
 from enum import Enum
 import hashlib
 import hmac
+import re
 import secrets
 from threading import Lock
 from typing import Iterable, Protocol
@@ -59,6 +60,7 @@ from .reconciliation import (
 from .safety import PaperArmToken, RiskContext
 from .storage import CoreStore, StorageError, StoredIntent
 from .strategy import (
+    REGISTERED_V1R2_STRATEGY_VERSION,
     OpeningRangeConfig,
     OpeningRangeMomentumStrategy,
     StrategyContext,
@@ -69,6 +71,12 @@ from .strategy import (
 UTC = timezone.utc
 NEW_YORK = ZoneInfo("America/New_York")
 FROZEN_STRATEGY_VERSION = "FROZEN_V1"
+# The exact deterministic day-strategy versions this executor may admit: the
+# byte-frozen V1 and the operator-registered r5-amendment revision that keeps
+# the identical causal timing contract.
+REGISTERED_STRATEGY_VERSIONS = frozenset(
+    {FROZEN_STRATEGY_VERSION, REGISTERED_V1R2_STRATEGY_VERSION}
+)
 SESSION_EXIT_BUFFER = timedelta(minutes=5)
 MAX_ORDER_NOTIONAL = Decimal("25")
 MAX_GROSS_EXPOSURE = Decimal("25")
@@ -76,6 +84,15 @@ MAX_POSITIONS = 1
 MAX_ROUND_TRIPS_PER_SESSION = 1
 MAX_DAILY_LOSS = Decimal("5")
 FROZEN_CANDIDATE_PROOF_SCHEMA = "frozen_v1_candidate_proof_v1"
+
+_SAFE_EXCEPTION_CLASS_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def _sanitized_exception_class_name(error: BaseException) -> str:
+    """Return only the exception class identifier, never message payloads."""
+
+    name = type(error).__name__
+    return name if _SAFE_EXCEPTION_CLASS_NAME.fullmatch(name) else "Exception"
 
 _ACTIVE_STATES = frozenset(
     {
@@ -294,12 +311,14 @@ class FrozenV1CandidateAuthority:
     def _require_frozen_config(config: OpeningRangeConfig) -> None:
         if (
             config.strategy_id != STRATEGY_ID
-            or config.strategy_version != FROZEN_STRATEGY_VERSION
+            or config.strategy_version not in REGISTERED_STRATEGY_VERSIONS
             or config.opening_range != timedelta(minutes=30)
             or config.signal_expiry != timedelta(minutes=5)
             or config.bar_interval != timedelta(minutes=1)
         ):
-            raise CanaryError("candidate authority requires exact frozen Strategy V1 config")
+            raise CanaryError(
+                "candidate authority requires an exact registered Strategy V1 config"
+            )
 
     @staticmethod
     def _require_sha256(value: str, field_name: str) -> None:
@@ -923,7 +942,9 @@ class AutonomousPaperCanary:
                 owned_quantity=Decimal("0"),
             )
 
-        market_reasons = self._market_data_rejection_reasons(context)
+        market_reasons = self._market_data_rejection_reasons(
+            context, risk_reduction_exit=True
+        )
         if market_reasons:
             return self._uncertain_result(
                 candidate.run_id,
@@ -1346,7 +1367,9 @@ class AutonomousPaperCanary:
                 broker_mutations=mutations,
             )
 
-        market_reasons = self._market_data_rejection_reasons(context)
+        market_reasons = self._market_data_rejection_reasons(
+            context, risk_reduction_exit=True
+        )
         if market_reasons:
             return CanaryResult(
                 CanaryStatus.BLOCKED_SAFE,
@@ -1511,8 +1534,8 @@ class AutonomousPaperCanary:
         )
         if candidate.strategy_id != STRATEGY_ID:
             reasons.append("STRATEGY_ID_NOT_FROZEN_V1")
-        if candidate.strategy_version != FROZEN_STRATEGY_VERSION:
-            reasons.append("STRATEGY_VERSION_NOT_FROZEN_V1")
+        if candidate.strategy_version not in REGISTERED_STRATEGY_VERSIONS:
+            reasons.append("STRATEGY_VERSION_NOT_REGISTERED")
         if candidate.side is not OrderSide.BUY or candidate.purpose is not OrderPurpose.ENTRY:
             reasons.append("LONG_ENTRY_ONLY")
         if candidate.model_id == "NO_TRADE":
@@ -1547,11 +1570,25 @@ class AutonomousPaperCanary:
             for item in self.store.list_intents(run_id=run_id)
         )
 
-    def _market_data_rejection_reasons(self, context: RiskContext) -> tuple[str, ...]:
+    def _market_data_rejection_reasons(
+        self,
+        context: RiskContext,
+        *,
+        risk_reduction_exit: bool = False,
+    ) -> tuple[str, ...]:
+        """Gate market-data quality; a risk-reducing owner-scoped exit relaxes
+        only quote age and bar-gap freshness.  Reconciliation, session hours,
+        quote structure, asset class, and ownership checks always apply: an
+        exit of a proven owned quantity must not stay wedged behind a stale
+        quote or a sparse IEX bar stream while the position keeps market risk.
+        """
+
         reasons: list[str] = []
         if not context.market_open or not context.regular_hours:
             reasons.append("OFFICIAL_REGULAR_SESSION_REQUIRED")
-        if not context.data_gap_free or not context.reconciliation_ok:
+        if not context.reconciliation_ok or (
+            not context.data_gap_free and not risk_reduction_exit
+        ):
             reasons.append("DATA_OR_RECONCILIATION_UNCERTAIN")
         if context.quote_bid is None or context.quote_ask is None:
             reasons.append("DECISION_GRADE_QUOTE_MISSING")
@@ -1559,11 +1596,9 @@ class AutonomousPaperCanary:
             reasons.append("DECISION_GRADE_QUOTE_INVALID")
         observed = context.quote_observed_at_utc
         max_age = self.executor.risk_engine.config.max_quote_age
-        if (
-            observed is None
-            or observed > context.now_utc
-            or context.now_utc - observed >= max_age
-        ):
+        if observed is None or observed > context.now_utc:
+            reasons.append("DECISION_GRADE_QUOTE_STALE")
+        elif context.now_utc - observed >= max_age and not risk_reduction_exit:
             reasons.append("DECISION_GRADE_QUOTE_STALE")
         if context.asset_class != "us_equity":
             reasons.append("US_EQUITY_ONLY")
@@ -1907,11 +1942,20 @@ class AutonomousPaperCanary:
         *,
         error: Exception | None = None,
     ) -> CanaryResult:
-        del error  # never persist provider text or exception payloads
+        # Never persist provider text or exception payloads.  The sanitized
+        # exception class name alone is a code identifier, not provider data,
+        # and is required to diagnose a recurring blocked-safe loop from the
+        # durable evidence trail.
+        reason_codes: tuple[str, ...] = (reason_code,)
+        if error is not None:
+            reason_codes = (
+                reason_code,
+                "EXCEPTION_CLASS_" + _sanitized_exception_class_name(error),
+            )
         self._begin_failure(run_id, reason_code)
         return CanaryResult(
             CanaryStatus.BLOCKED_SAFE,
-            (reason_code,),
+            reason_codes,
             run_id,
             symbol,
             broker_mutations=0,

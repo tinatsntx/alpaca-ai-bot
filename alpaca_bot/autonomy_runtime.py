@@ -82,9 +82,13 @@ R3_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/"
     "strategy_v1_runtime_v9_source_amendment_20260724_r3.json"
 )
-SOURCE_BINDING_AMENDMENT_MANIFEST = (
+R4_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/"
     "strategy_v1_runtime_v9_source_amendment_20260727_r4.json"
+)
+SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/"
+    "strategy_v1_runtime_v9_source_amendment_20260728_r5.json"
 )
 PINNED_ROOT_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a"
@@ -103,6 +107,12 @@ PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "0e2141a46cab7f2989c682e5b0a0e83ed5d7d8f563c48f60c403871cd068190e"
+)
+PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "c2a32eb4b02668aecfcab214033cd853981a68f527b62d2787f75e4a315b3a5c"
+)
+PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "30289749147ca833eb0da79473976dfe5576d670901fd453dca503df46855ca7"
 )
 PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256 = (
     "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7"
@@ -150,12 +160,36 @@ SOURCE_BINDING_AMENDMENT_R4_REPLACEMENTS = (
     ("strategy_v1", "source_bindings", "alpaca_bot/cli.py"),
     ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
 )
+SOURCE_BINDING_AMENDMENT_R5_REPLACEMENTS = (
+    ("strategy_v1", "source_bindings", "alpaca_bot/strategy.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/cli.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/autonomous_session.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/percent_equity_risk.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/production_risk.py"),
+    (
+        "strategy_v1",
+        "test_and_fixture_bindings",
+        "tests/test_percent_equity_risk.py",
+    ),
+    ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+)
 SOURCE_BINDING_AMENDMENT_REPLACEMENTS = (
     *SOURCE_BINDING_AMENDMENT_R2_REPLACEMENTS,
     (
         "strategy_v1",
         "test_and_fixture_bindings",
         "tests/test_autonomous_session.py",
+    ),
+)
+SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS = (
+    *SOURCE_BINDING_AMENDMENT_REPLACEMENTS,
+    ("strategy_v1", "source_bindings", "alpaca_bot/strategy.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/percent_equity_risk.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/production_risk.py"),
+    (
+        "strategy_v1",
+        "test_and_fixture_bindings",
+        "tests/test_percent_equity_risk.py",
     ),
 )
 NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
@@ -755,14 +789,19 @@ def _load_r3_source_binding_amendment(
     )
 
 
-def _load_source_binding_amendment(
+def _load_r4_source_binding_amendment(
     *,
     repository_root: Path,
+    successor_replacements: Mapping[
+        tuple[str, str, str], Mapping[str, object]
+    ],
 ) -> SourceBindingAmendment:
     """Verify additive r1 -> r2 -> r3 -> r4 source lineage fail closed."""
 
     root = Path(repository_root).resolve()
-    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    path = root.joinpath(
+        *PurePosixPath(R4_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
     if path.is_symlink() or not path.is_file():
         raise TrustedRuntimeError("source-binding amendment is unavailable")
     raw = path.read_bytes()
@@ -1010,6 +1049,24 @@ def _load_source_binding_amendment(
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
         replacements=merged,
         path=path,
+    )
+
+
+def _load_source_binding_amendment(
+    *,
+    repository_root: Path,
+) -> SourceBindingAmendment:
+    """WIP bridge: r5 head loader is not implemented yet.
+
+    Delegating to the r4 chain with no successors keeps this checkout
+    fail-closed: any bound file that has drifted from its r4-effective bytes
+    (including this module) refuses to verify.  The r5 head loader described
+    in docs/codex/PHASE_7_TRADING_RECOVERY_AND_SWING.md replaces this stub.
+    """
+
+    return _load_r4_source_binding_amendment(
+        repository_root=repository_root,
+        successor_replacements={},
     )
 
 

@@ -84,10 +84,10 @@ from .percent_equity_risk import (
 )
 from .safety import PaperArmToken, RiskContext
 from .strategy import (
-    OpeningRangeConfig,
     OpeningRangeMomentumStrategy,
     QualifyingSignalSelection,
     StrategyContext,
+    registered_v1r2_config,
 )
 
 
@@ -1557,7 +1557,7 @@ class ScheduledPaperSessionEngine:
                 reason="PERCENTAGE_RISK_DRAWDOWN_LOCK",
             )
         strategy = OpeningRangeMomentumStrategy(
-            OpeningRangeConfig(expected_feed=Feed.IEX),
+            registered_v1r2_config(expected_feed=Feed.IEX),
             calendar,
         )
         authority = FrozenV1CandidateAuthority(
@@ -1911,7 +1911,7 @@ class ScheduledPaperSessionEngine:
             )
 
         strategy = OpeningRangeMomentumStrategy(
-            OpeningRangeConfig(expected_feed=Feed.IEX),
+            registered_v1r2_config(expected_feed=Feed.IEX),
             calendar,
         )
         authority = FrozenV1CandidateAuthority(

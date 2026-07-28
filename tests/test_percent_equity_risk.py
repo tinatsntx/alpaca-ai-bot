@@ -337,7 +337,36 @@ class PercentEquityRiskTests(unittest.TestCase):
         )
         self.assertTrue(decision.approved)
         self.assertIn("position_notional", decision.binding_caps)
-        self.assertEqual(Decimal("5000"), decision.approved_notional)
+        # 5% of $100,000 minus the fixed execution-drift headroom: sizing to
+        # exactly 100% of the cap let cents-level mark drift breach the strict
+        # post-fill invariant and force an immediate hard-stop exit.
+        self.assertEqual(Decimal("4975.000"), decision.approved_notional)
+
+    def test_sizing_headroom_survives_post_fill_mark_drift(self) -> None:
+        """An approved entry marked up 0.3% must still sit inside every cap.
+
+        Regression for 2026-07-28: sizing to exactly 100% of the notional cap
+        meant a $0.016 adverse mark breached the strict post-fill invariant
+        and forced a mandated hard-stop exit seconds after the fill.
+        """
+
+        decision = size(
+            risk_snapshot(stage=RiskStage.PAPER_STANDARD),
+            size_request(
+                planned_limit_price=Decimal("100"),
+                current_ask=Decimal("100"),
+                strategy_entry_reference=Decimal("100"),
+                protective_stop_price=Decimal("99.99"),
+                spread_and_slippage_buffer_per_share=Decimal("0"),
+            ),
+        )
+        self.assertTrue(decision.approved)
+        assert decision.approved_notional is not None
+        notional_cap = (
+            Decimal("100000") * paper_standard_policy().max_position_notional_pct
+        )
+        drifted = decision.approved_notional * Decimal("1.003")
+        self.assertLess(drifted, notional_cap)
 
     def test_existing_total_gross_and_open_risk_reduce_capacity(self) -> None:
         baseline = size()

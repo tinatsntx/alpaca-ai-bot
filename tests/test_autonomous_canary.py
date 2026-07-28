@@ -873,6 +873,121 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.assertIn("FIXED_STOP_EXIT", stop_exit.reason_codes)
         stop[5]()
 
+    def test_stale_quote_cannot_wedge_owner_scoped_exit(self) -> None:
+        """A risk-reducing exit must not stay wedged behind quote staleness.
+
+        Regression for the 2026-07-28 incident: a mandated exit looped in
+        BLOCKED_SAFE because the decision-grade quote was older than five
+        seconds, leaving the owned position exposed for the whole session.
+        """
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        filled = self.canary.synchronize_run(candidate.run_id)
+        self.assertEqual(CanaryStatus.RECONCILED, filled.status)
+        exit_result = self.canary.manage_position(
+            candidate,
+            self.context(
+                quote_bid=Decimal("101.01"),
+                quote_ask=Decimal("101.02"),
+                quote_observed_at_utc=self.clock() - timedelta(seconds=30),
+                startup_flat=False,
+            ),
+            self.token,
+            session_close_utc=self.clock() + timedelta(hours=5),
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, exit_result.status)
+        self.assertIn("FIXED_TARGET_EXIT", exit_result.reason_codes)
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_bar_gap_cannot_wedge_owner_scoped_exit(self) -> None:
+        """A sparse IEX bar stream must not block flattening an owned position."""
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        filled = self.canary.synchronize_run(candidate.run_id)
+        self.assertEqual(CanaryStatus.RECONCILED, filled.status)
+        exit_result = self.canary.manage_position(
+            candidate,
+            self.context(
+                quote_bid=Decimal("98.98"),
+                quote_ask=Decimal("98.99"),
+                data_gap_free=False,
+                startup_flat=False,
+            ),
+            self.token,
+            session_close_utc=self.clock() + timedelta(hours=5),
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, exit_result.status)
+        self.assertIn("FIXED_STOP_EXIT", exit_result.reason_codes)
+
+    def test_failure_recovery_exit_tolerates_stale_quote(self) -> None:
+        """Owner-scoped recovery must flatten even when the quote is stale."""
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.store.freeze("test_recovery_stale_quote")
+        self.controller.trip_safety(
+            reason_code="TEST_RECOVERY_STALE_QUOTE",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        recovery = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(
+                startup_flat=False,
+                kill_switch_active=True,
+                quote_observed_at_utc=self.clock() - timedelta(seconds=30),
+            ),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, recovery.status)
+        exit_intent = self.store.get_intent(recovery.intent_id)
+        self.assertEqual(Decimal("0.1"), exit_intent.intent.quantity)
+
+    def test_entry_still_requires_fresh_decision_quote(self) -> None:
+        """Relaxed exit gating must never leak into entry admission."""
+
+        candidate = self.candidate()
+        result = self.canary.start_entry(
+            candidate,
+            self.context(
+                quote_observed_at_utc=self.clock() - timedelta(seconds=30),
+            ),
+            self.token,
+            candidate_proof=self.proof(candidate),
+        )
+        self.assertEqual(CanaryStatus.NO_TRADE, result.status)
+        self.assertEqual(0, len(self.broker.submission_history))
+
+    def test_uncertain_result_records_sanitized_exception_class(self) -> None:
+        result = self.canary._uncertain_result(
+            "canary-run-1",
+            "SPY",
+            "TEST_UNCERTAIN",
+            error=ValueError("provider text that must never persist"),
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("EXCEPTION_CLASS_ValueError", result.reason_codes)
+        self.assertNotIn(
+            "provider text that must never persist",
+            " ".join(result.reason_codes),
+        )
+
     def _fresh_isolated_canary(self, suffix: str):  # noqa: ANN201
         """Create a separate store because one account/session permits one candidate."""
 

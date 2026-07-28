@@ -73,6 +73,18 @@ _EMERGENCY_BYPASS_REASONS = frozenset(
         RiskReason.KILL_SWITCH_ACTIVE.value,
     }
 )
+# An owner-scoped risk-reducing exit must never stay wedged behind transient
+# market-data quality.  These reasons gate entries; for a ledger-proven exit
+# they only delay flattening while the position keeps its market risk.  A
+# missing or structurally invalid quote still blocks because exit sizing
+# cannot be priced at all without one.
+_EXIT_DATA_QUALITY_BYPASS_REASONS = frozenset(
+    {
+        RiskReason.QUOTE_STALE.value,
+        RiskReason.SPREAD_TOO_WIDE.value,
+        RiskReason.DATA_GAP.value,
+    }
+)
 
 
 class ReconciliationOutcome(Protocol):
@@ -850,6 +862,7 @@ class OrderExecutor:
             active_context,
             broker_clock=broker_clock,
             now_utc=proof_now,
+            emergency_cleanup=emergency_cleanup,
         )
         dispatch_proof = self.store._issue_dispatch_proof(
             intent_id,
@@ -1049,6 +1062,19 @@ class OrderExecutor:
                 now_utc=actual_now,
             )
         )
+        if not emergency_cleanup:
+            preview = self.risk_engine.evaluate(
+                exit_candidate, context, arm_token, _record_audit=False
+            )
+            if not preview.approved and set(preview.reason_codes) <= (
+                _EMERGENCY_BYPASS_REASONS | _EXIT_DATA_QUALITY_BYPASS_REASONS
+            ):
+                # The exit would be rejected only by transient market-data
+                # quality gates.  Route it through the bounded ledger-proven
+                # cleanup approval instead of leaving the owned position
+                # wedged; ownership, lease, paper host, and regular-hours
+                # gates all still apply inside that path.
+                emergency_cleanup = True
         if emergency_cleanup:
             self._require_cleanup_writer()
             cleanup_deadline = actual_now + _EMERGENCY_CLEANUP_TTL
@@ -1155,7 +1181,11 @@ class OrderExecutor:
             effective_context,
             arm_token,
         )
-        unexpected = set(baseline.reason_codes) - _EMERGENCY_BYPASS_REASONS
+        unexpected = (
+            set(baseline.reason_codes)
+            - _EMERGENCY_BYPASS_REASONS
+            - _EXIT_DATA_QUALITY_BYPASS_REASONS
+        )
         if unexpected:
             self.store.append_audit(
                 "emergency_cleanup_rejected",
@@ -1458,8 +1488,15 @@ class OrderExecutor:
         *,
         broker_clock: BrokerClock,
         now_utc: datetime,
+        emergency_cleanup: bool = False,
     ) -> datetime:
-        """Recheck every time boundary and return the proof's hard cutoff."""
+        """Recheck every time boundary and return the proof's hard cutoff.
+
+        An emergency-cleanup exit does not require a fresh decision quote: the
+        pre-submit broker snapshot reads are independently freshness-checked
+        and are the real-time authority for a ledger-bounded market flatten.
+        Session-hours and broker-clock boundaries always apply.
+        """
 
         now = require_utc(now_utc, "now_utc")
         if now >= stored.approval_expires_at_utc or now >= context.run_deadline_at_utc:
@@ -1474,7 +1511,9 @@ class OrderExecutor:
             )
         quote_time = context.quote_observed_at_utc
         max_age = self.risk_engine.config.max_quote_age
-        if quote_time is None or quote_time > now or now - quote_time >= max_age:
+        if not emergency_cleanup and (
+            quote_time is None or quote_time > now or now - quote_time >= max_age
+        ):
             self._freeze_dispatch(
                 stored,
                 "dispatch_risk_rejected",
@@ -1506,12 +1545,14 @@ class OrderExecutor:
                 {},
                 occurred_at_utc=now,
             )
-        return min(
+        cutoffs = [
             stored.approval_expires_at_utc,
             context.run_deadline_at_utc,
-            quote_time + max_age,
             broker_clock.next_close_utc,
-        )
+        ]
+        if not emergency_cleanup and quote_time is not None:
+            cutoffs.append(quote_time + max_age)
+        return min(cutoffs)
 
     def _pre_submit_broker_truth(
         self,
@@ -1566,6 +1607,7 @@ class OrderExecutor:
             context,
             broker_clock=broker_clock,
             now_utc=now,
+            emergency_cleanup=emergency_cleanup,
         )
         expected_account = self.risk_engine.config.expected_account_id
         safe = True

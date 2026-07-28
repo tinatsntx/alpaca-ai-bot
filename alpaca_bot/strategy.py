@@ -39,6 +39,7 @@ class Regime(str, Enum):
 RESEARCH_UNIVERSE = frozenset({"SPY", "QQQ", "IWM", "DIA"})
 RELATIVE_VOLUME_FEATURE_VERSION = "rolling_relative_volume_v1"
 REGIME_FEATURE_VERSION = "closed_bar_regime_v1"
+REGISTERED_V1R2_STRATEGY_VERSION = "REGISTERED_V1R2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +269,17 @@ class OpeningRangeConfig:
                 raise StrategyError("FROZEN_V1 requires a 30-minute opening range")
             if self.signal_expiry != timedelta(minutes=5):
                 raise StrategyError("FROZEN_V1 requires a five-minute signal expiry")
+        if self.strategy_version == REGISTERED_V1R2_STRATEGY_VERSION:
+            if self.strategy_id != "ORB_30M_EXPIRY_5M_V1":
+                raise StrategyError(
+                    "REGISTERED_V1R2 retains the registered V1 strategy family id"
+                )
+            if self.opening_range != timedelta(minutes=30):
+                raise StrategyError("REGISTERED_V1R2 requires a 30-minute opening range")
+            if self.signal_expiry != timedelta(minutes=5):
+                raise StrategyError(
+                    "REGISTERED_V1R2 requires a five-minute signal expiry"
+                )
         for name in ("max_quote_age", "max_feature_age"):
             if getattr(self, name) < timedelta(0):
                 raise StrategyError(f"{name} cannot be negative")
@@ -319,6 +331,39 @@ class OpeningRangeConfig:
                 raise StrategyError(
                     "FROZEN_V1 parameter change requires a separately registered trial: "
                     + ", ".join(changed)
+                )
+        if self.strategy_version == REGISTERED_V1R2_STRATEGY_VERSION:
+            # Operator-registered 2026-07-28 revision (r5 source-binding
+            # amendment): identical causal timing contract to FROZEN_V1 with
+            # two registered admission-gate changes for the diversified
+            # index-ETF universe observed through the IEX feed — relative
+            # volume 1.10 (was 1.25, IEX volume undercounts the consolidated
+            # tape) and dual admission regimes RISK_ON plus RANGE_BOUND (was
+            # RISK_ON only).  Every other parameter is byte-identical to the
+            # frozen set and equally immutable for this version string.
+            registered_values = {
+                "breakout_buffer_bps": Decimal("2"),
+                "max_quote_age": timedelta(seconds=5),
+                "max_feature_age": timedelta(minutes=5),
+                "max_spread_bps": Decimal("20"),
+                "min_relative_volume": Decimal("1.10"),
+                "relative_volume_lookback": 5,
+                "regime_lookback": 5,
+                "regime_trend_threshold_bps": Decimal("5"),
+                "allowed_regimes": (Regime.RISK_ON, Regime.RANGE_BOUND),
+                "stop_loss_bps": Decimal("40"),
+                "take_profit_bps": Decimal("80"),
+                "maximum_holding_period": timedelta(minutes=60),
+                "base_notional": Decimal("100"),
+            }
+            changed = [
+                name for name, expected in registered_values.items()
+                if getattr(self, name) != expected
+            ]
+            if changed:
+                raise StrategyError(
+                    "REGISTERED_V1R2 parameter change requires a new registered "
+                    "version: " + ", ".join(changed)
                 )
 
 
@@ -805,3 +850,30 @@ class PriceOnlyOpeningRangeStrategy(OpeningRangeMomentumStrategy):
             strategy_version="BASELINE_V1",
         )
         super().__init__(baseline_config, calendar, use_context_gates=False)
+
+
+def registered_v1r2_config(
+    *,
+    expected_feed: Feed | str,
+    universe: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA"),
+) -> OpeningRangeConfig:
+    """Exact operator-registered V1R2 day-strategy configuration.
+
+    Registered 2026-07-28 through the r5 source-binding amendment.  The
+    causal timing contract (30-minute opening range, one-minute closed bars,
+    five-minute half-open signal expiry, one immutable anchor per
+    symbol/session) is identical to ``FROZEN_V1``.  Two admission gates are
+    revised for the diversified index-ETF universe on the IEX feed, whose
+    single-venue volume undercounts the consolidated tape: the minimum
+    relative volume drops from 1.25 to 1.10 and the admitted regimes widen
+    from RISK_ON only to RISK_ON plus RANGE_BOUND.  All other parameters are
+    unchanged and remain immutable for this version string.
+    """
+
+    return OpeningRangeConfig(
+        expected_feed=expected_feed,
+        universe=universe,
+        min_relative_volume=Decimal("1.10"),
+        allowed_regimes=(Regime.RISK_ON, Regime.RANGE_BOUND),
+        strategy_version=REGISTERED_V1R2_STRATEGY_VERSION,
+    )
