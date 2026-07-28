@@ -1292,7 +1292,15 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
             )
         self.assertEqual(2, len(self.broker.submission_history))
 
-    def test_emergency_exit_still_rejects_stale_market_data(self) -> None:
+    def test_emergency_exit_tolerates_stale_market_data(self) -> None:
+        """A ledger-proven cleanup exit must flatten despite a stale quote.
+
+        Regression for the 2026-07-28 incident: the mandated hard-stop exit
+        looped in BLOCKED_SAFE for the whole session because the decision
+        quote was older than five seconds.  Pre-submit broker snapshot reads
+        remain independently freshness-checked at dispatch.
+        """
+
         entry = self.persist(self.candidate(stable_id="candidate-stale-cleanup-entry"))
         self.executor.submit_intent(
             entry.intent_id,
@@ -1321,10 +1329,53 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
             owned_quantity=Decimal("0.1"),
             quote_observed_at_utc=self.now - timedelta(seconds=6),
         )
+        submission = self.executor.close_owned_quantity(
+            exit_candidate,
+            stale_context,
+            "invalid-expired-arm-token",
+        )
+        self.assertEqual(2, len(self.broker.submission_history))
+        self.assertIsNotNone(submission.broker_order)
+
+    def test_emergency_exit_still_rejects_missing_quote(self) -> None:
+        """Without any quote the exit cannot be priced and must stay closed."""
+
+        entry = self.persist(
+            self.candidate(stable_id="candidate-missing-quote-entry")
+        )
+        self.executor.submit_intent(
+            entry.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.reconciler.reconcile_intent(entry.intent_id)
+        self.store.freeze("operator_kill_switch")
+        exit_candidate = self.candidate(
+            stable_id="candidate-missing-quote-exit",
+            side=OrderSide.SELL,
+            purpose=OrderPurpose.EXIT,
+            base_notional=None,
+            base_quantity=Decimal("0.1"),
+        )
+        missing_quote_context = self.context(
+            kill_switch_active=True,
+            startup_flat=False,
+            current_gross_notional=Decimal("10"),
+            current_positions=1,
+            owned_quantity=Decimal("0.1"),
+            quote_bid=None,
+            quote_ask=None,
+            quote_observed_at_utc=None,
+        )
         with self.assertRaises(ExecutionFrozen):
             self.executor.close_owned_quantity(
                 exit_candidate,
-                stale_context,
+                missing_quote_context,
                 "invalid-expired-arm-token",
             )
         self.assertEqual(1, len(self.broker.submission_history))
