@@ -2082,6 +2082,30 @@ def _command_shadow(args: argparse.Namespace) -> int:
     return 0
 
 
+def _command_swing_shadow(args: argparse.Namespace) -> int:
+    """Run the registered swing candidate as GET-only counterfactual research."""
+
+    api_key, secret_key = _require_rotated_credentials(Path(args.env_file))
+    # Deliberately lazy and read-only: this module has no trading client,
+    # executor, intent, or durable broker-state dependency.
+    from .swing_shadow import SwingDailyBarRest, run_swing_shadow
+
+    observed_at_utc = datetime.now(UTC)
+    reader = SwingDailyBarRest(api_key=api_key, secret_key=secret_key)
+    payload = run_swing_shadow(
+        reader=reader,
+        observed_at_utc=observed_at_utc,
+    )
+    report = _write_runtime_json(
+        Path(args.state_root),
+        Path("swing-shadow") / "latest_report.json",
+        payload,
+    )
+    payload["runtime_report"] = str(report)
+    _emit(payload)
+    return 0
+
+
 def _command_dashboard(args: argparse.Namespace) -> int:
     snapshot = _status_payload(Path(args.state_root))
     state = DashboardState(snapshot=snapshot)
@@ -4745,6 +4769,16 @@ def build_parser() -> argparse.ArgumentParser:
     shadow.add_argument("--max-events", type=_shadow_max_events, default=25_000)
     shadow.add_argument("--env-file", default=str(REPOSITORY_ROOT / ".env"))
     shadow.set_defaults(handler=_command_shadow)
+
+    swing_shadow = subparsers.add_parser(
+        "swing-shadow",
+        help="evaluate registered swing signals with GET-only data and zero orders",
+    )
+    swing_shadow.add_argument(
+        "--env-file",
+        default=str(REPOSITORY_ROOT / ".env"),
+    )
+    swing_shadow.set_defaults(handler=_command_swing_shadow)
 
     dashboard = subparsers.add_parser("dashboard", help="serve the local read-only dashboard")
     dashboard.add_argument("--host", default="127.0.0.1")

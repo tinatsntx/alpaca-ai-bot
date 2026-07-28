@@ -30,11 +30,14 @@ from alpaca_bot.autonomy_runtime import (
     AutonomyOwnedResearchWorkflowInvoker,
     FixedCliWorkflowInvoker,
     PAPER_VALIDATION_PROFILE,
+    PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
     PRESERVED_PAPER_VALIDATION_RUN_ID,
     R3_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R4_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -58,7 +61,7 @@ from alpaca_bot.autonomous_session import (
     SessionStatus,
 )
 from alpaca_bot.data import Feed
-from alpaca_bot.domain import OrderState
+from alpaca_bot.domain import OrderPurpose, OrderSide, OrderState
 from alpaca_bot.market_calendar import MarketSession
 from alpaca_bot.percent_equity_risk import (
     can_promote_canary_to_standard,
@@ -426,6 +429,7 @@ class ProductionCanaryStackFlatCleanupTests(unittest.TestCase):
             AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED
         ),
         controller_reason: str = "AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY",
+        intents: tuple[object, ...] | None = None,
     ) -> tuple[ProductionCanaryStack, SimpleNamespace]:
         run_id = "autocanary_verified_flat_restart"
         frozen_at = NOW - timedelta(minutes=1)
@@ -443,8 +447,10 @@ class ProductionCanaryStackFlatCleanupTests(unittest.TestCase):
         )
         store.integrity_check.return_value = True
         store.freeze_state = current_freeze
-        store.list_intents.return_value = tuple(
-            SimpleNamespace(state=state) for state in intent_states
+        store.list_intents.return_value = (
+            tuple(SimpleNamespace(state=state) for state in intent_states)
+            if intents is None
+            else intents
         )
         store.owned_positions.return_value = owned_positions or {}
         store.unfreeze_if_state.return_value = True
@@ -548,6 +554,345 @@ class ProductionCanaryStackFlatCleanupTests(unittest.TestCase):
         proof.broker.submit_order.assert_not_called()
         proof.broker.cancel_order.assert_not_called()
         proof.broker.replace_order.assert_not_called()
+
+    def test_dispatch_frozen_flat_lifecycle_cas_clears_get_only(self) -> None:
+        run_id = "autocanary_verified_flat_restart"
+        quantity = Decimal("0.811493")
+        captured = ("dispatch_risk_rejected", NOW - timedelta(minutes=1))
+
+        def stored(
+            purpose: OrderPurpose,
+            state: OrderState,
+            *,
+            attempts: int,
+            has_broker_id: bool,
+            error: str | None = None,
+            side: OrderSide | None = None,
+        ) -> object:
+            return SimpleNamespace(
+                state=state,
+                submission_attempts=attempts,
+                broker_order_id="broker-id" if has_broker_id else None,
+                last_error_code=error,
+                intent=SimpleNamespace(
+                    run_id=run_id,
+                    symbol="SPY",
+                    quantity=quantity,
+                    purpose=purpose,
+                    side=side
+                    or (
+                        OrderSide.BUY
+                        if purpose is OrderPurpose.ENTRY
+                        else OrderSide.SELL
+                    ),
+                ),
+            )
+
+        intents = (
+            stored(
+                OrderPurpose.ENTRY,
+                OrderState.FILLED,
+                attempts=1,
+                has_broker_id=True,
+            ),
+            stored(
+                OrderPurpose.EXIT,
+                OrderState.REJECTED,
+                attempts=0,
+                has_broker_id=False,
+                error="approval_expired_before_submission",
+            ),
+            stored(
+                OrderPurpose.EXIT,
+                OrderState.FILLED,
+                attempts=1,
+                has_broker_id=True,
+            ),
+        )
+        stack, proof = self._stack(
+            store_freeze_state=captured,
+            cleanup_freeze_state=captured,
+            intents=intents,
+        )
+
+        result = stack.finalize_verified_flat_cleanup()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIs(CanaryStatus.SAFE_DISABLED, result.status)
+        self.assertEqual(("VERIFIED_FLAT_SAFE_DISABLED",), result.reason_codes)
+        proof.store.unfreeze_if_state.assert_called_once_with(
+            "dispatch_risk_rejected",
+            captured[1],
+            "verified_flat_dispatch_recovery_complete",
+        )
+        proof.broker.submit_order.assert_not_called()
+        proof.broker.cancel_order.assert_not_called()
+        proof.broker.replace_order.assert_not_called()
+
+    def test_dispatch_flat_cleanup_rejects_inexact_retirement_lineage(self) -> None:
+        run_id = "autocanary_verified_flat_restart"
+        quantity = Decimal("0.811493")
+        captured = ("dispatch_risk_rejected", NOW - timedelta(minutes=1))
+
+        def stored(
+            purpose: OrderPurpose,
+            state: OrderState,
+            *,
+            quantity_value: Decimal = quantity,
+            attempts: int = 1,
+            broker_id: str | None = "broker-id",
+            error: str | None = None,
+            side: OrderSide | None = None,
+        ) -> object:
+            return SimpleNamespace(
+                state=state,
+                submission_attempts=attempts,
+                broker_order_id=broker_id,
+                last_error_code=error,
+                intent=SimpleNamespace(
+                    run_id=run_id,
+                    symbol="SPY",
+                    quantity=quantity_value,
+                    purpose=purpose,
+                    side=side
+                    or (
+                        OrderSide.BUY
+                        if purpose is OrderPurpose.ENTRY
+                        else OrderSide.SELL
+                    ),
+                ),
+            )
+
+        entry = stored(OrderPurpose.ENTRY, OrderState.FILLED)
+        filled_exit = stored(OrderPurpose.EXIT, OrderState.FILLED)
+        valid_retired = stored(
+            OrderPurpose.EXIT,
+            OrderState.REJECTED,
+            attempts=0,
+            broker_id=None,
+            error="approval_expired_before_submission",
+        )
+        cases = {
+            "retirement_missing": (entry, filled_exit),
+            "extra_retirement": (
+                entry,
+                valid_retired,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.REJECTED,
+                    attempts=0,
+                    broker_id=None,
+                    error="approval_expired_before_submission",
+                ),
+                filled_exit,
+            ),
+            "entry_was_not_submitted": (
+                stored(
+                    OrderPurpose.ENTRY,
+                    OrderState.FILLED,
+                    attempts=0,
+                    broker_id="entry-broker-id",
+                ),
+                valid_retired,
+                filled_exit,
+            ),
+            "entry_has_no_broker_identity": (
+                stored(
+                    OrderPurpose.ENTRY,
+                    OrderState.FILLED,
+                    broker_id=None,
+                ),
+                valid_retired,
+                filled_exit,
+            ),
+            "entry_has_wrong_side": (
+                stored(
+                    OrderPurpose.ENTRY,
+                    OrderState.FILLED,
+                    side=OrderSide.SELL,
+                ),
+                valid_retired,
+                filled_exit,
+            ),
+            "filled_exit_was_not_submitted": (
+                entry,
+                valid_retired,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.FILLED,
+                    attempts=0,
+                ),
+            ),
+            "filled_exit_has_no_broker_identity": (
+                entry,
+                valid_retired,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.FILLED,
+                    broker_id=None,
+                ),
+            ),
+            "filled_exit_has_wrong_side": (
+                entry,
+                valid_retired,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.FILLED,
+                    side=OrderSide.BUY,
+                ),
+            ),
+            "retirement_was_submitted": (
+                entry,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.REJECTED,
+                    attempts=1,
+                    broker_id=None,
+                    error="approval_expired_before_submission",
+                ),
+                filled_exit,
+            ),
+            "retirement_has_broker_identity": (
+                entry,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.REJECTED,
+                    attempts=0,
+                    broker_id="unexpected-broker-id",
+                    error="approval_expired_before_submission",
+                ),
+                filled_exit,
+            ),
+            "quantity_mismatch": (
+                entry,
+                valid_retired,
+                stored(
+                    OrderPurpose.EXIT,
+                    OrderState.FILLED,
+                    quantity_value=Decimal("0.700000"),
+                ),
+            ),
+        }
+        for name, intents in cases.items():
+            with self.subTest(case=name):
+                stack, proof = self._stack(
+                    store_freeze_state=captured,
+                    cleanup_freeze_state=captured,
+                    intents=intents,
+                )
+
+                result = stack.finalize_verified_flat_cleanup()
+
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertIs(CanaryStatus.BLOCKED_SAFE, result.status)
+                self.assertEqual(
+                    ("VERIFIED_FLAT_CLEANUP_PROOF_CHANGED",),
+                    result.reason_codes,
+                )
+                proof.store.unfreeze_if_state.assert_not_called()
+                proof.broker.submit_order.assert_not_called()
+                proof.broker.cancel_order.assert_not_called()
+                proof.broker.replace_order.assert_not_called()
+
+    def test_dispatch_flat_cleanup_rejects_broker_or_integrity_conflict(
+        self,
+    ) -> None:
+        run_id = "autocanary_verified_flat_restart"
+        quantity = Decimal("0.811493")
+        captured = ("dispatch_risk_rejected", NOW - timedelta(minutes=1))
+
+        def stored(
+            purpose: OrderPurpose,
+            state: OrderState,
+            *,
+            attempts: int,
+            broker_id: str | None,
+            error: str | None = None,
+        ) -> object:
+            return SimpleNamespace(
+                state=state,
+                submission_attempts=attempts,
+                broker_order_id=broker_id,
+                last_error_code=error,
+                intent=SimpleNamespace(
+                    run_id=run_id,
+                    symbol="SPY",
+                    quantity=quantity,
+                    purpose=purpose,
+                    side=(
+                        OrderSide.BUY
+                        if purpose is OrderPurpose.ENTRY
+                        else OrderSide.SELL
+                    ),
+                ),
+            )
+
+        intents = (
+            stored(
+                OrderPurpose.ENTRY,
+                OrderState.FILLED,
+                attempts=1,
+                broker_id="entry-broker-id",
+            ),
+            stored(
+                OrderPurpose.EXIT,
+                OrderState.REJECTED,
+                attempts=0,
+                broker_id=None,
+                error="approval_expired_before_submission",
+            ),
+            stored(
+                OrderPurpose.EXIT,
+                OrderState.FILLED,
+                attempts=1,
+                broker_id="exit-broker-id",
+            ),
+        )
+        cases = {
+            "broker_open_order": {
+                "open_order_count": 1,
+            },
+            "broker_position": {
+                "position_count": 1,
+            },
+            "store_integrity_failure": {
+                "integrity_ok": False,
+            },
+        }
+        for name, changes in cases.items():
+            with self.subTest(case=name):
+                stack, proof = self._stack(
+                    store_freeze_state=captured,
+                    cleanup_freeze_state=captured,
+                    intents=intents,
+                )
+                proof.reconciler.startup_reconcile.return_value = SimpleNamespace(
+                    ok=True,
+                    account_matches=True,
+                    open_order_count=changes.get("open_order_count", 0),
+                    position_count=changes.get("position_count", 0),
+                )
+                proof.store.integrity_check.return_value = changes.get(
+                    "integrity_ok",
+                    True,
+                )
+
+                result = stack.finalize_verified_flat_cleanup()
+
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertIs(CanaryStatus.BLOCKED_SAFE, result.status)
+                self.assertEqual(
+                    ("VERIFIED_FLAT_CLEANUP_PROOF_CHANGED",),
+                    result.reason_codes,
+                )
+                proof.lease.release.assert_not_called()
+                proof.store.unfreeze_if_state.assert_not_called()
+                proof.broker.submit_order.assert_not_called()
+                proof.broker.cancel_order.assert_not_called()
+                proof.broker.replace_order.assert_not_called()
 
     def test_safe_disabled_crash_retry_requires_exact_transition_reason(self) -> None:
         stack, proof = self._stack(
@@ -758,6 +1103,163 @@ class ProductionCanaryStackFlatCleanupTests(unittest.TestCase):
             dedicated_account=True,
         )
 
+    def test_dispatch_frozen_flat_lifecycle_composes_and_finalizes_get_only(
+        self,
+    ) -> None:
+        run_id = "autocanary_dispatch_flat"
+        quantity = Decimal("0.811493")
+        captured = ("dispatch_risk_rejected", NOW - timedelta(minutes=1))
+        binding = SimpleNamespace(
+            account_id="dedicated-paper-account",
+            account_hash="a" * 64,
+            dedicated=True,
+        )
+
+        def stored(
+            purpose: OrderPurpose,
+            state: OrderState,
+            *,
+            attempts: int,
+            broker_id: str | None,
+            error: str | None = None,
+        ) -> object:
+            return SimpleNamespace(
+                state=state,
+                submission_attempts=attempts,
+                broker_order_id=broker_id,
+                last_error_code=error,
+                intent=SimpleNamespace(
+                    run_id=run_id,
+                    symbol="SPY",
+                    quantity=quantity,
+                    purpose=purpose,
+                    side=(
+                        OrderSide.BUY
+                        if purpose is OrderPurpose.ENTRY
+                        else OrderSide.SELL
+                    ),
+                ),
+            )
+
+        intents = (
+            stored(
+                OrderPurpose.ENTRY,
+                OrderState.FILLED,
+                attempts=1,
+                broker_id="entry-broker-id",
+            ),
+            stored(
+                OrderPurpose.EXIT,
+                OrderState.REJECTED,
+                attempts=0,
+                broker_id=None,
+                error="approval_expired_before_submission",
+            ),
+            stored(
+                OrderPurpose.EXIT,
+                OrderState.FILLED,
+                attempts=1,
+                broker_id="replacement-exit-broker-id",
+            ),
+        )
+        store = MagicMock()
+        store.get_account_binding.return_value = binding
+        store.integrity_check.return_value = True
+        store.freeze_state = captured
+        store.is_frozen = True
+        store.owned_positions.return_value = {}
+        store.owned_quantity.return_value = Decimal("0")
+        store.list_intents.return_value = intents
+        store.unfreeze_if_state.return_value = True
+
+        class ReadOnlyPaperClient:
+            trading_host = PAPER_HOST
+
+            def __init__(self) -> None:
+                self.submit_order = MagicMock()
+                self.cancel_order = MagicMock()
+                self.replace_order = MagicMock()
+
+            @staticmethod
+            def get_account() -> object:
+                return SimpleNamespace(
+                    account_id=binding.account_id,
+                    status="ACTIVE",
+                )
+
+        read_client = ReadOnlyPaperClient()
+        flat_report = SimpleNamespace(
+            ok=True,
+            account_matches=True,
+            open_order_count=0,
+            position_count=0,
+        )
+        startup_reconciler = MagicMock()
+        startup_reconciler.startup_reconcile.return_value = flat_report
+        runtime_reconciler = MagicMock()
+        runtime_reconciler.startup_reconcile.return_value = flat_report
+        reconciler_factory = MagicMock(
+            side_effect=(startup_reconciler, runtime_reconciler)
+        )
+        guard = MagicMock()
+        guard.risk = MagicMock()
+        lease = MagicMock()
+        lease.acquire.return_value = True
+        executor = MagicMock()
+        executor.state_machine = MagicMock()
+        controller = MagicMock()
+        controller.status.return_value = SimpleNamespace(
+            bootstrap_complete=True,
+            state=AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            last_reason_code="AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY",
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("alpaca_bot.storage.CoreStore", return_value=store),
+            patch(
+                "alpaca_bot.broker.AlpacaPaperPreflightClient",
+                return_value=read_client,
+            ),
+            patch("alpaca_bot.reconciliation.Reconciler", reconciler_factory),
+            patch("alpaca_bot.safety.PaperSafetyGuard", return_value=guard),
+            patch("alpaca_bot.storage.SQLiteLease", return_value=lease),
+            patch("alpaca_bot.execution.OrderExecutor", return_value=executor),
+            patch(
+                "alpaca_bot.autonomous_canary.compose_autonomous_canary",
+                return_value=MagicMock(),
+            ),
+            patch("alpaca_bot.broker.create_armed_paper_broker") as create_armed,
+        ):
+            stack = compose_production_canary_stack(
+                state_root=Path(temporary),
+                controller=controller,
+                api_key="test-paper-key",
+                secret_key="test-paper-secret",
+                run_id=run_id,
+                symbol="SPY",
+                candidate_authority=MagicMock(),
+                cleanup_only=True,
+                clock=lambda: NOW,
+            )
+            result = stack.finalize_verified_flat_cleanup()
+
+        self.assertTrue(stack.verified_flat_cleanup is False)
+        self.assertIsInstance(stack.broker, EndpointGuardedBroker)
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIs(CanaryStatus.SAFE_DISABLED, result.status)
+        create_armed.assert_not_called()
+        read_client.submit_order.assert_not_called()
+        read_client.cancel_order.assert_not_called()
+        read_client.replace_order.assert_not_called()
+        store.unfreeze_if_state.assert_called_once_with(
+            "dispatch_risk_rejected",
+            captured[1],
+            "verified_flat_dispatch_recovery_complete",
+        )
+
     def test_flat_cleanup_rejects_an_empty_exact_run(self) -> None:
         store = MagicMock()
         store.get_account_binding.return_value = SimpleNamespace(
@@ -852,6 +1354,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R3_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R4_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
@@ -1398,11 +1901,11 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
     def test_r4_source_binding_amendment_is_content_addressed_and_chained(
         self,
     ) -> None:
-        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        path = self.repo / R4_SOURCE_BINDING_AMENDMENT_MANIFEST
         raw = path.read_bytes()
         document = json.loads(raw)
         self.assertEqual(
-            "c2a32eb4b02668aecfcab214033cd853981a68f527b62d2787f75e4a315b3a5c",
+            PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
             hashlib.sha256(raw).hexdigest(),
         )
         material = {
@@ -1418,7 +1921,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             ).encode("utf-8")
         ).hexdigest()
         self.assertEqual(
-            "30289749147ca833eb0da79473976dfe5576d670901fd453dca503df46855ca7",
+            PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
             content_sha256,
         )
         self.assertEqual(
@@ -1446,6 +1949,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         replacements = {
             row["path"]: row for row in document["replacements"]
         }
+        r5_document = json.loads(
+            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r5_replacements = {
+            row["path"]: row for row in r5_document["replacements"]
+        }
         self.assertEqual(
             {
                 "alpaca_bot/cli.py",
@@ -1455,11 +1966,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         for relative_path, row in replacements.items():
             with self.subTest(path=relative_path):
-                body = (self.repo / relative_path).read_bytes()
-                self.assertEqual(len(body), row["effective_length_bytes"])
+                successor = r5_replacements.get(relative_path)
+                self.assertIsNotNone(successor)
+                assert successor is not None
                 self.assertEqual(
-                    hashlib.sha256(body).hexdigest(),
+                    row["effective_length_bytes"],
+                    successor["prior_length_bytes"],
+                )
+                self.assertEqual(
                     row["effective_sha256"],
+                    successor["prior_sha256"],
                 )
         r2_document = json.loads(
             (self.repo / PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
@@ -1506,7 +2022,68 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         self.assertFalse(verification_scope["paper_execution_revalidated"])
 
-    def test_r4_source_binding_rejects_resealed_tamper_and_broken_lineage(
+    def test_r5_source_binding_is_content_addressed_and_chained(self) -> None:
+        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        material = {
+            key: value for key, value in document.items() if key != "integrity"
+        }
+        content_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(
+            content_sha256,
+            document["integrity"]["content_sha256"],
+        )
+        self.assertEqual(
+            f"sha256:{content_sha256}",
+            document["integrity"]["content_address"],
+        )
+        predecessor = document["immutable_predecessor"]
+        self.assertEqual(
+            R4_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            predecessor["path"],
+        )
+        self.assertEqual(
+            PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            predecessor["manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            predecessor["content_sha256"],
+        )
+        for row in document["replacements"]:
+            with self.subTest(path=row["path"]):
+                body = (self.repo / row["path"]).read_bytes()
+                self.assertEqual(len(body), row["effective_length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(),
+                    row["effective_sha256"],
+                )
+        authority = document["authority"]
+        self.assertTrue(authority["strategy_parameters_changed"])
+        self.assertTrue(authority["sizing_implementation_changed"])
+        self.assertFalse(authority["risk_policy_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual(
+            "DISABLED_RESEARCH_ONLY",
+            authority["swing_execution_authority"],
+        )
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual(
+            "STRUCTURALLY_FORBIDDEN",
+            authority["live_money_execution"],
+        )
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r5_source_binding_rejects_resealed_tamper_and_broken_lineage(
         self,
     ) -> None:
         def reseal(document: dict[str, object]) -> None:
@@ -1585,7 +2162,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         strategy = copied_root / "alpaca_bot/strategy.py"
         strategy.write_bytes(strategy.read_bytes() + b"\n")
 
-        with self.assertRaisesRegex(TrustedRuntimeError, "bound file integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "integrity"):
             load_frozen_strategy_manifest_binding(repository_root=copied_root)
 
     def test_canary_evidence_uses_exact_post_reentry_epoch_only(self) -> None:
@@ -1984,6 +2561,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     return_value=manifest,
                 )
             )
+            registered_manifest_loader = patches.enter_context(
+                patch(
+                    "alpaca_bot.autonomy_runtime.load_registered_v1r2_manifest_binding",
+                    return_value=manifest,
+                )
+            )
             runtime_manifest_loader = patches.enter_context(
                 patch(
                     "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding",
@@ -2063,6 +2646,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             self.assertIs(scheduled_delegate, engine.delegate)
             credential_loader.assert_called_once_with(self.repo / ".env")
             manifest_loader.assert_called_once_with(repository_root=self.repo)
+            registered_manifest_loader.assert_called_once_with(
+                repository_root=self.repo
+            )
             runtime_manifest_loader.assert_called_once_with(repository_root=self.repo)
             read_client_constructor.assert_called_once_with(
                 api_key="TEST_PAPER_KEY",
@@ -2131,6 +2717,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             self.assertEqual(
                 manifest_byte_sha256,
                 scheduled_kwargs["manifest_byte_sha256"],
+            )
+            self.assertEqual(
+                specification_sha256,
+                scheduled_kwargs["recovery_specification_sha256"],
+            )
+            self.assertEqual(
+                manifest_byte_sha256,
+                scheduled_kwargs["recovery_manifest_byte_sha256"],
             )
             self.assertIs(risk_policy, scheduled_kwargs["risk_policy"])
 

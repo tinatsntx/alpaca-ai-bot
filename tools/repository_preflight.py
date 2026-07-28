@@ -89,6 +89,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723_r2.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260724_r3.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260727_r4.json",
+        "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260728_r5.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",
         "artifacts/experiments/price_vs_sentiment.json",
@@ -111,6 +112,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/research/strategy_edge_preregistration_v1.json",
         "artifacts/research/strategy_experiment_ledger.jsonl",
         "artifacts/research/strategy_specification_v1_manifest.json",
+        "artifacts/research/strategy_specification_v1r2_manifest-a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json",
     }
 )
 SENSITIVE_ASSIGNMENT_NAMES = frozenset(

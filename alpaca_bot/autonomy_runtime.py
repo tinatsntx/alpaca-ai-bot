@@ -61,6 +61,21 @@ MAX_STRATEGY_MANIFEST_BYTES = 512 * 1024
 MAX_STRATEGY_BOUND_FILES = 128
 MAX_STRATEGY_BOUND_FILE_BYTES = 4 * 1024 * 1024
 MAX_PRIVATE_ENV_BYTES = 64 * 1024
+REGISTERED_V1R2_MANIFEST = (
+    "artifacts/research/"
+    "strategy_specification_v1r2_manifest-"
+    "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json"
+)
+STRATEGY_EXPERIMENT_LEDGER = "artifacts/research/strategy_experiment_ledger.jsonl"
+PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256 = (
+    "ef91e39b7511dd959672386919ed2fbc1195bad5b3ec885be9ac5c1593e6be7e"
+)
+PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256 = (
+    "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef"
+)
+PINNED_REGISTERED_V1R2_LEDGER_RECORD_SHA256 = (
+    "4f91d70a04fbf5a40b9f07cf4ca597410dc310a3b4fd1ae6b418a4b1098d80d7"
+)
 PRODUCTION_RUNTIME_V9_MANIFEST = (
     "artifacts/baselines/production_paper_runtime_v9_manifest.json"
 )
@@ -71,20 +86,19 @@ PRODUCTION_RUNTIME_V9_FILES = (
     "alpaca_bot/production_session_market_data.py",
 )
 ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST = (
-    "artifacts/baselines/"
-    "strategy_v1_runtime_v9_source_amendment_20260723.json"
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723.json"
 )
 PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST = (
-    "artifacts/baselines/"
-    "strategy_v1_runtime_v9_source_amendment_20260723_r2.json"
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723_r2.json"
 )
 R3_SOURCE_BINDING_AMENDMENT_MANIFEST = (
-    "artifacts/baselines/"
-    "strategy_v1_runtime_v9_source_amendment_20260724_r3.json"
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260724_r3.json"
+)
+R4_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260727_r4.json"
 )
 SOURCE_BINDING_AMENDMENT_MANIFEST = (
-    "artifacts/baselines/"
-    "strategy_v1_runtime_v9_source_amendment_20260727_r4.json"
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260728_r5.json"
 )
 PINNED_ROOT_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a"
@@ -103,6 +117,12 @@ PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "0e2141a46cab7f2989c682e5b0a0e83ed5d7d8f563c48f60c403871cd068190e"
+)
+PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "c2a32eb4b02668aecfcab214033cd853981a68f527b62d2787f75e4a315b3a5c"
+)
+PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "30289749147ca833eb0da79473976dfe5576d670901fd453dca503df46855ca7"
 )
 PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256 = (
     "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7"
@@ -150,12 +170,34 @@ SOURCE_BINDING_AMENDMENT_R4_REPLACEMENTS = (
     ("strategy_v1", "source_bindings", "alpaca_bot/cli.py"),
     ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
 )
+SOURCE_BINDING_AMENDMENT_R5_REPLACEMENTS = (
+    ("strategy_v1", "source_bindings", "alpaca_bot/strategy.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/cli.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/autonomous_session.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/percent_equity_risk.py"),
+    (
+        "strategy_v1",
+        "test_and_fixture_bindings",
+        "tests/test_percent_equity_risk.py",
+    ),
+    ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+)
 SOURCE_BINDING_AMENDMENT_REPLACEMENTS = (
     *SOURCE_BINDING_AMENDMENT_R2_REPLACEMENTS,
     (
         "strategy_v1",
         "test_and_fixture_bindings",
         "tests/test_autonomous_session.py",
+    ),
+)
+SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS = (
+    *SOURCE_BINDING_AMENDMENT_REPLACEMENTS,
+    ("strategy_v1", "source_bindings", "alpaca_bot/strategy.py"),
+    ("strategy_v1", "source_bindings", "alpaca_bot/percent_equity_risk.py"),
+    (
+        "strategy_v1",
+        "test_and_fixture_bindings",
+        "tests/test_percent_equity_risk.py",
     ),
 )
 NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
@@ -216,9 +258,8 @@ _EXECUTION_DUE_PHASES = ("premarket", "session", "session-end", "watchdog")
 _DUE_CLAIM_TTL = timedelta(seconds=60)
 _CONTROL_PLANE_RECOVERY_FRESHNESS = timedelta(seconds=30)
 _AUTONOMOUS_RESTART_CLEANUP_FREEZE = "autonomous_restart_owner_cleanup"
-_AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED = (
-    "AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED"
-)
+_DISPATCH_RISK_REJECTED_FREEZE = "dispatch_risk_rejected"
+_AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED = "AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED"
 _AUTONOMOUS_RESTART_CLEANUP_CLEARED = "AUTONOMOUS_RESTART_CLEANUP_CLEARED"
 
 
@@ -252,9 +293,7 @@ class SourceBindingAmendment:
 def _load_r2_source_binding_amendment(
     *,
     repository_root: Path,
-    successor_replacements: Mapping[
-        tuple[str, str, str], Mapping[str, object]
-    ],
+    successor_replacements: Mapping[tuple[str, str, str], Mapping[str, object]],
 ) -> SourceBindingAmendment:
     """Verify immutable r1 -> r2 lineage and unsuperseded effective bytes."""
 
@@ -344,18 +383,15 @@ def _load_r2_source_binding_amendment(
         re.fullmatch(r"[0-9a-f]{64}", claimed) is None
         or hashlib.sha256(canonical).hexdigest() != claimed
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or integrity.get("content_address") != f"sha256:{claimed}"
         or document.get("schema_version")
         != "strategy-v1-runtime-v9-source-amendment-v2"
         or document.get("manifest_id")
         != "strategy-v1-runtime-v9-source-amendment-20260723-r2"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
-        or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_REPAIR"
-        or predecessor.get("path")
-        != ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_REPAIR"
+        or predecessor.get("path") != ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST
         or predecessor.get("manifest_byte_sha256")
         != PINNED_ROOT_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
         or predecessor.get("content_sha256")
@@ -382,8 +418,7 @@ def _load_r2_source_binding_amendment(
         or runtime_parent.get("path") != PRODUCTION_RUNTIME_V9_MANIFEST
         or runtime_parent.get("manifest_byte_sha256")
         != PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256
-        or runtime_parent.get("content_sha256")
-        != PINNED_RUNTIME_V9_CONTENT_SHA256
+        or runtime_parent.get("content_sha256") != PINNED_RUNTIME_V9_CONTENT_SHA256
         or authority.get("paper_endpoint") != PAPER_HOST
         or authority.get("strategy_parameters_changed") is not False
         or authority.get("risk_policy_changed") is not False
@@ -391,10 +426,8 @@ def _load_r2_source_binding_amendment(
         or authority.get("adaptive_champion") != "NO_TRADE"
         or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
         or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
-        or validated_execution.get("run_id")
-        != PRESERVED_PAPER_VALIDATION_RUN_ID
-        or validated_execution.get("status")
-        != "PAPER_EXECUTION_PATH_VALIDATED"
+        or validated_execution.get("run_id") != PRESERVED_PAPER_VALIDATION_RUN_ID
+        or validated_execution.get("status") != "PAPER_EXECUTION_PATH_VALIDATED"
         or validated_execution.get("artifact_bundle_sha256")
         != PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256
         or validated_execution.get("flat") is not True
@@ -478,7 +511,9 @@ def _load_r2_source_binding_amendment(
                 )
         observed[key] = row
     if tuple(observed) != SOURCE_BINDING_AMENDMENT_R2_REPLACEMENTS:
-        raise TrustedRuntimeError("source-binding amendment replacement order is invalid")
+        raise TrustedRuntimeError(
+            "source-binding amendment replacement order is invalid"
+        )
     return SourceBindingAmendment(
         content_sha256=claimed,
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
@@ -490,16 +525,12 @@ def _load_r2_source_binding_amendment(
 def _load_r3_source_binding_amendment(
     *,
     repository_root: Path,
-    successor_replacements: Mapping[
-        tuple[str, str, str], Mapping[str, object]
-    ],
+    successor_replacements: Mapping[tuple[str, str, str], Mapping[str, object]],
 ) -> SourceBindingAmendment:
     """Verify additive r1 -> r2 -> r3 source lineage without rewriting V1/V9."""
 
     root = Path(repository_root).resolve()
-    path = root.joinpath(
-        *PurePosixPath(R3_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
-    )
+    path = root.joinpath(*PurePosixPath(R3_SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
     if path.is_symlink() or not path.is_file():
         raise TrustedRuntimeError("source-binding amendment is unavailable")
     raw = path.read_bytes()
@@ -582,8 +613,7 @@ def _load_r3_source_binding_amendment(
         re.fullmatch(r"[0-9a-f]{64}", claimed) is None
         or hashlib.sha256(canonical).hexdigest() != claimed
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or integrity.get("content_address") != f"sha256:{claimed}"
         or document.get("schema_version")
         != "strategy-v1-runtime-v9-source-amendment-v3"
@@ -591,8 +621,7 @@ def _load_r3_source_binding_amendment(
         != "strategy-v1-runtime-v9-source-amendment-20260724-r3"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
         or document.get("approval_origin") != "HUMAN_AUTHORIZED_REPAIR"
-        or predecessor.get("path")
-        != PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST
+        or predecessor.get("path") != PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST
         or predecessor.get("manifest_byte_sha256")
         != PINNED_PREVIOUS_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
         or predecessor.get("content_sha256")
@@ -619,8 +648,7 @@ def _load_r3_source_binding_amendment(
         or runtime_parent.get("path") != PRODUCTION_RUNTIME_V9_MANIFEST
         or runtime_parent.get("manifest_byte_sha256")
         != PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256
-        or runtime_parent.get("content_sha256")
-        != PINNED_RUNTIME_V9_CONTENT_SHA256
+        or runtime_parent.get("content_sha256") != PINNED_RUNTIME_V9_CONTENT_SHA256
         or authority.get("paper_endpoint") != PAPER_HOST
         or authority.get("strategy_parameters_changed") is not False
         or authority.get("risk_policy_changed") is not False
@@ -629,10 +657,8 @@ def _load_r3_source_binding_amendment(
         or authority.get("adaptive_champion") != "NO_TRADE"
         or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
         or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
-        or validated_execution.get("run_id")
-        != PRESERVED_PAPER_VALIDATION_RUN_ID
-        or validated_execution.get("status")
-        != "PAPER_EXECUTION_PATH_VALIDATED"
+        or validated_execution.get("run_id") != PRESERVED_PAPER_VALIDATION_RUN_ID
+        or validated_execution.get("status") != "PAPER_EXECUTION_PATH_VALIDATED"
         or validated_execution.get("artifact_bundle_sha256")
         != PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256
         or validated_execution.get("flat") is not True
@@ -716,7 +742,9 @@ def _load_r3_source_binding_amendment(
                 )
         observed[key] = row
     if tuple(observed) != SOURCE_BINDING_AMENDMENT_R3_REPLACEMENTS:
-        raise TrustedRuntimeError("source-binding amendment replacement order is invalid")
+        raise TrustedRuntimeError(
+            "source-binding amendment replacement order is invalid"
+        )
 
     downstream_replacements = dict(successor_replacements)
     downstream_replacements.update(observed)
@@ -755,14 +783,15 @@ def _load_r3_source_binding_amendment(
     )
 
 
-def _load_source_binding_amendment(
+def _load_r4_source_binding_amendment(
     *,
     repository_root: Path,
+    successor_replacements: Mapping[tuple[str, str, str], Mapping[str, object]],
 ) -> SourceBindingAmendment:
     """Verify additive r1 -> r2 -> r3 -> r4 source lineage fail closed."""
 
     root = Path(repository_root).resolve()
-    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    path = root.joinpath(*PurePosixPath(R4_SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
     if path.is_symlink() or not path.is_file():
         raise TrustedRuntimeError("source-binding amendment is unavailable")
     raw = path.read_bytes()
@@ -847,8 +876,7 @@ def _load_source_binding_amendment(
         re.fullmatch(r"[0-9a-f]{64}", claimed) is None
         or hashlib.sha256(canonical).hexdigest() != claimed
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or integrity.get("content_address") != f"sha256:{claimed}"
         or document.get("schema_version")
         != "strategy-v1-runtime-v9-source-amendment-v4"
@@ -884,8 +912,7 @@ def _load_source_binding_amendment(
         or runtime_parent.get("path") != PRODUCTION_RUNTIME_V9_MANIFEST
         or runtime_parent.get("manifest_byte_sha256")
         != PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256
-        or runtime_parent.get("content_sha256")
-        != PINNED_RUNTIME_V9_CONTENT_SHA256
+        or runtime_parent.get("content_sha256") != PINNED_RUNTIME_V9_CONTENT_SHA256
         or authority.get("paper_endpoint") != PAPER_HOST
         or authority.get("strategy_parameters_changed") is not False
         or authority.get("risk_policy_changed") is not False
@@ -894,15 +921,11 @@ def _load_source_binding_amendment(
         or authority.get("adaptive_champion") != "NO_TRADE"
         or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
         or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
-        or verification_scope.get("scope")
-        != "SOURCE_BINDING_INTEGRITY_ONLY"
-        or verification_scope.get("strategy_runtime_behavior_revalidated")
-        is not False
+        or verification_scope.get("scope") != "SOURCE_BINDING_INTEGRITY_ONLY"
+        or verification_scope.get("strategy_runtime_behavior_revalidated") is not False
         or verification_scope.get("paper_execution_revalidated") is not False
-        or validated_execution.get("run_id")
-        != PRESERVED_PAPER_VALIDATION_RUN_ID
-        or validated_execution.get("status")
-        != "PAPER_EXECUTION_PATH_VALIDATED"
+        or validated_execution.get("run_id") != PRESERVED_PAPER_VALIDATION_RUN_ID
+        or validated_execution.get("status") != "PAPER_EXECUTION_PATH_VALIDATED"
         or validated_execution.get("artifact_bundle_sha256")
         != PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256
         or validated_execution.get("flat") is not True
@@ -968,26 +991,40 @@ def _load_source_binding_amendment(
             raise TrustedRuntimeError(
                 "source-binding amendment file is unavailable or unsafe"
             ) from exc
-        if len(body) != effective_length or not secrets.compare_digest(
-            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        successor = successor_replacements.get(key)
+        if successor is None:
+            if len(body) != effective_length or not secrets.compare_digest(
+                hashlib.sha256(body).hexdigest(), str(effective_sha256)
+            ):
+                raise TrustedRuntimeError(
+                    "source-binding amendment effective file integrity did not verify"
+                )
+        elif successor.get(
+            "prior_length_bytes"
+        ) != effective_length or not secrets.compare_digest(
+            str(successor.get("prior_sha256")),
+            str(effective_sha256),
         ):
             raise TrustedRuntimeError(
-                "source-binding amendment effective file integrity did not verify"
+                "source-binding amendment successor lineage did not verify"
             )
         observed[key] = row
     if tuple(observed) != SOURCE_BINDING_AMENDMENT_R4_REPLACEMENTS:
-        raise TrustedRuntimeError("source-binding amendment replacement order is invalid")
+        raise TrustedRuntimeError(
+            "source-binding amendment replacement order is invalid"
+        )
 
+    downstream_replacements = dict(successor_replacements)
+    downstream_replacements.update(observed)
     previous = _load_r3_source_binding_amendment(
         repository_root=root,
-        successor_replacements=observed,
+        successor_replacements=downstream_replacements,
     )
     if (
         previous.path != predecessor_path
         or previous.manifest_byte_sha256
         != PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
-        or previous.content_sha256
-        != PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or previous.content_sha256 != PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
     ):
         raise TrustedRuntimeError(
             "source-binding amendment predecessor chain did not verify"
@@ -1013,6 +1050,267 @@ def _load_source_binding_amendment(
     )
 
 
+def _load_source_binding_amendment(
+    *,
+    repository_root: Path,
+) -> SourceBindingAmendment:
+    """Verify additive r1 -> r2 -> r3 -> r4 -> r5 lineage fail closed."""
+
+    root = Path(repository_root).resolve()
+    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("source-binding amendment is unavailable")
+    raw = path.read_bytes()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
+        raise TrustedRuntimeError("source-binding amendment size is invalid")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError("source-binding amendment is invalid JSON") from exc
+    if not isinstance(document, Mapping):
+        raise TrustedRuntimeError("source-binding amendment root is invalid")
+    integrity = document.get("integrity")
+    parents = document.get("immutable_parents")
+    predecessor = document.get("immutable_predecessor")
+    successor = document.get("registered_strategy_successor")
+    authority = document.get("authority")
+    private = document.get("private_material")
+    replacements = document.get("replacements")
+    validated_execution = document.get("validated_paper_execution")
+    verification_scope = document.get("verification_scope")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(parents, Mapping)
+        or not isinstance(predecessor, Mapping)
+        or not isinstance(successor, Mapping)
+        or not isinstance(authority, Mapping)
+        or not isinstance(private, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(validated_execution, Mapping)
+        or not isinstance(verification_scope, Mapping)
+    ):
+        raise TrustedRuntimeError("source-binding amendment structure is invalid")
+    claimed = str(integrity.get("content_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    strategy_parent = parents.get("strategy_v1")
+    runtime_parent = parents.get("runtime_v9")
+    predecessor_path = root.joinpath(
+        *PurePosixPath(R4_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
+    try:
+        if (
+            predecessor_path.is_symlink()
+            or not predecessor_path.is_file()
+            or predecessor_path.stat().st_size > MAX_STRATEGY_MANIFEST_BYTES
+        ):
+            raise TrustedRuntimeError(
+                "source-binding amendment predecessor is unavailable"
+            )
+        predecessor_raw = predecessor_path.read_bytes()
+        predecessor_document = json.loads(predecessor_raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError(
+            "source-binding amendment predecessor is unavailable"
+        ) from exc
+    predecessor_integrity = (
+        predecessor_document.get("integrity")
+        if isinstance(predecessor_document, Mapping)
+        else None
+    )
+    predecessor_material = (
+        {
+            key: value
+            for key, value in predecessor_document.items()
+            if key != "integrity"
+        }
+        if isinstance(predecessor_document, Mapping)
+        else {}
+    )
+    predecessor_canonical = json.dumps(
+        predecessor_material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+        or hashlib.sha256(canonical).hexdigest() != claimed
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or document.get("schema_version")
+        != "strategy-v1-runtime-v9-source-amendment-v5"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260728-r5"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_STRATEGY_REVISION"
+        or predecessor.get("path") != R4_SOURCE_BINDING_AMENDMENT_MANIFEST
+        or predecessor.get("manifest_byte_sha256")
+        != PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or predecessor.get("content_sha256")
+        != PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or hashlib.sha256(predecessor_raw).hexdigest()
+        != PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or not isinstance(predecessor_integrity, Mapping)
+        or predecessor_integrity.get("content_sha256")
+        != PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or hashlib.sha256(predecessor_canonical).hexdigest()
+        != PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or predecessor_document.get("schema_version")
+        != "strategy-v1-runtime-v9-source-amendment-v4"
+        or predecessor_document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260727-r4"
+        or not isinstance(strategy_parent, Mapping)
+        or strategy_parent.get("path")
+        != "artifacts/research/strategy_specification_v1_manifest.json"
+        or strategy_parent.get("manifest_byte_sha256")
+        != PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256
+        or strategy_parent.get("specification_sha256")
+        != PINNED_STRATEGY_V1_SPECIFICATION_SHA256
+        or not isinstance(runtime_parent, Mapping)
+        or runtime_parent.get("path") != PRODUCTION_RUNTIME_V9_MANIFEST
+        or runtime_parent.get("manifest_byte_sha256")
+        != PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256
+        or runtime_parent.get("content_sha256") != PINNED_RUNTIME_V9_CONTENT_SHA256
+        or successor.get("path") != REGISTERED_V1R2_MANIFEST
+        or successor.get("manifest_byte_sha256")
+        != PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256
+        or successor.get("specification_sha256")
+        != PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256
+        or successor.get("ledger_record_sha256")
+        != PINNED_REGISTERED_V1R2_LEDGER_RECORD_SHA256
+        or authority.get("paper_endpoint") != PAPER_HOST
+        or authority.get("strategy_parameters_changed") is not True
+        or authority.get("risk_policy_changed") is not False
+        or authority.get("sizing_implementation_changed") is not True
+        or authority.get("execution_authority_expanded") is not False
+        or authority.get("production_symbol_universe_changed") is not False
+        or authority.get("swing_execution_authority") != "DISABLED_RESEARCH_ONLY"
+        or authority.get("adaptive_champion") != "NO_TRADE"
+        or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
+        or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
+        or verification_scope.get("scope") != "SOURCE_BINDING_AND_LOCAL_REGRESSION"
+        or verification_scope.get("strategy_runtime_behavior_revalidated") is not True
+        or verification_scope.get("paper_execution_revalidated") is not False
+        or validated_execution.get("run_id") != PRESERVED_PAPER_VALIDATION_RUN_ID
+        or validated_execution.get("status") != "PAPER_EXECUTION_PATH_VALIDATED"
+        or validated_execution.get("artifact_bundle_sha256")
+        != PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256
+        or validated_execution.get("flat") is not True
+        or validated_execution.get("broker_positions") != 0
+        or validated_execution.get("broker_open_orders") != 0
+        or validated_execution.get("unresolved_intents") != 0
+        or validated_execution.get("unowned_objects_modified") != 0
+        or private.get("credential_values_included") is not False
+        or private.get("private_files_read_or_hashed") is not False
+    ):
+        raise TrustedRuntimeError("source-binding amendment integrity did not verify")
+
+    observed: dict[tuple[str, str, str], Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("source-binding amendment row is invalid")
+        key = (
+            str(row.get("parent_manifest")),
+            str(row.get("binding_group")),
+            str(row.get("path")),
+        )
+        if key in observed:
+            raise TrustedRuntimeError("source-binding amendment contains a duplicate")
+        if key not in SOURCE_BINDING_AMENDMENT_R5_REPLACEMENTS:
+            raise TrustedRuntimeError("source-binding amendment path set is invalid")
+        prior_length = row.get("prior_length_bytes")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        if (
+            isinstance(prior_length, bool)
+            or not isinstance(prior_length, int)
+            or not 1 <= prior_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or re.fullmatch(r"[0-9a-f]{64}", str(prior_sha256)) is None
+            or re.fullmatch(r"[0-9a-f]{64}", str(effective_sha256)) is None
+            or (
+                prior_length == effective_length
+                and secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            )
+            or row.get("scope") != "HUMAN_AUTHORIZED_STRATEGY_REVISION_PAPER_ONLY"
+        ):
+            raise TrustedRuntimeError("source-binding amendment row is invalid")
+        candidate = root.joinpath(*PurePosixPath(key[2]).parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+            if (
+                resolved != candidate
+                or candidate.is_symlink()
+                or not candidate.is_file()
+                or candidate.stat().st_size > MAX_STRATEGY_BOUND_FILE_BYTES
+            ):
+                raise TrustedRuntimeError(
+                    "source-binding amendment file is unavailable or unsafe"
+                )
+            body = candidate.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                "source-binding amendment file is unavailable or unsafe"
+            ) from exc
+        if len(body) != effective_length or not secrets.compare_digest(
+            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        ):
+            raise TrustedRuntimeError(
+                "source-binding amendment effective file integrity did not verify"
+            )
+        observed[key] = row
+    if tuple(observed) != SOURCE_BINDING_AMENDMENT_R5_REPLACEMENTS:
+        raise TrustedRuntimeError(
+            "source-binding amendment replacement order is invalid"
+        )
+
+    previous = _load_r4_source_binding_amendment(
+        repository_root=root,
+        successor_replacements=observed,
+    )
+    if (
+        previous.path != predecessor_path
+        or previous.manifest_byte_sha256
+        != PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or previous.content_sha256 != PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+    ):
+        raise TrustedRuntimeError(
+            "source-binding amendment predecessor chain did not verify"
+        )
+    merged = dict(previous.replacements)
+    for key, successor_row in observed.items():
+        ancestor = previous.replacements.get(key)
+        if ancestor is None:
+            merged[key] = successor_row
+        else:
+            merged[key] = {
+                **successor_row,
+                "prior_length_bytes": ancestor["prior_length_bytes"],
+                "prior_sha256": ancestor["prior_sha256"],
+            }
+    if tuple(merged) != SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
+        raise TrustedRuntimeError("source-binding amendment merged order is invalid")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=merged,
+        path=path,
+    )
+
+
 def load_production_runtime_v9_binding(
     *,
     repository_root: Path,
@@ -1022,10 +1320,14 @@ def load_production_runtime_v9_binding(
     root = Path(repository_root).resolve()
     path = root.joinpath(*PurePosixPath(PRODUCTION_RUNTIME_V9_MANIFEST).parts)
     if path.is_symlink() or not path.is_file():
-        raise TrustedRuntimeError("sealed production runtime V9 manifest is unavailable")
+        raise TrustedRuntimeError(
+            "sealed production runtime V9 manifest is unavailable"
+        )
     raw = path.read_bytes()
     if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
-        raise TrustedRuntimeError("sealed production runtime V9 manifest size is invalid")
+        raise TrustedRuntimeError(
+            "sealed production runtime V9 manifest size is invalid"
+        )
     if not secrets.compare_digest(
         hashlib.sha256(raw).hexdigest(),
         PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256,
@@ -1059,8 +1361,7 @@ def load_production_runtime_v9_binding(
         re.fullmatch(r"[0-9a-f]{64}", claimed) is None
         or hashlib.sha256(canonical).hexdigest() != claimed
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or integrity.get("content_address") != f"sha256:{claimed}"
         or document.get("schema_version") != "production-paper-runtime-v9"
         or document.get("manifest_id") != "alpaca-adaptive-production-runtime-v9"
@@ -1070,8 +1371,7 @@ def load_production_runtime_v9_binding(
         or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
         or authority.get("adaptive_champion") != "NO_TRADE"
         or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
-        or re.fullmatch(r"[0-9a-f]{64}", str(strategy_specification_sha256))
-        is None
+        or re.fullmatch(r"[0-9a-f]{64}", str(strategy_specification_sha256)) is None
     ):
         raise TrustedRuntimeError(
             "sealed production runtime V9 manifest integrity did not verify"
@@ -1080,7 +1380,9 @@ def load_production_runtime_v9_binding(
     observed_paths: list[str] = []
     for row in bindings:
         if not isinstance(row, Mapping):
-            raise TrustedRuntimeError("sealed production runtime V9 file row is invalid")
+            raise TrustedRuntimeError(
+                "sealed production runtime V9 file row is invalid"
+            )
         relative_text = row.get("path")
         expected_length = row.get("length_bytes")
         expected_sha256 = row.get("sha256")
@@ -1094,7 +1396,9 @@ def load_production_runtime_v9_binding(
             or not 1 <= expected_length <= MAX_STRATEGY_BOUND_FILE_BYTES
             or re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256)) is None
         ):
-            raise TrustedRuntimeError("sealed production runtime V9 file row is invalid")
+            raise TrustedRuntimeError(
+                "sealed production runtime V9 file row is invalid"
+            )
         candidate = root.joinpath(*PurePosixPath(relative_text).parts)
         try:
             resolved = candidate.resolve(strict=True)
@@ -1257,7 +1561,7 @@ def _verify_frozen_strategy_file_bindings(
                 applied_replacements.add(key)
     expected_replacements = {
         key
-        for key in SOURCE_BINDING_AMENDMENT_REPLACEMENTS
+        for key in SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS
         if key[0] == "strategy_v1"
     }
     if applied_replacements != expected_replacements:
@@ -1337,6 +1641,221 @@ def load_frozen_strategy_manifest_binding(
     return FrozenStrategyManifestBinding(
         specification_sha256=claimed,
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        path=path,
+    )
+
+
+def _verify_registered_v1r2_ledger(*, repository_root: Path) -> None:
+    """Verify the append-only ledger chain and the exact V1R2 registration."""
+
+    root = Path(repository_root).resolve()
+    candidate = root.joinpath(*PurePosixPath(STRATEGY_EXPERIMENT_LEDGER).parts)
+    try:
+        path = candidate.resolve(strict=True)
+        path.relative_to(root)
+        if (
+            path != candidate
+            or candidate.is_symlink()
+            or not candidate.is_file()
+            or not 1 <= candidate.stat().st_size <= MAX_STRATEGY_MANIFEST_BYTES
+        ):
+            raise TrustedRuntimeError(
+                "strategy experiment ledger is unavailable or unsafe"
+            )
+        raw = candidate.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise TrustedRuntimeError(
+            "strategy experiment ledger is unavailable or unsafe"
+        ) from exc
+
+    previous: str | None = None
+    matched: Mapping[str, object] | None = None
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeError as exc:
+        raise TrustedRuntimeError("strategy experiment ledger is not UTF-8") from exc
+    if not lines or any(not line.strip() for line in lines):
+        raise TrustedRuntimeError("strategy experiment ledger framing is invalid")
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise TrustedRuntimeError(
+                "strategy experiment ledger contains invalid JSON"
+            ) from exc
+        if not isinstance(record, Mapping):
+            raise TrustedRuntimeError("strategy experiment ledger record is invalid")
+        claimed = str(record.get("record_sha256", ""))
+        material = {
+            key: value for key, value in record.items() if key != "record_sha256"
+        }
+        try:
+            canonical = json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                "strategy experiment ledger record is not canonicalizable"
+            ) from exc
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+            or not secrets.compare_digest(
+                hashlib.sha256(canonical).hexdigest(),
+                claimed,
+            )
+            or record.get("record_hash_scope")
+            != "canonical_json_excluding_record_sha256"
+            or record.get("previous_record_sha256") != previous
+        ):
+            raise TrustedRuntimeError(
+                "strategy experiment ledger hash chain did not verify"
+            )
+        if secrets.compare_digest(
+            claimed,
+            PINNED_REGISTERED_V1R2_LEDGER_RECORD_SHA256,
+        ):
+            if matched is not None:
+                raise TrustedRuntimeError("registered V1R2 ledger record is duplicated")
+            matched = record
+        previous = claimed
+
+    if (
+        matched is None
+        or matched.get("ledger_schema_version") != "strategy-experiment-ledger-v1"
+        or matched.get("ledger_scope") != "LIFETIME_GLOBAL"
+        or matched.get("record_type") != "TRIAL_REGISTERED"
+        or matched.get("trial_id") != "ORB_30M_EXPIRY_5M_V1R2"
+        or matched.get("registration_origin") != "HUMAN_PRE_REGISTERED"
+        or matched.get("result_status") != "NOT_EVALUATED"
+        or matched.get("specification_status") != "PRE_REGISTERED_V1R2"
+        or matched.get("specification_manifest_path") != REGISTERED_V1R2_MANIFEST
+        or matched.get("manifest_byte_sha256")
+        != PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256
+        or matched.get("specification_sha256")
+        != PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256
+        or matched.get("adaptive_champion") != "NO_TRADE"
+        or matched.get("edge_status") != "NO_EDGE_CLAIM"
+        or matched.get("swing_execution_authority") != "DISABLED_RESEARCH_ONLY"
+        or matched.get("live_money_execution") != "FORBIDDEN"
+    ):
+        raise TrustedRuntimeError("registered V1R2 ledger binding did not verify")
+
+
+def load_registered_v1r2_manifest_binding(
+    *,
+    repository_root: Path,
+) -> FrozenStrategyManifestBinding:
+    """Verify the preregistered V1R2 successor and its immutable V1 parent."""
+
+    root = Path(repository_root).resolve()
+    predecessor = load_frozen_strategy_manifest_binding(repository_root=root)
+    path = root.joinpath(*PurePosixPath(REGISTERED_V1R2_MANIFEST).parts)
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("registered V1R2 manifest is unavailable")
+    raw = path.read_bytes()
+    byte_sha256 = hashlib.sha256(raw).hexdigest()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES or not secrets.compare_digest(
+        byte_sha256,
+        PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256,
+    ):
+        raise TrustedRuntimeError("registered V1R2 manifest bytes changed")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError("registered V1R2 manifest is invalid JSON") from exc
+    if not isinstance(document, Mapping):
+        raise TrustedRuntimeError("registered V1R2 manifest root is invalid")
+    integrity = document.get("integrity")
+    parent = document.get("immutable_predecessor")
+    registration = document.get("registration")
+    authority = document.get("authority")
+    fixed = document.get("fixed_parameters")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(parent, Mapping)
+        or not isinstance(registration, Mapping)
+        or not isinstance(authority, Mapping)
+        or not isinstance(fixed, Mapping)
+    ):
+        raise TrustedRuntimeError("registered V1R2 manifest structure is invalid")
+    claimed = str(integrity.get("specification_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    entry = fixed.get("entry")
+    universe = fixed.get("universe")
+    session = fixed.get("session")
+    exit_policy = fixed.get("exit")
+    risk = fixed.get("risk")
+    data_feed = document.get("data_feed_assumptions")
+    if (
+        not isinstance(entry, Mapping)
+        or not isinstance(universe, Mapping)
+        or not isinstance(session, Mapping)
+        or not isinstance(exit_policy, Mapping)
+        or not isinstance(risk, Mapping)
+        or not isinstance(data_feed, Mapping)
+        or not secrets.compare_digest(
+            hashlib.sha256(canonical).hexdigest(),
+            PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256,
+        )
+        or not secrets.compare_digest(
+            claimed,
+            PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256,
+        )
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or document.get("schema_version") != "strategy-specification-manifest-v1r2"
+        or document.get("manifest_id") != "alpaca-adaptive-strategy-specification-v1r2"
+        or document.get("strategy_id") != STRATEGY_ID
+        or document.get("strategy_version") != "REGISTERED_V1R2"
+        or document.get("specification_status") != "PRE_REGISTERED_V1R2"
+        or document.get("research_status") != "PRE_REGISTERED_SUCCESSOR_TRIAL"
+        or document.get("edge_status") != "NO_EDGE_CLAIM"
+        or registration.get("origin") != "HUMAN_PRE_REGISTERED"
+        or registration.get("calibration_evidence_used_to_select_parameters")
+        is not True
+        or registration.get("calibration_evidence_classification")
+        != "NON_INDEPENDENT_PARAMETER_SELECTION_EVIDENCE"
+        or parent.get("path")
+        != "artifacts/research/strategy_specification_v1_manifest.json"
+        or parent.get("manifest_byte_sha256") != predecessor.manifest_byte_sha256
+        or parent.get("specification_sha256") != predecessor.specification_sha256
+        or authority.get("paper_endpoint") != PAPER_HOST
+        or authority.get("live_money_execution") != "FORBIDDEN"
+        or authority.get("live_money_route") != "STRUCTURALLY_ABSENT_OR_UNREACHABLE"
+        or authority.get("adaptive_champion") != "NO_TRADE"
+        or authority.get("swing_execution_authority") != "DISABLED_RESEARCH_ONLY"
+        or universe.get("symbols") != ["SPY", "QQQ", "IWM", "DIA"]
+        or session.get("opening_range_minutes") != 30
+        or session.get("bar_interval_seconds") != 60
+        or session.get("signal_expiry_minutes") != 5
+        or entry.get("minimum_relative_volume") != "1.10"
+        or entry.get("eligible_regimes") != ["risk_on", "range_bound"]
+        or entry.get("maximum_quote_age_seconds") != 5
+        or entry.get("maximum_feature_age_seconds") != 300
+        or entry.get("maximum_spread_bps") != "20"
+        or exit_policy.get("stop_loss_bps_below_modeled_entry") != "40"
+        or exit_policy.get("take_profit_bps_above_modeled_entry") != "80"
+        or exit_policy.get("maximum_holding_minutes") != 60
+        or risk.get("execution_drift_headroom_factor") != "0.995"
+        or data_feed.get("feed") != "IEX"
+    ):
+        raise TrustedRuntimeError("registered V1R2 manifest integrity did not verify")
+    _verify_registered_v1r2_ledger(repository_root=root)
+    return FrozenStrategyManifestBinding(
+        specification_sha256=claimed,
+        manifest_byte_sha256=byte_sha256,
         path=path,
     )
 
@@ -2726,14 +3245,10 @@ class ProductionPhaseRunner:
                 clock=self._now,
                 paper_risk_capital_ceiling=risk_cap,
             )
-            observation = dict(
-                source.capture_flat_drawdown_recovery_observation()
-            )
+            observation = dict(source.capture_flat_drawdown_recovery_observation())
             observation.update(
                 {
-                    "schema_version": (
-                        "flat_control_plane_recovery_observation_v1"
-                    ),
+                    "schema_version": ("flat_control_plane_recovery_observation_v1"),
                     "dedicated_account": True,
                     "live_money_authority": LIVE_MONEY_AUTHORITY,
                     "broker_clients_created": 1,
@@ -2852,8 +3367,7 @@ class ProductionPhaseRunner:
         current = self.controller.status()
         if (
             current.state is not state
-            or current.last_reason_code
-            != _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED
+            or current.last_reason_code != _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED
         ):
             return False
 
@@ -3456,16 +3970,19 @@ class ProductionPhaseRunner:
         runtime_manifest = load_production_runtime_v9_binding(
             repository_root=self.repository_root
         )
-        manifest = load_frozen_strategy_manifest_binding(
+        frozen_v1_manifest = load_frozen_strategy_manifest_binding(
             repository_root=self.repository_root
         )
         if (
             runtime_manifest.strategy_specification_sha256
-            != manifest.specification_sha256
+            != frozen_v1_manifest.specification_sha256
         ):
             raise TrustedRuntimeError(
                 "production runtime V9 differs from frozen Strategy V1"
             )
+        manifest = load_registered_v1r2_manifest_binding(
+            repository_root=self.repository_root
+        )
         api_key, secret_key, risk_cap = _require_private_paper_credentials(
             self.repository_root / ".env"
         )
@@ -3594,6 +4111,8 @@ class ProductionPhaseRunner:
                 trade_updates=trade_updates,
                 specification_sha256=manifest.specification_sha256,
                 manifest_byte_sha256=manifest.manifest_byte_sha256,
+                recovery_specification_sha256=(frozen_v1_manifest.specification_sha256),
+                recovery_manifest_byte_sha256=(frozen_v1_manifest.manifest_byte_sha256),
                 risk_policy=session_risk_policy,
                 now=self._now,
             ),
@@ -4305,14 +4824,22 @@ class ProductionCanaryStack:
         durable ledger are flat, every exact-run intent is terminal, and the
         only active freeze is the restart-cleanup freeze.  This method repeats
         those checks through the injected GET-only broker before changing
-        controller state.  It never submits, cancels, or replaces an order.
+        controller state. The captured freeze may be the transient restart
+        cleanup freeze, or the dispatch-risk freeze left after an exact
+        filled-entry/filled-exit lifecycle. It never submits, cancels, or
+        replaces an order.
         """
 
         if not self.cleanup_only or not self.verified_flat_cleanup:
             return None
 
         from .autonomous_canary import CanaryResult, CanaryStatus
-        from .domain import TERMINAL_ORDER_STATES
+        from .domain import (
+            OrderPurpose,
+            OrderSide,
+            OrderState,
+            TERMINAL_ORDER_STATES,
+        )
 
         run_id = str(self.arm_token.run_id)
         binding = self.store.get_account_binding()
@@ -4329,6 +4856,57 @@ class ProductionCanaryStack:
             dedicated_account=True,
         )
         intents = tuple(self.store.list_intents(run_id=run_id))
+        dispatch_flat_proven = False
+        if freeze_state[0] == _DISPATCH_RISK_REJECTED_FREEZE:
+            filled_entries = tuple(
+                item
+                for item in intents
+                if item.intent.purpose is OrderPurpose.ENTRY
+                and item.state is OrderState.FILLED
+            )
+            filled_exits = tuple(
+                item
+                for item in intents
+                if item.intent.purpose is OrderPurpose.EXIT
+                and item.state is OrderState.FILLED
+            )
+            retired_zero_submit_exits = tuple(
+                item
+                for item in intents
+                if item.intent.purpose is OrderPurpose.EXIT
+                and item.state is OrderState.REJECTED
+            )
+            dispatch_flat_proven = bool(
+                len(filled_entries) == 1
+                and len(filled_exits) == 1
+                and len(retired_zero_submit_exits) == 1
+                and filled_entries[0].intent.quantity is not None
+                and filled_entries[0].intent.side is OrderSide.BUY
+                and filled_entries[0].submission_attempts > 0
+                and bool(filled_entries[0].broker_order_id)
+                and filled_exits[0].intent.side is OrderSide.SELL
+                and filled_exits[0].submission_attempts > 0
+                and bool(filled_exits[0].broker_order_id)
+                and all(
+                    item.intent.run_id == run_id
+                    and item.intent.symbol == filled_entries[0].intent.symbol
+                    and item.intent.quantity == filled_entries[0].intent.quantity
+                    and item.intent.purpose in {OrderPurpose.ENTRY, OrderPurpose.EXIT}
+                    for item in intents
+                )
+                and all(
+                    item.submission_attempts == 0
+                    and item.broker_order_id is None
+                    and item.last_error_code == "approval_expired_before_submission"
+                    for item in retired_zero_submit_exits
+                )
+                and len(intents)
+                == (
+                    len(filled_entries)
+                    + len(filled_exits)
+                    + len(retired_zero_submit_exits)
+                )
+            )
         verified_flat = bool(
             report.ok
             and report.account_matches
@@ -4336,10 +4914,13 @@ class ProductionCanaryStack:
             and report.position_count == 0
             and self.store.integrity_check()
             and self.store.freeze_state == freeze_state
-            and freeze_state[0] == "autonomous_restart_owner_cleanup"
             and intents
             and all(item.state in TERMINAL_ORDER_STATES for item in intents)
             and not self.store.owned_positions(run_id)
+            and (
+                freeze_state[0] == _AUTONOMOUS_RESTART_CLEANUP_FREEZE
+                or dispatch_flat_proven
+            )
         )
         if not verified_flat:
             return CanaryResult(
@@ -4350,15 +4931,12 @@ class ProductionCanaryStack:
 
         status = self.controller.status()
         owner_scoped_transition_required = bool(
-            status.state
-            is AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED
-            and status.last_reason_code
-            == "AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY"
+            status.state is AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED
+            and status.last_reason_code == "AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY"
         )
         safe_disabled_crash_retry = bool(
             status.state is AutonomyState.SAFE_DISABLED_STATE
-            and status.last_reason_code
-            == _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED
+            and status.last_reason_code == _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED
         )
         if not owner_scoped_transition_required and not safe_disabled_crash_retry:
             return CanaryResult(
@@ -4387,9 +4965,13 @@ class ProductionCanaryStack:
                 )
 
         cleared = self.store.unfreeze_if_state(
-            _AUTONOMOUS_RESTART_CLEANUP_FREEZE,
+            freeze_state[0],
             freeze_state[1],
-            "verified_flat_restart_cleanup_complete",
+            (
+                "verified_flat_dispatch_recovery_complete"
+                if freeze_state[0] == _DISPATCH_RISK_REJECTED_FREEZE
+                else "verified_flat_restart_cleanup_complete"
+            ),
         )
         if not cleared and self.store.freeze_state[0] is not None:
             return CanaryResult(
@@ -4451,6 +5033,9 @@ def compose_production_canary_stack(
     )
     from .config import PAPER_TRADING_HOST, RuntimeConfig
     from .domain import (
+        OrderPurpose,
+        OrderSide,
+        OrderState,
         TERMINAL_ORDER_STATES,
         RiskProfileName,
         RuntimeMode,
@@ -4514,16 +5099,76 @@ def compose_production_canary_stack(
             raise TrustedRuntimeError("startup reconciliation did not pass")
         run_intents = tuple(store.list_intents(run_id=run_id))
         cleanup_freeze_state = store.freeze_state
-        verified_flat_cleanup = bool(
+        flat_cleanup_base = bool(
             cleanup_only
             and startup.account_matches
             and startup.open_order_count == 0
             and startup.position_count == 0
             and integrity_ok
-            and cleanup_freeze_state[0] == _AUTONOMOUS_RESTART_CLEANUP_FREEZE
             and run_intents
             and all(item.state in TERMINAL_ORDER_STATES for item in run_intents)
             and not store.owned_positions(run_id)
+        )
+        dispatch_frozen_flat_lifecycle = False
+        if (
+            flat_cleanup_base
+            and cleanup_freeze_state[0] == _DISPATCH_RISK_REJECTED_FREEZE
+        ):
+            filled_entries = tuple(
+                item
+                for item in run_intents
+                if item.intent.purpose is OrderPurpose.ENTRY
+                and item.state is OrderState.FILLED
+            )
+            filled_exits = tuple(
+                item
+                for item in run_intents
+                if item.intent.purpose is OrderPurpose.EXIT
+                and item.state is OrderState.FILLED
+            )
+            retired_zero_submit_exits = tuple(
+                item
+                for item in run_intents
+                if item.intent.purpose is OrderPurpose.EXIT
+                and item.state is OrderState.REJECTED
+            )
+            dispatch_frozen_flat_lifecycle = bool(
+                len(filled_entries) == 1
+                and len(filled_exits) == 1
+                and len(retired_zero_submit_exits) == 1
+                and filled_entries[0].intent.quantity is not None
+                and filled_entries[0].intent.side is OrderSide.BUY
+                and filled_entries[0].submission_attempts > 0
+                and bool(filled_entries[0].broker_order_id)
+                and filled_exits[0].intent.side is OrderSide.SELL
+                and filled_exits[0].submission_attempts > 0
+                and bool(filled_exits[0].broker_order_id)
+                and all(
+                    item.intent.run_id == run_id
+                    and item.intent.symbol == symbol
+                    and item.intent.quantity == filled_entries[0].intent.quantity
+                    and item.intent.purpose in {OrderPurpose.ENTRY, OrderPurpose.EXIT}
+                    for item in run_intents
+                )
+                and all(
+                    item.submission_attempts == 0
+                    and item.broker_order_id is None
+                    and item.last_error_code == "approval_expired_before_submission"
+                    for item in retired_zero_submit_exits
+                )
+                and len(run_intents)
+                == (
+                    len(filled_entries)
+                    + len(filled_exits)
+                    + len(retired_zero_submit_exits)
+                )
+            )
+        verified_flat_cleanup = bool(
+            flat_cleanup_base
+            and (
+                cleanup_freeze_state[0] == _AUTONOMOUS_RESTART_CLEANUP_FREEZE
+                or dispatch_frozen_flat_lifecycle
+            )
         )
         if status.state is AutonomyState.SAFE_DISABLED_STATE and (
             not verified_flat_cleanup
@@ -4694,6 +5339,10 @@ __all__ = [
     "FrozenStrategyManifestBinding",
     "NO_ORDER_PROFILE",
     "PAPER_VALIDATION_PROFILE",
+    "PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256",
+    "PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256",
     "PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256",
@@ -4702,7 +5351,11 @@ __all__ = [
     "PRODUCTION_RUNTIME_V9_MANIFEST",
     "PRESERVED_PAPER_VALIDATION_RUN_ID",
     "R3_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R4_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",
+    "SOURCE_BINDING_AMENDMENT_R5_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_REPLACEMENTS",
     "PhaseWorkStore",
     "ProductionCanaryStack",
@@ -4717,5 +5370,6 @@ __all__ = [
     "compose_production_canary_stack",
     "load_frozen_candidate_authority",
     "load_frozen_strategy_manifest_binding",
+    "load_registered_v1r2_manifest_binding",
     "load_production_runtime_v9_binding",
 ]

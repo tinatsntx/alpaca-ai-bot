@@ -60,6 +60,7 @@ from .reconciliation import (
 from .safety import PaperArmToken, RiskContext
 from .storage import CoreStore, StorageError, StoredIntent
 from .strategy import (
+    REGISTERED_V1R2_STRATEGY_VERSION,
     OpeningRangeConfig,
     OpeningRangeMomentumStrategy,
     StrategyContext,
@@ -70,6 +71,9 @@ from .strategy import (
 UTC = timezone.utc
 NEW_YORK = ZoneInfo("America/New_York")
 FROZEN_STRATEGY_VERSION = "FROZEN_V1"
+REGISTERED_STRATEGY_VERSIONS = frozenset(
+    {FROZEN_STRATEGY_VERSION, REGISTERED_V1R2_STRATEGY_VERSION}
+)
 SESSION_EXIT_BUFFER = timedelta(minutes=5)
 MAX_ORDER_NOTIONAL = Decimal("25")
 MAX_GROSS_EXPOSURE = Decimal("25")
@@ -304,12 +308,14 @@ class FrozenV1CandidateAuthority:
     def _require_frozen_config(config: OpeningRangeConfig) -> None:
         if (
             config.strategy_id != STRATEGY_ID
-            or config.strategy_version != FROZEN_STRATEGY_VERSION
+            or config.strategy_version not in REGISTERED_STRATEGY_VERSIONS
             or config.opening_range != timedelta(minutes=30)
             or config.signal_expiry != timedelta(minutes=5)
             or config.bar_interval != timedelta(minutes=1)
         ):
-            raise CanaryError("candidate authority requires exact frozen Strategy V1 config")
+            raise CanaryError(
+                "candidate authority requires an exact registered Strategy V1 config"
+            )
 
     @staticmethod
     def _require_sha256(value: str, field_name: str) -> None:
@@ -1559,8 +1565,8 @@ class AutonomousPaperCanary:
         )
         if candidate.strategy_id != STRATEGY_ID:
             reasons.append("STRATEGY_ID_NOT_FROZEN_V1")
-        if candidate.strategy_version != FROZEN_STRATEGY_VERSION:
-            reasons.append("STRATEGY_VERSION_NOT_FROZEN_V1")
+        if candidate.strategy_version not in REGISTERED_STRATEGY_VERSIONS:
+            reasons.append("STRATEGY_VERSION_NOT_REGISTERED")
         if candidate.side is not OrderSide.BUY or candidate.purpose is not OrderPurpose.ENTRY:
             reasons.append("LONG_ENTRY_ONLY")
         if candidate.model_id == "NO_TRADE":
@@ -1731,8 +1737,8 @@ class AutonomousPaperCanary:
         )
         return TradeCandidate(
             stable_id=stable_id,
-            strategy_id=STRATEGY_ID,
-            strategy_version=FROZEN_STRATEGY_VERSION,
+            strategy_id=entry.strategy_id,
+            strategy_version=entry.strategy_version,
             symbol=entry.symbol,
             side=OrderSide.SELL,
             observed_at_utc=now,
@@ -1767,8 +1773,8 @@ class AutonomousPaperCanary:
         )
         return TradeCandidate(
             stable_id=stable_id,
-            strategy_id=STRATEGY_ID,
-            strategy_version=FROZEN_STRATEGY_VERSION,
+            strategy_id=entry.strategy_id,
+            strategy_version=entry.strategy_version,
             symbol=entry.symbol,
             side=OrderSide.SELL,
             observed_at_utc=now,

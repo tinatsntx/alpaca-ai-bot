@@ -662,17 +662,31 @@ class DynamicWatchlistPolicyTests(unittest.TestCase):
                 roots.update(alias.name.rsplit(".", 1)[-1] for alias in node.names)
         self.assertTrue({"broker", "execution", "storage", "safety"}.isdisjoint(roots))
 
-    def test_30_frozen_etf_strategy_source_is_byte_unchanged(self) -> None:
+    def test_30_frozen_parent_and_registered_successor_bind_strategy_source(self) -> None:
         manifest = json.loads(
             (ROOT / "artifacts" / "research" / "strategy_specification_v1_manifest.json").read_text(
                 encoding="utf-8"
             )
         )
-        binding = next(
+        parent_binding = next(
             item for item in manifest["source_bindings"] if item["path"] == "alpaca_bot/strategy.py"
         )
+        amendment = json.loads(
+            (
+                ROOT
+                / "artifacts"
+                / "baselines"
+                / "strategy_v1_runtime_v9_source_amendment_20260728_r5.json"
+            ).read_text(encoding="utf-8")
+        )
+        successor_binding = next(
+            item
+            for item in amendment["replacements"]
+            if item["path"] == "alpaca_bot/strategy.py"
+        )
+        self.assertEqual(parent_binding["sha256"], successor_binding["prior_sha256"])
         self.assertEqual(
-            binding["sha256"],
+            successor_binding["effective_sha256"],
             hashlib.sha256((ROOT / "alpaca_bot" / "strategy.py").read_bytes()).hexdigest(),
         )
         self.assertEqual("ORB_30M_EXPIRY_5M_V1", ENTRY_PARENT)

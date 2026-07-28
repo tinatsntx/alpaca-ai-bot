@@ -39,6 +39,7 @@ class Regime(str, Enum):
 RESEARCH_UNIVERSE = frozenset({"SPY", "QQQ", "IWM", "DIA"})
 RELATIVE_VOLUME_FEATURE_VERSION = "rolling_relative_volume_v1"
 REGIME_FEATURE_VERSION = "closed_bar_regime_v1"
+REGISTERED_V1R2_STRATEGY_VERSION = "REGISTERED_V1R2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +269,25 @@ class OpeningRangeConfig:
                 raise StrategyError("FROZEN_V1 requires a 30-minute opening range")
             if self.signal_expiry != timedelta(minutes=5):
                 raise StrategyError("FROZEN_V1 requires a five-minute signal expiry")
+        if self.strategy_version == REGISTERED_V1R2_STRATEGY_VERSION:
+            if self.strategy_id != "ORB_30M_EXPIRY_5M_V1":
+                raise StrategyError(
+                    "REGISTERED_V1R2 retains the registered V1 strategy family id"
+                )
+            if self.expected_feed is not Feed.IEX:
+                raise StrategyError("REGISTERED_V1R2 requires the IEX feed")
+            if self.universe != ("SPY", "QQQ", "IWM", "DIA"):
+                raise StrategyError(
+                    "REGISTERED_V1R2 requires the exact SPY/QQQ/IWM/DIA universe"
+                )
+            if self.opening_range != timedelta(minutes=30):
+                raise StrategyError(
+                    "REGISTERED_V1R2 requires a 30-minute opening range"
+                )
+            if self.signal_expiry != timedelta(minutes=5):
+                raise StrategyError(
+                    "REGISTERED_V1R2 requires a five-minute signal expiry"
+                )
         for name in ("max_quote_age", "max_feature_age"):
             if getattr(self, name) < timedelta(0):
                 raise StrategyError(f"{name} cannot be negative")
@@ -319,6 +339,32 @@ class OpeningRangeConfig:
                 raise StrategyError(
                     "FROZEN_V1 parameter change requires a separately registered trial: "
                     + ", ".join(changed)
+                )
+        if self.strategy_version == REGISTERED_V1R2_STRATEGY_VERSION:
+            registered_values = {
+                "breakout_buffer_bps": Decimal("2"),
+                "max_quote_age": timedelta(seconds=5),
+                "max_feature_age": timedelta(minutes=5),
+                "max_spread_bps": Decimal("20"),
+                "min_relative_volume": Decimal("1.10"),
+                "relative_volume_lookback": 5,
+                "regime_lookback": 5,
+                "regime_trend_threshold_bps": Decimal("5"),
+                "allowed_regimes": (Regime.RISK_ON, Regime.RANGE_BOUND),
+                "stop_loss_bps": Decimal("40"),
+                "take_profit_bps": Decimal("80"),
+                "maximum_holding_period": timedelta(minutes=60),
+                "base_notional": Decimal("100"),
+            }
+            changed = [
+                name
+                for name, expected in registered_values.items()
+                if getattr(self, name) != expected
+            ]
+            if changed:
+                raise StrategyError(
+                    "REGISTERED_V1R2 parameter change requires a new registered "
+                    "version: " + ", ".join(changed)
                 )
 
 
@@ -805,3 +851,25 @@ class PriceOnlyOpeningRangeStrategy(OpeningRangeMomentumStrategy):
             strategy_version="BASELINE_V1",
         )
         super().__init__(baseline_config, calendar, use_context_gates=False)
+
+
+def registered_v1r2_config(
+    *,
+    expected_feed: Feed | str = Feed.IEX,
+    universe: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA"),
+) -> OpeningRangeConfig:
+    """Return the exact human-authorized V1R2 day-strategy configuration.
+
+    The causal timing and exit contract is unchanged from FROZEN_V1. V1R2
+    changes only the two registered admission gates for the diversified ETF
+    universe on IEX: minimum relative volume is 1.10 and RANGE_BOUND joins
+    RISK_ON as an eligible regime.
+    """
+
+    return OpeningRangeConfig(
+        expected_feed=expected_feed,
+        universe=universe,
+        min_relative_volume=Decimal("1.10"),
+        allowed_regimes=(Regime.RISK_ON, Regime.RANGE_BOUND),
+        strategy_version=REGISTERED_V1R2_STRATEGY_VERSION,
+    )

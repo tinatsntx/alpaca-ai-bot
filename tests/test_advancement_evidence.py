@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -66,7 +67,14 @@ class AdvancementEvidenceTests(unittest.TestCase):
                 encoding="utf-8",
             )
             report = build_soak_report(root)
-            write_soak_report(report, root / "autonomy" / "soak-evidence.json")
+            soak_report_path = write_soak_report(
+                report,
+                root / "autonomy" / "soak-evidence.json",
+            )
+            os.utime(
+                soak_report_path,
+                (NOW.timestamp(), NOW.timestamp()),
+            )
 
             evidence = load_advancement_evidence(root, now_utc=NOW)
             status_detail = build_status_state(root).sanitized()["operator_view"][

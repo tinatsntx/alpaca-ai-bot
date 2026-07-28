@@ -18,6 +18,7 @@ from alpaca_bot.percent_equity_risk import (
     RiskBudgetSnapshot,
     RiskEntryAction,
     RiskStage,
+    _exposure_headroom_capacities,
     can_promote_canary_to_standard,
     evaluate_percent_equity_controls,
     paper_canary_policy,
@@ -337,7 +338,53 @@ class PercentEquityRiskTests(unittest.TestCase):
         )
         self.assertTrue(decision.approved)
         self.assertIn("position_notional", decision.binding_caps)
-        self.assertEqual(Decimal("5000"), decision.approved_notional)
+        self.assertEqual(Decimal("4975.000"), decision.approved_notional)
+
+    def test_sizing_headroom_survives_post_fill_mark_drift(self) -> None:
+        decision = size(
+            risk_snapshot(stage=RiskStage.PAPER_STANDARD),
+            size_request(
+                planned_limit_price=Decimal("100"),
+                current_ask=Decimal("100"),
+                strategy_entry_reference=Decimal("100"),
+                protective_stop_price=Decimal("99.99"),
+                spread_and_slippage_buffer_per_share=Decimal("0"),
+            ),
+        )
+        self.assertTrue(decision.approved)
+        assert decision.approved_notional is not None
+        notional_cap = (
+            Decimal("100000") * paper_standard_policy().max_position_notional_pct
+        )
+        self.assertLess(decision.approved_notional * Decimal("1.003"), notional_cap)
+
+    def test_headroom_applies_to_all_six_exposure_capacities(self) -> None:
+        capacities = _exposure_headroom_capacities(
+            risk_snapshot(
+                symbol_gross_exposure=Decimal("10"),
+                pending_symbol_notional=Decimal("20"),
+                total_account_gross_exposure=Decimal("30"),
+                pending_entry_notional=Decimal("40"),
+                cluster_gross_exposure=Decimal("50"),
+                pending_cluster_notional=Decimal("60"),
+                total_account_open_risk=Decimal("1"),
+                pending_order_risk=Decimal("2"),
+                cluster_open_risk=Decimal("4"),
+                pending_cluster_risk=Decimal("5"),
+                execution_cost_reserve=Decimal("3"),
+            )
+        )
+        self.assertEqual(
+            {
+                "position_notional": Decimal("1960.00000"),
+                "gross_exposure": Decimal("1920.00000"),
+                "leverage": Decimal("99430.0000"),
+                "cluster_exposure": Decimal("1880.00000"),
+                "total_open_risk": Decimal("93.500000"),
+                "cluster_open_risk": Decimal("87.500000"),
+            },
+            capacities,
+        )
 
     def test_existing_total_gross_and_open_risk_reduce_capacity(self) -> None:
         baseline = size()

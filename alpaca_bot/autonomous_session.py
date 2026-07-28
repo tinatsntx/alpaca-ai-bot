@@ -84,10 +84,12 @@ from .percent_equity_risk import (
 )
 from .safety import PaperArmToken, RiskContext
 from .strategy import (
+    REGISTERED_V1R2_STRATEGY_VERSION,
     OpeningRangeConfig,
     OpeningRangeMomentumStrategy,
     QualifyingSignalSelection,
     StrategyContext,
+    registered_v1r2_config,
 )
 
 
@@ -129,6 +131,24 @@ _WORKING_STATES = frozenset(
         OrderState.SUSPENDED,
     }
 )
+
+
+def _new_session_strategy_config() -> OpeningRangeConfig:
+    """Return the exact registered successor used only for new sessions."""
+
+    return registered_v1r2_config(expected_feed=Feed.IEX)
+
+
+def _prior_session_recovery_strategy_config(
+    strategy_version: str = "FROZEN_V1",
+) -> OpeningRangeConfig:
+    """Reconstruct the exact registered strategy version owned by an older run."""
+
+    if strategy_version == "FROZEN_V1":
+        return OpeningRangeConfig(expected_feed=Feed.IEX)
+    if strategy_version == REGISTERED_V1R2_STRATEGY_VERSION:
+        return registered_v1r2_config(expected_feed=Feed.IEX)
+    raise SessionEngineError("prior session strategy version is not registered")
 
 
 class SessionEngineError(RuntimeError):
@@ -467,6 +487,9 @@ class SessionRecord:
     calendar_sha256: str
     state: str
     next_run_at_utc: datetime
+    strategy_version: str = "FROZEN_V1"
+    strategy_specification_sha256: str | None = None
+    strategy_manifest_byte_sha256: str | None = None
     risk_policy_sha256: str = SESSION_RISK_POLICY_SHA256
     active_risk_stage: str = "PAPER_CANARY"
     selected_symbol: str | None = None
@@ -500,6 +523,22 @@ class SessionRecord:
             )
         if not _SHA256.fullmatch(self.calendar_sha256):
             raise ValueError("calendar hash is invalid")
+        if self.strategy_version not in {
+            "FROZEN_V1",
+            REGISTERED_V1R2_STRATEGY_VERSION,
+        }:
+            raise ValueError("session strategy version is not registered")
+        if (self.strategy_specification_sha256 is None) != (
+            self.strategy_manifest_byte_sha256 is None
+        ):
+            raise ValueError("session strategy hashes must be present as a pair")
+        for name in (
+            "strategy_specification_sha256",
+            "strategy_manifest_byte_sha256",
+        ):
+            value = getattr(self, name)
+            if value is not None and not _SHA256.fullmatch(value):
+                raise ValueError(f"{name} is invalid")
         registered_risk_policies = {
             item.stage.value: item.policy_sha256
             for item in (paper_canary_policy(), paper_standard_policy())
@@ -545,6 +584,9 @@ class SessionStateStore:
                     calendar_sha256 TEXT NOT NULL,
                     state TEXT NOT NULL,
                     next_run_at_utc TEXT NOT NULL,
+                    strategy_version TEXT,
+                    strategy_specification_sha256 TEXT,
+                    strategy_manifest_byte_sha256 TEXT,
                     risk_policy_sha256 TEXT NOT NULL,
                     active_risk_stage TEXT NOT NULL,
                     selected_symbol TEXT,
@@ -582,6 +624,9 @@ class SessionStateStore:
                 "source_candidate_sha256",
                 "candidate_proof_sha256",
                 "approved_quantity",
+                "strategy_version",
+                "strategy_specification_sha256",
+                "strategy_manifest_byte_sha256",
                 "risk_policy_sha256",
                 "active_risk_stage",
             ):
@@ -622,6 +667,13 @@ class SessionStateStore:
             calendar_sha256=str(row["calendar_sha256"]),
             state=str(row["state"]),
             next_run_at_utc=datetime.fromisoformat(str(row["next_run_at_utc"])),
+            strategy_version=(
+                "FROZEN_V1"
+                if row["strategy_version"] is None
+                else str(row["strategy_version"])
+            ),
+            strategy_specification_sha256=row["strategy_specification_sha256"],
+            strategy_manifest_byte_sha256=row["strategy_manifest_byte_sha256"],
             risk_policy_sha256=(
                 SESSION_RISK_POLICY_SHA256
                 if row["risk_policy_sha256"] is None
@@ -667,6 +719,10 @@ class SessionStateStore:
         session: MarketSession,
         calendar_hash: str,
         risk_policy: PercentEquityRiskPolicy | None = None,
+        *,
+        strategy_version: str = "FROZEN_V1",
+        strategy_specification_sha256: str | None = None,
+        strategy_manifest_byte_sha256: str | None = None,
     ) -> SessionRecord:
         selected_policy = risk_policy or SESSION_RISK_POLICY
         registered_policy_hashes = {
@@ -675,14 +731,33 @@ class SessionStateStore:
         }
         if selected_policy.policy_sha256 not in registered_policy_hashes:
             raise SessionEngineError("session risk policy is not registered")
+        if strategy_version not in {
+            "FROZEN_V1",
+            REGISTERED_V1R2_STRATEGY_VERSION,
+        }:
+            raise SessionEngineError("session strategy version is not registered")
+        if (strategy_specification_sha256 is None) != (
+            strategy_manifest_byte_sha256 is None
+        ):
+            raise SessionEngineError(
+                "session strategy hashes must be present as a pair"
+            )
+        for value in (
+            strategy_specification_sha256,
+            strategy_manifest_byte_sha256,
+        ):
+            if value is not None and not _SHA256.fullmatch(value):
+                raise SessionEngineError("session strategy hash is invalid")
         run_id = _run_id(session)
         with self._connection() as connection:
             connection.execute(
                 """
                 INSERT OR IGNORE INTO autonomous_sessions_v1
                     (session_date,run_id,open_utc,close_utc,calendar_sha256,state,
-                     next_run_at_utc,risk_policy_sha256,active_risk_stage,revision)
-                VALUES(?,?,?,?,?,'SCHEDULED',?,?,?,0)
+                     next_run_at_utc,strategy_version,
+                     strategy_specification_sha256,strategy_manifest_byte_sha256,
+                     risk_policy_sha256,active_risk_stage,revision)
+                VALUES(?,?,?,?,?,'SCHEDULED',?,?,?,?,?,?,0)
                 """,
                 (
                     session.session_date.isoformat(),
@@ -691,6 +766,9 @@ class SessionStateStore:
                     session.close_utc.isoformat(),
                     calendar_hash,
                     session.open_utc.isoformat(),
+                    strategy_version,
+                    strategy_specification_sha256,
+                    strategy_manifest_byte_sha256,
                     selected_policy.policy_sha256,
                     selected_policy.stage.value,
                 ),
@@ -708,6 +786,14 @@ class SessionStateStore:
             or record.calendar_sha256 != calendar_hash
         ):
             raise SessionEngineError("persisted session differs from official calendar")
+        if record.strategy_specification_sha256 is not None and (
+            record.strategy_version != strategy_version
+            or record.strategy_specification_sha256 != strategy_specification_sha256
+            or record.strategy_manifest_byte_sha256 != strategy_manifest_byte_sha256
+        ):
+            raise SessionEngineError(
+                "persisted session differs from its registered strategy lineage"
+            )
         return record
 
     def demote_unstarted_session_to_canary(
@@ -1165,6 +1251,8 @@ class ScheduledPaperSessionEngine:
         trade_updates: TradeUpdateSource,
         specification_sha256: str,
         manifest_byte_sha256: str | None = None,
+        recovery_specification_sha256: str | None = None,
+        recovery_manifest_byte_sha256: str | None = None,
         risk_policy: PercentEquityRiskPolicy | None = None,
         now: Callable[[], datetime] | None = None,
         sleeper: Callable[[float], None] | None = None,
@@ -1176,6 +1264,14 @@ class ScheduledPaperSessionEngine:
             manifest_byte_sha256
         ):
             raise ValueError("strategy manifest hash must be lowercase SHA-256")
+        if recovery_specification_sha256 is not None and not _SHA256.fullmatch(
+            recovery_specification_sha256
+        ):
+            raise ValueError("recovery specification hash must be lowercase SHA-256")
+        if recovery_manifest_byte_sha256 is not None and not _SHA256.fullmatch(
+            recovery_manifest_byte_sha256
+        ):
+            raise ValueError("recovery manifest hash must be lowercase SHA-256")
         if poll_interval <= timedelta(0) or poll_interval > MAX_POLL_INTERVAL:
             raise ValueError("session poll interval must be in (0, 5 seconds]")
         self.state_root = Path(state_root).resolve()
@@ -1186,6 +1282,14 @@ class ScheduledPaperSessionEngine:
         self.trade_updates = trade_updates
         self.specification_sha256 = specification_sha256
         self.manifest_byte_sha256 = manifest_byte_sha256
+        self.recovery_specification_sha256 = (
+            recovery_specification_sha256 or specification_sha256
+        )
+        self.recovery_manifest_byte_sha256 = (
+            recovery_manifest_byte_sha256
+            if recovery_manifest_byte_sha256 is not None
+            else manifest_byte_sha256
+        )
         selected_risk_policy = risk_policy or SESSION_RISK_POLICY
         registered_policy_hashes = {
             paper_canary_policy().policy_sha256,
@@ -1213,6 +1317,38 @@ class ScheduledPaperSessionEngine:
 
     def _clock(self) -> datetime:
         return require_utc(self._now(), "session engine clock")
+
+    def _strategy_lineage(
+        self,
+        record: SessionRecord,
+    ) -> tuple[OpeningRangeConfig, str, str | None]:
+        """Resolve and verify the immutable strategy binding owned by a run."""
+
+        if record.strategy_version == REGISTERED_V1R2_STRATEGY_VERSION:
+            config = _new_session_strategy_config()
+            expected_specification = self.specification_sha256
+            expected_manifest = self.manifest_byte_sha256
+            if (
+                record.strategy_specification_sha256 is None
+                or record.strategy_manifest_byte_sha256 is None
+            ):
+                raise SessionEngineError(
+                    "registered V1R2 session lacks durable strategy lineage"
+                )
+        elif record.strategy_version == "FROZEN_V1":
+            config = _prior_session_recovery_strategy_config("FROZEN_V1")
+            expected_specification = self.recovery_specification_sha256
+            expected_manifest = self.recovery_manifest_byte_sha256
+        else:
+            raise SessionEngineError("persisted session strategy version is invalid")
+        if record.strategy_specification_sha256 is not None and (
+            record.strategy_specification_sha256 != expected_specification
+            or record.strategy_manifest_byte_sha256 != expected_manifest
+        ):
+            raise SessionEngineError(
+                "persisted session strategy lineage differs from runtime authority"
+            )
+        return config, expected_specification, expected_manifest
 
     def _restore_session_risk_policy(
         self, record: SessionRecord
@@ -1485,7 +1621,14 @@ class ScheduledPaperSessionEngine:
                 active_risk_stage=self.risk_policy.stage.value,
             )
         session = next_session
-        record = self.sessions.ensure(session, calendar.checksum, self.risk_policy)
+        record = self.sessions.ensure(
+            session,
+            calendar.checksum,
+            self.risk_policy,
+            strategy_version=REGISTERED_V1R2_STRATEGY_VERSION,
+            strategy_specification_sha256=self.specification_sha256,
+            strategy_manifest_byte_sha256=self.manifest_byte_sha256,
+        )
         # The policy is fixed at the session's first durable creation. A later
         # process restart must resume management/recovery under that exact
         # binding even if the lifetime controller has since demoted the next
@@ -1556,14 +1699,14 @@ class ScheduledPaperSessionEngine:
                 evidence_hashes=(startup_evidence_sha256,),
                 reason="PERCENTAGE_RISK_DRAWDOWN_LOCK",
             )
-        strategy = OpeningRangeMomentumStrategy(
-            OpeningRangeConfig(expected_feed=Feed.IEX),
-            calendar,
+        strategy_config, specification_sha256, manifest_byte_sha256 = (
+            self._strategy_lineage(record)
         )
+        strategy = OpeningRangeMomentumStrategy(strategy_config, calendar)
         authority = FrozenV1CandidateAuthority(
             strategy,
-            specification_sha256=self.specification_sha256,
-            manifest_byte_sha256=self.manifest_byte_sha256,
+            specification_sha256=specification_sha256,
+            manifest_byte_sha256=manifest_byte_sha256,
         )
         context = StrategyContext(
             run_id=record.run_id,
@@ -1672,8 +1815,7 @@ class ScheduledPaperSessionEngine:
                 item.intent.run_id == record.run_id
                 and item.intent.symbol == record.selected_symbol
                 and item.intent.quantity == record.approved_quantity
-                and item.intent.purpose
-                in {OrderPurpose.ENTRY, OrderPurpose.EXIT}
+                and item.intent.purpose in {OrderPurpose.ENTRY, OrderPurpose.EXIT}
                 and item.state in TERMINAL_ORDER_STATES
                 for item in intents
             )
@@ -1910,14 +2052,14 @@ class ScheduledPaperSessionEngine:
                 active_risk_stage=self.risk_policy.stage.value,
             )
 
-        strategy = OpeningRangeMomentumStrategy(
-            OpeningRangeConfig(expected_feed=Feed.IEX),
-            calendar,
+        strategy_config, specification_sha256, manifest_byte_sha256 = (
+            self._strategy_lineage(record)
         )
+        strategy = OpeningRangeMomentumStrategy(strategy_config, calendar)
         authority = FrozenV1CandidateAuthority(
             strategy,
-            specification_sha256=self.specification_sha256,
-            manifest_byte_sha256=self.manifest_byte_sha256,
+            specification_sha256=specification_sha256,
+            manifest_byte_sha256=manifest_byte_sha256,
         )
         stack: CanarySessionStack | None = None
         evidence_hashes: list[str] = []
@@ -2335,8 +2477,12 @@ class ScheduledPaperSessionEngine:
                                 "candidate_proof_sha256": (
                                     None if proof is None else canonical_sha256(proof)
                                 ),
-                                "specification_sha256": self.specification_sha256,
-                                "manifest_byte_sha256": self.manifest_byte_sha256,
+                                "specification_sha256": (
+                                    authority.specification_sha256
+                                ),
+                                "manifest_byte_sha256": (
+                                    authority.manifest_byte_sha256
+                                ),
                             },
                         )
                     )
@@ -2484,8 +2630,7 @@ class ScheduledPaperSessionEngine:
                     )
                     if not preview_decision.approved:
                         drawdown_lock_required = (
-                            preview_decision.action
-                            is RiskEntryAction.BLOCK_NEW_ENTRIES
+                            preview_decision.action is RiskEntryAction.BLOCK_NEW_ENTRIES
                             and "DRAWDOWN_AT_OR_ABOVE_THREE_PERCENT"
                             in preview_decision.reason_codes
                         )
@@ -3458,6 +3603,9 @@ class ScheduledPaperSessionEngine:
                 record.approved_quantity,
             )
         )
+        strategy_config, specification_sha256, manifest_byte_sha256 = (
+            self._strategy_lineage(record)
+        )
         receipt = {
             "engine_version": SESSION_ENGINE_VERSION,
             "run_id": record.run_id,
@@ -3472,9 +3620,10 @@ class ScheduledPaperSessionEngine:
             "reason_codes": reasons,
             "broker_mutations": broker_mutations,
             "evidence_sha256s": tuple(dict.fromkeys(evidence_hashes)),
-            "specification_sha256": self.specification_sha256,
-            "manifest_byte_sha256": self.manifest_byte_sha256,
-            "strategy_id": STRATEGY_ID,
+            "specification_sha256": specification_sha256,
+            "manifest_byte_sha256": manifest_byte_sha256,
+            "strategy_id": strategy_config.strategy_id,
+            "strategy_version": strategy_config.strategy_version,
             "model_id": MODEL_ID,
             "feed": Feed.IEX.value,
             "universe": FROZEN_UNIVERSE,

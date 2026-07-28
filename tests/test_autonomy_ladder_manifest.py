@@ -707,7 +707,10 @@ class AutonomyLadderManifestTests(unittest.TestCase):
             )
             previous = observed
             records.append(record)
-        self.assertEqual(POLICY_LEDGER_RECORD_SHA256, previous)
+        self.assertIn(
+            POLICY_LEDGER_RECORD_SHA256,
+            {record["record_sha256"] for record in records},
+        )
         registered = [
             record
             for record in records

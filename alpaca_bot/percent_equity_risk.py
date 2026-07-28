@@ -33,6 +33,10 @@ LEVERAGE_CAP = Decimal("1.0")
 DEFAULT_MAX_SNAPSHOT_AGE = timedelta(seconds=5)
 SWING_EXECUTION_AUTHORITY = "DISABLED_RESEARCH_ONLY"
 LIVE_MONEY_AUTHORITY = "STRUCTURALLY_FORBIDDEN"
+# Reserve a small part of every exposure-denominated capacity so cents-level
+# mark drift cannot make a just-filled order immediately exceed a strict cap.
+# Registered policy percentages and the policy hash remain unchanged.
+EXECUTION_DRIFT_HEADROOM_FACTOR = Decimal("0.995")
 
 
 class PercentEquityRiskError(ValueError):
@@ -828,6 +832,56 @@ def evaluate_percent_equity_controls(
     )
 
 
+def _exposure_headroom_capacities(
+    snapshot: RiskBudgetSnapshot,
+) -> Mapping[str, Decimal]:
+    """Return all six exposure capacities after the registered drift reserve."""
+
+    risk_equity = snapshot.risk_equity
+    policy = snapshot.policy
+    headroom = EXECUTION_DRIFT_HEADROOM_FACTOR
+    return {
+        "position_notional": max(
+            Decimal("0"),
+            risk_equity * policy.max_position_notional_pct * headroom
+            - snapshot.symbol_gross_exposure
+            - snapshot.pending_symbol_notional,
+        ),
+        "gross_exposure": max(
+            Decimal("0"),
+            risk_equity * policy.max_total_gross_exposure_pct * headroom
+            - snapshot.total_account_gross_exposure
+            - snapshot.pending_entry_notional,
+        ),
+        "leverage": max(
+            Decimal("0"),
+            risk_equity * policy.leverage_cap * headroom
+            - snapshot.total_account_gross_exposure
+            - snapshot.pending_entry_notional,
+        ),
+        "cluster_exposure": max(
+            Decimal("0"),
+            risk_equity * policy.max_cluster_notional_pct * headroom
+            - snapshot.cluster_gross_exposure
+            - snapshot.pending_cluster_notional,
+        ),
+        "total_open_risk": max(
+            Decimal("0"),
+            risk_equity * policy.max_total_open_risk_pct * headroom
+            - snapshot.total_account_open_risk
+            - snapshot.pending_order_risk
+            - snapshot.execution_cost_reserve,
+        ),
+        "cluster_open_risk": max(
+            Decimal("0"),
+            risk_equity * policy.max_cluster_open_risk_pct * headroom
+            - snapshot.cluster_open_risk
+            - snapshot.pending_cluster_risk
+            - snapshot.execution_cost_reserve,
+        ),
+    }
+
+
 def size_percent_equity_entry(
     *,
     snapshot: RiskBudgetSnapshot,
@@ -899,44 +953,7 @@ def size_percent_equity_entry(
     risk_equity = snapshot.risk_equity
     risk_per_share = request.risk_per_share
     worst_price = request.worst_case_entry_price
-    position_notional_capacity = max(
-        Decimal("0"),
-        risk_equity * policy.max_position_notional_pct
-        - snapshot.symbol_gross_exposure
-        - snapshot.pending_symbol_notional,
-    )
-    gross_capacity = max(
-        Decimal("0"),
-        risk_equity * policy.max_total_gross_exposure_pct
-        - snapshot.total_account_gross_exposure
-        - snapshot.pending_entry_notional,
-    )
-    leverage_capacity = max(
-        Decimal("0"),
-        risk_equity * policy.leverage_cap
-        - snapshot.total_account_gross_exposure
-        - snapshot.pending_entry_notional,
-    )
-    cluster_notional_capacity = max(
-        Decimal("0"),
-        risk_equity * policy.max_cluster_notional_pct
-        - snapshot.cluster_gross_exposure
-        - snapshot.pending_cluster_notional,
-    )
-    total_open_risk_capacity = max(
-        Decimal("0"),
-        risk_equity * policy.max_total_open_risk_pct
-        - snapshot.total_account_open_risk
-        - snapshot.pending_order_risk
-        - snapshot.execution_cost_reserve,
-    )
-    cluster_open_risk_capacity = max(
-        Decimal("0"),
-        risk_equity * policy.max_cluster_open_risk_pct
-        - snapshot.cluster_open_risk
-        - snapshot.pending_cluster_risk
-        - snapshot.execution_cost_reserve,
-    )
+    exposure_capacities = _exposure_headroom_capacities(snapshot)
     daily_capacity = max(Decimal("0"), hard_daily_limit - daily_before)
     if soft_daily_limit is not None:
         daily_capacity = min(
@@ -946,12 +963,14 @@ def size_percent_equity_entry(
 
     raw_caps = {
         "trade_stop_risk": trade_risk_budget / risk_per_share,
-        "position_notional": position_notional_capacity / worst_price,
-        "gross_exposure": gross_capacity / worst_price,
-        "leverage": leverage_capacity / worst_price,
-        "cluster_exposure": cluster_notional_capacity / worst_price,
-        "total_open_risk": total_open_risk_capacity / risk_per_share,
-        "cluster_open_risk": cluster_open_risk_capacity / risk_per_share,
+        "position_notional": exposure_capacities["position_notional"] / worst_price,
+        "gross_exposure": exposure_capacities["gross_exposure"] / worst_price,
+        "leverage": exposure_capacities["leverage"] / worst_price,
+        "cluster_exposure": exposure_capacities["cluster_exposure"] / worst_price,
+        "total_open_risk": exposure_capacities["total_open_risk"] / risk_per_share,
+        "cluster_open_risk": (
+            exposure_capacities["cluster_open_risk"] / risk_per_share
+        ),
         "daily_loss": daily_capacity / risk_per_share,
         "buying_power": buying_power_capacity / worst_price,
         "liquidity": request.liquidity_quantity_cap,

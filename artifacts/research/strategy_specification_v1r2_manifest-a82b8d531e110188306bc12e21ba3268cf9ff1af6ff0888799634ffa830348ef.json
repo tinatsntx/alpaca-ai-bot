@@ -1,0 +1,214 @@
+{
+  "schema_version": "strategy-specification-manifest-v1r2",
+  "manifest_id": "alpaca-adaptive-strategy-specification-v1r2",
+  "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+  "strategy_version": "REGISTERED_V1R2",
+  "specification_status": "PRE_REGISTERED_V1R2",
+  "research_status": "PRE_REGISTERED_SUCCESSOR_TRIAL",
+  "edge_status": "NO_EDGE_CLAIM",
+  "strategy_edge_claim": "NONE",
+  "registration": {
+    "origin": "HUMAN_PRE_REGISTERED",
+    "registered_at_utc": "2026-07-28T16:34:35.0521698Z",
+    "human_instruction_origin": "FABLE_5_PHASE_7_HANDOFF_ACCEPTED_BY_OWNER",
+    "calibration_evidence_used_to_select_parameters": true,
+    "calibration_evidence_window": "2026-07-27_through_2026-07-28",
+    "calibration_evidence_classification": "NON_INDEPENDENT_PARAMETER_SELECTION_EVIDENCE",
+    "independent_validation_may_start_after_utc": "2026-07-28T16:34:35.0521698Z",
+    "silent_post_result_tuning": "FORBIDDEN",
+    "failed_and_abandoned_trial_retention": "REQUIRED_PERMANENT"
+  },
+  "immutable_predecessor": {
+    "path": "artifacts/research/strategy_specification_v1_manifest.json",
+    "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+    "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac",
+    "relationship": "SUCCESSOR_TRIAL_WITH_TWO_ADMISSION_GATE_CHANGES"
+  },
+  "source_revision": {
+    "baseline_commit": "8289d55b685bb5ade121a474f5680def61f54d40",
+    "baseline_tree": "e2a80fcc057826ec7e820f29e69cdad59bd10ed4",
+    "branch": "main",
+    "workflow": "DIRECT_TO_MAIN_NO_PR_PER_HUMAN_INSTRUCTION",
+    "validated_executor_run_id": "pval_20260721T135314Z_09802ddd8d06",
+    "historical_paper_execution": "USER_CONFIRMED",
+    "paper_execution_infrastructure": "OPERATIONAL",
+    "source_binding_successor": "R5_REQUIRED_BEFORE_ACTIVATION"
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "day_strategy_paper_orders": "REGISTERED_SUBJECT_TO_EXISTING_AUTONOMY_AND_RISK_GATES",
+    "paper_order_authorized_by_registration": true,
+    "execution_adapter": "PRESERVED_ALPACA_PAPER_EXECUTION_ADAPTER",
+    "adaptive_champion": "NO_TRADE",
+    "adaptive_model_authority": "SHADOW_ONLY",
+    "automatic_edge_claim": false,
+    "live_money_execution": "FORBIDDEN",
+    "live_money_route": "STRUCTURALLY_ABSENT_OR_UNREACHABLE",
+    "swing_execution_authority": "DISABLED_RESEARCH_ONLY",
+    "shorting": "DISABLED",
+    "options_crypto_leveraged_inverse": "DISABLED"
+  },
+  "fixed_parameters": {
+    "identity": {
+      "strategy_id": "ORB_30M_EXPIRY_5M_V1",
+      "strategy_version": "REGISTERED_V1R2",
+      "direction": "LONG_ONLY",
+      "instrument_type": "UNLEVERAGED_US_EQUITY_ETF",
+      "context_gates_enabled": true
+    },
+    "universe": {
+      "symbols": [
+        "SPY",
+        "QQQ",
+        "IWM",
+        "DIA"
+      ],
+      "ordering": "EXACT_AS_LISTED",
+      "maximum_candidates_per_symbol_session": 1,
+      "point_in_time_active_required": true,
+      "point_in_time_tradable_required": true,
+      "point_in_time_fractionable_required": true
+    },
+    "session": {
+      "calendar_source": "VERSIONED_OFFICIAL_EXCHANGE_CALENDAR",
+      "session_timezone": "America/New_York",
+      "stored_instant_timezone": "UTC",
+      "regular_session_only": true,
+      "opening_range_minutes": 30,
+      "bar_interval_seconds": 60,
+      "bar_must_be_fully_closed": true,
+      "signal_expiry_minutes": 5,
+      "signal_valid_interval": "[signal_created_at,signal_expires_at)",
+      "first_qualifying_candidate_is_immutable": true,
+      "later_candidate_replacement": "FORBIDDEN",
+      "extended_hours": "FORBIDDEN",
+      "overnight_positions": "FORBIDDEN"
+    },
+    "entry": {
+      "breakout_side": "UPSIDE",
+      "breakout_buffer_bps": "2",
+      "relative_volume_formula": "anchor_volume_divided_by_mean_prior_5_closed_bar_volumes",
+      "relative_volume_lookback": 5,
+      "minimum_relative_volume": "1.10",
+      "regime_formula": "anchor_close_vs_close_5_intervals_earlier",
+      "regime_lookback": 5,
+      "regime_trend_threshold_bps": "5",
+      "eligible_regimes": [
+        "risk_on",
+        "range_bound"
+      ],
+      "maximum_quote_age_seconds": 5,
+      "maximum_feature_age_seconds": 300,
+      "maximum_spread_bps": "20",
+      "decision_reference": "ASK",
+      "missing_stale_wide_mixed_or_unavailable_input": "NO_TRADE",
+      "duplicate_signal": "NO_SECOND_OPPORTUNITY"
+    },
+    "exit": {
+      "stop_loss_bps_below_modeled_entry": "40",
+      "take_profit_bps_above_modeled_entry": "80",
+      "maximum_holding_minutes": 60,
+      "scheduled_exit": "EARLIER_OF_DECISION_PLUS_60_MINUTES_OR_OFFICIAL_CLOSE",
+      "same_bar_stop_and_target_precedence": "STOP_FIRST",
+      "exit_reference": "BID_ON_LATER_CAUSAL_EVENT",
+      "partial_entry_fill_exit_quantity": "FILLED_FRACTION_ONLY",
+      "owner_scoped_risk_reducing_exit": true
+    },
+    "risk": {
+      "research_normalization_notional_usd": "100",
+      "production_sizing_method": "FIXED_FRACTIONAL_STOP_RISK_V8",
+      "risk_denominator": "MIN_CURRENT_EQUITY_START_OF_DAY_EQUITY_OPTIONAL_PAPER_CAPITAL_CEILING",
+      "protective_stop_selected_before_size": true,
+      "fractional_share_increment": "0.000001",
+      "fractional_quantity_rounding": "ROUND_DOWN",
+      "maximum_concurrent_positions": 1,
+      "execution_drift_headroom_factor": "0.995",
+      "headroom_changes_registered_policy_percentages": false,
+      "risk_layer_may_reduce_or_reject": true,
+      "risk_layer_may_increase": false
+    }
+  },
+  "data_feed_assumptions": {
+    "provider": "ALPACA_MARKET_DATA",
+    "feed": "IEX",
+    "bars_and_quotes_same_feed_required": true,
+    "mixed_feeds": "FAIL_SESSION",
+    "bar_adjustment": "RAW",
+    "single_venue_volume_limitation": "IEX_UNDERCOUNTS_CONSOLIDATED_TAPE_VOLUME",
+    "relative_volume_threshold_is_feed_specific": true,
+    "event_availability": "LATER_OF_PROVIDER_EVENT_AND_LOCAL_RECEIPT_WHERE_OBSERVED",
+    "future_or_unavailable_inputs": "FORBIDDEN",
+    "correction_or_feed_change_requires_new_trial": true
+  },
+  "cost_model_assumptions": {
+    "fee_schedule_id": "research_conservative_equity_v1",
+    "spread_rule": "OBSERVED_ADVERSE_SIDE",
+    "partial_fill_exits_only_filled_quantity": true,
+    "fractional_share_increment": "0.000001",
+    "scenarios": [
+      {
+        "id": "optimistic",
+        "slippage_bps_per_side": "0",
+        "latency_events": 1,
+        "latency_floor_ms": 100,
+        "modeled_fill_fraction": "1.00",
+        "rejection_probability": "0",
+        "cancellation_probability": "0",
+        "fees_bps_round_trip": "0.10"
+      },
+      {
+        "id": "base",
+        "slippage_bps_per_side": "1",
+        "latency_events": 1,
+        "latency_floor_ms": 250,
+        "modeled_fill_fraction": "0.95",
+        "rejection_probability": "0.005",
+        "cancellation_probability": "0.005",
+        "fees_bps_round_trip": "0.15"
+      },
+      {
+        "id": "stressed",
+        "slippage_bps_per_side": "3",
+        "latency_events": 2,
+        "latency_floor_ms": 1000,
+        "modeled_fill_fraction": "0.80",
+        "rejection_probability": "0.02",
+        "cancellation_probability": "0.02",
+        "fees_bps_round_trip": "0.20"
+      },
+      {
+        "id": "severe",
+        "slippage_bps_per_side": "5",
+        "latency_events": 3,
+        "latency_floor_ms": 2500,
+        "modeled_fill_fraction": "0.60",
+        "rejection_probability": "0.05",
+        "cancellation_probability": "0.05",
+        "fees_bps_round_trip": "0.30"
+      }
+    ]
+  },
+  "known_limitations": [
+    "No strategy edge has been established.",
+    "The 2026-07-27 and 2026-07-28 observations influenced parameter selection and are not independent validation.",
+    "IEX is a single-venue feed and its volume is not consolidated tape volume.",
+    "A four-ETF universe cannot by itself establish broad market generality.",
+    "Paper fills do not establish live execution quality.",
+    "The 0.995 sizing headroom reduces immediate cap-breach risk but cannot guarantee a market fill remains below every cap.",
+    "Swing and overnight execution remain disabled research-only."
+  ],
+  "experiment_policy": {
+    "ledger_path": "artifacts/research/strategy_experiment_ledger.jsonl",
+    "ledger_scope": "LIFETIME_GLOBAL",
+    "new_trial_required_for_any_parameter_or_feed_change": true,
+    "post_result_silent_tuning": "FORBIDDEN",
+    "automatic_promotion_to_edge_validated": false,
+    "independent_validation_start_is_strictly_after_registration": true
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_address": "sha256:a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef",
+    "specification_sha256": "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef"
+  }
+}
