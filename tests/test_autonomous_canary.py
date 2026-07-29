@@ -1106,68 +1106,6 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.assertEqual(CanaryStatus.SAFE_DISABLED, result.status)
         self.assertFalse(self.store.is_frozen)
 
-    def test_frozen_terminal_flat_ledger_grants_verification_authority(self) -> None:
-        """A frozen, fully-terminal, zero-owned ledger must stay recoverable.
-
-        Regression for the 2026-07-28/29 deadlock: after the emergency exit
-        filled, the dispatch freeze could never clear because the recovery
-        stack refused to build (no arm token can be issued while frozen and
-        the cleanup basis requires something left to clean).
-        """
-
-        from alpaca_bot.broker import (
-            _frozen_durable_cleanup_authority,
-            _frozen_terminal_flat_verification_authority,
-        )
-
-        candidate, entry = self.start()
-        self.broker.fill_order(
-            entry.client_order_id,
-            filled_quantity=Decimal("0.1"),
-            fill_price=Decimal("100"),
-        )
-        self.canary.synchronize_run(candidate.run_id)
-
-        # Open owned position: cleanup authority only.
-        self.store.freeze("dispatch_risk_rejected")
-        self.assertTrue(_frozen_durable_cleanup_authority(self.store))
-        self.assertFalse(
-            _frozen_terminal_flat_verification_authority(self.store)
-        )
-        self.store.unfreeze("test_reset")
-
-        exit_result = self.canary.manage_position(
-            candidate,
-            self.context(
-                quote_bid=Decimal("101.01"),
-                quote_ask=Decimal("101.02"),
-                startup_flat=False,
-            ),
-            self.token,
-            session_close_utc=self.clock() + timedelta(hours=5),
-        )
-        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, exit_result.status)
-        self.broker.fill_order(
-            exit_result.client_order_id,
-            filled_quantity=Decimal("0.1"),
-            fill_price=Decimal("101.01"),
-        )
-        self.canary.synchronize_run(candidate.run_id)
-
-        # Flat and terminal: verification authority only.
-        self.store.freeze("dispatch_risk_rejected")
-        self.assertFalse(_frozen_durable_cleanup_authority(self.store))
-        self.assertTrue(
-            _frozen_terminal_flat_verification_authority(self.store)
-        )
-        self.store.unfreeze("test_reset")
-
-        # Unfrozen: neither frozen-ledger basis applies.
-        self.assertFalse(_frozen_durable_cleanup_authority(self.store))
-        self.assertFalse(
-            _frozen_terminal_flat_verification_authority(self.store)
-        )
-
     def test_uncertain_result_records_sanitized_exception_class(self) -> None:
         result = self.canary._uncertain_result(
             "canary-run-1",

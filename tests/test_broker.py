@@ -13,6 +13,7 @@ from alpaca_bot.broker import (
 from alpaca_bot.config import ConfigurationError
 from alpaca_bot.domain import OrderState
 from alpaca_bot.execution import OwnershipViolation
+from alpaca_bot.storage import CoreStore
 from tests.test_core_execution_reconciliation import ExecutionFixture
 
 
@@ -73,6 +74,17 @@ class BrokerSafetyTests(ExecutionFixture):
             any(
                 isinstance(value, broker_module.AlpacaPaperExecutionAdapter)
                 for value in vars(broker_module).values()
+            )
+        )
+
+    def test_empty_frozen_store_cannot_admit_mutation_factory(self) -> None:
+        store = CoreStore(":memory:")
+        self.addCleanup(store.close)
+        store.freeze("unrelated_freeze")
+        self.assertFalse(
+            broker_module._mutation_factory_authorized(
+                arm_is_valid=False,
+                store=store,
             )
         )
 

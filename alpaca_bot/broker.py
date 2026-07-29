@@ -1064,24 +1064,12 @@ def _frozen_durable_cleanup_authority(store: CoreStore) -> bool:
     )
 
 
-def _frozen_terminal_flat_verification_authority(store: CoreStore) -> bool:
-    """A frozen ledger that is fully terminal with zero owned quantity.
+def _mutation_factory_authorized(
+    *, arm_is_valid: bool, store: CoreStore
+) -> bool:
+    """Admit only a current arm or exact frozen owner cleanup."""
 
-    Without this basis a dispatch-stage freeze deadlocks after the account is
-    already flat: arm tokens cannot be issued while frozen, and the cleanup
-    basis above requires something left to clean, so the recovery flow that
-    performs the GET-only verified-flat safe-disable (which alone may clear
-    the freeze) can never construct its stack (observed 2026-07-28/29).
-    Every mutation path remains unreachable in this state: normal writes are
-    freeze-blocked and emergency cleanup requires a positive proven owned
-    quantity.
-    """
-
-    return store.is_frozen and not any(
-        stored.state not in TERMINAL_ORDER_STATES
-        or store.owned_quantity(stored.intent.run_id, stored.intent.symbol) > 0
-        for stored in store.list_intents()
-    )
+    return arm_is_valid or _frozen_durable_cleanup_authority(store)
 
 
 def create_armed_paper_broker(
@@ -1118,16 +1106,9 @@ def create_armed_paper_broker(
         profile=safety_guard.config.profile,
         now_utc=safety_guard.arm_tokens.clock(),
     )
-    durable_cleanup_authority = _frozen_durable_cleanup_authority(
-        safety_guard.store
-    )
-    terminal_flat_verification = _frozen_terminal_flat_verification_authority(
-        safety_guard.store
-    )
-    if (
-        not arm_is_valid
-        and not durable_cleanup_authority
-        and not terminal_flat_verification
+    if not _mutation_factory_authorized(
+        arm_is_valid=arm_is_valid,
+        store=safety_guard.store,
     ):
         raise ConfigurationError(
             "a current arm capability or frozen durable cleanup ledger is required"
