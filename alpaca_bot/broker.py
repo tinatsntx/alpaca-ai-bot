@@ -45,7 +45,7 @@ from .domain import (
     utc_now,
 )
 from .safety import PaperArmToken, PaperSafetyGuard
-from .storage import SQLiteLease
+from .storage import CoreStore, SQLiteLease
 
 
 class BrokerError(RuntimeError):
@@ -1042,6 +1042,48 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
             raise BrokerError("durable executor dispatch proof is invalid or expired")
 
 
+_FROZEN_CLEANUP_STATES = frozenset(
+    {
+        OrderState.ACCEPTED,
+        OrderState.NEW,
+        OrderState.PARTIALLY_FILLED,
+        OrderState.REPLACED,
+        OrderState.SUSPENDED,
+        OrderState.CANCEL_PENDING,
+    }
+)
+
+
+def _frozen_durable_cleanup_authority(store: CoreStore) -> bool:
+    """A frozen ledger still holding working orders or owned quantity."""
+
+    return store.is_frozen and any(
+        stored.state in _FROZEN_CLEANUP_STATES
+        or store.owned_quantity(stored.intent.run_id, stored.intent.symbol) > 0
+        for stored in store.list_intents()
+    )
+
+
+def _frozen_terminal_flat_verification_authority(store: CoreStore) -> bool:
+    """A frozen ledger that is fully terminal with zero owned quantity.
+
+    Without this basis a dispatch-stage freeze deadlocks after the account is
+    already flat: arm tokens cannot be issued while frozen, and the cleanup
+    basis above requires something left to clean, so the recovery flow that
+    performs the GET-only verified-flat safe-disable (which alone may clear
+    the freeze) can never construct its stack (observed 2026-07-28/29).
+    Every mutation path remains unreachable in this state: normal writes are
+    freeze-blocked and emergency cleanup requires a positive proven owned
+    quantity.
+    """
+
+    return store.is_frozen and not any(
+        stored.state not in TERMINAL_ORDER_STATES
+        or store.owned_quantity(stored.intent.run_id, stored.intent.symbol) > 0
+        for stored in store.list_intents()
+    )
+
+
 def create_armed_paper_broker(
     *,
     api_key: str,
@@ -1076,23 +1118,17 @@ def create_armed_paper_broker(
         profile=safety_guard.config.profile,
         now_utc=safety_guard.arm_tokens.clock(),
     )
-    cleanup_states = {
-        OrderState.ACCEPTED,
-        OrderState.NEW,
-        OrderState.PARTIALLY_FILLED,
-        OrderState.REPLACED,
-        OrderState.SUSPENDED,
-        OrderState.CANCEL_PENDING,
-    }
-    durable_cleanup_authority = safety_guard.store.is_frozen and any(
-        stored.state in cleanup_states
-        or safety_guard.store.owned_quantity(
-            stored.intent.run_id, stored.intent.symbol
-        )
-        > 0
-        for stored in safety_guard.store.list_intents()
+    durable_cleanup_authority = _frozen_durable_cleanup_authority(
+        safety_guard.store
     )
-    if not arm_is_valid and not durable_cleanup_authority:
+    terminal_flat_verification = _frozen_terminal_flat_verification_authority(
+        safety_guard.store
+    )
+    if (
+        not arm_is_valid
+        and not durable_cleanup_authority
+        and not terminal_flat_verification
+    ):
         raise ConfigurationError(
             "a current arm capability or frozen durable cleanup ledger is required"
         )
