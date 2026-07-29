@@ -239,6 +239,57 @@ concrete defect in it:
   account-wide cancel/liquidate, owned-intent-only mutations, `NO_TRADE`
   fail-closed. The swing lane must not print or persist secrets.
 
+## 2b. Task C — gap-tolerant live scanning (operator-approved 2026-07-29)
+
+Motivation: on the free IEX feed a single missing one-minute bar raises
+`DataGapError` in `strategy.py::select_qualifying_signal` and
+`production_session_engine.py` converts it to `bar_gap_no_trade`, excluding
+the symbol for the entire session. In practice this collapses the day-lane
+universe to SPY (2026-07-27: DIA 4,170 gap records, QQQ 2,405, IWM 1,294;
+DIA misses ~27% of minutes on IEX on a bad day). The operator has decided
+NOT to purchase the SIP subscription for the paper stage; instead, extend
+the bounded causal imputation contract that already exists for the
+historical-capture path (`README.md` §normalization; prior-close OHLC,
+zero-volume continuity bars after a fixed absence-confirmation delay) to
+the live universe scan.
+
+Hard constraints — all four are non-negotiable and each needs a test:
+
+1. **An imputed bar may never anchor a candidate, contribute to any feature
+   window (opening range, relative volume, regime, ATR), or supply an
+   executable or outcome mark.** Any window touching an imputed minute
+   produces no signal for that bar. Gap tolerance exists solely to remove
+   the whole-session death penalty; every trade decision must remain 100%
+   observed-data. This mirrors the capture contract exactly — reuse its
+   vocabulary and bounds, do not invent parallel ones.
+2. **Retain the fail-closed absence bounds** (open-minute absent, or more
+   than the frozen total/consecutive/fraction limits missing → the symbol
+   stays excluded for the session). A broken feed must not be papered over.
+3. **Record per-symbol observed/imputed counts in the session evidence**
+   (extend the `bar_batch` or `symbol_data_no_trade` payloads) so ladder
+   evidence can see how much of each session's scan relied on tolerance.
+4. **Keep the feed identity in every receipt** (already the case — do not
+   regress it).
+
+Live-money transition property this design guarantees: on a SIP feed there
+are no gaps, so the imputation path never activates and behavior converges
+to the untouched code path. The evidential caveat belongs in the report and
+`docs/KNOWN_LIMITATIONS.md`: paper performance measured on IEX+imputation
+is evidence about that data regime; before any live-money stage advance,
+upgrade the feed to SIP and run a fresh paper soak so advancement evidence
+matches the regime that will actually be traded. Do not treat IEX-era
+evidence as transferable.
+
+Where it lands: the contiguity check lives in `strategy.py` (bound) and the
+scan wrapper in `production_session_engine.py` /
+`production_session_market_data.py` (both v9-bound) — prefer implementing
+the imputation in the market-data layer so `strategy.py` stays untouched if
+possible; either way this requires the next source-binding amendment
+revision (follow the r5 pattern Task A established). DIA expectations
+should stay modest regardless — its IEX sparsity reflects genuinely low
+venue activity, and the ORB signal quality on the least active ETF is
+structurally weaker at any feed tier.
+
 ## 3. Immediate operational notes (do these first)
 
 1. **A SPY position (0.811493 shares, entry 739.44, run
