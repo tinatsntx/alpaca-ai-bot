@@ -69,6 +69,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260724_r3.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260727_r4.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260728_r5.json",
+            "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260729_r6.json",
             "artifacts/coverage_baseline.json",
             "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json",
             "artifacts/reconciliation/offline_status_20260723_pval_60efb81ca65e.json",

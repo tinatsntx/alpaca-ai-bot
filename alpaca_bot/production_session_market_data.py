@@ -31,6 +31,10 @@ from .data import (
 )
 from .market_calendar import MarketSession, OfficialSessionCalendar
 from .market_data_adapter import AlpacaEventContext, EventBatch
+from .live_bar_gap_normalization import (
+    LiveBarGapError,
+    normalize_live_closed_bars,
+)
 from .percent_equity_risk import (
     PercentEquityRiskPolicy,
     RiskBudgetSnapshot,
@@ -553,6 +557,7 @@ class ProductionSessionMarketDataCoordinator:
         self._binding: HybridSessionBinding | None = None
         self._generation: _OwnedGeneration | None = None
         self._generation_starting = False
+        self._gap_exclusions: dict[tuple[date, str], LiveBarGapError] = {}
         self._closed = False
         self._decision_authority = REST_AUTHORITY
         self._degraded_reason: str | None = "STARTUP_ANCHOR_UNAVAILABLE"
@@ -1001,6 +1006,37 @@ class ProductionSessionMarketDataCoordinator:
         )
         return self._grace_bars(bars, session=session, as_of_utc=as_of_utc)
 
+    def _normalize_closed_bars(
+        self,
+        bars: tuple[MarketBar, ...],
+        *,
+        symbol: str,
+        session: MarketSession,
+        as_of_utc: datetime,
+    ) -> tuple[MarketBar, ...]:
+        key = (session.session_date, symbol.strip().upper())
+        with self._lock:
+            prior_failure = self._gap_exclusions.get(key)
+        if prior_failure is not None:
+            raise prior_failure.copy_without_traceback()
+        try:
+            return normalize_live_closed_bars(
+                bars,
+                symbol=symbol,
+                session=session,
+                as_of_utc=as_of_utc,
+                expected_feed=Feed.IEX,
+            ).bars
+        except LiveBarGapError as exc:
+            with self._lock:
+                self._gap_exclusions.setdefault(key, exc.copy_without_traceback())
+            self._set_degraded(
+                "BAR_GAP_SESSION_EXCLUDED",
+                error_code=_error_code("BAR_GAP_POLICY", exc),
+            )
+            self.persist_health()
+            raise
+
     def closed_bars(
         self,
         symbol: str,
@@ -1032,7 +1068,12 @@ class ProductionSessionMarketDataCoordinator:
             if health_after.ready and stream_bars is not None:
                 self._set_stream_assisted()
                 self.persist_health()
-                return stream_bars
+                return self._normalize_closed_bars(
+                    stream_bars,
+                    symbol=symbol,
+                    session=session,
+                    as_of_utc=as_of_utc,
+                )
             self._set_degraded(
                 "STREAM_TERMINAL_REST_FALLBACK"
                 if health_after.status
@@ -1055,7 +1096,12 @@ class ProductionSessionMarketDataCoordinator:
             self.persist_health()
             raise
         self.persist_health()
-        return bars
+        return self._normalize_closed_bars(
+            bars,
+            symbol=symbol,
+            session=session,
+            as_of_utc=as_of_utc,
+        )
 
     def latest_quote(self, symbol: str, *, deadline_at_utc: datetime) -> MarketQuote:
         try:

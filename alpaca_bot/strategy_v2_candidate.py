@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Iterable
 
 from .data import Feed, MarketBar, MarketQuote, canonical_sha256
+from .live_bar_gap_normalization import bar_is_imputed
 from .market_calendar import OfficialSessionCalendar
 from .strategy import (
     OpeningRangeConfig,
@@ -106,6 +107,8 @@ def derive_causal_atr(
     if anchor_index < lookback:
         return None
     window = ordered[anchor_index - lookback : anchor_index + 1]
+    if any(bar_is_imputed(bar) for bar in window):
+        return None
     true_ranges = tuple(
         max(
             current.high - current.low,

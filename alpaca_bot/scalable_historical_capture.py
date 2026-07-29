@@ -22,6 +22,17 @@ import tempfile
 from typing import Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from .bar_gap_policy import (
+    BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS,
+    BAR_GAP_FILL_CONTRACT,
+    BAR_GAP_FILL_REFERENCE,
+    BAR_GAP_STRATEGY_POLICY_CONTRACT,
+    BAR_ORIGIN_IMPUTED,
+    BAR_ORIGIN_OBSERVED,
+    MAX_CONSECUTIVE_IMPUTED_BARS,
+    MAX_IMPUTED_FRACTION_BPS,
+    MAX_TOTAL_IMPUTED_BARS,
+)
 from .data import EventEnvelope, Feed, canonical_sha256, require_feed, require_utc
 from .historical_capture import (
     MAX_PAGES,
@@ -53,15 +64,6 @@ TRANSPORT_MODE = "CHUNKED_INCREMENTAL_IEX_QUOTES_V1"
 RAW_HASH_CONTRACT = "sha256_fixed_32_byte_record_hash_sequence_v1"
 IMPLEMENTATION_HASH_CONTRACT = "semantic_python_file_sha256_map_v1"
 CHUNK_COVERAGE_CONTRACT = "inclusive_requests_global_event_id_boundary_dedup_v1"
-BAR_GAP_FILL_CONTRACT = "alpaca_omitted_bar_causal_normalization_v2"
-BAR_GAP_FILL_REFERENCE = "https://docs.alpaca.markets/us/docs/market-data-faq"
-BAR_ORIGIN_OBSERVED = "OBSERVED_PROVIDER_BAR"
-BAR_ORIGIN_IMPUTED = "IMPUTED_NO_PROVIDER_BAR"
-BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS = 60
-MAX_TOTAL_IMPUTED_BARS = 120
-MAX_CONSECUTIVE_IMPUTED_BARS = 10
-MAX_IMPUTED_FRACTION_BPS = 3000
-BAR_GAP_STRATEGY_POLICY_CONTRACT = "strategy_v1_imputed_bar_no_trade_v1"
 MAX_QUOTE_CHUNKS = 24
 MAX_TOTAL_QUOTE_PAGES = MAX_QUOTE_CHUNKS * MAX_PAGES
 MAX_TOTAL_QUOTE_SOURCE_EVENTS = MAX_QUOTE_CHUNKS * MAX_SOURCE_EVENTS

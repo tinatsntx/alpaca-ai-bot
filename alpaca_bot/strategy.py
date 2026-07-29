@@ -21,6 +21,7 @@ from .data import (
     require_utc,
 )
 from .domain import OrderSide, TradeCandidate
+from .live_bar_gap_normalization import bar_is_imputed
 from .market_calendar import MarketSession, OfficialSessionCalendar
 
 
@@ -149,61 +150,70 @@ def derive_causal_features(
     if len(ordered) >= relative_volume_lookback + 1:
         target = ordered[-1]
         reference = ordered[-(relative_volume_lookback + 1) : -1]
-        mean_volume = sum((bar.volume for bar in reference), Decimal("0")) / Decimal(
-            len(reference)
-        )
-        if mean_volume > 0:
-            value = target.volume / mean_volume
-            source_ids = tuple(bar.event_id for bar in (*reference, target))
-            relative_volume = PointInTimeFeature(
-                feature_id="feature_"
-                + canonical_sha256(
-                    {
-                        "version": RELATIVE_VOLUME_FEATURE_VERSION,
-                        "sources": source_ids,
-                        "value": value,
-                    }
-                )[:32],
-                name="relative_volume",
-                value=value,
-                observed_at_utc=target.end_at,
-                available_at_utc=target.available_at,
-                source_event_ids=source_ids,
-                version=RELATIVE_VOLUME_FEATURE_VERSION,
-            )
+        relative_volume_window = (*reference, target)
+        if any(bar_is_imputed(bar) for bar in relative_volume_window):
+            reasons.append("relative_volume_imputed_dependency")
         else:
-            reasons.append("relative_volume_zero_baseline")
+            mean_volume = sum(
+                (bar.volume for bar in reference), Decimal("0")
+            ) / Decimal(len(reference))
+            if mean_volume > 0:
+                value = target.volume / mean_volume
+                source_ids = tuple(bar.event_id for bar in relative_volume_window)
+                relative_volume = PointInTimeFeature(
+                    feature_id="feature_"
+                    + canonical_sha256(
+                        {
+                            "version": RELATIVE_VOLUME_FEATURE_VERSION,
+                            "sources": source_ids,
+                            "value": value,
+                        }
+                    )[:32],
+                    name="relative_volume",
+                    value=value,
+                    observed_at_utc=target.end_at,
+                    available_at_utc=target.available_at,
+                    source_event_ids=source_ids,
+                    version=RELATIVE_VOLUME_FEATURE_VERSION,
+                )
+            else:
+                reasons.append("relative_volume_zero_baseline")
     else:
         reasons.append("relative_volume_history_unavailable")
 
     if len(ordered) >= regime_lookback + 1:
         first = ordered[-(regime_lookback + 1)]
         target = ordered[-1]
-        move_bps = ((target.close / first.close) - Decimal("1")) * Decimal("10000")
-        if move_bps >= trend_threshold_bps:
-            regime_value = Regime.RISK_ON
-        elif move_bps <= -trend_threshold_bps:
-            regime_value = Regime.RISK_OFF
-        else:
-            regime_value = Regime.RANGE_BOUND
         source_bars = ordered[-(regime_lookback + 1) :]
-        source_ids = tuple(bar.event_id for bar in source_bars)
-        regime = PointInTimeFeature(
-            feature_id="feature_"
-            + canonical_sha256(
-                {
-                    "version": REGIME_FEATURE_VERSION,
-                    "sources": source_ids,
-                    "value": regime_value,
-                }
-            )[:32],
-            name="regime",
-            value=regime_value,
-            observed_at_utc=target.end_at,
-            available_at_utc=target.available_at,
-            source_event_ids=source_ids,
-            version=REGIME_FEATURE_VERSION,
-        )
+        if any(bar_is_imputed(bar) for bar in source_bars):
+            reasons.append("regime_imputed_dependency")
+        else:
+            move_bps = ((target.close / first.close) - Decimal("1")) * Decimal(
+                "10000"
+            )
+            if move_bps >= trend_threshold_bps:
+                regime_value = Regime.RISK_ON
+            elif move_bps <= -trend_threshold_bps:
+                regime_value = Regime.RISK_OFF
+            else:
+                regime_value = Regime.RANGE_BOUND
+            source_ids = tuple(bar.event_id for bar in source_bars)
+            regime = PointInTimeFeature(
+                feature_id="feature_"
+                + canonical_sha256(
+                    {
+                        "version": REGIME_FEATURE_VERSION,
+                        "sources": source_ids,
+                        "value": regime_value,
+                    }
+                )[:32],
+                name="regime",
+                value=regime_value,
+                observed_at_utc=target.end_at,
+                available_at_utc=target.available_at,
+                source_event_ids=source_ids,
+                version=REGIME_FEATURE_VERSION,
+            )
     else:
         reasons.append("regime_history_unavailable")
     if relative_volume is None or regime is None:
@@ -551,6 +561,17 @@ class OpeningRangeMomentumStrategy:
                 session,
                 as_of,
             )
+        if any(bar_is_imputed(bar) for bar in opening_bars):
+            return QualifyingSignalSelection(
+                None,
+                (),
+                opening_bars,
+                None,
+                None,
+                "opening_range_imputed_no_trade",
+                session,
+                as_of,
+            )
         signal_bars = tuple(bar for bar in ordered if bar.start_at >= opening_end)
         opening_high = max(bar.high for bar in opening_bars)
         threshold = opening_high * (
@@ -571,7 +592,12 @@ class OpeningRangeMomentumStrategy:
         breakout_seen = False
         last_gate_failure: str | None = None
         for index, candidate_bar in enumerate(ordered):
-            if candidate_bar.start_at < opening_end or candidate_bar.close <= threshold:
+            if candidate_bar.start_at < opening_end:
+                continue
+            if bar_is_imputed(candidate_bar):
+                last_gate_failure = "imputed_candidate_anchor_no_trade"
+                continue
+            if candidate_bar.close <= threshold:
                 continue
             breakout_seen = True
             if not self.use_context_gates:
@@ -585,6 +611,16 @@ class OpeningRangeMomentumStrategy:
                     session,
                     as_of,
                 )
+            dependency_lookback = max(
+                self.config.relative_volume_lookback,
+                self.config.regime_lookback,
+            )
+            dependency_window = ordered[
+                max(0, index - dependency_lookback) : index + 1
+            ]
+            if any(bar_is_imputed(bar) for bar in dependency_window):
+                last_gate_failure = "imputed_feature_window_no_trade"
+                continue
             feature_snapshot = derive_causal_features(
                 ordered[: index + 1],
                 as_of_utc=candidate_bar.available_at,
@@ -619,7 +655,7 @@ class OpeningRangeMomentumStrategy:
                 session,
                 as_of,
             )
-        reason = "no_breakout" if not breakout_seen else last_gate_failure
+        reason = last_gate_failure or ("no_breakout" if not breakout_seen else None)
         return QualifyingSignalSelection(
             None,
             (),

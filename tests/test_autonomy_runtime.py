@@ -32,12 +32,15 @@ from alpaca_bot.autonomy_runtime import (
     PAPER_VALIDATION_PROFILE,
     PINNED_R4_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    PINNED_R5_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R5_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
     PRESERVED_PAPER_VALIDATION_RUN_ID,
     R3_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R4_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R5_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1355,6 +1358,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R3_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R4_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R5_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
@@ -1950,7 +1954,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             row["path"]: row for row in document["replacements"]
         }
         r5_document = json.loads(
-            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R5_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -2023,7 +2027,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertFalse(verification_scope["paper_execution_revalidated"])
 
     def test_r5_source_binding_is_content_addressed_and_chained(self) -> None:
-        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        path = self.repo / R5_SOURCE_BINDING_AMENDMENT_MANIFEST
         raw = path.read_bytes()
         document = json.loads(raw)
         material = {
@@ -2059,14 +2063,33 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
             predecessor["content_sha256"],
         )
+        r6_document = json.loads(
+            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r6_replacements = {
+            row["path"]: row for row in r6_document["replacements"]
+        }
         for row in document["replacements"]:
             with self.subTest(path=row["path"]):
-                body = (self.repo / row["path"]).read_bytes()
-                self.assertEqual(len(body), row["effective_length_bytes"])
-                self.assertEqual(
-                    hashlib.sha256(body).hexdigest(),
-                    row["effective_sha256"],
-                )
+                successor = r6_replacements.get(row["path"])
+                if successor is not None:
+                    self.assertEqual(
+                        row["effective_length_bytes"],
+                        successor["prior_length_bytes"],
+                    )
+                    self.assertEqual(
+                        row["effective_sha256"],
+                        successor["prior_sha256"],
+                    )
+                else:
+                    body = (self.repo / row["path"]).read_bytes()
+                    self.assertEqual(len(body), row["effective_length_bytes"])
+                    self.assertEqual(
+                        hashlib.sha256(body).hexdigest(),
+                        row["effective_sha256"],
+                    )
         authority = document["authority"]
         self.assertTrue(authority["strategy_parameters_changed"])
         self.assertTrue(authority["sizing_implementation_changed"])
@@ -2083,7 +2106,79 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
-    def test_r5_source_binding_rejects_resealed_tamper_and_broken_lineage(
+    def test_r6_source_binding_is_content_addressed_and_chained(self) -> None:
+        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        material = {
+            key: value for key, value in document.items() if key != "integrity"
+        }
+        content_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(
+            content_sha256,
+            document["integrity"]["content_sha256"],
+        )
+        self.assertEqual(
+            f"sha256:{content_sha256}",
+            document["integrity"]["content_address"],
+        )
+        predecessor = document["immutable_predecessor"]
+        self.assertEqual(
+            R5_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            predecessor["path"],
+        )
+        self.assertEqual(
+            PINNED_R5_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            predecessor["manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R5_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            predecessor["content_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R5_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            hashlib.sha256(
+                (self.repo / R5_SOURCE_BINDING_AMENDMENT_MANIFEST).read_bytes()
+            ).hexdigest(),
+        )
+        for row in document["replacements"]:
+            with self.subTest(path=row["path"]):
+                body = (self.repo / row["path"]).read_bytes()
+                self.assertEqual(len(body), row["effective_length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(),
+                    row["effective_sha256"],
+                )
+        authority = document["authority"]
+        self.assertFalse(authority["strategy_parameters_changed"])
+        self.assertFalse(authority["sizing_implementation_changed"])
+        self.assertFalse(authority["risk_policy_changed"])
+        self.assertTrue(authority["market_data_normalization_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual(
+            "STRUCTURALLY_FORBIDDEN",
+            authority["live_money_execution"],
+        )
+        normalization = document["normalization_contract"]
+        self.assertEqual(
+            "alpaca_omitted_bar_causal_normalization_v2",
+            normalization["contract"],
+        )
+        self.assertFalse(normalization["sip_imputation_allowed"])
+        self.assertFalse(normalization["imputed_candidate_anchor_allowed"])
+        self.assertFalse(normalization["imputed_outcome_mark_allowed"])
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r6_source_binding_rejects_resealed_tamper_and_broken_lineage(
         self,
     ) -> None:
         def reseal(document: dict[str, object]) -> None:

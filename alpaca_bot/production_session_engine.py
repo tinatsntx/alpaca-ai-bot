@@ -15,13 +15,18 @@ import re
 from dataclasses import replace
 from datetime import datetime
 
+from .bar_gap_policy import BAR_GAP_FILL_CONTRACT
 from .autonomous_session import (
     FROZEN_UNIVERSE,
     SESSION_EXIT_BUFFER,
     ScheduledPaperSessionEngine,
     SessionEngineError,
 )
-from .data import DataGapError, require_utc
+from .data import DataGapError, require_feed, require_utc
+from .live_bar_gap_normalization import (
+    LiveBarGapError,
+    summarize_live_bar_batch,
+)
 from .market_calendar import MarketSession
 from .market_data_adapter import MarketDataUnavailableError
 from .strategy import OpeningRangeMomentumStrategy, QualifyingSignalSelection
@@ -60,6 +65,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         requested_at = require_utc(now, "universe scan request clock")
         batches = {}
         availability_failures: dict[str, BaseException] = {}
+        gap_failures: dict[str, DataGapError] = {}
         for symbol in FROZEN_UNIVERSE:
             try:
                 batches[symbol] = self.data_source.closed_bars(
@@ -68,6 +74,8 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     as_of_utc=requested_at,
                     run_id=run_id,
                 )
+            except DataGapError as error:
+                gap_failures[symbol] = error
             except Exception as error:
                 if not _is_retryable_market_data_availability_failure(error):
                     raise
@@ -78,7 +86,76 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
 
         selections: dict[str, QualifyingSignalSelection] = {}
         hashes: list[str] = []
+        feed = require_feed(strategy.config.expected_feed)
         for symbol in FROZEN_UNIVERSE:
+            gap_failure = gap_failures.get(symbol)
+            if gap_failure is not None:
+                live_gap = (
+                    gap_failure
+                    if isinstance(gap_failure, LiveBarGapError)
+                    else None
+                )
+                reason_code = "bar_gap_no_trade"
+                hashes.append(
+                    self.evidence.append(
+                        "symbol_data_no_trade",
+                        {
+                            "run_id": run_id,
+                            "session_date": session.session_date.isoformat(),
+                            "symbol": symbol,
+                            "feed": feed.value,
+                            "requested_as_of_utc": requested_at,
+                            "observed_at_utc": decision_at,
+                            "reason_code": reason_code,
+                            "bar_gap_fill_contract": BAR_GAP_FILL_CONTRACT,
+                            "counts_available": live_gap is not None,
+                            "observed_bar_count": (
+                                0
+                                if live_gap is None
+                                else live_gap.observed_bar_count
+                            ),
+                            "imputed_bar_count": 0,
+                            "missing_bar_count": (
+                                0 if live_gap is None else live_gap.missing_bar_count
+                            ),
+                            "normalized_bar_count": (
+                                0
+                                if live_gap is None
+                                else live_gap.observed_bar_count
+                            ),
+                            "expected_bar_count": (
+                                0
+                                if live_gap is None
+                                else live_gap.expected_bar_count
+                            ),
+                            "maximum_consecutive_missing_bars": (
+                                0
+                                if live_gap is None
+                                else live_gap.maximum_consecutive_missing_bars
+                            ),
+                            "missing_fraction_bps": (
+                                0
+                                if live_gap is None
+                                else live_gap.missing_fraction_bps
+                            ),
+                            "exception_class": _sanitized_exception_class(
+                                gap_failure
+                            ),
+                            "exception_message_recorded": False,
+                        },
+                    )
+                )
+                selections[symbol] = QualifyingSignalSelection(
+                    signal=None,
+                    frozen_features=(),
+                    opening_bars=(),
+                    opening_high=None,
+                    breakout_threshold=None,
+                    reason_code=reason_code,
+                    session=session,
+                    evaluated_at_utc=decision_at,
+                )
+                continue
             availability_failure = availability_failures.get(symbol)
             if availability_failure is not None:
                 reason_code = "market_data_availability_retry_no_trade"
@@ -89,6 +166,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                             "run_id": run_id,
                             "session_date": session.session_date.isoformat(),
                             "symbol": symbol,
+                            "feed": feed.value,
                             "requested_as_of_utc": requested_at,
                             "observed_at_utc": decision_at,
                             "reason_code": reason_code,
@@ -112,6 +190,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                 )
                 continue
             bars = batches[symbol]
+            bar_evidence = summarize_live_bar_batch(bars)
             if any(bar.available_at > decision_at for bar in bars):
                 raise SessionEngineError(
                     "universe scan contains data unavailable at the decision clock"
@@ -122,8 +201,20 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     "run_id": run_id,
                     "session_date": session.session_date.isoformat(),
                     "symbol": symbol,
+                    "feed": bar_evidence.feed.value,
                     "requested_as_of_utc": requested_at,
                     "observed_at_utc": decision_at,
+                    "bar_gap_fill_contract": bar_evidence.contract,
+                    "observed_bar_count": bar_evidence.observed_bar_count,
+                    "imputed_bar_count": bar_evidence.imputed_bar_count,
+                    "normalized_bar_count": bar_evidence.normalized_bar_count,
+                    "maximum_consecutive_imputed_bars": (
+                        bar_evidence.maximum_consecutive_imputed_bars
+                    ),
+                    "observed_imputed_fraction_bps": (
+                        bar_evidence.observed_imputed_fraction_bps
+                    ),
+                    "imputed_event_ids": bar_evidence.imputed_event_ids,
                     "bars": bars,
                 },
             )
@@ -156,9 +247,14 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                             "run_id": run_id,
                             "session_date": session.session_date.isoformat(),
                             "symbol": symbol,
+                            "feed": bar_evidence.feed.value,
                             "observed_at_utc": decision_at,
                             "reason_code": "bar_gap_no_trade",
                             "bar_batch_sha256": bar_batch_sha256,
+                            "bar_gap_fill_contract": bar_evidence.contract,
+                            "observed_bar_count": bar_evidence.observed_bar_count,
+                            "imputed_bar_count": bar_evidence.imputed_bar_count,
+                            "normalized_bar_count": bar_evidence.normalized_bar_count,
                             "gap_boundaries": gaps,
                         },
                     )
@@ -188,6 +284,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     {
                         "run_id": run_id,
                         "session_date": session.session_date.isoformat(),
+                        "feed": feed.value,
                         "decision_at_utc": decision_at,
                         "entry_cutoff_utc": (
                             session.close_utc - SESSION_EXIT_BUFFER
@@ -237,6 +334,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     "run_id": run_id,
                     "session_date": session.session_date.isoformat(),
                     "symbol": symbol,
+                    "feed": feed.value,
                     "signal_event_id": selected.signal.event_id,
                     "signal_created_at_utc": selected.signal.end_at,
                     "decision_at_utc": decision_at,

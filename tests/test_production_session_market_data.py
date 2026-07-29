@@ -18,6 +18,10 @@ from alpaca_bot.market_calendar import (
     session_from_eastern,
 )
 from alpaca_bot.market_data_adapter import EventBatch
+from alpaca_bot.live_bar_gap_normalization import (
+    LiveBarGapError,
+    bar_is_imputed,
+)
 from alpaca_bot.percent_equity_risk import (
     RiskBudgetSnapshot,
     paper_canary_policy,
@@ -306,6 +310,58 @@ def make_coordinator(
 
 
 class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
+    def test_gap_bound_failure_is_latched_for_the_symbol_session(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=14))
+        with TemporaryDirectory() as temporary:
+            coordinator, rest, _risk, _market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+            rest.bars_value = (make_bar(0, "SPY"), make_bar(12, "SPY"))
+
+            with self.assertRaisesRegex(LiveBarGapError, "consecutive bound"):
+                coordinator.closed_bars(
+                    "SPY",
+                    session=SESSION,
+                    as_of_utc=clock(),
+                    run_id="gap_exclusion_latch",
+                )
+
+            rest.bars_value = tuple(make_bar(index, "SPY") for index in range(13))
+            with self.assertRaisesRegex(LiveBarGapError, "consecutive bound"):
+                coordinator.closed_bars(
+                    "SPY",
+                    session=SESSION,
+                    as_of_utc=clock(),
+                    run_id="gap_exclusion_latch",
+                )
+            coordinator.close()
+
+    def test_rest_gap_is_normalized_before_strategy_with_imputed_identity(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=5))
+        with TemporaryDirectory() as temporary:
+            coordinator, rest, _risk, _market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+            rest.bars_value = (
+                make_bar(0, "SPY"),
+                make_bar(2, "SPY"),
+                make_bar(3, "SPY"),
+            )
+
+            bars = coordinator.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=clock(),
+                run_id="rest_gap_normalization",
+            )
+
+            self.assertEqual(4, len(bars))
+            self.assertEqual([False, True, False, False], [
+                bar_is_imputed(bar) for bar in bars
+            ])
+            self.assertEqual(Feed.IEX, bars[1].feed)
+            coordinator.close()
+
     def test_pre_anchor_calendar_bars_and_quotes_remain_rest_only(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:

@@ -1,0 +1,27 @@
+"""Shared causal omitted-bar vocabulary and fixed absence bounds."""
+
+from __future__ import annotations
+
+
+BAR_GAP_FILL_CONTRACT = "alpaca_omitted_bar_causal_normalization_v2"
+BAR_GAP_FILL_REFERENCE = "https://docs.alpaca.markets/us/docs/market-data-faq"
+BAR_ORIGIN_OBSERVED = "OBSERVED_PROVIDER_BAR"
+BAR_ORIGIN_IMPUTED = "IMPUTED_NO_PROVIDER_BAR"
+BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS = 60
+MAX_TOTAL_IMPUTED_BARS = 120
+MAX_CONSECUTIVE_IMPUTED_BARS = 10
+MAX_IMPUTED_FRACTION_BPS = 3000
+BAR_GAP_STRATEGY_POLICY_CONTRACT = "strategy_v1_imputed_bar_no_trade_v1"
+
+
+__all__ = [
+    "BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS",
+    "BAR_GAP_FILL_CONTRACT",
+    "BAR_GAP_FILL_REFERENCE",
+    "BAR_GAP_STRATEGY_POLICY_CONTRACT",
+    "BAR_ORIGIN_IMPUTED",
+    "BAR_ORIGIN_OBSERVED",
+    "MAX_CONSECUTIVE_IMPUTED_BARS",
+    "MAX_IMPUTED_FRACTION_BPS",
+    "MAX_TOTAL_IMPUTED_BARS",
+]

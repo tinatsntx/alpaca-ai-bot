@@ -23,6 +23,10 @@ from alpaca_bot.market_data_adapter import (
     MarketDataBoundExceeded,
     MarketDataUnavailableError,
 )
+from alpaca_bot.live_bar_gap_normalization import (
+    LiveBarGapError,
+    normalize_live_closed_bars,
+)
 from alpaca_bot.production_session_engine import ProductionCausalSessionEngine
 from alpaca_bot.strategy import OpeningRangeConfig, OpeningRangeMomentumStrategy
 from tests.test_autonomous_session import (
@@ -75,6 +79,7 @@ class ReceiptStampedSource:
         self.regress_on_last_read = False
         self.future_availability = False
         self.gap_symbols: set[str] = set()
+        self.normalized_gap_symbols: set[str] = set()
         self.duplicate_symbols: set[str] = set()
         self.failures: dict[str, BaseException] = {}
 
@@ -117,10 +122,18 @@ class ReceiptStampedSource:
                     sequence=index,
                 )
             )
-        if symbol in self.gap_symbols:
+        if symbol in self.gap_symbols or symbol in self.normalized_gap_symbols:
             bars.pop(10)
         if symbol in self.duplicate_symbols:
             bars[11] = replace(bars[11], event_id=bars[10].event_id)
+        if symbol in self.normalized_gap_symbols:
+            return normalize_live_closed_bars(
+                bars,
+                symbol=symbol,
+                session=session,
+                as_of_utc=self.clock(),
+                expected_feed=Feed.IEX,
+            ).bars
         return tuple(bars)
 
 
@@ -193,6 +206,86 @@ def make_strategy() -> OpeningRangeMomentumStrategy:
 
 
 class ProductionCausalSessionEngineTests(unittest.TestCase):
+    def test_one_symbol_normalization_limit_does_not_abort_clean_universe(
+        self,
+    ) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.failures["DIA"] = LiveBarGapError(
+            "live bar absences exceed the fixed consecutive bound",
+            feed=Feed.IEX,
+            observed_bar_count=21,
+            missing_bar_count=11,
+            expected_bar_count=32,
+            maximum_consecutive_missing_bars=11,
+            missing_fraction_bps=3437,
+        )
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        selections, _hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertEqual("SPY-bar-30", selections["SPY"].signal.event_id)
+        self.assertIsNone(selections["DIA"].signal)
+        self.assertEqual("bar_gap_no_trade", selections["DIA"].reason_code)
+        rows = [
+            payload
+            for kind, payload in evidence.rows
+            if kind == "symbol_data_no_trade" and payload["symbol"] == "DIA"
+        ]
+        self.assertEqual(1, len(rows))
+        self.assertTrue(rows[0]["counts_available"])
+        self.assertEqual("iex", rows[0]["feed"])
+        self.assertEqual(21, rows[0]["observed_bar_count"])
+        self.assertEqual(0, rows[0]["imputed_bar_count"])
+        self.assertEqual(11, rows[0]["missing_bar_count"])
+        self.assertEqual(32, rows[0]["expected_bar_count"])
+        self.assertEqual(11, rows[0]["maximum_consecutive_missing_bars"])
+        self.assertEqual(3437, rows[0]["missing_fraction_bps"])
+        self.assertEqual("LiveBarGapError", rows[0]["exception_class"])
+
+    def test_normalized_gap_counts_and_feed_are_durable_session_evidence(
+        self,
+    ) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.normalized_gap_symbols.add("DIA")
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        selections, _hashes = engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertIsNone(selections["DIA"].signal)
+        self.assertEqual(
+            "opening_range_imputed_no_trade",
+            selections["DIA"].reason_code,
+        )
+        rows = [
+            payload
+            for kind, payload in evidence.rows
+            if kind == "bar_batch" and payload["symbol"] == "DIA"
+        ]
+        self.assertEqual(1, len(rows))
+        self.assertEqual("iex", rows[0]["feed"])
+        self.assertEqual(31, rows[0]["observed_bar_count"])
+        self.assertEqual(1, rows[0]["imputed_bar_count"])
+        self.assertEqual(32, rows[0]["normalized_bar_count"])
+        self.assertEqual(1, rows[0]["maximum_consecutive_imputed_bars"])
+        self.assertEqual(312, rows[0]["observed_imputed_fraction_bps"])
+        self.assertEqual(1, len(rows[0]["imputed_event_ids"]))
+
     def test_rest_receipt_time_is_used_for_immediate_candidate_lock_handoff(self) -> None:
         requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
         clock = MutableClock(requested_at)
