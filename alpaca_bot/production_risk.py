@@ -47,6 +47,11 @@ from .percent_equity_risk import (
     paper_standard_policy,
 )
 from .storage import CoreStore, StoredIntent
+from .swing_ownership import (
+    SWING_RUN_PREFIX,
+    SwingOwnershipError,
+    swing_marked_exposure_by_symbol,
+)
 
 
 STARTUP_ANCHOR_SCHEMA = "production_risk_startup_anchor_v1"
@@ -1108,7 +1113,7 @@ class ProductionPaperRiskSnapshotSource:
     ) -> _ExposureTruth:
         broker_by_client = {order.client_order_id: order for order in truth.open_orders}
         run_ids = sorted({stored.intent.run_id for stored in truth.intents})
-        local_by_run_symbol: dict[tuple[str, str], Decimal] = {}
+        all_local_by_run_symbol: dict[tuple[str, str], Decimal] = {}
         for run_id in run_ids:
             for owned_symbol in V8_UNIVERSE:
                 quantity = self.store.owned_quantity(run_id, owned_symbol)
@@ -1117,10 +1122,24 @@ class ProductionPaperRiskSnapshotSource:
                         "owned fill ledger contains a short position"
                     )
                 if quantity:
-                    local_by_run_symbol[(run_id, owned_symbol)] = quantity
+                    all_local_by_run_symbol[(run_id, owned_symbol)] = quantity
+        local_by_run_symbol = {
+            key: quantity
+            for key, quantity in all_local_by_run_symbol.items()
+            if not key[0].startswith(SWING_RUN_PREFIX)
+        }
 
         gross_by_symbol = {item: Decimal("0") for item in V8_UNIVERSE}
         unrealized_session_pnl = Decimal("0")
+        try:
+            swing_marked = swing_marked_exposure_by_symbol(
+                store=self.store,
+                broker_positions=truth.positions,
+            )
+        except SwingOwnershipError as exc:
+            raise ProductionRiskError(
+                "swing ownership cannot be excluded from day exposure"
+            ) from exc
         for position in truth.positions:
             if (
                 position.market_value is None
@@ -1129,7 +1148,14 @@ class ProductionPaperRiskSnapshotSource:
                 raise ProductionRiskError(
                     "current position market value or intraday P&L is unavailable"
                 )
-            gross_by_symbol[position.symbol] += position.market_value
+            day_market_value = position.market_value - swing_marked.get(
+                position.symbol, Decimal("0")
+            )
+            if day_market_value < 0:
+                raise ProductionRiskError(
+                    "swing marked exposure exceeds broker market value"
+                )
+            gross_by_symbol[position.symbol] += day_market_value
             unrealized_session_pnl += position.unrealized_intraday_pnl
         open_risk_by_symbol = {item: Decimal("0") for item in V8_UNIVERSE}
         execution_cost_reserve = Decimal("0")
@@ -1235,6 +1261,8 @@ class ProductionPaperRiskSnapshotSource:
         for stored in truth.unresolved_intents:
             if stored.intent.purpose is not OrderPurpose.ENTRY:
                 continue
+            if stored.intent.run_id.startswith(SWING_RUN_PREFIX):
+                continue
             authority = self._validated_authority(stored)
             approved_quantity = _decimal(
                 authority["approved_quantity"],
@@ -1298,7 +1326,7 @@ class ProductionPaperRiskSnapshotSource:
         }
         local_position_symbols = {
             owned_symbol
-            for (_run_id, owned_symbol), quantity in local_by_run_symbol.items()
+            for (_run_id, owned_symbol), quantity in all_local_by_run_symbol.items()
             if quantity != 0
         }
         if broker_position_symbols != local_position_symbols:
@@ -1337,7 +1365,14 @@ class ProductionPaperRiskSnapshotSource:
             realized_session_pnl=realized_session_pnl,
             unrealized_session_pnl=unrealized_session_pnl,
             execution_cost_reserve=execution_cost_reserve,
-            current_positions=len(local_position_symbols | pending_symbols),
+            current_positions=len(
+                {
+                    owned_symbol
+                    for (run_id, owned_symbol), quantity in local_by_run_symbol.items()
+                    if quantity != 0
+                }
+                | pending_symbols
+            ),
             completed_round_trips=round_trips,
         )
 

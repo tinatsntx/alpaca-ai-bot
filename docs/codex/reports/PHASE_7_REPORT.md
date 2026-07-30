@@ -274,6 +274,171 @@ untouched.
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are
 untouched.
 
+## Task B — registered swing paper-execution wiring
+
+Status: COMPLETE
+
+Baseline: local `main` and `origin/main` were both
+`5ab5db0d041dbf1144e9935ba72d0ee7bb640bb3` before Task B work began.
+No live checkout or private runtime tree was read. No push was performed.
+
+### Root decisions
+
+1. `swing-run` is composed only in the existing SG022-approved `cli.py` root. It obtains
+   official Alpaca calendar/clock truth, fixed IEX daily bars and a current quote, then passes
+   an armed paper broker factory into a broker-construction-free coordinator. The coordinator
+   creates no broker for `STAND_ASIDE` / `HOLD` decisions.
+2. Swing entries and exits use the existing `OrderExecutor`: long BUY entries use
+   `approve_and_persist` plus `submit_intent`; risk-reducing SELL exits use
+   `close_owned_quantity`. Orders are market `DAY`, regular-hours only. Run IDs are stable
+   `swing_`-prefixed identities. There is no GTC or extended-hours path.
+3. `RiskProfileName.SWING` is the only legacy profile permitted to hold overnight. Its
+   absolute legacy envelope is subordinate to the registered `SwingRiskPolicy`: 0.40% risk
+   per trade, 5% per-position notional, 15% swing gross, 1.20% swing open risk, and three
+   concurrent positions. Entries are long-only and use only 90% of available cash, preserving
+   the structural account-wide leverage ceiling of 1.0.
+4. The shared ledger is the ownership authority. Broker positions are reconciled against the
+   aggregate owned-fill ledger. A single read-only ownership projection subtracts proven
+   `swing_` quantities from day preflight flatness, day `startup_flat`, and day marked
+   exposure. Unknown, short, duplicate, missing-mark, or broker/ledger-mismatched quantities
+   fail closed.
+5. The existing `session` phase invokes the fixed `swing-run` subprocess immediately before
+   composing the long-lived day worker. This ordering lets the bounded swing invocation
+   acquire and release the existing single-writer lease before the day worker begins. A swing
+   subprocess failure is isolated from day-lane startup; the day preflight still independently
+   rejects unresolved broker or ledger state.
+6. Swing receipts live under `session_evidence/swing_execution` for operator inspection but
+   are excluded from day-strategy ladder counts. They contain no credentials and grant no
+   adaptive or live-money authority.
+7. Source-binding amendment r8 truthfully activates only registered paper swing authority and
+   binds the effective bytes of every previously bound file changed by Task B. Immutable V1,
+   V9, and r1-r7 artifacts remain unchanged.
+
+### Content-addressed amendment
+
+- Manifest:
+  `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r8.json`
+- Schema: `strategy-v1-runtime-v9-source-amendment-v8`
+- Approval origin: `HUMAN_AUTHORIZED_SWING_EXECUTION_PAPER_ONLY`
+- Manifest byte SHA-256:
+  `fbcb62b6aef1a44aa1b02aa81a938f3e6e34b3721133d6f080b8ed07a2f5efcc`
+- Canonical content SHA-256:
+  `eb7e4fbbc758ba8cd75e066ed66af6c209e6e320b411ddc6af2a7e8b28a86e36`
+- Authority: `REGISTERED_PAPER_ONLY`
+- Adaptive champion: `NO_TRADE`
+- Strategy edge: `NO_EDGE_CLAIM`
+- Live-money execution: `STRUCTURALLY_FORBIDDEN`
+
+The r5, r6, r7, and r8 predecessor/successor continuity, current-byte binding, resealed-tamper,
+and bound-source drift tests all pass.
+
+### Touched paths
+
+- `alpaca_bot/swing_execution.py`
+- `alpaca_bot/swing_ownership.py`
+- `alpaca_bot/cli.py`
+- `alpaca_bot/config.py`
+- `alpaca_bot/domain.py`
+- `alpaca_bot/safety.py`
+- `alpaca_bot/broker.py`
+- `alpaca_bot/reconciliation.py`
+- `alpaca_bot/autonomous_session.py`
+- `alpaca_bot/production_risk.py`
+- `alpaca_bot/percent_equity_risk.py`
+- `alpaca_bot/autonomy_runtime.py`
+- `alpaca_bot/ladder_evidence.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r8.json`
+- `tests/test_swing_execution.py`
+- `tests/test_swing_shadow.py`
+- `tests/test_percent_equity_risk.py`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_core_domain_config.py`
+- `tests/test_repository_preflight.py`
+- `tools/repository_preflight.py`
+- `docs/codex/reports/PHASE_7_REPORT.md`
+
+### Verification
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python -m unittest discover -s tests -q
+Ran 1334 tests in 455.667s
+OK (skipped=7)
+
+$env:AAB4_CI_OFFLINE='true'; python tools\offline_test_runner.py
+Ran 1336 tests in 550.127s
+OK (skipped=7)
+
+python tools\coverage_gate.py
+Ran 1336 tests in 1209.454s
+OK (skipped=7)
+COV000 coverage gate passed: overall 80.80%
+
+python -m unittest test_connection.py test_x_sentiment.py -v
+Ran 2 tests in 0.000s
+OK
+
+python -m alpaca_bot.static_guard
+STATIC_GUARD_PASSED
+
+python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
+"determinism_verified": true
+"network_calls": 0
+"result_sha256": "171373f9cd517b5fd23046e55e82efb230d01add594d3737a4be52975474da03"
+"status": "PASSED"
+
+python -m compileall -q alpaca_bot tests
+PASSED (no output)
+
+python -m pip check
+No broken requirements found.
+
+python tools\repository_preflight.py --root . --json
+"findings": []
+"secret_values_included": false
+"status": "PASSED"
+
+python tools\check_lock_consistency.py --root .
+FULL_RUNTIME_DEPENDENCY_LOCK_CONSISTENT
+
+python -m ruff check alpaca_bot tests tools
+All checks passed!
+
+python -m pyright
+0 errors, 0 warnings, 0 informations
+```
+
+The network-free swing contract persisted a filled overnight `swing_` entry in the shared
+ledger and a matching broker SPY position. It proved all three required coexistence results:
+the day preflight/startup projection was flat after excluding the swing quantity, day marked
+gross and position count were zero after subtracting swing ownership, and the swing sleeve
+retained its own marked exposure. Separate contract tests proved market `DAY` submission
+through the real executor, fixed run-ID prefix, broker-free `STAND_ASIDE`, the sole overnight
+profile invariant, and live-host rejection.
+
+### Deviations and integration follow-up
+
+1. The section-2 text suggested launching the swing subprocess after the long-lived day worker.
+   That ordering cannot execute in the same synchronous session phase. Task B runs the bounded
+   subprocess immediately before worker composition, under the same scheduler phase and before
+   the day worker acquires the writer lease.
+2. The credentialed paper preflight and an actual RTH swing lifecycle were not run in this
+   isolated, network-free clone. After orchestrator integration, the existing production
+   process may exercise `swing-run` during RTH under its normal `.env` and paper-only gates.
+3. The master pinned-file diff gate remains nonempty because prior Phase 7 amendments already
+   changed pinned files and Task B expressly authorizes r8. R8 validates the exact effective
+   bytes; the immutable parent manifests and r1-r7 remain unchanged.
+
+### Task B safety attestation
+
+Paper endpoint only. Long-only. Regular-hours market `DAY` orders only. No live mode, endpoint
+override, resting GTC order, short sale, account-wide cancel, account-wide liquidation, new
+broker construction root, or unowned mutation was added. Existing order ownership, durable
+intent, arm-token, dedicated-account, lease, reconciliation, and executor checks remain in
+front of every submission. Ambiguous cross-lane ownership fails closed. No credential or
+private value was read, copied, hashed, written, logged, or exposed. `ADAPTIVE CHAMPION:
+NO_TRADE`, `STRATEGY EDGE: NO_EDGE_CLAIM`, and `LIVE-MONEY EXECUTION:
+STRUCTURALLY_FORBIDDEN` remain unchanged.
+
 ## Section 6 recovery deadlock repair — 2026-07-30
 
 Status: IMPLEMENTATION COMPLETE; LIVE ACCEPTANCE AND MEASURED COVERAGE PENDING.

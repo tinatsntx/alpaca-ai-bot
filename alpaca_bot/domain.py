@@ -46,7 +46,7 @@ RunMode = RuntimeMode
 
 
 class V4RunLabel(str, Enum):
-    """The seven externally visible run labels required by the V4 contract."""
+    """The externally visible run labels required by the paper-only contract."""
 
     OFFLINE_BACKTEST = "offline_backtest"
     HISTORICAL_REPLAY = "historical_replay"
@@ -55,6 +55,7 @@ class V4RunLabel(str, Enum):
     ALPACA_PAPER_SMOKE = "alpaca_paper_smoke"
     ALPACA_PAPER_CANARY = "alpaca_paper_canary"
     ALPACA_PAPER_BOUNDED = "alpaca_paper_bounded"
+    ALPACA_PAPER_SWING = "alpaca_paper_swing"
 
 
 ExternalRunMode = V4RunLabel
@@ -66,6 +67,7 @@ class RiskProfileName(str, Enum):
     SMOKE = "smoke"
     CANARY = "canary"
     BOUNDED_CHAMPION = "bounded_champion"
+    SWING = "swing"
 
 
 class OrderSide(str, Enum):

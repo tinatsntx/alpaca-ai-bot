@@ -218,9 +218,13 @@ class Reconciler:
         if not account_matches:
             reasons.append("account_mismatch")
 
+        # The dedicated paper account is shared by the day and swing sleeves.
+        # Reconstruct the whole ownership ledger before comparing account-level
+        # broker truth; selecting only ``run_id`` would falsely classify the
+        # other sleeve's proven positions as contamination.
+        local_intents = self.store.list_intents()
         local_by_client = {
-            stored.intent.client_order_id: stored
-            for stored in self.store.list_intents(run_id=run_id)
+            stored.intent.client_order_id: stored for stored in local_intents
         }
         for order in open_orders:
             if not is_owned_client_order_id(order.client_order_id):
@@ -271,7 +275,19 @@ class Reconciler:
         ):
             reasons.append("intent_reconciliation_failed")
 
-        local_positions = self.store.owned_positions(run_id)
+        local_positions: dict[str, Decimal] = {}
+        for owner_run_id in sorted(
+            {stored.intent.run_id for stored in local_intents}
+        ):
+            for symbol, quantity in self.store.owned_positions(owner_run_id).items():
+                local_positions[symbol] = (
+                    local_positions.get(symbol, Decimal("0")) + quantity
+                )
+        local_positions = {
+            symbol: quantity
+            for symbol, quantity in local_positions.items()
+            if quantity != 0
+        }
         position_symbols = [position.symbol for position in positions]
         if len(position_symbols) != len(set(position_symbols)):
             reasons.append("duplicate_broker_position")

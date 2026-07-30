@@ -233,14 +233,21 @@ class ArmTokenService:
         binding = self.enrollment.require_binding(
             observed_account_id,
             dedicated_required=config.profile
-            in {RiskProfileName.CANARY, RiskProfileName.BOUNDED_CHAMPION},
+            in {
+                RiskProfileName.CANARY,
+                RiskProfileName.BOUNDED_CHAMPION,
+                RiskProfileName.SWING,
+            },
         )
         lease.require_held()
         if self.store.is_frozen:
             raise ArmError("execution is frozen")
         if not startup_reconciled or not no_unexplained_orders:
             raise ArmError("startup reconciliation and ownership checks must pass")
-        if config.profile is not RiskProfileName.SMOKE and not startup_flat:
+        if config.profile not in {
+            RiskProfileName.SMOKE,
+            RiskProfileName.SWING,
+        } and not startup_flat:
             raise ArmError("normal paper execution requires a flat dedicated account")
         now = require_utc(self.clock(), "clock")
         expires = now + config.arm_ttl
@@ -570,6 +577,7 @@ class FixedRiskEngine:
         if self.config.profile in {
             RiskProfileName.CANARY,
             RiskProfileName.BOUNDED_CHAMPION,
+            RiskProfileName.SWING,
         } and (not context.dedicated_account or binding is None or not binding.dedicated):
             reasons.append(RiskReason.DEDICATED_ACCOUNT_REQUIRED)
         if candidate.purpose is OrderPurpose.ENTRY and (

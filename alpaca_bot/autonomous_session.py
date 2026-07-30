@@ -3208,6 +3208,20 @@ class ScheduledPaperSessionEngine:
             item.intent.purpose is OrderPurpose.EXIT and item.state in _WORKING_STATES
             for item in intents
         )
+        from .swing_ownership import (
+            SwingOwnershipError,
+            non_swing_position_quantities,
+        )
+
+        try:
+            non_swing_positions = non_swing_position_quantities(
+                store=stack.store,
+                broker_positions=stack.broker.list_positions(),
+            )
+        except SwingOwnershipError as exc:
+            raise SessionEngineError(
+                "swing ownership cannot be excluded from startup state"
+            ) from exc
         token_deadline = stack.arm_token.expires_at_utc
         return RiskContext(
             run_id=record.run_id,
@@ -3234,7 +3248,7 @@ class ScheduledPaperSessionEngine:
             data_gap_free=_gap_free(tuple(bars), session),
             duplicate_free=len({bar.event_id for bar in bars}) == len(bars),
             ownership_conflict_free=report_ok,
-            startup_flat=int(getattr(report, "position_count", 1)) == 0,
+            startup_flat=not non_swing_positions,
             no_unexplained_orders=report_ok,
             dedicated_account=binding.dedicated,
             account_status=account.status,

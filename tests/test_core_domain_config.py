@@ -63,7 +63,7 @@ class DomainAndConfigurationTests(unittest.TestCase):
             with self.subTest(unsafe=unsafe), self.assertRaises(ConfigurationError):
                 validate_paper_host(unsafe)
 
-    def test_all_seven_external_labels_are_exact_and_mapped(self) -> None:
+    def test_all_eight_external_labels_are_exact_and_mapped(self) -> None:
         self.assertEqual(
             {
                 "offline_backtest",
@@ -73,6 +73,7 @@ class DomainAndConfigurationTests(unittest.TestCase):
                 "alpaca_paper_smoke",
                 "alpaca_paper_canary",
                 "alpaca_paper_bounded",
+                "alpaca_paper_swing",
             },
             {item.value for item in V4RunLabel},
         )
@@ -86,6 +87,10 @@ class DomainAndConfigurationTests(unittest.TestCase):
         )
         self.assertIs(
             authority_mode_for_run_label(V4RunLabel.ALPACA_PAPER_CANARY),
+            RuntimeMode.PAPER_ARMED,
+        )
+        self.assertIs(
+            authority_mode_for_run_label(V4RunLabel.ALPACA_PAPER_SWING),
             RuntimeMode.PAPER_ARMED,
         )
         with self.assertRaises(ConfigurationError):
@@ -137,6 +142,14 @@ class DomainAndConfigurationTests(unittest.TestCase):
             RiskProfileName.SMOKE: ("25", "25", 1, 4, 1, "5"),
             RiskProfileName.CANARY: ("25", "25", 1, 4, 1, "5"),
             RiskProfileName.BOUNDED_CHAMPION: ("100", "100", 1, 12, 3, "10"),
+            RiskProfileName.SWING: (
+                "50000",
+                "150000",
+                3,
+                8,
+                4,
+                "12000",
+            ),
         }
         for name, values in expected.items():
             profile = get_risk_profile(name)

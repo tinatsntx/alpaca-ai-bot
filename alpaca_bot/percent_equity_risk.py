@@ -31,7 +31,7 @@ EQUITY_INDEX_CLUSTER = "US_EQUITY_INDEX"
 BUYING_POWER_RESERVE_FACTOR = Decimal("0.90")
 LEVERAGE_CAP = Decimal("1.0")
 DEFAULT_MAX_SNAPSHOT_AGE = timedelta(seconds=5)
-SWING_EXECUTION_AUTHORITY = "DISABLED_RESEARCH_ONLY"
+SWING_EXECUTION_AUTHORITY = "REGISTERED_PAPER_ONLY"
 LIVE_MONEY_AUTHORITY = "STRUCTURALLY_FORBIDDEN"
 # Reserve a small part of every exposure-denominated capacity so cents-level
 # mark drift cannot make a just-filled order immediately exceed a strict cap.
@@ -1261,7 +1261,7 @@ def can_promote_canary_to_standard(evidence: CanaryStageEvidence) -> bool:
 
 
 def swing_v1_status() -> Mapping[str, object]:
-    """Research-only declaration; it confers no execution authority."""
+    """Registered paper-only authority; live money remains impossible."""
 
     value = {
         "strategy_profile": "SWING_V1",
@@ -1273,7 +1273,7 @@ def swing_v1_status() -> Mapping[str, object]:
         "max_same_cluster_notional_pct_upper_limit": Decimal("0.15"),
         "max_same_cluster_open_risk_pct_upper_limit": Decimal("0.0100"),
         "max_concurrent_positions_upper_limit": 4,
-        "overnight_gap_model": "NOT_PREREGISTERED",
+        "overnight_gap_model": "DAILY_CLOSE_NEXT_RTH_MARKET_EXIT",
         "live_money_authority": LIVE_MONEY_AUTHORITY,
     }
     return {**value, "status_sha256": stable_digest(value, 64)}

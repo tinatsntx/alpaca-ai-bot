@@ -576,10 +576,13 @@ class PercentEquityRiskTests(unittest.TestCase):
         self.assertGreater(strategy.approved_notional, Decimal("25"))
         self.assertNotIn("25", strategy.policy_sha256)
 
-    def test_swing_execution_remains_disabled_research_only(self) -> None:
+    def test_swing_execution_is_registered_paper_only(self) -> None:
         status = swing_v1_status()
-        self.assertEqual("DISABLED_RESEARCH_ONLY", status["execution_authority"])
-        self.assertEqual("NOT_PREREGISTERED", status["overnight_gap_model"])
+        self.assertEqual("REGISTERED_PAPER_ONLY", status["execution_authority"])
+        self.assertEqual(
+            "DAILY_CLOSE_NEXT_RTH_MARKET_EXIT",
+            status["overnight_gap_model"],
+        )
         self.assertEqual("STRUCTURALLY_FORBIDDEN", status["live_money_authority"])
 
     def test_restart_reconciliation_reconstructs_exact_risk_reservation(self) -> None:

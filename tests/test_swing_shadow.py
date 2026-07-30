@@ -212,6 +212,10 @@ class SwingShadowCliTests(unittest.TestCase):
         args = build_parser().parse_args(["swing-shadow"])
         self.assertEqual("swing-shadow", args.command)
 
+    def test_parser_exposes_registered_swing_run(self) -> None:
+        args = build_parser().parse_args(["swing-run"])
+        self.assertEqual("swing-run", args.command)
+
     def test_cli_writes_only_sanitized_shadow_report(self) -> None:
         class CurrentReader:
             def fetch_completed_daily_bars(

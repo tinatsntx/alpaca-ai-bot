@@ -2106,6 +2106,98 @@ def _command_swing_shadow(args: argparse.Namespace) -> int:
     return 0
 
 
+def _command_swing_run(args: argparse.Namespace) -> int:
+    """Run one registered, owner-scoped SWING_V1 paper session."""
+
+    api_key, secret_key = _require_rotated_credentials(Path(args.env_file))
+    from zoneinfo import ZoneInfo
+
+    from .broker import AlpacaPaperPreflightClient, create_armed_paper_broker
+    from .market_data_adapter import (
+        AlpacaMarketDataRest,
+        AlpacaOfficialCalendarRest,
+    )
+    from .storage import CoreStore, SQLiteLease
+    from .swing_execution import run_swing_paper_session
+    from .swing_shadow import SwingDailyBarRest
+
+    state_root = Path(args.state_root).resolve()
+    observed_at = datetime.now(UTC)
+    read_client = AlpacaPaperPreflightClient(
+        api_key=api_key,
+        secret_key=secret_key,
+    )
+    broker_clock = read_client.get_clock()
+    session_date = broker_clock.timestamp_utc.astimezone(
+        ZoneInfo("America/New_York")
+    ).date()
+    calendar = AlpacaOfficialCalendarRest(
+        api_key=api_key,
+        secret_key=secret_key,
+    ).calendar(session_date, session_date)
+    session = calendar.session_for_timestamp(broker_clock.timestamp_utc)
+    official_open = bool(
+        session is not None and session.contains(broker_clock.timestamp_utc)
+    )
+    database = _runtime_store_path(state_root)
+    with CoreStore(database) as store:
+        lease = SQLiteLease(
+            store,
+            owner_id=f"swing-writer-{os.getpid()}-{secrets.token_hex(6)}",
+        )
+
+        def broker_factory(guard, active_lease, token):
+            return create_armed_paper_broker(
+                api_key=api_key,
+                secret_key=secret_key,
+                safety_guard=guard,
+                lease=active_lease,
+                arm_token=token,
+                credentials_rotated="true",
+                timeout_seconds=10,
+            )
+
+        payload = run_swing_paper_session(
+            store=store,
+            lease=lease,
+            read_client=read_client,
+            daily_reader=SwingDailyBarRest(
+                api_key=api_key,
+                secret_key=secret_key,
+            ),
+            quote_reader=AlpacaMarketDataRest(
+                api_key=api_key,
+                secret_key=secret_key,
+            ),
+            broker_factory=broker_factory,
+            observed_at_utc=observed_at,
+            official_regular_session_open=official_open,
+        )
+    receipt_hash = str(payload["receipt_sha256"])
+    immutable = _write_runtime_json(
+        state_root,
+        Path("autonomy")
+        / "session_evidence"
+        / "swing_execution"
+        / session_date.isoformat()
+        / f"{receipt_hash}.json",
+        payload,
+    )
+    latest = _write_runtime_json(
+        state_root,
+        Path("swing-execution") / "latest_report.json",
+        payload,
+    )
+    _emit(
+        {
+            **payload,
+            "immutable_receipt": immutable,
+            "runtime_report": latest,
+        }
+    )
+    return 0
+
+
 def _command_dashboard(args: argparse.Namespace) -> int:
     snapshot = _status_payload(Path(args.state_root))
     state = DashboardState(snapshot=snapshot)
@@ -2834,6 +2926,20 @@ def _command_preflight(args: argparse.Namespace) -> int:
             }
             open_orders = client.list_open_orders()
             positions = client.list_positions()
+            from .swing_ownership import (
+                SwingOwnershipError,
+                non_swing_position_quantities,
+            )
+
+            try:
+                non_swing_positions = non_swing_position_quantities(
+                    store=store,
+                    broker_positions=positions,
+                )
+                swing_ownership_valid = True
+            except SwingOwnershipError:
+                non_swing_positions = {"UNKNOWN": Decimal("1")}
+                swing_ownership_valid = False
             market_data = AlpacaMarketDataRest(api_key=api_key, secret_key=secret_key)
             session_date = clock.timestamp_utc.astimezone(
                 ZoneInfo("America/New_York")
@@ -2950,7 +3056,11 @@ def _command_preflight(args: argparse.Namespace) -> int:
                     binding.dedicated or not dedicated_required,
                     "DEDICATED_ACCOUNT_PROOF",
                 ),
-                _gate("account_flat", len(positions) == 0, "ACCOUNT_FLAT"),
+                _gate(
+                    "account_flat",
+                    swing_ownership_valid and not non_swing_positions,
+                    "ACCOUNT_FLAT_EXCLUDING_SWING_OWNERSHIP",
+                ),
                 _gate("no_open_orders", len(open_orders) == 0, "NO_OPEN_ORDERS"),
                 _gate("market_open", clock.is_open, "BROKER_CLOCK_OPEN"),
                 _gate("paper_symbol_allowlisted", args.symbol in PAPER_SYMBOL_UNIVERSE, "FIXED_ETF_UNIVERSE"),
@@ -4779,6 +4889,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(REPOSITORY_ROOT / ".env"),
     )
     swing_shadow.set_defaults(handler=_command_swing_shadow)
+
+    swing_run = subparsers.add_parser(
+        "swing-run",
+        help="run one registered long-only paper swing evaluation",
+    )
+    swing_run.add_argument(
+        "--env-file",
+        default=str(REPOSITORY_ROOT / ".env"),
+    )
+    swing_run.set_defaults(handler=_command_swing_run)
 
     dashboard = subparsers.add_parser("dashboard", help="serve the local read-only dashboard")
     dashboard.add_argument("--host", default="127.0.0.1")

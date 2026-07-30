@@ -198,6 +198,10 @@ def _artifact_files(root: Path) -> tuple[Path, ...]:
             continue
         if path.parent.name == "nightly_inbox":
             continue
+        if "swing_execution" in path.relative_to(root).parts:
+            # Swing receipts are co-located for operator evidence but are not
+            # day-strategy ladder observations.
+            continue
         files.append(path)
     return tuple(sorted(files, key=lambda item: item.as_posix()))
 

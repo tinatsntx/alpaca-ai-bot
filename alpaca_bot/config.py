@@ -106,8 +106,14 @@ class RiskProfile:
                 raise ConfigurationError(f"{field_name} must be a nonnegative integer")
         if self.max_leverage > Decimal("1"):
             raise ConfigurationError("V4 profiles cannot permit leverage above 1.0")
-        if self.allow_extended_hours or self.allow_overnight:
-            raise ConfigurationError("V4 execution is regular-hours, intraday only")
+        if self.allow_extended_hours:
+            raise ConfigurationError("V4 execution is regular-hours only")
+        if self.allow_overnight and self.name is not RiskProfileName.SWING:
+            raise ConfigurationError(
+                "overnight holding is permitted only for the swing profile"
+            )
+        if self.name is RiskProfileName.SWING and not self.allow_overnight:
+            raise ConfigurationError("the swing profile requires overnight holding")
 
     @property
     def order_capable(self) -> bool:
@@ -174,6 +180,17 @@ RISK_PROFILES: Mapping[RiskProfileName, RiskProfile] = {
         3,
         Decimal("10"),
     ),
+    RiskProfileName.SWING: RiskProfile(
+        RiskProfileName.SWING,
+        Decimal("50000"),
+        Decimal("150000"),
+        3,
+        8,
+        4,
+        Decimal("12000"),
+        allow_overnight=True,
+        policy_version="swing-risk-v1",
+    ),
 }
 
 
@@ -213,6 +230,10 @@ class RuntimeConfig:
                 RuntimeMode.PAPER_ARMED,
                 RiskProfileName.BOUNDED_CHAMPION,
             ): V4RunLabel.ALPACA_PAPER_BOUNDED,
+            (
+                RuntimeMode.PAPER_ARMED,
+                RiskProfileName.SWING,
+            ): V4RunLabel.ALPACA_PAPER_SWING,
         }.get((self.mode, self.profile))
         label = default_label if self.run_label is None else V4RunLabel(self.run_label)
         if label is None or authority_mode_for_run_label(label) is not self.mode:
@@ -221,6 +242,7 @@ class RuntimeConfig:
             V4RunLabel.ALPACA_PAPER_SMOKE: RiskProfileName.SMOKE,
             V4RunLabel.ALPACA_PAPER_CANARY: RiskProfileName.CANARY,
             V4RunLabel.ALPACA_PAPER_BOUNDED: RiskProfileName.BOUNDED_CHAMPION,
+            V4RunLabel.ALPACA_PAPER_SWING: RiskProfileName.SWING,
         }.get(label)
         if expected_profile is not None and self.profile is not expected_profile:
             raise ConfigurationError("paper run_label does not match its bounded profile")
@@ -276,8 +298,11 @@ class RuntimeConfig:
             if self.profile in {
                 RiskProfileName.CANARY,
                 RiskProfileName.BOUNDED_CHAMPION,
+                RiskProfileName.SWING,
             } and not self.dedicated_account:
-                raise ConfigurationError("canary/champion modes require a dedicated paper account")
+                raise ConfigurationError(
+                    "canary/champion/swing modes require a dedicated paper account"
+                )
         elif profile.order_capable:
             raise ConfigurationError("order-capable profiles require paper_armed mode")
 
@@ -391,6 +416,7 @@ def authority_mode_for_run_label(label: V4RunLabel | str) -> RuntimeMode:
         V4RunLabel.ALPACA_PAPER_SMOKE,
         V4RunLabel.ALPACA_PAPER_CANARY,
         V4RunLabel.ALPACA_PAPER_BOUNDED,
+        V4RunLabel.ALPACA_PAPER_SWING,
     }:
         return RuntimeMode.PAPER_ARMED
     raise ConfigurationError("unknown V4 run label")

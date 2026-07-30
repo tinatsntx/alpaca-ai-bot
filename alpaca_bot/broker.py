@@ -1129,7 +1129,7 @@ def create_armed_paper_broker(
     safety_guard.enrollment.require_binding(
         account_id,
         dedicated_required=safety_guard.config.profile.value
-        in {"canary", "bounded_champion"},
+        in {"canary", "bounded_champion", "swing"},
     )
     arm_is_valid = safety_guard.arm_tokens.validate(
         arm_token,
