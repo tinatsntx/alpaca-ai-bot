@@ -402,3 +402,35 @@ provider data), or step the factory preconditions in
 `autonomy_runtime.py`'s session-stack composition against the live runtime
 state. You have the amendment workflow for the pinned files; use it. The
 acceptance criteria in §6 stand unchanged.
+
+## 7. Task D — scheduled off-hours evolution (operator-approved 2026-07-30)
+
+The operator's directive: when it is not a live trading session, the bot
+should be learning. Wire the offline evolution arena (`alpaca_bot/evolution`,
+commit `4acfa2f`) into the existing off-hours autonomy lanes:
+
+1. **Nightly** (after the existing capture/label finalization completes):
+   run a bounded evolution campaign seeded from that day's verified
+   content-addressed REAL fixtures — never demo/synthetic data when real
+   fixtures exist. Deterministic seed derived from the session date.
+   Bounded workers and wall-clock so it can never delay or starve the
+   scheduled tasks; skip cleanly with a durable receipt if fixtures are
+   missing.
+2. **Weekly**: a deeper campaign (larger population/generations) over the
+   accumulated fixture library.
+3. **Holdout discipline (non-negotiable):** nightly campaigns must NOT
+   score against the holdout — train/validation splits only. Only the
+   weekly campaign may evaluate holdout, at most once per week, and every
+   holdout access is recorded in an append-only ledger. Continuous
+   evolution that mines the holdout is the failure mode this constraint
+   exists to prevent.
+4. **Results:** append-only archive of campaign outcomes and top
+   candidates, surfaced read-only on the dashboard/status monitor.
+   ZERO promotion authority: an arena winner reaches execution only via
+   the existing research-preregistration -> amendment -> canary path.
+5. **Safety:** offline, no broker clients, no orders, campaigns run only
+   outside regular trading hours, and evolution failures must never block
+   the trading lanes (fail closed to a skip receipt).
+
+Scheduling should reuse `autonomy_service`'s existing nightly/weekly lane
+mechanics (unpinned) rather than new Windows tasks if feasible.
