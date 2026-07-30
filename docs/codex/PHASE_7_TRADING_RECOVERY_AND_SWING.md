@@ -384,3 +384,21 @@ reaches `SAFE_DISABLED` and the following session preflights normally; plus
 a regression test equivalent to the one deleted in `acf67db`, covering BOTH
 frozen and unfrozen terminal-flat variants. This outranks Task B and Task C
 follow-ups; the bot trades zero sessions until it lands.
+
+### 6.1 Update 2026-07-30 15:00Z — ruled out, and where the fault must be
+
+Landed on `main` (commit `c90a075`): the terminal-flat factory basis is
+restored, generalized to any freeze state, non-empty-ledger-guarded, with a
+regression test for both variants. A fresh PASSED canary preflight receipt
+was also minted at ~14:50Z. The 14:57Z watchdog tick STILL looped
+`PRIOR_SESSION_RECOVERY_STACK_UNAVAILABLE`. Therefore the
+`TrustedRuntimeError` at `STACK_FACTORY_INVOCATION_BEFORE_REFERENCE` is
+raised by a precondition inside the pinned runtime's stack factory that is
+neither `create_armed_paper_broker` authorization nor preflight-receipt
+freshness. Diagnose by instrumentation, not guesswork: either record the
+sanitized exception MESSAGE for code-authored TrustedRuntimeError raises in
+the session-engine failure evidence (message strings are code literals, not
+provider data), or step the factory preconditions in
+`autonomy_runtime.py`'s session-stack composition against the live runtime
+state. You have the amendment workflow for the pinned files; use it. The
+acceptance criteria in §6 stand unchanged.
