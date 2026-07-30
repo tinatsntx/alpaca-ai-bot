@@ -1106,6 +1106,62 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.assertEqual(CanaryStatus.SAFE_DISABLED, result.status)
         self.assertFalse(self.store.is_frozen)
 
+    def test_terminal_flat_ledger_authorizes_recovery_in_any_freeze_state(
+        self,
+    ) -> None:
+        """Recovery completion must stay constructible once the account is
+        flat and every intent is terminal — frozen or not.
+
+        Regression for both observed deadlocks: 2026-07-28/29 (frozen store,
+        no cleanup left) and 2026-07-29/30 (unfrozen store, controller parked
+        in OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED looping
+        PRIOR_SESSION_RECOVERY_STACK_UNAVAILABLE for the whole session).
+        """
+
+        from alpaca_bot.broker import _mutation_factory_authorized
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.canary.synchronize_run(candidate.run_id)
+
+        # Open owned position without a valid arm: not authorized unfrozen.
+        self.assertFalse(
+            _mutation_factory_authorized(arm_is_valid=False, store=self.store)
+        )
+
+        exit_result = self.canary.manage_position(
+            candidate,
+            self.context(
+                quote_bid=Decimal("101.01"),
+                quote_ask=Decimal("101.02"),
+                startup_flat=False,
+            ),
+            self.token,
+            session_close_utc=self.clock() + timedelta(hours=5),
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, exit_result.status)
+        self.broker.fill_order(
+            exit_result.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("101.01"),
+        )
+        self.canary.synchronize_run(candidate.run_id)
+
+        # Terminal-flat ledger: authorized without an arm, unfrozen...
+        self.assertTrue(
+            _mutation_factory_authorized(arm_is_valid=False, store=self.store)
+        )
+        # ...and frozen.
+        self.store.freeze("dispatch_risk_rejected")
+        self.assertTrue(
+            _mutation_factory_authorized(arm_is_valid=False, store=self.store)
+        )
+        self.store.unfreeze("test_reset")
+
     def test_uncertain_result_records_sanitized_exception_class(self) -> None:
         result = self.canary._uncertain_result(
             "canary-run-1",

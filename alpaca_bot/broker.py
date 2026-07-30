@@ -1064,12 +1064,44 @@ def _frozen_durable_cleanup_authority(store: CoreStore) -> bool:
     )
 
 
+def _terminal_flat_ledger(store: CoreStore) -> bool:
+    """A non-empty ledger, every intent terminal, no owned quantity left.
+
+    An empty ledger stays unauthorized: with nothing ever persisted there is
+    no recovery lifecycle to complete.
+    """
+
+    intents = tuple(store.list_intents())
+    if not intents:
+        return False
+    return not any(
+        stored.state not in TERMINAL_ORDER_STATES
+        or store.owned_quantity(stored.intent.run_id, stored.intent.symbol) > 0
+        for stored in intents
+    )
+
+
 def _mutation_factory_authorized(
     *, arm_is_valid: bool, store: CoreStore
 ) -> bool:
-    """Admit only a current arm or exact frozen owner cleanup."""
+    """Admit a current arm, frozen owner cleanup, or terminal-flat recovery.
 
-    return arm_is_valid or _frozen_durable_cleanup_authority(store)
+    The terminal-flat basis exists because owner-scoped recovery completion
+    (verified-flat safe-disable) runs through this factory: without it the
+    controller deadlocks in OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED once
+    the account is already flat, since no arm token is obtainable on the
+    recovery path and the cleanup basis requires something left to clean
+    (observed frozen 2026-07-28/29 and unfrozen 2026-07-29/30).  It grants
+    no mutation capability: every submit, cancel, and emergency-cleanup path
+    independently re-validates the arm token or requires a positive proven
+    owned quantity, both absent by construction in this state.
+    """
+
+    return (
+        arm_is_valid
+        or _frozen_durable_cleanup_authority(store)
+        or _terminal_flat_ledger(store)
+    )
 
 
 def create_armed_paper_broker(
