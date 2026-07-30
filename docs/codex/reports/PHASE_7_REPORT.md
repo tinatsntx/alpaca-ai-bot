@@ -274,6 +274,148 @@ untouched.
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are
 untouched.
 
+## Task D — scheduled off-hours evolution
+
+Status: **COMPLETE** in the isolated clone. Task D was implemented after the separately
+committed Task B baseline `f131087` and remains unpushed for orchestrator integration.
+
+### Root decisions
+
+1. Scheduled evolution reuses the existing autonomy-owned nightly/weekly research-worker
+   subprocess lane. The sidecar starts only after the existing nightly or weekly workflow body
+   completes, with hard wall-clock limits of 300 seconds nightly and 1,200 seconds weekly.
+   Evolution failure is converted to a sanitized durable `SKIPPED_SAFE` receipt and cannot
+   change the research worker's successful result.
+2. Scheduled campaigns accept only verified, content-addressed REAL historical fixtures.
+   Missing, insufficient, invalid, or in-session inputs fail closed to a skip receipt; there is
+   no demo or synthetic fallback in scheduled operation.
+3. Nightly campaigns use train/validation only and structurally never call the holdout
+   evaluator. Weekly campaigns reserve access in a SQLite append-only hash-chain before
+   holdout evaluation. A reservation consumes that ISO week's single access even if the
+   process or evaluation later fails, preventing retry-based holdout mining.
+4. Campaign generations and outcomes are stored in the existing append-only evolution
+   archive. A verified, bounded latest receipt exposes only read-only campaign status and up
+   to three candidate identities on the detailed monitor.
+5. Winners have `winner_promotion_authority: NONE`, `automatic_promotion: false`, and
+   `adaptive_authority: SHADOW_ONLY`. Advancement remains exclusively behind the existing
+   preregistration, source-binding amendment, and canary process.
+6. Task D did not modify `alpaca_bot/autonomy_service.py`. Its exact source-bound bytes remain
+   intact; the existing service already reaches `research_worker.py` through the registered
+   nightly/weekly invoker. No r9 amendment was needed, and r8 remains the immutable chain head.
+
+### Touched paths
+
+- `alpaca_bot/evolution/scheduled.py`
+- `alpaca_bot/research_worker.py`
+- `alpaca_bot/status_monitor.py`
+- `tests/test_scheduled_evolution.py`
+- `docs/codex/reports/PHASE_7_REPORT.md`
+
+### Verification
+
+Focused scheduled-evolution, research-worker, monitor, and service integration:
+
+```text
+Ran 39 tests in 57.668s
+OK
+```
+
+Complete offline functional suite:
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python -m unittest discover -s tests -q
+Ran 1346 tests in 493.472s
+OK (skipped=7)
+```
+
+Repository offline runner:
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python tools\offline_test_runner.py
+Ran 1348 tests in 489.683s
+OK (skipped=7)
+```
+
+Coverage gate:
+
+```text
+python tools\coverage_gate.py
+Ran 1348 tests in 923.987s
+OK (skipped=7)
+COV000 coverage gate passed: overall 80.83%
+```
+
+Universal gates:
+
+```text
+python -m alpaca_bot.static_guard
+STATIC_GUARD_PASSED
+
+python -m ruff check alpaca_bot tests tools
+All checks passed!
+
+python -m pyright
+0 errors, 0 warnings, 0 informations
+
+python -m compileall -q alpaca_bot tests
+PASSED (no output)
+
+python tools\repository_preflight.py --root . --json
+"candidate_files_scanned": 358
+"findings": []
+"secret_values_included": false
+"status": "PASSED"
+
+python tools\check_lock_consistency.py --root .
+FULL_RUNTIME_DEPENDENCY_LOCK_CONSISTENT
+
+python -m pip check
+No broken requirements found.
+
+python -m unittest test_connection.py test_x_sentiment.py -v
+Ran 2 tests in 0.000s
+OK
+```
+
+Deterministic replay:
+
+```text
+python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
+"determinism_verified": true
+"network_calls": 0
+"result_sha256": "171373f9cd517b5fd23046e55e82efb230d01add594d3737a4be52975474da03"
+"status": "PASSED"
+```
+
+R8 lineage, resealed-tamper rejection, and exact dynamic-capture source binding:
+
+```text
+Ran 3 tests in 0.679s
+OK
+```
+
+### Deviations and integration note
+
+The phase document preferred reusing `autonomy_service` mechanics, which this implementation
+does, but a direct edit to the service would have changed indirectly source-bound bytes.
+Instead, Task D composes after the existing nightly/weekly research body inside the worker
+that the service already invokes. This preserves the source binding and the required
+after-capture ordering. The outer research coordinator may itself return its pre-existing
+durable due/skip receipt before launching a worker when its own prerequisites are absent;
+when a worker is launched, scheduled evolution independently records its own durable skip for
+missing or invalid REAL fixtures.
+
+### Task D safety attestation
+
+Scheduled evolution is offline and brokerless: it imports no Alpaca client or network module,
+constructs zero broker clients, submits zero orders, performs zero live-money actions, and has
+no execution or promotion authority. Campaigns are prohibited during regular trading hours.
+Nightly holdout access is forbidden; weekly access is limited to one pre-recorded reservation
+per ISO week in a verified append-only ledger. Failures are sanitized, durable where storage
+is available, and nonblocking to trading lanes. No secret or private provider value is
+logged. Paper-only, long-only, owned-intent-only mutation, `NO_TRADE`, and
+`STRUCTURALLY_FORBIDDEN` live-money boundaries remain unchanged.
+
 ## Task B — registered swing paper-execution wiring
 
 Status: COMPLETE

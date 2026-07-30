@@ -1,0 +1,905 @@
+"""Bounded off-hours evolution campaigns for the existing autonomy lanes.
+
+The scheduler is deliberately brokerless.  It consumes only verified,
+content-addressed historical fixtures, evaluates train/validation populations,
+and gives winners no promotion authority.  Weekly holdout access is a separate
+one-way diagnostic guarded by an append-only SQLite hash chain.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from typing import Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from .archive import EvolutionArchive
+from .campaign import (
+    CampaignConfig,
+    run_market_evolution_campaign,
+)
+from .costs import TradingCostSchedule
+from .domain import StrategyGenome, canonical_json, content_sha256
+from .holdout import (
+    create_experiment_close_receipt,
+    finalize_champion_holdout,
+    write_experiment_close_receipt,
+)
+from .real_data import (
+    HistoricalEvolutionDataError,
+    load_verified_historical_episodes,
+)
+from .worlds import WorldGenerationConfig
+
+
+SCHEDULED_EVOLUTION_SCHEMA = "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
+HOLDOUT_LEDGER_SCHEMA = "WEEKLY_HOLDOUT_ACCESS_LEDGER_V1"
+NEW_YORK = ZoneInfo("America/New_York")
+_PHASES = frozenset({"nightly", "weekly"})
+_CAMPAIGN_LIMITS: Mapping[str, Mapping[str, int]] = {
+    "nightly": {
+        "generations": 2,
+        "population_size": 6,
+        "survivor_count": 2,
+        "world_count": 4,
+        "workers": 1,
+    },
+    "weekly": {
+        "generations": 4,
+        "population_size": 12,
+        "survivor_count": 3,
+        "world_count": 8,
+        "workers": 2,
+    },
+}
+
+
+class ScheduledEvolutionError(RuntimeError):
+    """Scheduled evolution failed closed without affecting a trading lane."""
+
+
+def _require_utc(value: datetime, field: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ScheduledEvolutionError(f"{field} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _parse_utc(value: str) -> datetime:
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ScheduledEvolutionError(
+            "scheduled timestamp must be valid ISO-8601"
+        ) from exc
+    return _require_utc(parsed, "scheduled timestamp")
+
+
+def _utc_text(value: datetime) -> str:
+    return _require_utc(value, "timestamp").isoformat().replace("+00:00", "Z")
+
+
+def _json_bytes(payload: Mapping[str, object]) -> bytes:
+    return (canonical_json(dict(payload)) + "\n").encode("ascii")
+
+
+def _write_immutable(path: Path, payload: Mapping[str, object]) -> Path:
+    target = path.resolve()
+    if path.is_symlink() or target.parent.is_symlink():
+        raise ScheduledEvolutionError("evolution receipt path is unsafe")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = _json_bytes(payload)
+    if target.exists():
+        if target.is_file() and target.read_bytes() == raw:
+            return target
+        raise ScheduledEvolutionError("immutable evolution receipt conflict")
+    try:
+        with target.open("xb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError as exc:
+        if target.is_file() and target.read_bytes() == raw:
+            return target
+        raise ScheduledEvolutionError(
+            "immutable evolution receipt was written concurrently"
+        ) from exc
+    return target
+
+
+def _atomic_latest(path: Path, payload: Mapping[str, object]) -> None:
+    target = path.resolve()
+    if path.is_symlink() or target.parent.is_symlink():
+        raise ScheduledEvolutionError("evolution latest path is unsafe")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(_json_bytes(payload))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _outside_regular_hours(scheduled_for_utc: datetime) -> bool:
+    local = _require_utc(
+        scheduled_for_utc, "scheduled_for_utc"
+    ).astimezone(NEW_YORK)
+    minute = local.hour * 60 + local.minute
+    # The installed tasks run well after 16:00 ET.  Keep a conservative buffer
+    # on both sides instead of inventing a holiday calendar in this offline
+    # process.
+    return minute < 9 * 60 or minute >= 16 * 60 + 15
+
+
+def _campaign_seed(phase: str, scheduled_for_utc: datetime) -> int:
+    material = (
+        f"{phase}:{scheduled_for_utc.astimezone(UTC).date().isoformat()}"
+    ).encode("ascii")
+    return int.from_bytes(
+        hashlib.sha256(material).digest()[:8],
+        "big",
+    ) & ((1 << 63) - 1)
+
+
+def _week_id(scheduled_for_utc: datetime) -> str:
+    local_date = scheduled_for_utc.astimezone(NEW_YORK).date()
+    year, week, _ = local_date.isocalendar()
+    return f"{year:04d}-W{week:02d}"
+
+
+class HoldoutAccessLedger:
+    """Append-only, hash-chained weekly holdout access authority."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.resolve()
+        if path.is_symlink() or self.path.parent.is_symlink():
+            raise ScheduledEvolutionError("holdout ledger path is unsafe")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(
+            self.path,
+            timeout=5.0,
+            isolation_level=None,
+        )
+        self.connection.row_factory = sqlite3.Row
+        self.connection.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            CREATE TABLE IF NOT EXISTS holdout_access_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                week_id TEXT NOT NULL,
+                access_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                previous_event_sha256 TEXT,
+                event_sha256 TEXT NOT NULL UNIQUE,
+                UNIQUE (week_id, event_type)
+            );
+            CREATE TRIGGER IF NOT EXISTS holdout_access_no_update
+            BEFORE UPDATE ON holdout_access_events
+            BEGIN
+                SELECT RAISE(ABORT, 'holdout access ledger is append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS holdout_access_no_delete
+            BEFORE DELETE ON holdout_access_events
+            BEGIN
+                SELECT RAISE(ABORT, 'holdout access ledger is append-only');
+            END;
+            """
+        )
+        self.verify()
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def __enter__(self) -> HoldoutAccessLedger:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _event_hash(
+        *,
+        sequence: int,
+        week_id: str,
+        access_id: str,
+        event_type: str,
+        payload_json: str,
+        previous_event_sha256: str | None,
+    ) -> str:
+        return content_sha256(
+            {
+                "schema_version": HOLDOUT_LEDGER_SCHEMA,
+                "sequence": sequence,
+                "week_id": week_id,
+                "access_id": access_id,
+                "event_type": event_type,
+                "payload_json": payload_json,
+                "previous_event_sha256": previous_event_sha256,
+            }
+        )
+
+    def verify(self) -> None:
+        rows = self.connection.execute(
+            """
+            SELECT sequence, week_id, access_id, event_type, payload_json,
+                   previous_event_sha256, event_sha256
+            FROM holdout_access_events
+            ORDER BY sequence
+            """
+        ).fetchall()
+        previous: str | None = None
+        for expected_sequence, row in enumerate(rows, 1):
+            sequence = int(row["sequence"])
+            if (
+                sequence != expected_sequence
+                or row["previous_event_sha256"] != previous
+                or row["event_sha256"]
+                != self._event_hash(
+                    sequence=sequence,
+                    week_id=str(row["week_id"]),
+                    access_id=str(row["access_id"]),
+                    event_type=str(row["event_type"]),
+                    payload_json=str(row["payload_json"]),
+                    previous_event_sha256=previous,
+                )
+            ):
+                raise ScheduledEvolutionError(
+                    "weekly holdout access ledger integrity failed"
+                )
+            previous = str(row["event_sha256"])
+
+    def _append(
+        self,
+        *,
+        week_id: str,
+        access_id: str,
+        event_type: str,
+        payload: Mapping[str, object],
+    ) -> str:
+        payload_json = canonical_json(dict(payload))
+        row = self.connection.execute(
+            """
+            SELECT sequence, event_sha256
+            FROM holdout_access_events
+            ORDER BY sequence DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        sequence = 1 if row is None else int(row["sequence"]) + 1
+        previous = None if row is None else str(row["event_sha256"])
+        digest = self._event_hash(
+            sequence=sequence,
+            week_id=week_id,
+            access_id=access_id,
+            event_type=event_type,
+            payload_json=payload_json,
+            previous_event_sha256=previous,
+        )
+        self.connection.execute(
+            """
+            INSERT INTO holdout_access_events (
+                week_id, access_id, event_type, payload_json,
+                previous_event_sha256, event_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                week_id,
+                access_id,
+                event_type,
+                payload_json,
+                previous,
+                digest,
+            ),
+        )
+        return digest
+
+    def reserve(
+        self,
+        *,
+        week_id: str,
+        dataset_manifest_sha256: str,
+        campaign_sha256: str,
+        champion_genome_id: str,
+        scheduled_for_utc: datetime,
+    ) -> tuple[str, str] | None:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.verify()
+            prior = self.connection.execute(
+                """
+                SELECT 1 FROM holdout_access_events
+                WHERE week_id = ?
+                LIMIT 1
+                """,
+                (week_id,),
+            ).fetchone()
+            if prior is not None:
+                self.connection.execute("ROLLBACK")
+                return None
+            access_material = {
+                "week_id": week_id,
+                "dataset_manifest_sha256": dataset_manifest_sha256,
+                "campaign_sha256": campaign_sha256,
+                "champion_genome_id": champion_genome_id,
+                "scheduled_for_utc": _utc_text(scheduled_for_utc),
+            }
+            access_id = f"holdout-{content_sha256(access_material)[:24]}"
+            digest = self._append(
+                week_id=week_id,
+                access_id=access_id,
+                event_type="HOLDOUT_ACCESS_RESERVED",
+                payload={
+                    **access_material,
+                    "holdout_access_started": False,
+                    "automatic_promotion": False,
+                },
+            )
+            self.connection.execute("COMMIT")
+            return access_id, digest
+        except Exception:
+            if self.connection.in_transaction:
+                self.connection.execute("ROLLBACK")
+            raise
+
+    def record_outcome(
+        self,
+        *,
+        week_id: str,
+        access_id: str,
+        status: str,
+        evidence_sha256: str | None,
+    ) -> str:
+        event_type = (
+            "HOLDOUT_ACCESS_COMPLETED"
+            if status == "COMPLETED"
+            else "HOLDOUT_ACCESS_FAILED_SAFE"
+        )
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.verify()
+            reserved = self.connection.execute(
+                """
+                SELECT 1 FROM holdout_access_events
+                WHERE week_id = ? AND access_id = ?
+                  AND event_type = 'HOLDOUT_ACCESS_RESERVED'
+                """,
+                (week_id, access_id),
+            ).fetchone()
+            duplicate = self.connection.execute(
+                """
+                SELECT 1 FROM holdout_access_events
+                WHERE week_id = ? AND event_type IN (
+                    'HOLDOUT_ACCESS_COMPLETED',
+                    'HOLDOUT_ACCESS_FAILED_SAFE'
+                )
+                """,
+                (week_id,),
+            ).fetchone()
+            if reserved is None or duplicate is not None:
+                raise ScheduledEvolutionError(
+                    "weekly holdout outcome is not appendable"
+                )
+            digest = self._append(
+                week_id=week_id,
+                access_id=access_id,
+                event_type=event_type,
+                payload={
+                    "status": status,
+                    "evidence_sha256": evidence_sha256,
+                    "automatic_promotion": False,
+                },
+            )
+            self.connection.execute("COMMIT")
+            return digest
+        except Exception:
+            if self.connection.in_transaction:
+                self.connection.execute("ROLLBACK")
+            raise
+
+    def event_count(self, *, week_id: str) -> int:
+        self.verify()
+        row = self.connection.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM holdout_access_events
+            WHERE week_id = ?
+            """,
+            (week_id,),
+        ).fetchone()
+        return 0 if row is None else int(row["count"])
+
+
+def _receipt(
+    *,
+    phase: str,
+    scheduled_for_utc: datetime,
+    status: str,
+    reason_code: str,
+    details: Mapping[str, object],
+) -> dict[str, object]:
+    material: dict[str, object] = {
+        "schema_version": SCHEDULED_EVOLUTION_SCHEMA,
+        "phase": phase,
+        "scheduled_for_utc": _utc_text(scheduled_for_utc),
+        "status": status,
+        "reason_code": reason_code,
+        **details,
+        "fixture_source_policy": "VERIFIED_REAL_ONLY_SKIP_IF_UNAVAILABLE",
+        "holdout_access": phase == "weekly"
+        and details.get("holdout_access_state")
+        in {"COMPLETED", "FAILED_SAFE_RETRY_FORBIDDEN"},
+        "adaptive_authority": "SHADOW_ONLY",
+        "automatic_promotion": False,
+        "paper_order_authority": "NONE",
+        "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+        "broker_clients_constructed": 0,
+        "orders_submitted": 0,
+        "network_calls": 0,
+        "environment_reads": 0,
+        "source_writes": 0,
+        "github_writes": 0,
+        "secret_values_included": False,
+    }
+    material["receipt_sha256"] = content_sha256(material)
+    return material
+
+
+def _persist_receipt(
+    *,
+    state_root: Path,
+    phase: str,
+    slot: str,
+    payload: Mapping[str, object],
+) -> dict[str, object]:
+    receipt_sha256 = str(payload["receipt_sha256"])
+    receipt_path = (
+        state_root
+        / "evolution"
+        / "receipts"
+        / phase
+        / slot
+        / f"{receipt_sha256}.json"
+    )
+    _write_immutable(receipt_path, payload)
+    latest = state_root / "evolution" / "latest.json"
+    _atomic_latest(latest, payload)
+    return dict(payload)
+
+
+def _skip(
+    *,
+    state_root: Path,
+    phase: str,
+    scheduled_for_utc: datetime,
+    reason_code: str,
+) -> dict[str, object]:
+    slot = (
+        _week_id(scheduled_for_utc)
+        if phase == "weekly"
+        else scheduled_for_utc.astimezone(NEW_YORK).date().isoformat()
+    )
+    payload = _receipt(
+        phase=phase,
+        scheduled_for_utc=scheduled_for_utc,
+        status="SKIPPED_SAFE",
+        reason_code=reason_code,
+        details={
+            "campaign_sha256": None,
+            "source_dataset_manifest_sha256": None,
+            "source_inventory_sha256": None,
+            "holdout_access_state": "NOT_ACCESSED",
+            "top_candidate_genome_ids": [],
+        },
+    )
+    return _persist_receipt(
+        state_root=state_root,
+        phase=phase,
+        slot=slot,
+        payload=payload,
+    )
+
+
+def persist_scheduled_skip(
+    *,
+    state_root: Path,
+    phase: str,
+    scheduled_for_utc: datetime,
+    reason_code: str,
+) -> dict[str, object]:
+    """Persist one sanitized skip without evaluating a campaign."""
+
+    if phase not in _PHASES:
+        raise ScheduledEvolutionError("scheduled evolution phase is invalid")
+    return _skip(
+        state_root=Path(state_root).resolve(),
+        phase=phase,
+        scheduled_for_utc=_require_utc(
+            scheduled_for_utc, "scheduled_for_utc"
+        ),
+        reason_code=reason_code,
+    )
+
+
+def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
+    """Read and verify the latest receipt for read-only operator surfaces."""
+
+    path = Path(state_root).resolve() / "evolution" / "latest.json"
+    if not path.exists():
+        return {
+            "status": "NOT_OBSERVED",
+            "adaptive_authority": "SHADOW_ONLY",
+            "automatic_promotion": False,
+        }
+    try:
+        unsafe = (
+            path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_size > 256 * 1024
+        )
+    except OSError:
+        unsafe = True
+    if unsafe:
+        return {
+            "status": "INVALID",
+            "adaptive_authority": "SHADOW_ONLY",
+            "automatic_promotion": False,
+        }
+    try:
+        document = json.loads(path.read_text(encoding="ascii"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        document = None
+    if not isinstance(document, dict):
+        return {
+            "status": "INVALID",
+            "adaptive_authority": "SHADOW_ONLY",
+            "automatic_promotion": False,
+        }
+    claimed = str(document.get("receipt_sha256", ""))
+    material = {
+        key: value
+        for key, value in document.items()
+        if key != "receipt_sha256"
+    }
+    top_candidates = material.get("top_candidate_genome_ids")
+    try:
+        observed_sha256 = content_sha256(material)
+    except Exception:
+        observed_sha256 = ""
+    valid = bool(
+        len(claimed) == 64
+        and all(value in "0123456789abcdef" for value in claimed)
+        and observed_sha256 == claimed
+        and material.get("schema_version") == SCHEDULED_EVOLUTION_SCHEMA
+        and material.get("phase") in _PHASES
+        and material.get("adaptive_authority") == "SHADOW_ONLY"
+        and material.get("automatic_promotion") is False
+        and material.get("paper_order_authority") == "NONE"
+        and material.get("live_money_authority") == "STRUCTURALLY_FORBIDDEN"
+        and material.get("broker_clients_constructed") == 0
+        and material.get("orders_submitted") == 0
+        and material.get("network_calls") == 0
+        and material.get("secret_values_included") is False
+        and isinstance(top_candidates, list)
+        and len(top_candidates) <= 3
+        and all(isinstance(item, str) for item in top_candidates)
+    )
+    if not valid:
+        return {
+            "status": "INVALID",
+            "adaptive_authority": "SHADOW_ONLY",
+            "automatic_promotion": False,
+        }
+    return {
+        "status": material.get("status"),
+        "reason_code": material.get("reason_code"),
+        "phase": material.get("phase"),
+        "scheduled_for_utc": material.get("scheduled_for_utc"),
+        "campaign_sha256": material.get("campaign_sha256"),
+        "source_dataset_manifest_sha256": material.get(
+            "source_dataset_manifest_sha256"
+        ),
+        "holdout_access_state": material.get("holdout_access_state"),
+        "top_candidate_genome_ids": top_candidates,
+        "receipt_sha256": claimed,
+        "adaptive_authority": "SHADOW_ONLY",
+        "automatic_promotion": False,
+    }
+
+
+def run_scheduled_evolution(
+    *,
+    state_root: Path,
+    phase: str,
+    scheduled_for_utc: datetime,
+) -> dict[str, object]:
+    """Run one bounded REAL-fixture campaign and persist sanitized evidence."""
+
+    root = Path(state_root).resolve()
+    scheduled = _require_utc(scheduled_for_utc, "scheduled_for_utc")
+    if phase not in _PHASES:
+        raise ScheduledEvolutionError("scheduled evolution phase is invalid")
+    if not _outside_regular_hours(scheduled):
+        return _skip(
+            state_root=root,
+            phase=phase,
+            scheduled_for_utc=scheduled,
+            reason_code="REGULAR_HOURS_EVOLUTION_FORBIDDEN",
+        )
+    fixture_root = root / "research" / "fixtures"
+    if not fixture_root.is_dir() or fixture_root.is_symlink():
+        return _skip(
+            state_root=root,
+            phase=phase,
+            scheduled_for_utc=scheduled,
+            reason_code="VERIFIED_REAL_FIXTURES_UNAVAILABLE",
+        )
+    try:
+        dataset = load_verified_historical_episodes(
+            fixture_root,
+            as_of_utc=scheduled,
+        )
+    except HistoricalEvolutionDataError:
+        return _skip(
+            state_root=root,
+            phase=phase,
+            scheduled_for_utc=scheduled,
+            reason_code="VERIFIED_REAL_FIXTURES_INSUFFICIENT_OR_INVALID",
+        )
+
+    limits = _CAMPAIGN_LIMITS[phase]
+    seed = _campaign_seed(phase, scheduled)
+    campaign = run_market_evolution_campaign(
+        (StrategyGenome(),),
+        dataset.episodes,
+        config=CampaignConfig(
+            generations=limits["generations"],
+            population_size=limits["population_size"],
+            survivor_count=limits["survivor_count"],
+            world_count=limits["world_count"],
+            seed=seed,
+            workers=limits["workers"],
+        ),
+        world_config=WorldGenerationConfig(
+            as_of_utc=scheduled,
+            seed=seed,
+            world_count=limits["world_count"],
+        ),
+    )
+    final = campaign.generations[-1]
+    champion_id = final.arena.champion_genome_id
+    champion = next(
+        item for item in final.population if item.genome_id == champion_id
+    )
+    slot = (
+        _week_id(scheduled)
+        if phase == "weekly"
+        else scheduled.astimezone(NEW_YORK).date().isoformat()
+    )
+    archive = EvolutionArchive(
+        root / "evolution" / "archive" / phase / slot
+    )
+    for generation in campaign.generations:
+        archive.write_campaign_generation(generation)
+    campaign_path = archive.write_campaign(campaign)
+
+    holdout_state = "FORBIDDEN_NIGHTLY"
+    holdout_evaluation_sha256: str | None = None
+    holdout_ledger_event_sha256: str | None = None
+    if phase == "weekly":
+        week = _week_id(scheduled)
+        with HoldoutAccessLedger(
+            root / "evolution" / "holdout_access.sqlite3"
+        ) as ledger:
+            reservation = ledger.reserve(
+                week_id=week,
+                dataset_manifest_sha256=(
+                    dataset.metadata.dataset_manifest_sha256
+                ),
+                campaign_sha256=campaign.campaign_sha256,
+                champion_genome_id=champion.genome_id,
+                scheduled_for_utc=scheduled,
+            )
+            if reservation is None:
+                holdout_state = "ALREADY_ACCESSED_THIS_WEEK"
+            else:
+                access_id, holdout_ledger_event_sha256 = reservation
+                close_receipt = create_experiment_close_receipt(
+                    dataset,
+                    campaign,
+                    champion,
+                )
+                final_root = (
+                    root / "evolution" / "holdout" / week / access_id
+                )
+                final_root.mkdir(parents=True, exist_ok=True)
+                try:
+                    write_experiment_close_receipt(
+                        final_root / "experiment_close.json",
+                        close_receipt,
+                    )
+                    final_holdout = finalize_champion_holdout(
+                        fixture_root,
+                        dataset=dataset,
+                        campaign=campaign,
+                        champion=champion,
+                        receipt=close_receipt,
+                        cost_schedule=TradingCostSchedule(),
+                        output_path=final_root / "final_holdout.json",
+                    )
+                except Exception:
+                    holdout_state = "FAILED_SAFE_RETRY_FORBIDDEN"
+                    holdout_ledger_event_sha256 = ledger.record_outcome(
+                        week_id=week,
+                        access_id=access_id,
+                        status="FAILED_SAFE",
+                        evidence_sha256=None,
+                    )
+                else:
+                    holdout_state = "COMPLETED"
+                    holdout_evaluation_sha256 = (
+                        final_holdout.evaluation_sha256
+                    )
+                    holdout_ledger_event_sha256 = ledger.record_outcome(
+                        week_id=week,
+                        access_id=access_id,
+                        status="COMPLETED",
+                        evidence_sha256=holdout_evaluation_sha256,
+                    )
+
+    top_candidate_ids = [
+        item.genome_id
+        for item in sorted(
+            final.population,
+            key=lambda item: item.genome_id,
+        )
+        if item.genome_id in set(final.survivor_genome_ids)
+    ]
+    status = (
+        "CAMPAIGN_COMPLETED"
+        if holdout_state
+        not in {"FAILED_SAFE_RETRY_FORBIDDEN"}
+        else "CAMPAIGN_COMPLETED_HOLDOUT_FAILED_SAFE"
+    )
+    payload = _receipt(
+        phase=phase,
+        scheduled_for_utc=scheduled,
+        status=status,
+        reason_code=(
+            f"{phase.upper()}_EVOLUTION_COMPLETED"
+            if status == "CAMPAIGN_COMPLETED"
+            else "WEEKLY_HOLDOUT_FAILED_SAFE"
+        ),
+        details={
+            "campaign_sha256": campaign.campaign_sha256,
+            "campaign_archive": str(campaign_path.resolve()),
+            "source_mode": "VERIFIED_HISTORICAL_IEX_RECONSTRUCTION",
+            "source_dataset_manifest_sha256": (
+                dataset.metadata.dataset_manifest_sha256
+            ),
+            "source_inventory_sha256": dataset.metadata.inventory_sha256,
+            "source_episode_set_sha256": (
+                campaign.source_episode_set_sha256
+            ),
+            "sealed_holdout_commitment_sha256": (
+                dataset.sealed_holdout.commitment_sha256
+            ),
+            "holdout_access_state": holdout_state,
+            "holdout_evaluation_sha256": holdout_evaluation_sha256,
+            "holdout_ledger_event_sha256": (
+                holdout_ledger_event_sha256
+            ),
+            "top_candidate_genome_ids": top_candidate_ids,
+            "champion_genome_id": champion.genome_id,
+            "completed_generations": len(campaign.generations),
+            "population_size": limits["population_size"],
+            "world_count": limits["world_count"],
+            "worker_count": limits["workers"],
+            "deterministic_seed": seed,
+            "selection_uses_holdout": False,
+            "winner_promotion_authority": "NONE",
+        },
+    )
+    return _persist_receipt(
+        state_root=root,
+        phase=phase,
+        slot=slot,
+        payload=payload,
+    )
+
+
+def _safe_main(
+    *,
+    state_root: Path,
+    phase: str,
+    scheduled_for_utc: datetime,
+) -> dict[str, object]:
+    try:
+        return run_scheduled_evolution(
+            state_root=state_root,
+            phase=phase,
+            scheduled_for_utc=scheduled_for_utc,
+        )
+    except Exception:
+        try:
+            return _skip(
+                state_root=state_root.resolve(),
+                phase=phase if phase in _PHASES else "nightly",
+                scheduled_for_utc=scheduled_for_utc,
+                reason_code="EVOLUTION_FAILURE_SKIPPED_SAFE",
+            )
+        except Exception:
+            return {
+                "schema_version": SCHEDULED_EVOLUTION_SCHEMA,
+                "phase": phase,
+                "status": "SKIPPED_SAFE",
+                "reason_code": "EVOLUTION_FAILURE_RECEIPT_UNAVAILABLE",
+                "adaptive_authority": "SHADOW_ONLY",
+                "automatic_promotion": False,
+                "paper_order_authority": "NONE",
+                "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+                "broker_clients_constructed": 0,
+                "orders_submitted": 0,
+                "secret_values_included": False,
+            }
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m alpaca_bot.evolution.scheduled",
+        description="Run one bounded brokerless off-hours evolution campaign.",
+    )
+    parser.add_argument("--state-root", type=Path, required=True)
+    parser.add_argument("--phase", choices=sorted(_PHASES), required=True)
+    parser.add_argument("--scheduled-for-utc", required=True)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    scheduled = _parse_utc(args.scheduled_for_utc)
+    payload = _safe_main(
+        state_root=args.state_root,
+        phase=args.phase,
+        scheduled_for_utc=scheduled,
+    )
+    print(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "HOLDOUT_LEDGER_SCHEMA",
+    "SCHEDULED_EVOLUTION_SCHEMA",
+    "HoldoutAccessLedger",
+    "ScheduledEvolutionError",
+    "load_scheduled_evolution_status",
+    "persist_scheduled_skip",
+    "run_scheduled_evolution",
+]

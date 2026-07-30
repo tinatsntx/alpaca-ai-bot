@@ -19,6 +19,8 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any, Mapping, Sequence, cast
 
 from .cli import (
@@ -34,10 +36,129 @@ from .automated_research import AUTONOMY_RESEARCH_WORKER_AUTHORITY
 
 SCHEMA_VERSION = 1
 WORKER_AUTHORITY = AUTONOMY_RESEARCH_WORKER_AUTHORITY
+EVOLUTION_TIMEOUT_SECONDS = {
+    "nightly": 5 * 60,
+    "weekly": 20 * 60,
+}
+MAX_EVOLUTION_OUTPUT_BYTES = 128 * 1024
 
 
 class ResearchWorkerError(RuntimeError):
     """A prepared offline research job violated the worker contract."""
+
+
+def _evolution_skip_fallback(
+    workflow: str,
+    *,
+    reason_code: str,
+) -> dict[str, object]:
+    return {
+        "schema_version": "SCHEDULED_OFF_HOURS_EVOLUTION_V1",
+        "phase": workflow,
+        "status": "SKIPPED_SAFE",
+        "reason_code": reason_code,
+        "adaptive_authority": "SHADOW_ONLY",
+        "automatic_promotion": False,
+        "paper_order_authority": "NONE",
+        "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+        "broker_clients_constructed": 0,
+        "orders_submitted": 0,
+        "network_calls": 0,
+        "secret_values_included": False,
+    }
+
+
+def _run_scheduled_evolution_sidecar(
+    *,
+    state_root: Path,
+    workflow: str,
+    as_of: datetime,
+) -> dict[str, object]:
+    """Run the optional learner with a hard bound; never fail research."""
+
+    if workflow not in EVOLUTION_TIMEOUT_SECONDS:
+        raise ResearchWorkerError("evolution workflow is not allowlisted")
+    command = [
+        sys.executable,
+        "-m",
+        "alpaca_bot.evolution.scheduled",
+        "--state-root",
+        str(state_root),
+        "--phase",
+        workflow,
+        "--scheduled-for-utc",
+        as_of.isoformat(),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=False,
+            timeout=EVOLUTION_TIMEOUT_SECONDS[workflow],
+        )
+        stdout = completed.stdout or b""
+        if (
+            completed.returncode != 0
+            or not 1 <= len(stdout) <= MAX_EVOLUTION_OUTPUT_BYTES
+        ):
+            raise ResearchWorkerError(
+                "scheduled evolution returned no bounded receipt"
+            )
+        decoded = json.loads(stdout.decode("utf-8"))
+        if not isinstance(decoded, dict):
+            raise ResearchWorkerError(
+                "scheduled evolution receipt root is invalid"
+            )
+        claimed = str(decoded.get("receipt_sha256", ""))
+        material = {
+            key: value
+            for key, value in decoded.items()
+            if key != "receipt_sha256"
+        }
+        digest = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if (
+            claimed != digest
+            or material.get("schema_version")
+            != "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
+            or material.get("phase") != workflow
+            or material.get("adaptive_authority") != "SHADOW_ONLY"
+            or material.get("automatic_promotion") is not False
+            or material.get("paper_order_authority") != "NONE"
+            or material.get("live_money_authority")
+            != "STRUCTURALLY_FORBIDDEN"
+            or material.get("broker_clients_constructed") != 0
+            or material.get("orders_submitted") != 0
+            or material.get("network_calls") != 0
+            or material.get("secret_values_included") is not False
+        ):
+            raise ResearchWorkerError(
+                "scheduled evolution receipt did not verify"
+            )
+        return decoded
+    except Exception:
+        try:
+            from .evolution.scheduled import persist_scheduled_skip
+
+            return persist_scheduled_skip(
+                state_root=state_root,
+                phase=workflow,
+                scheduled_for_utc=as_of,
+                reason_code="EVOLUTION_FAILURE_SKIPPED_SAFE",
+            )
+        except Exception:
+            return _evolution_skip_fallback(
+                workflow,
+                reason_code="EVOLUTION_FAILURE_RECEIPT_UNAVAILABLE",
+            )
 
 
 def _job_id(workflow: str, as_of: datetime, arguments: Mapping[str, object]) -> str:
@@ -275,6 +396,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else Path(args.sentiment_decisions).resolve()
                 ),
             )
+        payload["scheduled_evolution"] = _run_scheduled_evolution_sidecar(
+            state_root=state_root,
+            workflow=args.workflow,
+            as_of=as_of,
+        )
     except Exception as exc:
         print(
             json.dumps(

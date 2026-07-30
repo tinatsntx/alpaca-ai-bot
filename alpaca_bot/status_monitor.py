@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from .clock_skew_monitor import analyze_clock_skew
 from .dashboard import DashboardState, build_server
+from .evolution.scheduled import load_scheduled_evolution_status
 from .live_dashboard import build_live_state
 
 
@@ -822,6 +823,9 @@ def build_status_state(state_root: Path) -> DashboardState:
             else dict(original_snapshot)
         )
         base["clock_skew"] = analyze_clock_skew(state_root).to_dict()
+        base["scheduled_evolution"] = load_scheduled_evolution_status(
+            state_root
+        )
         return base
 
     state.snapshot = load()
