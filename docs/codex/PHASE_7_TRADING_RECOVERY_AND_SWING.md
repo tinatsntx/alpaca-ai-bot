@@ -356,3 +356,31 @@ commands run with results, deviations from this plan and why, operator
 follow-ups, and the standard safety attestation (paper-only preserved, no
 live mode, no gate weakened beyond the registered revisions above, no
 secrets logged).
+
+## 6. URGENT — unfrozen recovery deadlock (added 2026-07-30, blocks all trading)
+
+Commit `acf67db` ("Keep verified-flat recovery read-only") deleted the
+`_frozen_terminal_flat_verification_authority` construction basis and its
+regression test, but the runtime recovery flow still invokes the ARMED stack
+factory. Result, observed live 2026-07-29 20:00Z through 2026-07-30 14:2xZ:
+controller parked in `OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED`, store
+UNFROZEN, ledger fully terminal, account flat — and every watchdog tick
+loops `PRIOR_SESSION_RECOVERY_STACK_UNAVAILABLE` (`TrustedRuntimeError` at
+`STACK_FACTORY_INVOCATION_BEFORE_REFERENCE`). No arm token is obtainable on
+this path and both remaining factory bases require a freeze, so recovery can
+never complete and no session can start. The 2026-07-28/29 deadlock is
+reproduced in unfrozen form.
+
+Fix requirement (pick one, prefer the first — it matches acf67db's intent):
+(a) complete the read-only design: when the run ledger is fully terminal
+with zero owned quantity, the verified-flat recovery completion
+(startup reconcile, controller transitions to SAFE_DISABLED, lease release)
+must run on a READ-ONLY stack and never invoke `create_armed_paper_broker`;
+or (b) restore a factory basis for a fully-terminal zero-owned ledger that
+applies regardless of freeze state.
+
+Acceptance: from the exact live state above, one watchdog tick during RTH
+reaches `SAFE_DISABLED` and the following session preflights normally; plus
+a regression test equivalent to the one deleted in `acf67db`, covering BOTH
+frozen and unfrozen terminal-flat variants. This outranks Task B and Task C
+follow-ups; the bot trades zero sessions until it lands.
