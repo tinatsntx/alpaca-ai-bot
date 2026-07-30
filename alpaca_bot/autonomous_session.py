@@ -131,6 +131,34 @@ _WORKING_STATES = frozenset(
         OrderState.SUSPENDED,
     }
 )
+_SESSION_STACK_TRUSTED_RUNTIME_MESSAGES = frozenset(
+    {
+        "deterministic paper canary preparation is not authorized",
+        "live-money prohibition is not intact",
+        "symbol is outside the frozen ETF universe",
+        "a dedicated enrolled paper account is required",
+        "read client is not fixed to Alpaca paper",
+        "paper account binding is not current",
+        "startup reconciliation did not pass",
+        "safe-disabled restart cleanup finalization is not authorized",
+        "cleanup-only composition requires durable owned exposure",
+        "canary profile differs from the immutable autonomy caps",
+        "single autonomous executor lease is busy",
+    }
+)
+
+
+def _trusted_runtime_session_stack_message(error: BaseException) -> str | None:
+    """Return only reviewed code-authored stack-precondition messages."""
+
+    error_type = type(error)
+    if (
+        error_type.__module__ != "alpaca_bot.autonomy_runtime"
+        or error_type.__name__ != "TrustedRuntimeError"
+    ):
+        return None
+    message = str(error)
+    return message if message in _SESSION_STACK_TRUSTED_RUNTIME_MESSAGES else None
 
 
 def _new_session_strategy_config() -> OpeningRangeConfig:
@@ -2140,6 +2168,7 @@ class ScheduledPaperSessionEngine:
         except Exception as error:
             exception_class = type(error).__name__
             stack_reference_acquired = stack is not None
+            exception_message = _trusted_runtime_session_stack_message(error)
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", exception_class):
                 exception_class = "Exception"
             try:
@@ -2155,7 +2184,14 @@ class ScheduledPaperSessionEngine:
                                 else "STACK_FACTORY_INVOCATION_BEFORE_REFERENCE"
                             ),
                             "exception_class": exception_class,
-                            "exception_message_recorded": False,
+                            "exception_message_recorded": (
+                                exception_message is not None
+                            ),
+                            **(
+                                {"exception_message": exception_message}
+                                if exception_message is not None
+                                else {}
+                            ),
                             "broker_stack_reference_acquired": (
                                 stack_reference_acquired
                             ),
@@ -2911,6 +2947,7 @@ class ScheduledPaperSessionEngine:
                     reason="SESSION_ENGINE_EXCEPTION",
                 )
             exception_class = type(error).__name__
+            exception_message = _trusted_runtime_session_stack_message(error)
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", exception_class):
                 exception_class = "Exception"
             try:
@@ -2926,7 +2963,14 @@ class ScheduledPaperSessionEngine:
                                 else "BEFORE_STACK_FACTORY_INVOCATION"
                             ),
                             "exception_class": exception_class,
-                            "exception_message_recorded": False,
+                            "exception_message_recorded": (
+                                exception_message is not None
+                            ),
+                            **(
+                                {"exception_message": exception_message}
+                                if exception_message is not None
+                                else {}
+                            ),
                             "broker_stack_reference_acquired": False,
                             "broker_stack_construction_status": (
                                 "NOT_CONFIRMED"

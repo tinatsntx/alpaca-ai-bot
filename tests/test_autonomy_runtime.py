@@ -34,6 +34,8 @@ from alpaca_bot.autonomy_runtime import (
     PINNED_R4_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R5_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R5_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    PINNED_R6_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R6_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
@@ -41,6 +43,7 @@ from alpaca_bot.autonomy_runtime import (
     R3_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R4_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R5_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R6_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1263,6 +1266,134 @@ class ProductionCanaryStackFlatCleanupTests(unittest.TestCase):
             "verified_flat_dispatch_recovery_complete",
         )
 
+    def test_unfrozen_terminal_flat_lifecycle_finalizes_get_only(self) -> None:
+        run_id = "autocanary_unfrozen_terminal_flat"
+        captured = (None, NOW - timedelta(minutes=1))
+        binding = SimpleNamespace(
+            account_id="dedicated-paper-account",
+            account_hash="a" * 64,
+            dedicated=True,
+        )
+        intents = (
+            SimpleNamespace(
+                state=OrderState.FILLED,
+                intent=SimpleNamespace(run_id=run_id, symbol="SPY"),
+            ),
+            SimpleNamespace(
+                state=OrderState.REJECTED,
+                intent=SimpleNamespace(run_id=run_id, symbol="SPY"),
+            ),
+            SimpleNamespace(
+                state=OrderState.FILLED,
+                intent=SimpleNamespace(run_id=run_id, symbol="SPY"),
+            ),
+        )
+        store = MagicMock()
+        store.get_account_binding.return_value = binding
+        store.integrity_check.return_value = True
+        store.freeze_state = captured
+        store.is_frozen = False
+        store.owned_positions.return_value = {}
+        store.owned_quantity.return_value = Decimal("0")
+        store.list_intents.return_value = intents
+
+        class ReadOnlyPaperClient:
+            trading_host = PAPER_HOST
+
+            def __init__(self) -> None:
+                self.submit_order = MagicMock()
+                self.cancel_order = MagicMock()
+                self.replace_order = MagicMock()
+
+            @staticmethod
+            def get_account() -> object:
+                return SimpleNamespace(
+                    account_id=binding.account_id,
+                    status="ACTIVE",
+                )
+
+        read_client = ReadOnlyPaperClient()
+        flat_report = SimpleNamespace(
+            ok=True,
+            account_matches=True,
+            open_order_count=0,
+            position_count=0,
+        )
+        startup_reconciler = MagicMock()
+        startup_reconciler.startup_reconcile.return_value = flat_report
+        runtime_reconciler = MagicMock()
+        runtime_reconciler.startup_reconcile.return_value = flat_report
+        reconciler_factory = MagicMock(
+            side_effect=(startup_reconciler, runtime_reconciler)
+        )
+        guard = MagicMock()
+        guard.risk = MagicMock()
+        lease = MagicMock()
+        lease.acquire.return_value = True
+        executor = MagicMock()
+        executor.state_machine = MagicMock()
+        controller = MagicMock()
+        controller.status.return_value = SimpleNamespace(
+            bootstrap_complete=True,
+            state=AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            last_reason_code="AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY",
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("alpaca_bot.storage.CoreStore", return_value=store),
+            patch(
+                "alpaca_bot.broker.AlpacaPaperPreflightClient",
+                return_value=read_client,
+            ),
+            patch("alpaca_bot.reconciliation.Reconciler", reconciler_factory),
+            patch("alpaca_bot.safety.PaperSafetyGuard", return_value=guard),
+            patch("alpaca_bot.storage.SQLiteLease", return_value=lease),
+            patch("alpaca_bot.execution.OrderExecutor", return_value=executor),
+            patch(
+                "alpaca_bot.autonomous_canary.compose_autonomous_canary",
+                return_value=MagicMock(),
+            ),
+            patch("alpaca_bot.broker.create_armed_paper_broker") as create_armed,
+        ):
+            stack = compose_production_canary_stack(
+                state_root=Path(temporary),
+                controller=controller,
+                api_key="test-paper-key",
+                secret_key="test-paper-secret",
+                run_id=run_id,
+                symbol="SPY",
+                candidate_authority=MagicMock(),
+                cleanup_only=True,
+                clock=lambda: NOW,
+            )
+            result = stack.finalize_verified_flat_cleanup()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIs(CanaryStatus.SAFE_DISABLED, result.status)
+        self.assertEqual(("VERIFIED_FLAT_SAFE_DISABLED",), result.reason_codes)
+        self.assertTrue(stack.verified_flat_cleanup is False)
+        self.assertIsInstance(stack.broker, EndpointGuardedBroker)
+        self.assertIs(read_client, stack.broker._delegate)
+        store.freeze.assert_not_called()
+        store.unfreeze_if_state.assert_not_called()
+        create_armed.assert_not_called()
+        controller.transition.assert_called_once_with(
+            AutonomyState.SAFE_DISABLED_STATE,
+            facts={
+                "owned_orders_terminal_or_absent": True,
+                "owned_positions_flat_or_quarantined": True,
+                "zero_unowned_mutations": True,
+                "executor_lease_released": True,
+            },
+            reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+        )
+        read_client.submit_order.assert_not_called()
+        read_client.cancel_order.assert_not_called()
+        read_client.replace_order.assert_not_called()
+
     def test_flat_cleanup_rejects_an_empty_exact_run(self) -> None:
         store = MagicMock()
         store.get_account_binding.return_value = SimpleNamespace(
@@ -1359,6 +1490,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(R3_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R4_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R5_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R6_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
@@ -1893,6 +2025,75 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(0, result.orders_submitted)
         self.assertEqual("paper-preflight", invoker.calls[0][0])
 
+    def test_safe_disabled_recovery_reenters_preflight_and_session_lane(
+        self,
+    ) -> None:
+        invoker = FakeInvoker(WorkflowInvocation(0, passing_preflight()))
+        engine = FakeSessionEngine(
+            ScheduledSessionResult(
+                status=SessionStatus.NO_TRADE,
+                reason_codes=("PREREGISTERED_NO_TRADE",),
+                observed_at_utc=NOW,
+                broker_mutations=0,
+            )
+        )
+        controller_status = [
+            SimpleNamespace(
+                state=AutonomyState.SAFE_DISABLED_STATE,
+                last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
+            )
+        ]
+        controller = SimpleNamespace(status=lambda: controller_status[0])
+        runner = self.runner(
+            invoker,
+            controller=controller,
+            session_engine_factory=lambda: engine,
+            control_plane_recovery_observer=(
+                flat_control_plane_recovery_observation
+            ),
+        )
+
+        recovered = runner.run_phase(
+            "watchdog",
+            state=AutonomyState.SAFE_DISABLED_STATE,
+            scheduled_for_utc=NOW,
+        )
+        controller_status[0] = SimpleNamespace(
+            state=AutonomyState.READ_ONLY_PREFLIGHT,
+            last_reason_code="AUTONOMOUS_RESTART_CLEANUP_CLEARED",
+        )
+        preflight = runner.run_phase(
+            "premarket",
+            state=AutonomyState.READ_ONLY_PREFLIGHT,
+            scheduled_for_utc=NOW,
+        )
+        controller_status[0] = SimpleNamespace(
+            state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            last_reason_code="PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED",
+        )
+        session = runner.run_phase(
+            "session",
+            state=AutonomyState.DETERMINISTIC_CANARY_READY,
+            scheduled_for_utc=NOW,
+        )
+
+        self.assertEqual(
+            AutonomyState.READ_ONLY_PREFLIGHT,
+            recovered.target_state,
+        )
+        self.assertEqual(
+            "AUTONOMOUS_RESTART_CLEANUP_CLEARED",
+            recovered.reason_code,
+        )
+        self.assertEqual(
+            AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+            preflight.target_state,
+        )
+        self.assertEqual("READ_ONLY_PREFLIGHT_PASSED", preflight.reason_code)
+        self.assertEqual("TRUSTED_SESSION_NO_TRADE", session.status)
+        self.assertEqual([None], engine.calls)
+        self.assertEqual(0, session.orders_submitted or 0)
+
     def test_frozen_strategy_manifest_binding_is_reverified_from_bytes(self) -> None:
         binding = load_frozen_strategy_manifest_binding(repository_root=self.repo)
         self.assertEqual(64, len(binding.specification_sha256))
@@ -2064,16 +2265,26 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             predecessor["content_sha256"],
         )
         r6_document = json.loads(
-            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R6_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
         r6_replacements = {
             row["path"]: row for row in r6_document["replacements"]
         }
+        r7_document = json.loads(
+            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r7_replacements = {
+            row["path"]: row for row in r7_document["replacements"]
+        }
         for row in document["replacements"]:
             with self.subTest(path=row["path"]):
-                successor = r6_replacements.get(row["path"])
+                successor = r6_replacements.get(
+                    row["path"]
+                ) or r7_replacements.get(row["path"])
                 if successor is not None:
                     self.assertEqual(
                         row["effective_length_bytes"],
@@ -2107,7 +2318,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r6_source_binding_is_content_addressed_and_chained(self) -> None:
-        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        path = self.repo / R6_SOURCE_BINDING_AMENDMENT_MANIFEST
         raw = path.read_bytes()
         document = json.loads(raw)
         material = {
@@ -2149,14 +2360,33 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 (self.repo / R5_SOURCE_BINDING_AMENDMENT_MANIFEST).read_bytes()
             ).hexdigest(),
         )
+        r7_document = json.loads(
+            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r7_replacements = {
+            row["path"]: row for row in r7_document["replacements"]
+        }
         for row in document["replacements"]:
             with self.subTest(path=row["path"]):
-                body = (self.repo / row["path"]).read_bytes()
-                self.assertEqual(len(body), row["effective_length_bytes"])
-                self.assertEqual(
-                    hashlib.sha256(body).hexdigest(),
-                    row["effective_sha256"],
-                )
+                successor = r7_replacements.get(row["path"])
+                if successor is not None:
+                    self.assertEqual(
+                        row["effective_length_bytes"],
+                        successor["prior_length_bytes"],
+                    )
+                    self.assertEqual(
+                        row["effective_sha256"],
+                        successor["prior_sha256"],
+                    )
+                else:
+                    body = (self.repo / row["path"]).read_bytes()
+                    self.assertEqual(len(body), row["effective_length_bytes"])
+                    self.assertEqual(
+                        hashlib.sha256(body).hexdigest(),
+                        row["effective_sha256"],
+                    )
         authority = document["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])
         self.assertFalse(authority["sizing_implementation_changed"])
@@ -2178,7 +2408,79 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertFalse(normalization["imputed_outcome_mark_allowed"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
-    def test_r6_source_binding_rejects_resealed_tamper_and_broken_lineage(
+    def test_r7_source_binding_is_content_addressed_and_chained(self) -> None:
+        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        material = {
+            key: value for key, value in document.items() if key != "integrity"
+        }
+        content_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(
+            content_sha256,
+            document["integrity"]["content_sha256"],
+        )
+        self.assertEqual(
+            f"sha256:{content_sha256}",
+            document["integrity"]["content_address"],
+        )
+        predecessor = document["immutable_predecessor"]
+        self.assertEqual(
+            R6_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            predecessor["path"],
+        )
+        self.assertEqual(
+            PINNED_R6_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            predecessor["manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R6_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            predecessor["content_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R6_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            hashlib.sha256(
+                (self.repo / R6_SOURCE_BINDING_AMENDMENT_MANIFEST).read_bytes()
+            ).hexdigest(),
+        )
+        self.assertEqual(
+            {
+                "alpaca_bot/autonomous_session.py",
+                "alpaca_bot/autonomy_runtime.py",
+            },
+            {row["path"] for row in document["replacements"]},
+        )
+        for row in document["replacements"]:
+            with self.subTest(path=row["path"]):
+                body = (self.repo / row["path"]).read_bytes()
+                self.assertEqual(len(body), row["effective_length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(),
+                    row["effective_sha256"],
+                )
+        authority = document["authority"]
+        self.assertTrue(authority["recovery_composition_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual(
+            "STRUCTURALLY_FORBIDDEN",
+            authority["live_money_execution"],
+        )
+        recovery = document["recovery_contract"]
+        self.assertTrue(recovery["unfrozen_store_allowed"])
+        self.assertFalse(recovery["mutation_broker_created"])
+        self.assertEqual(0, recovery["broker_mutations"])
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r7_source_binding_rejects_resealed_tamper_and_broken_lineage(
         self,
     ) -> None:
         def reseal(document: dict[str, object]) -> None:

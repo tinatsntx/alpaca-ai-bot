@@ -273,3 +273,189 @@ untouched.
 
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are
 untouched.
+
+## Section 6 recovery deadlock repair — 2026-07-30
+
+Status: IMPLEMENTATION COMPLETE; LIVE ACCEPTANCE AND MEASURED COVERAGE PENDING.
+
+### Actual root cause
+
+The failure was reproduced from the registered live-state shape with a synthetic GET-only
+account and exact-run ledger:
+
+```text
+TrustedRuntimeError
+cleanup-only composition requires durable owned exposure
+create_armed_called False
+```
+
+`compose_production_canary_stack` computed `flat_cleanup_base == True` for a non-empty,
+fully-terminal exact-run ledger with zero broker orders, zero broker positions, zero local
+ownership, current account binding, and passing integrity. It then computed
+`verified_flat_cleanup == False` solely because the store was UNFROZEN. With no durable owned
+exposure remaining, the next precondition raised
+`cleanup-only composition requires durable owned exposure` before a stack reference was
+returned. Commit `c90a075` correctly authorized the broker factory for a terminal-flat ledger,
+but this earlier pinned-runtime precondition prevented the code from reaching that factory.
+The fresh preflight receipt was likewise downstream-irrelevant. Neither prior ruled-out cause
+was reverted.
+
+### Repair
+
+1. An unfrozen terminal-flat exact-run lifecycle is now an allowed
+   `verified_flat_cleanup` basis alongside the existing transient restart freeze and the
+   narrowly-proven dispatch-risk incident freeze.
+2. That verified-flat path is not re-frozen during composition.
+3. It composes `EndpointGuardedBroker` around the existing Alpaca paper GET-only preflight
+   client. `create_armed_paper_broker` is not called.
+4. Finalization repeats fresh reconciliation and exact account, terminal-ledger, integrity,
+   zero-position, zero-order, and zero-owned-position proofs. It releases the writer lease and
+   transitions the controller to `SAFE_DISABLED_STATE`. An already-unfrozen store requires no
+   unfreeze mutation; allowed frozen variants retain the existing exact freeze-state CAS.
+5. `session_engine_failure` evidence now records the message only for the exact
+   `alpaca_bot.autonomy_runtime.TrustedRuntimeError` type and only when the message is in the
+   reviewed stack-precondition literal allowlist. Arbitrary exceptions, provider text, and
+   unreviewed messages remain excluded.
+6. The regression proves the unfrozen terminal-flat composition and finalization are GET-only,
+   the armed broker factory and every broker mutation remain unused, the frozen variants still
+   pass, and the subsequent control-plane path can return to read-only preflight and the normal
+   session lane.
+
+### R7 immutable source binding
+
+- Manifest:
+  `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r7.json`
+- Approval origin: `HUMAN_AUTHORIZED_RECOVERY_DEADLOCK_REPAIR`
+- R7 content SHA-256:
+  `2f6d20c2e8dd00718a1cff3da4f26eb42f31ed03310bbadce8e3f42b668fd81b`
+- R7 byte SHA-256:
+  `15139699ff2255a8197458b91485c890d2b6ee31132aec4f142c32984027be16`
+- Effective `alpaca_bot/autonomous_session.py`:
+  157508 bytes,
+  `0c95dbf16f734bcba4deb8544ec74f93a3bc1dd60b42b6e0e271a095090a5742`
+- Effective `alpaca_bot/autonomy_runtime.py`:
+  252424 bytes,
+  `21d8f65a5b77345e2254a041324fe52977918a6e09bd464ec7b0252fd7b87bf9`
+
+R7 declares no strategy, risk-policy, sizing, market-data, universe, swing-authority, or
+execution-authority expansion. It preserves `NO_TRADE`, `NO_EDGE_CLAIM`, and
+`STRUCTURALLY_FORBIDDEN` live-money authority.
+
+### Touched paths
+
+- `alpaca_bot/autonomous_session.py`
+- `alpaca_bot/autonomy_runtime.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r7.json`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_production_session_engine.py`
+- `tests/test_repository_preflight.py`
+- `tools/repository_preflight.py`
+- `docs/codex/reports/PHASE_7_REPORT.md`
+
+### Verification
+
+Focused recovery, session, source-binding, and preflight regressions:
+
+```text
+python -m unittest tests.test_autonomy_runtime tests.test_autonomous_session
+  tests.test_production_session_engine tests.test_repository_preflight -v
+Ran 124 tests in 12.289s
+OK
+```
+
+Exact offline runner without the unavailable dependency:
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python tools\offline_test_runner.py
+Ran 1267 tests in 395.939s
+FAILED (errors=1, skipped=7)
+ERROR: tests.test_coverage_gate
+ModuleNotFoundError: No module named 'coverage'
+```
+
+Complete non-coverage execution with an in-process import-only `coverage.Coverage` placeholder:
+
+```text
+Ran 1268 tests in 373.038s
+OK (skipped=7)
+```
+
+The placeholder did not collect coverage, implement coverage behavior, alter repository files,
+or make a coverage claim. It only allowed the two coverage-policy unit tests, which exercise
+baseline parsing and regression rules, to import. The isolated clone still has no `.venv`, and
+no package was installed or borrowed.
+
+Remaining universal gates:
+
+```text
+python -m unittest test_connection.py test_x_sentiment.py -v
+Ran 2 tests in 0.000s
+OK
+
+python -m alpaca_bot.static_guard
+STATIC_GUARD_PASSED
+
+python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
+"determinism_verified": true
+"network_calls": 0
+"result_sha256": "171373f9cd517b5fd23046e55e82efb230d01add594d3737a4be52975474da03"
+"status": "PASSED"
+
+python -m compileall -q alpaca_bot tests
+PASSED (no output)
+
+python -m pip check
+No broken requirements found.
+
+python tools\repository_preflight.py --root . --json
+"findings": []
+"secret_values_included": false
+"status": "PASSED"
+
+python tools\check_lock_consistency.py --root .
+FULL_RUNTIME_DEPENDENCY_LOCK_CONSISTENT
+
+python -m ruff check alpaca_bot tests tools
+All checks passed!
+
+python -m pyright
+0 errors, 0 warnings, 0 informations
+
+python tools\coverage_gate.py
+ModuleNotFoundError: No module named 'coverage'
+```
+
+The R5, R6, and R7 content-address, predecessor, successor, resealed-tamper, effective-byte,
+and runtime-binding tests passed. The master pinned-file diff gate remains intentionally
+nonempty because Phase 7 expressly authorizes additive source-binding amendments; R7 binds the
+new effective bytes while the immutable V1/V9 parents and R1-R6 amendment files remain
+unchanged.
+
+### Deviations and operator follow-ups
+
+1. The live checkout and `runtime/` were not read. The master brief explicitly forbids access
+   from this isolated lane, so the synthetic regression proves mechanics but not the live RTH
+   acceptance.
+2. After orchestrator integration, run one fresh watchdog tick during RTH from the exact
+   terminal-flat/unfrozen state. Confirm the controller reaches `SAFE_DISABLED_STATE`, the
+   session row becomes terminal, the lease is released, and all broker mutation counts remain
+   zero. Then verify the following session completes preflight and enters the normal session
+   lane.
+3. Rerun the unchanged full offline runner and `tools/coverage_gate.py` in the locked
+   integration environment containing the provisioned dependency set.
+4. Task B was not continued. Section 6 remained the sole priority through implementation,
+   binding, and verification.
+
+### Section 6 safety attestation
+
+Paper-only routing remains fixed. No live mode, live endpoint, endpoint override, account-wide
+cancel, account-wide liquidation, or new broker construction site was added. The terminal-flat
+path constructs only a GET-only paper client and makes zero submissions, cancellations,
+replacements, or position mutations. Empty, nonterminal, nonflat, unowned, mismatched-account,
+integrity-failed, and unreviewed-freeze states remain fail-closed. No credential or private
+value was read, copied, hashed, written, logged, or exposed. No gate, cost, test, or limit was
+weakened. No edge claim is made. The immutable V1/V9 parent artifacts, R1-R6 amendments,
+validated executor, and commit `c90a075` behavior remain preserved.
+
+No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are
+untouched.

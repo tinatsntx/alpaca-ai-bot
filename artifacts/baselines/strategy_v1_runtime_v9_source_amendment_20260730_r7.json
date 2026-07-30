@@ -1,0 +1,143 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v7",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260730-r7",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approved_at_utc": "2026-07-30T15:32:54.3448313Z",
+  "approval_origin": "HUMAN_AUTHORIZED_RECOVERY_DEADLOCK_REPAIR",
+  "reason": "COMPLETE_GET_ONLY_TERMINAL_FLAT_RECOVERY_FOR_FROZEN_OR_UNFROZEN_STORE_AND_RECORD_REVIEWED_RUNTIME_FAILURE_LITERALS",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260729_r6.json",
+    "manifest_byte_sha256": "5acaff978ac93d6c0d2632ca6a8b5b6eb48881adc2207ac4e68f89b7e50404a2",
+    "content_sha256": "a6aa117ddc3cd20a7bb5b3fceeec4b4a4356f63bc3294c8ab20c94e3ed4c3665"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "registered_strategy_successor": {
+    "path": "artifacts/research/strategy_specification_v1r2_manifest-a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json",
+    "manifest_byte_sha256": "ef91e39b7511dd959672386919ed2fbc1195bad5b3ec885be9ac5c1593e6be7e",
+    "specification_sha256": "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef",
+    "ledger_record_sha256": "4f91d70a04fbf5a40b9f07cf4ca597410dc310a3b4fd1ae6b418a4b1098d80d7"
+  },
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_LOCAL_REGRESSION",
+    "strategy_runtime_behavior_revalidated": true,
+    "paper_execution_revalidated": false,
+    "unfrozen_terminal_flat_recovery_regression_tested": true,
+    "frozen_terminal_flat_recovery_regression_tested": true,
+    "trusted_runtime_failure_message_regression_tested": true,
+    "next_session_preflight_regression_tested": true
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "REGISTERED_V1R2_DAY_STRATEGY_AND_PERCENTAGE_RISK_GATES_ONLY",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "sizing_implementation_changed": false,
+    "market_data_normalization_changed": false,
+    "recovery_composition_changed": true,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "swing_execution_authority": "DISABLED_RESEARCH_ONLY",
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "recovery_contract": {
+    "exact_run_nonempty_ledger_required": true,
+    "all_exact_run_intents_terminal_required": true,
+    "broker_positions_zero_required": true,
+    "broker_open_orders_zero_required": true,
+    "local_owned_positions_zero_required": true,
+    "store_integrity_required": true,
+    "unfrozen_store_allowed": true,
+    "allowed_store_states": [
+      "UNFROZEN",
+      "autonomous_restart_owner_cleanup",
+      "dispatch_risk_rejected_with_exact_incident_lineage"
+    ],
+    "read_client": "ALPACA_PAPER_GET_ONLY",
+    "mutation_broker_created": false,
+    "broker_mutations": 0,
+    "controller_target_state": "SAFE_DISABLED",
+    "lease_release_required": true,
+    "empty_ledger_authorized": false,
+    "nonterminal_or_owned_exposure_uses_existing_guarded_cleanup": true
+  },
+  "failure_evidence_contract": {
+    "trusted_runtime_type_required": "alpaca_bot.autonomy_runtime.TrustedRuntimeError",
+    "reviewed_literal_allowlist_required": true,
+    "unreviewed_exception_message_recorded": false,
+    "provider_payload_recorded": false,
+    "credential_value_recorded": false
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/autonomous_session.py",
+      "prior_length_bytes": 155545,
+      "prior_sha256": "a1ae49905fd6cafe47a1fbd4335d62003cbd8a918b6ac671c239415e0b5b8352",
+      "effective_length_bytes": 157508,
+      "effective_sha256": "0c95dbf16f734bcba4deb8544ec74f93a3bc1dd60b42b6e0e271a095090a5742",
+      "scope": "HUMAN_AUTHORIZED_RECOVERY_DEADLOCK_REPAIR_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 238810,
+      "prior_sha256": "27ec6d591e706d2a7bd052b08f755c74d7c6ec36f5846f6b2f7ce56003682c63",
+      "effective_length_bytes": 252424,
+      "effective_sha256": "21d8f65a5b77345e2254a041324fe52977918a6e09bd464ec7b0252fd7b87bf9",
+      "scope": "HUMAN_AUTHORIZED_RECOVERY_DEADLOCK_REPAIR_PAPER_ONLY"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "known_limitations": [
+    "THE_INHERITED_PAPER_EXECUTION_RECORD WAS_NOT_REVALIDATED_BY_THIS_AMENDMENT",
+    "THE_RECOVERY_REGRESSION_USES_SYNTHETIC_GET_ONLY_BROKER_STATE_AND_IS_NOT_LIVE_BROKER_EVIDENCE",
+    "THE_LIVE_WATCHDOG_ACCEPTANCE_REMAINS_FOR_THE_ORCHESTRATOR_AFTER_INTEGRATION",
+    "THE_ADAPTIVE_CHAMPION_REMAINS_NO_TRADE",
+    "NO_STRATEGY_EDGE_HAS_BEEN_ESTABLISHED",
+    "SWING_EXECUTION_REMAINS_DISABLED_RESEARCH_ONLY",
+    "LIVE_MONEY_EXECUTION_REMAINS_STRUCTURALLY_FORBIDDEN"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "2f6d20c2e8dd00718a1cff3da4f26eb42f31ed03310bbadce8e3f42b668fd81b",
+    "content_address": "sha256:2f6d20c2e8dd00718a1cff3da4f26eb42f31ed03310bbadce8e3f42b668fd81b"
+  }
+}

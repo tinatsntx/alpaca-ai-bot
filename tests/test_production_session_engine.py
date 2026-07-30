@@ -16,6 +16,7 @@ from alpaca_bot.autonomous_session import (
     SessionStatus,
 )
 from alpaca_bot.broker import FakeBroker
+from alpaca_bot.autonomy_runtime import TrustedRuntimeError
 from alpaca_bot.data import DataIntegrityError, Feed, MarketBar
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.market_data_adapter import (
@@ -801,6 +802,77 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 "private-construction-detail-must-not-be-recorded",
                 failure_text,
             )
+
+    def test_stack_factory_trusted_runtime_literal_is_recorded_safely(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=32, seconds=2)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = AdvancingSessionData(clock)
+            data.broker = broker
+            risk = FakeRiskSnapshotSource(clock, broker)
+            expected_message = (
+                "cleanup-only composition requires durable owned exposure"
+            )
+
+            def failing_factory(**_kwargs: object) -> object:
+                raise TrustedRuntimeError(expected_message)
+
+            engine = ProductionCausalSessionEngine(
+                state_root=root,
+                controller=controller,
+                data_source=data,
+                risk_snapshot_source=risk,
+                stack_factory=failing_factory,
+                trade_updates=FakeTradeUpdates(clock, broker),
+                specification_sha256=SPECIFICATION_SHA256,
+                manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                now=clock,
+                sleeper=clock.sleep,
+            )
+            calendar = engine._calendar(clock())
+            session = calendar.require_session(SESSION_DATE)
+            record = engine.sessions.ensure(
+                session,
+                calendar.checksum,
+                engine.risk_policy,
+            )
+            record = engine.sessions.lock_candidate(
+                record,
+                symbol="SPY",
+                signal_event_id="bar-SPY-30",
+                signal_created_at_utc=session.open_utc + timedelta(minutes=31),
+                now_utc=clock(),
+            )
+            engine.sessions.update(
+                record,
+                state="ENTRY_ACTIVE",
+                next_run_at_utc=clock(),
+            )
+
+            result = engine.run(max_iterations=1)
+
+            self.assertEqual(SessionStatus.RECOVERY_DUE, result.status)
+            failure_path = next(
+                (
+                    root
+                    / "autonomy"
+                    / "session_evidence"
+                    / "session_engine_failure"
+                ).rglob("*.json")
+            )
+            failure_text = failure_path.read_text(encoding="utf-8")
+            failure = json.loads(failure_text)["payload"]
+            self.assertEqual("TrustedRuntimeError", failure["exception_class"])
+            self.assertIs(True, failure["exception_message_recorded"])
+            self.assertEqual(expected_message, failure["exception_message"])
+            self.assertNotIn("test-paper-key", failure_text)
+            self.assertEqual([], broker.submission_history)
 
 
 if __name__ == "__main__":
