@@ -82,6 +82,8 @@ python -m unittest test_connection.py test_x_sentiment.py -v
 python -m alpaca_bot.static_guard
 python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
 python -m alpaca_bot.cli shadow --fixture tests\fixtures\replay_session.json
+python -m alpaca_bot.evolution demo --archive runtime\evolution --population 24 --survivors 6 --generations 10 --worlds 12 --workers 4 --seed 20260730
+python -m alpaca_bot.evolution demo --archive runtime\evolution --fixture-root runtime\research\fixtures --as-of 2026-07-30T12:00:00Z --population 24 --survivors 6 --generations 10 --worlds 12 --workers 4 --seed 20260730
 python -m alpaca_bot.cli research --fixture tests\fixtures\replay_session.json --cycle-id cycle_example --trial-id trial_example --test-start 2026-07-01T00:00:00Z --test-end 2026-08-01T00:00:00Z
 python -m alpaca_bot.cli build-meta-dataset --fixture <immutable-session-1.json> --fixture <immutable-session-2.json> --dataset-id dataset_example --as-of <UTC-evidence-cutoff>
 python -m alpaca_bot.cli train-meta --observations runtime\meta-training\datasets\dataset_example.jsonl --cycle-id cycle_meta_example --feature breakout_distance_bps --feature minutes_from_open --feature opening_range_width_bps --feature relative_volume --feature spread_bps --as-of <UTC-evidence-cutoff>
@@ -94,6 +96,26 @@ python tools\runtime_path_audit.py --state-root runtime
 ```
 
 Fixture shadow is an offline counterfactual and reports `historical_replay`; it is not presented as live-data shadow. `research` preregisters one bounded trial, appends the attempt before its result, evaluates every declared execution-cost scenario using later immutable market observations, and writes content-addressed reports under the ignored runtime state. Repeat `--fixture` to supply multiple sessions. An optional `--sentiment-decisions` file must use the strict causal overlay schema; omitting it runs the price-only control. Paper fills are never alpha labels.
+
+`alpaca_bot.evolution` is this same bot's offline strategy-evolution lane, not
+a second bot. It uses a deterministic multi-generation market-world arena to
+cross and mutate only bounded declarative genomes. The default source is
+built-in synthetic
+TRAIN+VALIDATION mechanics data. `--fixture-root` selects verified historical
+IEX reconstruction and requires an explicit timezone-aware `--as-of` evidence
+cutoff. Historical holdout sessions stay sealed: the campaign receives no
+holdout episodes or bars and reports only the immutable holdout commitment.
+
+`--worlds`, `--workers`, `--generations`, `--population`, and `--survivors` are
+bounded. Worker count changes scheduling only and cannot change campaign
+identity. Each generation, world set, arena result, lineage record, structured
+failure memory, and complete campaign is content-addressed and archived under
+the selected `--archive` directory; use the ignored `runtime\evolution` path for
+ordinary local runs. Reported fitness is after modeled trading costs and before
+tax. Synthetic and reconstructed data prove mechanics only: descendants remain
+`SHADOW_ONLY`, make no edge claim, submit no orders, receive no automatic
+promotion, never open a broker or network client, and cannot modify source or
+GitHub at runtime.
 
 `build-meta-dataset` converts strictly chronological immutable sessions into trainer-compatible canonical JSONL. It reuses the price-only strategy and base cost path, freezes five point-in-time numeric features, rejects duplicate/out-of-order sessions or outcomes that have not matured by `--as-of`, records market-data lineage, and never reads broker fills. Complete zero-candidate sessions are retained in the dataset summary as `no_candidate_session_count` without inventing a training row; more than one candidate in a session is rejected. This prevents selecting only trade days. The output is immutable: a different dataset cannot overwrite the same `--dataset-id`.
 

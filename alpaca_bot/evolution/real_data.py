@@ -1,0 +1,1174 @@
+"""Verified historical IEX fixtures adapted into evolution episodes.
+
+This module has no provider, broker, environment, order, promotion, or source
+authority.  It consumes only immutable historical fixture/capture-manifest
+pairs that the repository's existing offline research verifier has accepted.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Literal, Mapping, Sequence
+
+from ..automated_research import (
+    AutomatedResearchError,
+    FixtureInventory,
+    VerifiedFixture,
+    discover_completed_iex_fixtures,
+)
+from ..data import Feed
+from ..fixture_io import LoadedReplay, load_replay_fixture
+from ..historical_capture import AVAILABILITY_ASSUMPTION_VERSION
+from ..replay import ReplayError
+from .domain import (
+    Bar,
+    Episode,
+    EvolutionContractError,
+    SplitName,
+    content_sha256,
+)
+
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ONE_MINUTE = timedelta(minutes=1)
+NUMERIC_CONVERSION_CONTRACT = "decimal_to_ieee754_binary64_nearest_even_v1"
+HISTORICAL_SPLIT_POLICY_VERSION = "date_blocks_60_20_20_purge_embargo_v1"
+REQUIRED_SYMBOLS = ("DIA", "IWM", "QQQ", "SPY")
+MINIMUM_COMPLETE_DATE_BLOCKS = 10
+MINIMUM_TRAIN_DATE_BLOCKS = 5
+MINIMUM_VALIDATION_DATE_BLOCKS = 2
+MINIMUM_HOLDOUT_DATE_BLOCKS = 1
+BarOrigin = Literal["legacy_observed", "observed"]
+PartitionRole = Literal["train", "purge", "validation", "embargo", "holdout"]
+
+
+class HistoricalEvolutionDataError(EvolutionContractError):
+    """Historical evolution input failed its immutable offline contract."""
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalContractFingerprints:
+    capture_contract_sha256: str
+    availability_contract_sha256: str
+    feature_contract_sha256: str
+    calendar_contract_sha256: str
+    implementation_contract_sha256: str
+
+    def __post_init__(self) -> None:
+        if any(
+            _SHA256.fullmatch(value) is None
+            for value in (
+                self.capture_contract_sha256,
+                self.availability_contract_sha256,
+                self.feature_contract_sha256,
+                self.calendar_contract_sha256,
+                self.implementation_contract_sha256,
+            )
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical contract fingerprint is invalid"
+            )
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "capture_contract_sha256": self.capture_contract_sha256,
+            "availability_contract_sha256": (
+                self.availability_contract_sha256
+            ),
+            "feature_contract_sha256": self.feature_contract_sha256,
+            "calendar_contract_sha256": self.calendar_contract_sha256,
+            "implementation_contract_sha256": (
+                self.implementation_contract_sha256
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalDateBlock:
+    session_date: date
+    role: PartitionRole
+    symbols: tuple[str, ...]
+    fixture_sha256s: tuple[str, ...]
+    capture_manifest_sha256s: tuple[str, ...]
+    source_bar_record_hashes_sha256s: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.role not in (
+            "train",
+            "purge",
+            "validation",
+            "embargo",
+            "holdout",
+        ):
+            raise HistoricalEvolutionDataError("date-block role is invalid")
+        if self.symbols != REQUIRED_SYMBOLS:
+            raise HistoricalEvolutionDataError(
+                "date block must contain the exact fixed universe"
+            )
+        if (
+            len(self.fixture_sha256s) != len(REQUIRED_SYMBOLS)
+            or len(self.capture_manifest_sha256s) != len(REQUIRED_SYMBOLS)
+            or len(self.source_bar_record_hashes_sha256s)
+            != len(REQUIRED_SYMBOLS)
+            or any(
+                _SHA256.fullmatch(value) is None
+                for values in (
+                    self.fixture_sha256s,
+                    self.capture_manifest_sha256s,
+                    self.source_bar_record_hashes_sha256s,
+                )
+                for value in values
+            )
+        ):
+            raise HistoricalEvolutionDataError(
+                "date-block artifact hashes are incomplete"
+            )
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "session_date": self.session_date.isoformat(),
+            "role": self.role,
+            "symbols": list(self.symbols),
+            "fixture_sha256s": list(self.fixture_sha256s),
+            "capture_manifest_sha256s": list(
+                self.capture_manifest_sha256s
+            ),
+            "source_bar_record_hashes_sha256s": list(
+                self.source_bar_record_hashes_sha256s
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalEpisodeSource:
+    """Exact immutable lineage for one returned evolution episode."""
+
+    episode_id: str
+    split: SplitName
+    session_date: date
+    symbol: str
+    fixture_path: Path
+    fixture_sha256: str
+    capture_manifest_path: Path
+    capture_manifest_sha256: str
+    source_bar_record_sha256s: tuple[str, ...]
+    episode_sha256: str
+    first_available_at_utc: datetime
+    last_available_at_utc: datetime
+    bar_origin: BarOrigin
+    sealed: bool
+
+    def __post_init__(self) -> None:
+        if self.split not in ("train", "validation", "holdout"):
+            raise HistoricalEvolutionDataError("source split is invalid")
+        if (
+            _SHA256.fullmatch(self.fixture_sha256) is None
+            or _SHA256.fullmatch(self.capture_manifest_sha256) is None
+            or _SHA256.fullmatch(self.episode_sha256) is None
+        ):
+            raise HistoricalEvolutionDataError("source artifact hash is invalid")
+        if (
+            not self.source_bar_record_sha256s
+            or any(
+                _SHA256.fullmatch(value) is None
+                for value in self.source_bar_record_sha256s
+            )
+            or len(set(self.source_bar_record_sha256s))
+            != len(self.source_bar_record_sha256s)
+        ):
+            raise HistoricalEvolutionDataError(
+                "source bar hashes must be nonempty, valid, and unique"
+            )
+        if self.bar_origin not in ("legacy_observed", "observed"):
+            raise HistoricalEvolutionDataError(
+                "historical evolution accepts observed bars only"
+            )
+        if type(self.sealed) is not bool or self.sealed != (self.split == "holdout"):
+            raise HistoricalEvolutionDataError(
+                "only holdout source lineage may be sealed"
+            )
+
+    def to_manifest_payload(self) -> dict[str, object]:
+        return {
+            "episode_id": self.episode_id,
+            "split": self.split,
+            "session_date": self.session_date.isoformat(),
+            "symbol": self.symbol,
+            "fixture_sha256": self.fixture_sha256,
+            "capture_manifest_sha256": self.capture_manifest_sha256,
+            "source_bar_record_sha256s": list(
+                self.source_bar_record_sha256s
+            ),
+            "episode_sha256": self.episode_sha256,
+            "first_available_at_utc": self.first_available_at_utc.isoformat().replace(
+                "+00:00",
+                "Z",
+            ),
+            "last_available_at_utc": self.last_available_at_utc.isoformat().replace(
+                "+00:00",
+                "Z",
+            ),
+            "bar_origin": self.bar_origin,
+            "sealed": self.sealed,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SealedHistoricalHoldout:
+    """Hash-only source commitment unavailable to population evaluation.
+
+    ``episode_ids`` and ``episode_sha256s`` are opaque planned identities
+    derived from verified fixture/manifest hashes.  Population loading never
+    constructs a holdout :class:`Episode` or reads holdout bars through the
+    evolution adapter.
+    """
+
+    inventory_sha256: str
+    split_policy_version: str
+    session_dates: tuple[date, ...]
+    episode_ids: tuple[str, ...]
+    episode_sha256s: tuple[str, ...]
+    fixture_sha256s: tuple[str, ...]
+    capture_manifest_sha256s: tuple[str, ...]
+    commitment_sha256: str
+    state: str = "SEALED_UNTIL_EXPERIMENT_CLOSE"
+
+    def __post_init__(self) -> None:
+        if (
+            _SHA256.fullmatch(self.inventory_sha256) is None
+            or self.split_policy_version != HISTORICAL_SPLIT_POLICY_VERSION
+        ):
+            raise HistoricalEvolutionDataError(
+                "sealed holdout inventory or split-policy binding is invalid"
+            )
+        collections: tuple[Sequence[object], ...] = (
+            self.episode_ids,
+            self.episode_sha256s,
+            self.fixture_sha256s,
+            self.capture_manifest_sha256s,
+        )
+        if (
+            not self.session_dates
+            or any(not values for values in collections)
+            or len(self.episode_ids) != len(self.episode_sha256s)
+            or len(self.episode_ids) != len(self.fixture_sha256s)
+            or len(self.episode_ids) != len(self.capture_manifest_sha256s)
+        ):
+            raise HistoricalEvolutionDataError(
+                "sealed holdout commitment is incomplete"
+            )
+        if any(
+            _SHA256.fullmatch(value) is None
+            for values in (
+                self.episode_sha256s,
+                self.fixture_sha256s,
+                self.capture_manifest_sha256s,
+            )
+            for value in values
+        ):
+            raise HistoricalEvolutionDataError(
+                "sealed holdout contains an invalid source hash"
+            )
+        if self.state != "SEALED_UNTIL_EXPERIMENT_CLOSE":
+            raise HistoricalEvolutionDataError("holdout must remain sealed")
+        if self.commitment_sha256 != content_sha256(
+            self.payload_without_hash()
+        ):
+            raise HistoricalEvolutionDataError(
+                "sealed holdout commitment hash mismatch"
+            )
+
+    def payload_without_hash(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "inventory_sha256": self.inventory_sha256,
+            "split_policy_version": self.split_policy_version,
+            "session_dates": [value.isoformat() for value in self.session_dates],
+            "episode_ids": list(self.episode_ids),
+            "episode_sha256s": list(self.episode_sha256s),
+            "fixture_sha256s": list(self.fixture_sha256s),
+            "capture_manifest_sha256s": list(
+                self.capture_manifest_sha256s
+            ),
+        }
+
+    def to_payload(self) -> dict[str, object]:
+        payload = self.payload_without_hash()
+        payload["commitment_sha256"] = self.commitment_sha256
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalEpisodeMetadata:
+    """Dataset-wide verification and authority metadata."""
+
+    as_of_utc: datetime
+    inventory_sha256: str
+    strategy_contract_sha256: str
+    dataset_manifest_sha256: str
+    sealed_holdout_commitment_sha256: str
+    split_policy_version: str
+    contract_fingerprints: HistoricalContractFingerprints
+    date_blocks: tuple[HistoricalDateBlock, ...]
+    train_session_dates: tuple[date, ...]
+    purge_session_dates: tuple[date, ...]
+    validation_session_dates: tuple[date, ...]
+    embargo_session_dates: tuple[date, ...]
+    holdout_session_dates: tuple[date, ...]
+    sources: tuple[HistoricalEpisodeSource, ...]
+    numeric_conversion_contract: str = NUMERIC_CONVERSION_CONTRACT
+    evidence_classification: str = "HISTORICAL_RECONSTRUCTION_ONLY_NO_EDGE_CLAIM"
+    adaptive_authority: str = "SHADOW_ONLY"
+    automatic_promotion: bool = False
+    broker_clients_constructed: int = 0
+    orders_submitted: int = 0
+    runtime_source_authority: str = "NONE"
+
+    def __post_init__(self) -> None:
+        if self.as_of_utc.tzinfo is None:
+            raise HistoricalEvolutionDataError("as_of_utc must be timezone-aware")
+        object.__setattr__(self, "as_of_utc", self.as_of_utc.astimezone(UTC))
+        if (
+            _SHA256.fullmatch(self.inventory_sha256) is None
+            or _SHA256.fullmatch(self.strategy_contract_sha256) is None
+            or _SHA256.fullmatch(self.dataset_manifest_sha256) is None
+            or _SHA256.fullmatch(self.sealed_holdout_commitment_sha256) is None
+        ):
+            raise HistoricalEvolutionDataError("dataset lineage hash is invalid")
+        partitions = (
+            self.train_session_dates,
+            self.purge_session_dates,
+            self.validation_session_dates,
+            self.embargo_session_dates,
+            self.holdout_session_dates,
+        )
+        if any(
+            not values
+            or values != tuple(sorted(values))
+            or len(values) != len(set(values))
+            for values in partitions
+        ):
+            raise HistoricalEvolutionDataError(
+                "session partitions must be nonempty, sorted, and unique"
+            )
+        combined = tuple(value for values in partitions for value in values)
+        if len(combined) != len(set(combined)):
+            raise HistoricalEvolutionDataError("session partitions overlap")
+        if not (
+            max(self.train_session_dates) < min(self.purge_session_dates)
+            < min(self.validation_session_dates)
+            and max(self.validation_session_dates)
+            < min(self.embargo_session_dates)
+            < min(self.holdout_session_dates)
+        ):
+            raise HistoricalEvolutionDataError(
+                "session partitions are not strictly chronological"
+            )
+        if (
+            self.split_policy_version != HISTORICAL_SPLIT_POLICY_VERSION
+            or len(self.purge_session_dates) != 1
+            or len(self.embargo_session_dates) != 1
+            or len(self.train_session_dates) < MINIMUM_TRAIN_DATE_BLOCKS
+            or len(self.validation_session_dates)
+            < MINIMUM_VALIDATION_DATE_BLOCKS
+            or len(self.holdout_session_dates) < MINIMUM_HOLDOUT_DATE_BLOCKS
+        ):
+            raise HistoricalEvolutionDataError(
+                "registered split, minimum-evidence, purge, or embargo policy failed"
+            )
+        if (
+            tuple(block.session_date for block in self.date_blocks)
+            != tuple(sorted(combined))
+            or len(self.date_blocks) < MINIMUM_COMPLETE_DATE_BLOCKS
+        ):
+            raise HistoricalEvolutionDataError(
+                "frozen date-block inventory is not canonical and complete"
+            )
+        if not self.sources:
+            raise HistoricalEvolutionDataError("historical sources cannot be empty")
+        if self.numeric_conversion_contract != NUMERIC_CONVERSION_CONTRACT:
+            raise HistoricalEvolutionDataError(
+                "numeric conversion contract is not the frozen binary64 contract"
+            )
+        if self.evidence_classification != (
+            "HISTORICAL_RECONSTRUCTION_ONLY_NO_EDGE_CLAIM"
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical data cannot claim live observation or strategy edge"
+            )
+        if (
+            self.adaptive_authority != "SHADOW_ONLY"
+            or self.automatic_promotion is not False
+            or self.broker_clients_constructed != 0
+            or self.orders_submitted != 0
+            or self.runtime_source_authority != "NONE"
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical data metadata exceeds offline shadow authority"
+            )
+        if self.dataset_manifest_sha256 != content_sha256(
+            self.manifest_payload()
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical dataset manifest hash mismatch"
+            )
+
+    def manifest_payload(self) -> dict[str, object]:
+        return {
+            "schema_version": "historical_evolution_dataset_manifest_v1",
+            "as_of_utc": self.as_of_utc.isoformat().replace("+00:00", "Z"),
+            "inventory_sha256": self.inventory_sha256,
+            "strategy_contract_sha256": self.strategy_contract_sha256,
+            "sealed_holdout_commitment_sha256": (
+                self.sealed_holdout_commitment_sha256
+            ),
+            "split_policy_version": self.split_policy_version,
+            "split_boundary_contract": {
+                "train_end_index": "floor(unique_date_count*60/100)",
+                "validation_end_index": "floor(unique_date_count*80/100)",
+                "boundary_movement": "FORBIDDEN",
+                "purge_date_blocks": 1,
+                "embargo_date_blocks": 1,
+                "minimum_complete_date_blocks": MINIMUM_COMPLETE_DATE_BLOCKS,
+                "minimum_train_date_blocks": MINIMUM_TRAIN_DATE_BLOCKS,
+                "minimum_validation_date_blocks": (
+                    MINIMUM_VALIDATION_DATE_BLOCKS
+                ),
+                "minimum_holdout_date_blocks": MINIMUM_HOLDOUT_DATE_BLOCKS,
+            },
+            "contract_fingerprints": self.contract_fingerprints.to_payload(),
+            "date_blocks": [block.to_payload() for block in self.date_blocks],
+            "train_session_dates": [
+                value.isoformat() for value in self.train_session_dates
+            ],
+            "purge_session_dates": [
+                value.isoformat() for value in self.purge_session_dates
+            ],
+            "validation_session_dates": [
+                value.isoformat() for value in self.validation_session_dates
+            ],
+            "embargo_session_dates": [
+                value.isoformat() for value in self.embargo_session_dates
+            ],
+            "holdout_session_dates": [
+                value.isoformat() for value in self.holdout_session_dates
+            ],
+            "sources": [source.to_manifest_payload() for source in self.sources],
+            "numeric_conversion_contract": self.numeric_conversion_contract,
+            "evidence_classification": self.evidence_classification,
+            "adaptive_authority": self.adaptive_authority,
+            "automatic_promotion": self.automatic_promotion,
+            "broker_clients_constructed": self.broker_clients_constructed,
+            "orders_submitted": self.orders_submitted,
+            "runtime_source_authority": self.runtime_source_authority,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalEpisodeSet:
+    """Evolution episodes plus exact verified source lineage."""
+
+    episodes: tuple[Episode, ...]
+    metadata: HistoricalEpisodeMetadata
+    sealed_holdout: SealedHistoricalHoldout
+
+    def __post_init__(self) -> None:
+        if not self.episodes:
+            raise HistoricalEvolutionDataError("historical episode set cannot be empty")
+        if any(episode.split == "holdout" for episode in self.episodes):
+            raise HistoricalEvolutionDataError(
+                "sealed holdout episodes cannot enter population evaluation"
+            )
+        episode_ids = tuple(item.episode_id for item in self.episodes)
+        source_ids = tuple(
+            item.episode_id
+            for item in self.metadata.sources
+            if not item.sealed
+        )
+        if episode_ids != source_ids or len(set(episode_ids)) != len(episode_ids):
+            raise HistoricalEvolutionDataError(
+                "episode/source lineage order is inconsistent"
+            )
+        if (
+            any(source.sealed for source in self.metadata.sources)
+            or self.metadata.sealed_holdout_commitment_sha256
+            != self.sealed_holdout.commitment_sha256
+            or self.metadata.inventory_sha256
+            != self.sealed_holdout.inventory_sha256
+            or self.metadata.holdout_session_dates
+            != self.sealed_holdout.session_dates
+        ):
+            raise HistoricalEvolutionDataError(
+                "population dataset exposes holdout lineage or differs from its seal"
+            )
+
+
+def _decimal(value: object, *, field: str, positive: bool = False) -> Decimal:
+    if isinstance(value, (bool, float)) or not isinstance(value, (str, int)):
+        raise HistoricalEvolutionDataError(
+            f"{field} must be an exact decimal string or integer"
+        )
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise HistoricalEvolutionDataError(f"{field} is not a decimal") from exc
+    if not result.is_finite() or (positive and result <= 0):
+        raise HistoricalEvolutionDataError(f"{field} is outside its finite bound")
+    return result
+
+
+def _timestamp(value: object, *, field: str) -> datetime:
+    if not isinstance(value, str):
+        raise HistoricalEvolutionDataError(f"{field} must be an ISO-8601 string")
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        result = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise HistoricalEvolutionDataError(f"{field} is not ISO-8601") from exc
+    if result.tzinfo is None:
+        raise HistoricalEvolutionDataError(f"{field} must include an offset")
+    return result.astimezone(UTC)
+
+
+def _source_hash(payload: Mapping[str, object], *, field: str) -> str:
+    value = payload.get(field)
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+        raise HistoricalEvolutionDataError(f"{field} must be a lowercase SHA-256")
+    return value
+
+
+def _binary64(value: Decimal) -> float:
+    """Apply the frozen, explicit decimal-to-binary64 conversion contract."""
+
+    return float(value)
+
+
+def _episode_from_fixture(
+    verified: VerifiedFixture,
+    *,
+    split: SplitName,
+) -> tuple[Episode, HistoricalEpisodeSource]:
+    loaded: LoadedReplay = load_replay_fixture(verified.path)
+    if loaded.fixture_sha256 != verified.fixture_sha256:
+        raise HistoricalEvolutionDataError(
+            "loaded fixture bytes differ from verified inventory"
+        )
+    if loaded.engine.expected_feed is not Feed.IEX or any(
+        event.feed is not Feed.IEX for event in loaded.events
+    ):
+        raise HistoricalEvolutionDataError("historical evolution accepts IEX only")
+    event_ids = tuple(event.event_id for event in loaded.events)
+    if len(event_ids) != len(set(event_ids)):
+        raise HistoricalEvolutionDataError("fixture event IDs are duplicated")
+    available = tuple(event.available_at for event in loaded.events)
+    if available != tuple(sorted(available)):
+        raise HistoricalEvolutionDataError(
+            "fixture events are not causally chronological"
+        )
+
+    try:
+        session = loaded.engine.strategy.calendar.require_session(
+            verified.session_date
+        )
+    except Exception as exc:
+        raise HistoricalEvolutionDataError(
+            "fixture lacks its verified completed official session"
+        ) from exc
+    if any(
+        event.session_id != verified.session_date.isoformat()
+        for event in loaded.events
+    ):
+        raise HistoricalEvolutionDataError(
+            "fixture events differ from the verified session date"
+        )
+
+    bar_events = tuple(
+        event for event in loaded.events if event.event_type == "bar"
+    )
+    expected_count = int(
+        (session.close_utc - session.open_utc).total_seconds()
+        // _ONE_MINUTE.total_seconds()
+    )
+    if len(bar_events) != expected_count:
+        raise HistoricalEvolutionDataError(
+            "historical bars do not cover the complete official session"
+        )
+
+    bars: list[Bar] = []
+    source_hashes: list[str] = []
+    origins: set[BarOrigin] = set()
+    expected_start = session.open_utc
+    prior_available: datetime | None = None
+    for index, event in enumerate(bar_events):
+        if event.symbol != verified.symbol:
+            raise HistoricalEvolutionDataError(
+                "historical bar symbol differs from verified inventory"
+            )
+        payload = event.payload
+        start = _timestamp(payload.get("start_at"), field=f"bars[{index}].start_at")
+        end = _timestamp(payload.get("end_at"), field=f"bars[{index}].end_at")
+        if (
+            start != expected_start
+            or end - start != _ONE_MINUTE
+            or end > session.close_utc
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical bars contain a gap, overlap, or invalid interval"
+            )
+        if event.available_at < end or (
+            prior_available is not None and event.available_at <= prior_available
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical bar availability is noncausal or duplicated"
+            )
+        if (
+            payload.get("availability_assumption_version")
+            != AVAILABILITY_ASSUMPTION_VERSION
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical bar availability assumption is not verified"
+            )
+        raw_origin = payload.get("bar_origin")
+        if raw_origin is None:
+            origin: BarOrigin = "legacy_observed"
+        elif raw_origin == "observed":
+            origin = "observed"
+        else:
+            raise HistoricalEvolutionDataError(
+                "imputed or unknown historical bars are forbidden"
+            )
+        origins.add(origin)
+
+        volume_decimal = _decimal(
+            payload.get("volume"),
+            field=f"bars[{index}].volume",
+        )
+        if volume_decimal < 0 or volume_decimal != volume_decimal.to_integral_value():
+            raise HistoricalEvolutionDataError(
+                "historical bar volume must be a non-negative integer"
+            )
+        source_hashes.append(
+            _source_hash(
+                payload,
+                field="source_record_sha256",
+            )
+        )
+        bars.append(
+            Bar(
+                observed_at_utc=event.available_at,
+                open=_binary64(
+                    _decimal(
+                        payload.get("open"),
+                        field=f"bars[{index}].open",
+                        positive=True,
+                    )
+                ),
+                high=_binary64(
+                    _decimal(
+                        payload.get("high"),
+                        field=f"bars[{index}].high",
+                        positive=True,
+                    )
+                ),
+                low=_binary64(
+                    _decimal(
+                        payload.get("low"),
+                        field=f"bars[{index}].low",
+                        positive=True,
+                    )
+                ),
+                close=_binary64(
+                    _decimal(
+                        payload.get("close"),
+                        field=f"bars[{index}].close",
+                        positive=True,
+                    )
+                ),
+                volume=int(volume_decimal),
+            )
+        )
+        expected_start = end
+        prior_available = event.available_at
+
+    if expected_start != session.close_utc:
+        raise HistoricalEvolutionDataError(
+            "historical bars end before the official session close"
+        )
+    if len(source_hashes) != len(set(source_hashes)):
+        raise HistoricalEvolutionDataError(
+            "historical source bar hashes are duplicated"
+        )
+    if len(origins) != 1:
+        raise HistoricalEvolutionDataError(
+            "legacy and scalable bar-origin contracts cannot be mixed"
+        )
+    origin = next(iter(origins))
+    episode_id = (
+        f"hist-{verified.session_date.isoformat()}-"
+        f"{verified.symbol.lower()}-{verified.fixture_sha256[:12]}"
+    )
+    episode = Episode(episode_id=episode_id, split=split, bars=tuple(bars))
+    source = HistoricalEpisodeSource(
+        episode_id=episode_id,
+        split=split,
+        session_date=verified.session_date,
+        symbol=verified.symbol,
+        fixture_path=verified.path,
+        fixture_sha256=verified.fixture_sha256,
+        capture_manifest_path=verified.manifest_path,
+        capture_manifest_sha256=verified.manifest_sha256,
+        source_bar_record_sha256s=tuple(source_hashes),
+        episode_sha256=episode.episode_sha256,
+        first_available_at_utc=verified.first_available_at_utc,
+        last_available_at_utc=verified.last_available_at_utc,
+        bar_origin=origin,
+        sealed=split == "holdout",
+    )
+    return episode, source
+
+
+def _mapping(value: object, *, field: str) -> Mapping[str, object]:
+    if not isinstance(value, dict):
+        raise HistoricalEvolutionDataError(f"{field} must be a JSON object")
+    return value
+
+
+def _contract_fingerprints(
+    verified: VerifiedFixture,
+) -> HistoricalContractFingerprints:
+    raw = verified.manifest_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != verified.manifest_sha256:
+        raise HistoricalEvolutionDataError(
+            "capture manifest changed after inventory verification"
+        )
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise HistoricalEvolutionDataError(
+            "verified capture manifest is no longer strict JSON"
+        ) from exc
+    root = _mapping(document, field="capture manifest")
+    provider = _mapping(root.get("provider"), field="capture provider")
+    fixture = _mapping(root.get("fixture"), field="capture fixture")
+    availability = _mapping(
+        root.get("availability_assumption"),
+        field="availability contract",
+    )
+    feature = _mapping(
+        root.get("feature_derivation"),
+        field="feature contract",
+    )
+    calendar = _mapping(root.get("calendar"), field="calendar contract")
+    transport = root.get("capture_transport")
+    if transport is None:
+        implementation = {
+            "mode": "legacy_historical_capture",
+            "capture_schema_version": root.get("capture_schema_version"),
+        }
+    else:
+        transport_mapping = _mapping(
+            transport,
+            field="capture implementation",
+        )
+        implementation = {
+            "mode": transport_mapping.get("mode"),
+            "implementation_sha256": transport_mapping.get(
+                "implementation_sha256"
+            ),
+        }
+    return HistoricalContractFingerprints(
+        capture_contract_sha256=content_sha256(
+            {
+                "schema_version": root.get("schema_version"),
+                "capture_schema_version": root.get("capture_schema_version"),
+                "artifact_type": root.get("artifact_type"),
+                "classification": root.get("classification"),
+                "provider_name": provider.get("name"),
+                "http_methods": provider.get("http_methods"),
+                "bar_adjustment": provider.get("bar_adjustment"),
+                "fixture_schema_version": fixture.get("schema_version"),
+                "model_id": fixture.get("model_id"),
+            }
+        ),
+        availability_contract_sha256=content_sha256(availability),
+        feature_contract_sha256=content_sha256(feature),
+        calendar_contract_sha256=content_sha256(
+            {
+                "calendar_name": calendar.get("calendar_name"),
+                "calendar_version": calendar.get("calendar_version"),
+                "source": calendar.get("source"),
+            }
+        ),
+        implementation_contract_sha256=content_sha256(implementation),
+    )
+
+
+def _bar_record_hash_sequence_digest(verified: VerifiedFixture) -> str:
+    raw = verified.manifest_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != verified.manifest_sha256:
+        raise HistoricalEvolutionDataError(
+            "capture manifest changed after inventory verification"
+        )
+    try:
+        root = _mapping(
+            json.loads(raw.decode("utf-8")),
+            field="capture manifest",
+        )
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise HistoricalEvolutionDataError(
+            "verified capture manifest is no longer strict JSON"
+        ) from exc
+    source_events = _mapping(
+        root.get("source_events"),
+        field="source events",
+    )
+    bars = _mapping(source_events.get("bars"), field="source bars")
+    digest = bars.get("record_hashes_sha256")
+    if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+        raise HistoricalEvolutionDataError(
+            "source bar hash-sequence digest is invalid"
+        )
+    return digest
+
+
+def _automatic_split_by_date(
+    inventory: FixtureInventory,
+) -> tuple[
+    tuple[date, ...],
+    tuple[date, ...],
+    tuple[date, ...],
+    tuple[date, ...],
+    tuple[date, ...],
+    Mapping[date, SplitName],
+    Mapping[date, PartitionRole],
+    tuple[HistoricalDateBlock, ...],
+    HistoricalContractFingerprints,
+]:
+    by_date: dict[date, list[VerifiedFixture]] = {}
+    fingerprints: set[HistoricalContractFingerprints] = set()
+    for fixture in inventory.fixtures:
+        by_date.setdefault(fixture.session_date, []).append(fixture)
+        fingerprints.add(_contract_fingerprints(fixture))
+    session_dates = tuple(sorted(by_date))
+    if len(session_dates) < MINIMUM_COMPLETE_DATE_BLOCKS:
+        raise HistoricalEvolutionDataError(
+            "RESEARCH_BLOCKED: minimum complete date-block evidence is unavailable"
+        )
+    if len(fingerprints) != 1:
+        raise HistoricalEvolutionDataError(
+            "RESEARCH_BLOCKED: historical capture contracts are not homogeneous"
+        )
+    for session_date, fixtures in by_date.items():
+        symbols = tuple(sorted(item.symbol for item in fixtures))
+        if symbols != REQUIRED_SYMBOLS or len(fixtures) != len(REQUIRED_SYMBOLS):
+            raise HistoricalEvolutionDataError(
+                "RESEARCH_BLOCKED: incomplete fixed-universe date block "
+                f"{session_date.isoformat()}"
+            )
+
+    train_end = len(session_dates) * 60 // 100
+    validation_end = len(session_dates) * 80 // 100
+    raw_train = session_dates[:train_end]
+    raw_validation = session_dates[train_end:validation_end]
+    raw_holdout = session_dates[validation_end:]
+    if not raw_train or not raw_validation or not raw_holdout:
+        raise HistoricalEvolutionDataError(
+            "RESEARCH_BLOCKED: fixed floor boundaries produced an empty partition"
+        )
+    train = raw_train[:-1]
+    purge = raw_train[-1:]
+    validation = raw_validation
+    embargo = raw_holdout[:1]
+    holdout = raw_holdout[1:]
+    if (
+        len(train) < MINIMUM_TRAIN_DATE_BLOCKS
+        or len(validation) < MINIMUM_VALIDATION_DATE_BLOCKS
+        or len(holdout) < MINIMUM_HOLDOUT_DATE_BLOCKS
+        or len(purge) != 1
+        or len(embargo) != 1
+    ):
+        raise HistoricalEvolutionDataError(
+            "RESEARCH_BLOCKED: fixed split, purge, embargo, or minimum evidence failed"
+        )
+
+    assignments: dict[date, SplitName] = {}
+    assignments.update((value, "train") for value in train)
+    assignments.update((value, "validation") for value in validation)
+    assignments.update((value, "holdout") for value in holdout)
+    roles: dict[date, PartitionRole] = dict(assignments)
+    roles.update((value, "purge") for value in purge)
+    roles.update((value, "embargo") for value in embargo)
+    date_blocks: list[HistoricalDateBlock] = []
+    for session_date in session_dates:
+        fixtures = sorted(by_date[session_date], key=lambda item: item.symbol)
+        date_blocks.append(
+            HistoricalDateBlock(
+                session_date=session_date,
+                role=roles[session_date],
+                symbols=tuple(item.symbol for item in fixtures),
+                fixture_sha256s=tuple(
+                    item.fixture_sha256 for item in fixtures
+                ),
+                capture_manifest_sha256s=tuple(
+                    item.manifest_sha256 for item in fixtures
+                ),
+                source_bar_record_hashes_sha256s=tuple(
+                    _bar_record_hash_sequence_digest(item)
+                    for item in fixtures
+                ),
+            )
+        )
+    return (
+        train,
+        purge,
+        validation,
+        embargo,
+        holdout,
+        assignments,
+        roles,
+        tuple(date_blocks),
+        next(iter(fingerprints)),
+    )
+
+
+def _sealed_holdout_from_inventory(
+    inventory: FixtureInventory,
+    holdout_dates: tuple[date, ...],
+) -> SealedHistoricalHoldout:
+    """Commit to holdout sources without constructing Episodes or Bars."""
+
+    if (
+        not holdout_dates
+        or holdout_dates != tuple(sorted(set(holdout_dates)))
+    ):
+        raise HistoricalEvolutionDataError(
+            "sealed holdout dates must be nonempty, sorted, and unique"
+        )
+    holdout_date_set = set(holdout_dates)
+    verified = tuple(
+        sorted(
+            (
+                item
+                for item in inventory.fixtures
+                if item.session_date in holdout_date_set
+            ),
+            key=lambda item: (
+                item.session_date,
+                item.symbol,
+                item.fixture_sha256,
+                item.manifest_sha256,
+            ),
+        )
+    )
+    expected_count = len(holdout_dates) * len(REQUIRED_SYMBOLS)
+    if len(verified) != expected_count:
+        raise HistoricalEvolutionDataError(
+            "sealed holdout fixed-universe source set is incomplete"
+        )
+    expected_keys = tuple(
+        (session_date, symbol)
+        for session_date in holdout_dates
+        for symbol in REQUIRED_SYMBOLS
+    )
+    if tuple(item.key for item in verified) != expected_keys:
+        raise HistoricalEvolutionDataError(
+            "sealed holdout source order differs from the fixed universe"
+        )
+
+    episode_ids = tuple(
+        f"hist-{item.session_date.isoformat()}-"
+        f"{item.symbol.lower()}-{item.fixture_sha256[:12]}"
+        for item in verified
+    )
+    episode_source_commitments = tuple(
+        content_sha256(
+            {
+                "schema_version": "sealed_episode_source_commitment_v1",
+                "episode_id": episode_id,
+                "session_date": item.session_date.isoformat(),
+                "symbol": item.symbol,
+                "fixture_sha256": item.fixture_sha256,
+                "capture_manifest_sha256": item.manifest_sha256,
+            }
+        )
+        for episode_id, item in zip(episode_ids, verified)
+    )
+    payload = {
+        "state": "SEALED_UNTIL_EXPERIMENT_CLOSE",
+        "inventory_sha256": inventory.inventory_sha256,
+        "split_policy_version": HISTORICAL_SPLIT_POLICY_VERSION,
+        "session_dates": [value.isoformat() for value in holdout_dates],
+        "episode_ids": list(episode_ids),
+        "episode_sha256s": list(episode_source_commitments),
+        "fixture_sha256s": [item.fixture_sha256 for item in verified],
+        "capture_manifest_sha256s": [
+            item.manifest_sha256 for item in verified
+        ],
+    }
+    return SealedHistoricalHoldout(
+        inventory_sha256=inventory.inventory_sha256,
+        split_policy_version=HISTORICAL_SPLIT_POLICY_VERSION,
+        session_dates=holdout_dates,
+        episode_ids=episode_ids,
+        episode_sha256s=episode_source_commitments,
+        fixture_sha256s=tuple(item.fixture_sha256 for item in verified),
+        capture_manifest_sha256s=tuple(
+            item.manifest_sha256 for item in verified
+        ),
+        commitment_sha256=content_sha256(payload),
+    )
+
+
+def load_verified_historical_episodes(
+    fixture_root: Path,
+    *,
+    as_of_utc: datetime,
+) -> HistoricalEpisodeSet:
+    """Load completed immutable IEX capture pairs into leakage-free episodes."""
+
+    if not isinstance(as_of_utc, datetime) or as_of_utc.tzinfo is None:
+        raise HistoricalEvolutionDataError("as_of_utc must be timezone-aware")
+    cutoff = as_of_utc.astimezone(UTC)
+    try:
+        inventory = discover_completed_iex_fixtures(
+            fixture_root,
+            as_of_utc=cutoff,
+        )
+    except (AutomatedResearchError, OSError, ReplayError, ValueError) as exc:
+        raise HistoricalEvolutionDataError(
+            "historical fixture/manifest verification failed"
+        ) from exc
+    if not inventory.fixtures:
+        raise HistoricalEvolutionDataError(
+            "no completed verified IEX fixture/manifest pairs are available"
+        )
+    (
+        train_dates,
+        purge_dates,
+        validation_dates,
+        embargo_dates,
+        holdout_dates,
+        assignments,
+        roles,
+        date_blocks,
+        contract_fingerprints,
+    ) = _automatic_split_by_date(
+        inventory,
+    )
+
+    episodes: list[Episode] = []
+    sources: list[HistoricalEpisodeSource] = []
+    try:
+        ordered = sorted(
+            inventory.fixtures,
+            key=lambda item: (
+                item.session_date,
+                item.symbol,
+                item.fixture_sha256,
+            ),
+        )
+        for verified in ordered:
+            role = roles[verified.session_date]
+            if role in ("purge", "embargo", "holdout"):
+                continue
+            selected_split = assignments[verified.session_date]
+            episode, source = _episode_from_fixture(
+                verified,
+                split=selected_split,
+            )
+            episodes.append(episode)
+            sources.append(source)
+    except (OSError, ReplayError, ValueError) as exc:
+        if isinstance(exc, HistoricalEvolutionDataError):
+            raise
+        raise HistoricalEvolutionDataError(
+            "verified historical fixture could not become an episode"
+        ) from exc
+
+    sealed_holdout = _sealed_holdout_from_inventory(
+        inventory,
+        holdout_dates,
+    )
+    metadata_arguments: dict[str, object] = {
+        "schema_version": "historical_evolution_dataset_manifest_v1",
+        "as_of_utc": cutoff.isoformat().replace("+00:00", "Z"),
+        "inventory_sha256": inventory.inventory_sha256,
+        "strategy_contract_sha256": inventory.strategy_contract_sha256,
+        "sealed_holdout_commitment_sha256": (
+            sealed_holdout.commitment_sha256
+        ),
+        "split_policy_version": HISTORICAL_SPLIT_POLICY_VERSION,
+        "split_boundary_contract": {
+            "train_end_index": "floor(unique_date_count*60/100)",
+            "validation_end_index": "floor(unique_date_count*80/100)",
+            "boundary_movement": "FORBIDDEN",
+            "purge_date_blocks": 1,
+            "embargo_date_blocks": 1,
+            "minimum_complete_date_blocks": MINIMUM_COMPLETE_DATE_BLOCKS,
+            "minimum_train_date_blocks": MINIMUM_TRAIN_DATE_BLOCKS,
+            "minimum_validation_date_blocks": MINIMUM_VALIDATION_DATE_BLOCKS,
+            "minimum_holdout_date_blocks": MINIMUM_HOLDOUT_DATE_BLOCKS,
+        },
+        "contract_fingerprints": contract_fingerprints.to_payload(),
+        "date_blocks": [block.to_payload() for block in date_blocks],
+        "train_session_dates": [value.isoformat() for value in train_dates],
+        "purge_session_dates": [value.isoformat() for value in purge_dates],
+        "validation_session_dates": [
+            value.isoformat() for value in validation_dates
+        ],
+        "embargo_session_dates": [
+            value.isoformat() for value in embargo_dates
+        ],
+        "holdout_session_dates": [value.isoformat() for value in holdout_dates],
+        "sources": [source.to_manifest_payload() for source in sources],
+        "numeric_conversion_contract": NUMERIC_CONVERSION_CONTRACT,
+        "evidence_classification": (
+            "HISTORICAL_RECONSTRUCTION_ONLY_NO_EDGE_CLAIM"
+        ),
+        "adaptive_authority": "SHADOW_ONLY",
+        "automatic_promotion": False,
+        "broker_clients_constructed": 0,
+        "orders_submitted": 0,
+        "runtime_source_authority": "NONE",
+    }
+    metadata = HistoricalEpisodeMetadata(
+        as_of_utc=cutoff,
+        inventory_sha256=inventory.inventory_sha256,
+        strategy_contract_sha256=inventory.strategy_contract_sha256,
+        dataset_manifest_sha256=content_sha256(metadata_arguments),
+        sealed_holdout_commitment_sha256=sealed_holdout.commitment_sha256,
+        split_policy_version=HISTORICAL_SPLIT_POLICY_VERSION,
+        contract_fingerprints=contract_fingerprints,
+        date_blocks=date_blocks,
+        train_session_dates=train_dates,
+        purge_session_dates=purge_dates,
+        validation_session_dates=validation_dates,
+        embargo_session_dates=embargo_dates,
+        holdout_session_dates=holdout_dates,
+        sources=tuple(sources),
+    )
+    return HistoricalEpisodeSet(
+        tuple(episodes),
+        metadata,
+        sealed_holdout,
+    )
+
+
+__all__ = [
+    "HISTORICAL_SPLIT_POLICY_VERSION",
+    "HistoricalContractFingerprints",
+    "HistoricalDateBlock",
+    "HistoricalEpisodeMetadata",
+    "HistoricalEpisodeSet",
+    "HistoricalEpisodeSource",
+    "HistoricalEvolutionDataError",
+    "NUMERIC_CONVERSION_CONTRACT",
+    "SealedHistoricalHoldout",
+    "load_verified_historical_episodes",
+]
