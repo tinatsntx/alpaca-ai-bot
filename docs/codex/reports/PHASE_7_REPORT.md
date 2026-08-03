@@ -274,6 +274,144 @@ untouched.
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are
 untouched.
 
+## 2026-08-03 — Causal post-fetch market-data timestamp repair (r9)
+
+### Status
+
+**COMPLETE IN ISOLATED LOCAL MAIN — NOT YET INTEGRATED OR ACTIVATED**
+
+Base revision: `7a97df9` (`codex(phase-7): schedule brokerless evolution campaigns`).
+
+The live incident was reproduced from read-only evidence in the operational checkout. Every
+watchdog tick stopped before stack construction with `DataIntegrityError` at
+`BEFORE_STACK_FACTORY_INVOCATION`; broker construction and mutation counts remained zero. The
+engine captured its decision time before issuing the bounded REST reads, while the REST adapter
+correctly stamped each bar at response receipt a few milliseconds later. The normalizer then
+compared those post-fetch availability stamps to the stale pre-request timestamp and rejected
+valid bars as future data. The worker consequently never reached strategy scanning.
+
+The repair computes a causal observation time after each fetch and uses it for bar normalization,
+universe evaluation, candidate locking, and evidence. It does not backdate availability and does
+not admit an event before its availability stamp. The frozen 30-minute opening range, five-minute
+expiry, one-candidate-per-symbol/session rule, candidate replacement prohibition, V1R2 thresholds,
+risk policy, and executor are unchanged. Expired candidates are not backfilled.
+
+### Source-binding decision
+
+The additive r9 amendment is:
+
+- path: `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260803_r9.json`
+- canonical content SHA-256: `2b14fb55be6d98bbe9d6ea1e41faad779b7cc13a9011a53b83e3a75ec8242634`
+- manifest byte SHA-256: `c0cf3519cb267665559ce6dac3e4962e394fab5de583cb7c25d19c70b01a0a4d`
+- approval origin: `HUMAN_AUTHORIZED_CAUSAL_POST_FETCH_TIMESTAMP_REPAIR`
+- execution authority expanded: `false`
+- live money execution: `STRUCTURALLY_FORBIDDEN`
+
+R9 truthfully binds the effective bytes for `autonomous_session.py`, `autonomy_runtime.py`,
+`production_session_market_data.py`, and the previously source-bound
+`tests/test_autonomous_session.py`. Its predecessor is immutable r8; the full r1-r9 predecessor,
+successor, content-address, effective-byte, and resealed-tamper chain is checked at runtime.
+
+### Touched paths
+
+- `alpaca_bot/autonomous_session.py`
+- `alpaca_bot/autonomy_runtime.py`
+- `alpaca_bot/production_session_market_data.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260803_r9.json`
+- `tests/test_autonomous_session.py`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_production_session_market_data.py`
+- `tests/test_repository_preflight.py`
+- `tools/repository_preflight.py`
+- `docs/codex/reports/PHASE_7_REPORT.md`
+
+### Verification
+
+Focused market-data, session, source-binding, and repository-preflight suite:
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python -m unittest tests.test_production_session_market_data tests.test_autonomous_session tests.test_autonomy_runtime tests.test_repository_preflight
+Ran 123 tests in 10.792s
+OK
+```
+
+Complete offline suite:
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python tools\offline_test_runner.py
+Ran 1351 tests in 539.091s
+OK (skipped=7)
+```
+
+Coverage regression gate (fresh complete instrumented run after the first wrapper attempt reached
+its 904-second tool timeout without returning a test result):
+
+```text
+$env:AAB4_CI_OFFLINE='true'; python tools\coverage_gate.py
+Ran 1351 tests in 1234.872s
+OK (skipped=7)
+COV000 coverage gate passed: overall 80.80%
+```
+
+Remaining universal gates:
+
+```text
+python -m alpaca_bot.static_guard
+STATIC_GUARD_PASSED
+
+python -m ruff check alpaca_bot tests tools
+All checks passed!
+
+python -m pyright
+0 errors, 0 warnings, 0 informations
+
+python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
+"determinism_verified": true
+"network_calls": 0
+"result_sha256": "171373f9cd517b5fd23046e55e82efb230d01add594d3737a4be52975474da03"
+"status": "PASSED"
+
+python -m compileall -q alpaca_bot tests
+PASSED (no output)
+
+python tools\repository_preflight.py --root . --json
+"findings": []
+"secret_values_included": false
+"status": "PASSED"
+
+python tools\check_lock_consistency.py --root .
+FULL_RUNTIME_DEPENDENCY_LOCK_CONSISTENT
+
+python -m pip check
+No broken requirements found.
+```
+
+The delayed-response regression advances a fake clock by 250 milliseconds between request and
+REST response, stamps bars at response receipt, and proves the bars normalize and the strategy
+scan executes at the causal post-fetch time. The universe regression asserts one SPY signal, four
+immutable scan-evidence hashes, zero broker constructions, and zero broker orders.
+
+### Deviations and integration follow-up
+
+The operational checkout and its runtime evidence were inspected read-only to diagnose the
+active incident; they were not modified. This isolated implementation was not pushed, copied into
+the operational checkout, or activated because integration remains reserved for the orchestrator
+under `MASTER_BRIEF.md`. After integration, one fresh paper-only watchdog tick must prove that the
+session worker reaches normal strategy evaluation without `DataIntegrityError`; no expired signal
+may be backfilled. No Alpaca paper lifecycle is required merely to prove this pre-broker data-path
+repair.
+
+### Safety attestation
+
+The repair creates no broker client during scanning and submitted, canceled, replaced, or mutated
+zero orders or positions during verification. Paper-only routing, long-only behavior, owned-intent
+mutation boundaries, regular-hours constraints, candidate expiry, duplicate suppression, and all
+risk limits remain unchanged. No live mode, live endpoint, endpoint override, account-wide cancel,
+account-wide liquidation, new broker construction site, strategy parameter, or promotion authority
+was added. `.env`, `x application.txt`, credential values, and private runtime content were neither
+copied nor included in the patch. `ADAPTIVE CHAMPION: NO_TRADE`, `STRATEGY EDGE: NO_EDGE_CLAIM`,
+and `LIVE-MONEY EXECUTION: FORBIDDEN` remain in force.
+
 ## Task D — scheduled off-hours evolution
 
 Status: **COMPLETE** in the isolated clone. Task D was implemented after the separately

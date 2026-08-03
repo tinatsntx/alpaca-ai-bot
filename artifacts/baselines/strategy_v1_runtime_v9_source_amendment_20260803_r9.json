@@ -1,0 +1,144 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v9",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260803-r9",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approved_at_utc": "2026-08-03T15:41:17.1990096Z",
+  "approval_origin": "HUMAN_AUTHORIZED_CAUSAL_POST_FETCH_TIMESTAMP_REPAIR",
+  "reason": "REPAIR_CAUSAL_POST_FETCH_BAR_AVAILABILITY_TIMESTAMP_ORDERING",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r8.json",
+    "manifest_byte_sha256": "fbcb62b6aef1a44aa1b02aa81a938f3e6e34b3721133d6f080b8ed07a2f5efcc",
+    "content_sha256": "eb7e4fbbc758ba8cd75e066ed66af6c209e6e320b411ddc6af2a7e8b28a86e36"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "registered_strategy_successor": {
+    "path": "artifacts/research/strategy_specification_v1r2_manifest-a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json",
+    "manifest_byte_sha256": "ef91e39b7511dd959672386919ed2fbc1195bad5b3ec885be9ac5c1593e6be7e",
+    "specification_sha256": "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef",
+    "ledger_record_sha256": "4f91d70a04fbf5a40b9f07cf4ca597410dc310a3b4fd1ae6b418a4b1098d80d7"
+  },
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_LOCAL_REGRESSION",
+    "strategy_runtime_behavior_revalidated": true,
+    "paper_execution_revalidated": false,
+    "post_fetch_timestamp_regression_tested": true,
+    "scan_broker_construction_zero_tested": true,
+    "offline_network_free": true
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "REGISTERED_V1R2_DAY_AND_REGISTERED_SWING_V1_OWNER_SCOPED_PAPER_ONLY",
+    "strategy_parameters_changed": false,
+    "day_risk_policy_changed": false,
+    "swing_risk_policy_changed": false,
+    "sizing_implementation_changed": false,
+    "market_data_normalization_changed": true,
+    "causal_timestamp_semantics_changed": true,
+    "recovery_composition_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "swing_execution_authority": "REGISTERED_PAPER_ONLY",
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "causal_timestamp_contract": {
+    "request_timestamp_precedes_fetch": true,
+    "response_receipt_time_is_causal": true,
+    "bar_availability_not_before_receipt": true,
+    "strategy_uses_post_fetch_observation": true,
+    "candidate_expiry_unchanged": true,
+    "candidate_replacement_forbidden": true,
+    "broker_construction_during_scan": 0
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/autonomous_session.py",
+      "prior_length_bytes": 157978,
+      "prior_sha256": "62c007d9bdfb811d7733f3523f95ad78bce95bb95dbfc1c4eb0d82af5c3173b6",
+      "effective_length_bytes": 158163,
+      "effective_sha256": "175f0f0c8d7b7012cff14552d61e4025408c03f1843a58d4578ebc6b01ec66f1",
+      "scope": "HUMAN_AUTHORIZED_CAUSAL_TIMESTAMP_REPAIR_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_autonomous_session.py",
+      "prior_length_bytes": 84915,
+      "prior_sha256": "1d5a6c218d9ce12b52a12ae1f291640b73d16deee3799ce301d2103cda92b031",
+      "effective_length_bytes": 86571,
+      "effective_sha256": "ef5b222b0ba1043cbd05767313393b9defaeb94e141970331333920ece4c28d4",
+      "scope": "HUMAN_AUTHORIZED_CAUSAL_TIMESTAMP_REPAIR_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 266817,
+      "prior_sha256": "55086cc42d1e6b82f93713b74de1170fb8b90d97ab065a443f11d62c863b316e",
+      "effective_length_bytes": 279813,
+      "effective_sha256": "e19f532ab691b493ddf00836c8795081c8893680ad7120a715bb135494152b5c",
+      "scope": "HUMAN_AUTHORIZED_CAUSAL_TIMESTAMP_REPAIR_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/production_session_market_data.py",
+      "prior_length_bytes": 42269,
+      "prior_sha256": "71bdc959ecf200cd86a1121997b1cb3f7a4d77ed23da097f5062fac344d4ab8e",
+      "effective_length_bytes": 42712,
+      "effective_sha256": "998a559bf8f3a118775593da00c76f334b0227b14023893814868f42b9c3bd97",
+      "scope": "HUMAN_AUTHORIZED_CAUSAL_TIMESTAMP_REPAIR_PAPER_ONLY"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "known_limitations": [
+    "THE_INHERITED_PAPER_EXECUTION_RECORD WAS_NOT_REVALIDATED_BY_THIS_AMENDMENT",
+    "THE_REPAIR_CORRECTS_TIMESTAMP_ORDERING_BUT DOES_NOT_BACKFILL_EXPIRED_CANDIDATES",
+    "STRATEGY_PARAMETERS_AND_CANDIDATE_EXPIRY_ARE_UNCHANGED",
+    "THE_ADAPTIVE_CHAMPION_REMAINS_NO_TRADE",
+    "STRATEGY_EDGE_REMAINS_NO_EDGE_CLAIM",
+    "LIVE_MONEY_EXECUTION_REMAINS_STRUCTURALLY_FORBIDDEN"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "2b14fb55be6d98bbe9d6ea1e41faad779b7cc13a9011a53b83e3a75ec8242634",
+    "content_address": "sha256:2b14fb55be6d98bbe9d6ea1e41faad779b7cc13a9011a53b83e3a75ec8242634"
+  }
+}

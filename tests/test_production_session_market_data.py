@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import threading
 import unittest
@@ -144,6 +145,8 @@ class FakeRestSessionSource:
         self.bar_calls = 0
         self.quote_calls = 0
         self.bars_value: tuple[MarketBar, ...] | None = None
+        self.bar_fetch_latency = timedelta(0)
+        self.stamp_availability_at_fetch = False
         self.calendar_value = OfficialSessionCalendar(
             (SESSION,),
             covered_dates=(SESSION_DATE,),
@@ -158,9 +161,15 @@ class FakeRestSessionSource:
 
     def closed_bars(self, symbol: str, **_kwargs: Any) -> tuple[MarketBar, ...]:
         self.bar_calls += 1
+        if self.bar_fetch_latency:
+            self.clock.advance(self.bar_fetch_latency)
         if self.bars_value is not None:
-            return self.bars_value
-        return (make_bar(0, symbol), make_bar(1, symbol))
+            bars = self.bars_value
+        else:
+            bars = (make_bar(0, symbol), make_bar(1, symbol))
+        if self.stamp_availability_at_fetch:
+            bars = tuple(replace(bar, available_at=self.clock()) for bar in bars)
+        return bars
 
     def latest_quote(self, symbol: str, **_kwargs: Any) -> MarketQuote:
         self.quote_calls += 1
@@ -310,6 +319,29 @@ def make_coordinator(
 
 
 class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
+    def test_rest_bars_use_causal_post_fetch_observation_time(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
+        with TemporaryDirectory() as temporary:
+            coordinator, rest, _risk, _market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+            requested_as_of = clock()
+            rest.bar_fetch_latency = timedelta(milliseconds=250)
+            rest.stamp_availability_at_fetch = True
+
+            bars = coordinator.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=requested_as_of,
+                run_id="post_fetch_causal_clock",
+            )
+
+            self.assertEqual(1, len(bars))
+            self.assertTrue(all(bar.available_at > requested_as_of for bar in bars))
+            self.assertTrue(all(bar.available_at <= clock() for bar in bars))
+            self.assertEqual(1, rest.bar_calls)
+            coordinator.close()
+
     def test_gap_bound_failure_is_latched_for_the_symbol_session(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=14))
         with TemporaryDirectory() as temporary:
@@ -356,9 +388,9 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             )
 
             self.assertEqual(4, len(bars))
-            self.assertEqual([False, True, False, False], [
-                bar_is_imputed(bar) for bar in bars
-            ])
+            self.assertEqual(
+                [False, True, False, False], [bar_is_imputed(bar) for bar in bars]
+            )
             self.assertEqual(Feed.IEX, bars[1].feed)
             coordinator.close()
 
@@ -393,7 +425,9 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             self.assertEqual(REST_AUTHORITY, coordinator.health().decision_authority)
             coordinator.close()
 
-    def test_startup_uses_returned_policy_and_defers_stream_until_real_run_id(self) -> None:
+    def test_startup_uses_returned_policy_and_defers_stream_until_real_run_id(
+        self,
+    ) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:
             coordinator, _rest, risk, _market, streams = make_coordinator(
@@ -404,10 +438,14 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
                 SESSION, paper_standard_policy()
             )
 
-            self.assertEqual(paper_canary_policy().policy_sha256, anchor.policy.policy_sha256)
+            self.assertEqual(
+                paper_canary_policy().policy_sha256, anchor.policy.policy_sha256
+            )
             self.assertEqual([], streams.adapters)
             health = coordinator.health()
-            self.assertEqual(paper_canary_policy().policy_sha256, health.risk_policy_sha256)
+            self.assertEqual(
+                paper_canary_policy().policy_sha256, health.risk_policy_sha256
+            )
             self.assertEqual(MANIFEST_BYTE_SHA256, health.manifest_byte_sha256)
             self.assertEqual(1, risk.startup_calls)
             self.assertEqual([SESSION], risk.startup_sessions)
@@ -481,7 +519,9 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             self.assertEqual(0, risk.startup_calls)
             coordinator.close()
 
-    def test_minute_edge_stays_rest_then_transitions_to_fresh_stream_assist(self) -> None:
+    def test_minute_edge_stays_rest_then_transitions_to_fresh_stream_assist(
+        self,
+    ) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:
             coordinator, rest, _risk, market, streams = make_coordinator(
@@ -583,7 +623,9 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             )
             coordinator.close()
 
-    def test_universe_order_normalizes_to_sealed_binding_deterministically(self) -> None:
+    def test_universe_order_normalizes_to_sealed_binding_deterministically(
+        self,
+    ) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as first_root, TemporaryDirectory() as second_root:
             first, *_ = make_coordinator(

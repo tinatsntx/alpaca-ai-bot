@@ -2360,7 +2360,7 @@ class ScheduledPaperSessionEngine:
                             symbol=symbol,
                             signal_event_id=selected.signal.event_id,
                             signal_created_at_utc=selected.signal.end_at,
-                            now_utc=now,
+                            now_utc=max(now, selected.evaluated_at_utc),
                         )
                         evidence_hashes.append(
                             self.evidence.append(
@@ -2395,6 +2395,7 @@ class ScheduledPaperSessionEngine:
                     as_of_utc=now,
                     run_id=record.run_id,
                 )
+                bars_observed_at = max(now, self._clock())
                 evidence_hashes.append(
                     self.evidence.append(
                         "bar_batch",
@@ -2402,7 +2403,7 @@ class ScheduledPaperSessionEngine:
                             "run_id": record.run_id,
                             "session_date": record.session_date,
                             "symbol": symbol,
-                            "observed_at_utc": now,
+                            "observed_at_utc": bars_observed_at,
                             "bars": bars,
                         },
                     )
@@ -3012,6 +3013,7 @@ class ScheduledPaperSessionEngine:
                 as_of_utc=now,
                 run_id=run_id,
             )
+            bars_observed_at = max(now, self._clock())
             hashes.append(
                 self.evidence.append(
                     "bar_batch",
@@ -3019,7 +3021,7 @@ class ScheduledPaperSessionEngine:
                         "run_id": run_id,
                         "session_date": session.session_date.isoformat(),
                         "symbol": symbol,
-                        "observed_at_utc": now,
+                        "observed_at_utc": bars_observed_at,
                         "bars": bars,
                     },
                 )
@@ -3029,7 +3031,7 @@ class ScheduledPaperSessionEngine:
             selections[symbol] = strategy.select_qualifying_signal(
                 symbol=symbol,
                 bars=bars,
-                as_of_utc=now,
+                as_of_utc=bars_observed_at,
             )
         return selections, tuple(hashes)
 

@@ -919,7 +919,9 @@ class ProductionSessionMarketDataCoordinator:
                 include_quotes_in_repairs=False,
             )
 
-            def factory(on_bar: BarCallback, _on_quote: object) -> BlockingSessionStream:
+            def factory(
+                on_bar: BarCallback, _on_quote: object
+            ) -> BlockingSessionStream:
                 return self._bar_stream_factory(on_bar)
 
             supervisor = SessionStreamSupervisor(
@@ -983,10 +985,7 @@ class ProductionSessionMarketDataCoordinator:
         as_of = require_utc(as_of_utc, "bar as_of")
         boundary = min(as_of, session.close_utc).replace(second=0, microsecond=0)
         boundary = min(boundary, session.close_utc)
-        if (
-            boundary > session.open_utc
-            and as_of < boundary + self.bar_arrival_grace
-        ):
+        if boundary > session.open_utc and as_of < boundary + self.bar_arrival_grace:
             boundary = max(session.open_utc, boundary - timedelta(minutes=1))
         return tuple(bar for bar in bars if bar.end_at <= boundary)
 
@@ -1019,12 +1018,20 @@ class ProductionSessionMarketDataCoordinator:
             prior_failure = self._gap_exclusions.get(key)
         if prior_failure is not None:
             raise prior_failure.copy_without_traceback()
+        # REST events are stamped when the response is received, after the
+        # pre-request ``as_of_utc``. Validate them at the causal post-fetch
+        # observation time so a successful bounded read is not misclassified
+        # as future data. No event is admitted before its availability stamp.
+        normalization_as_of = max(
+            require_utc(as_of_utc, "bar normalization as_of"),
+            self._now(),
+        )
         try:
             return normalize_live_closed_bars(
                 bars,
                 symbol=symbol,
                 session=session,
-                as_of_utc=as_of_utc,
+                as_of_utc=normalization_as_of,
                 expected_feed=Feed.IEX,
             ).bars
         except LiveBarGapError as exc:

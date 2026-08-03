@@ -57,6 +57,10 @@ from alpaca_bot.production_risk import ProductionPaperRiskSnapshotSource
 from alpaca_bot.reconciliation import Reconciler
 from alpaca_bot.safety import AccountEnrollmentManager, PaperArmToken, PaperSafetyGuard
 from alpaca_bot.storage import CoreStore, SQLiteLease
+from alpaca_bot.strategy import (
+    OpeningRangeMomentumStrategy,
+    registered_v1r2_config,
+)
 
 
 UTC = timezone.utc
@@ -737,6 +741,57 @@ class AutonomousSessionTests(unittest.TestCase):
             sleeper=self.clock.sleep,
         )
 
+    def test_universe_scan_uses_causal_post_fetch_timestamp(self) -> None:
+        requested_as_of = self.clock()
+        original_closed_bars = self.data.closed_bars
+
+        def delayed_closed_bars(
+            symbol: str,
+            *,
+            session: MarketSession,
+            as_of_utc: datetime,
+            run_id: str,
+        ) -> tuple[MarketBar, ...]:
+            bars = original_closed_bars(
+                symbol,
+                session=session,
+                as_of_utc=as_of_utc,
+                run_id=run_id,
+            )
+            self.clock.sleep(0.25)
+            return tuple(replace(bar, available_at=self.clock()) for bar in bars)
+
+        self.data.closed_bars = delayed_closed_bars  # type: ignore[method-assign]
+        calendar = self.data.calendar(
+            SESSION_DATE,
+            SESSION_DATE,
+            deadline_at_utc=requested_as_of + timedelta(seconds=5),
+        )
+        session = calendar.require_session(SESSION_DATE)
+        engine = self.engine()
+        strategy = OpeningRangeMomentumStrategy(
+            registered_v1r2_config(expected_feed=Feed.IEX),
+            calendar,
+        )
+
+        selections, evidence_hashes = engine._scan_universe(
+            session=session,
+            strategy=strategy,
+            run_id="post_fetch_causal_scan",
+            now=requested_as_of,
+        )
+
+        self.assertEqual(len(FROZEN_UNIVERSE), len(evidence_hashes))
+        self.assertIsNotNone(selections["SPY"].signal)
+        self.assertTrue(
+            all(
+                selection.evaluated_at_utc > requested_as_of
+                for selection in selections.values()
+            )
+        )
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual((), self.broker.list_open_orders())
+
     def completed_run_recast_as_recovery(
         self,
     ) -> tuple[ScheduledPaperSessionEngine, SessionRecord, MarketSession]:
@@ -784,9 +839,7 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual("PAPER_CANARY", profile["initial_stage"])
         self.assertEqual("PAPER_STANDARD", profile["current_stage"])
         self.assertEqual(Decimal("0.0025"), profile["risk_per_trade_pct"])
-        self.assertEqual(
-            Decimal("0.05"), profile["max_position_notional_pct"]
-        )
+        self.assertEqual(Decimal("0.05"), profile["max_position_notional_pct"])
         self.assertEqual(Decimal("0.0100"), profile["hard_daily_loss_pct"])
 
     def test_exact_standard_policy_reaches_percentage_executor_bridge(self) -> None:
@@ -821,12 +874,8 @@ class AutonomousSessionTests(unittest.TestCase):
         profile = receipt["production_paper_risk_profile"]
         self.assertEqual("PAPER_STANDARD", profile["effective_stage"])
         self.assertEqual({"$decimal": "0.0025"}, profile["risk_per_trade_pct"])
-        self.assertEqual(
-            {"$decimal": "0.10"}, profile["max_total_gross_exposure_pct"]
-        )
-        self.assertEqual(
-            {"$decimal": "0.0050"}, profile["max_total_open_risk_pct"]
-        )
+        self.assertEqual({"$decimal": "0.10"}, profile["max_total_gross_exposure_pct"])
+        self.assertEqual({"$decimal": "0.0050"}, profile["max_total_open_risk_pct"])
         self.assertEqual({"$decimal": "0.0100"}, profile["hard_daily_loss_pct"])
 
     def test_full_entry_fill_target_exit_writes_immutable_receipt(self) -> None:
@@ -938,7 +987,9 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
         self.assertEqual([], self.broker.submission_history)
 
-    def test_three_percent_drawdown_without_candidate_enters_flat_recovery(self) -> None:
+    def test_three_percent_drawdown_without_candidate_enters_flat_recovery(
+        self,
+    ) -> None:
         # Preserve the prior $100,000 high-water while making the current
         # account observation 4% lower.  A three-percent drawdown lock is not
         # an ordinary session NO_TRADE: it must enter the durable recovery
@@ -969,9 +1020,7 @@ class AutonomousSessionTests(unittest.TestCase):
         for symbol in FROZEN_UNIVERSE:
             self.data.breakouts[symbol] = None
 
-        result = self.engine(risk_policy=paper_standard_policy()).run(
-            max_iterations=1
-        )
+        result = self.engine(risk_policy=paper_standard_policy()).run(max_iterations=1)
 
         self.assertEqual(SessionStatus.SAFE_DISABLED, result.status)
         self.assertEqual("PAPER_CANARY", result.active_risk_stage)
@@ -981,7 +1030,9 @@ class AutonomousSessionTests(unittest.TestCase):
         assert record is not None
         self.assertEqual("PAPER_CANARY", record.active_risk_stage)
         self.assertEqual(paper_canary_policy().policy_sha256, record.risk_policy_sha256)
-        self.assertEqual(AutonomyState.SAFE_DISABLED_STATE, self.controller.status().state)
+        self.assertEqual(
+            AutonomyState.SAFE_DISABLED_STATE, self.controller.status().state
+        )
         self.assertEqual(0, result.broker_mutations)
         self.assertEqual(0, self.factory.count)
         self.assertEqual([], self.broker.submission_history)
@@ -1049,7 +1100,9 @@ class AutonomousSessionTests(unittest.TestCase):
         )
         self.assertEqual(1, len(entries))
         self.assertEqual(1, len(exits))
-        self.assertEqual([entries[0].intent.client_order_id], self.broker.cancel_history)
+        self.assertEqual(
+            [entries[0].intent.client_order_id], self.broker.cancel_history
+        )
         self.assertEqual(Decimal("0.05"), exits[0].intent.quantity)
         self.assertEqual(
             Decimal("0.05"),
@@ -1374,13 +1427,13 @@ class AutonomousSessionTests(unittest.TestCase):
         submissions_before = tuple(self.broker.submission_history)
         cancellations_before = tuple(self.broker.cancel_history)
         trade_update_polls_before = self.trade_updates.poll_count
-        intents_before = tuple(
-            self.factory.store.list_intents(run_id=record.run_id)
-        )
+        intents_before = tuple(self.factory.store.list_intents(run_id=record.run_id))
         self.assertTrue(intents_before)
         self.assertTrue(
-            all(item.state in {OrderState.FILLED, OrderState.CANCELED}
-                for item in intents_before)
+            all(
+                item.state in {OrderState.FILLED, OrderState.CANCELED}
+                for item in intents_before
+            )
         )
         self.assertFalse(self.factory.store.is_frozen)
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
@@ -1410,10 +1463,7 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual("COMPLETE", persisted.state)
         convergence = tuple(
             (
-                self.root
-                / "autonomy"
-                / "session_evidence"
-                / "core_cleanup_convergence"
+                self.root / "autonomy" / "session_evidence" / "core_cleanup_convergence"
             ).glob("*/*.json")
         )
         self.assertEqual(1, len(convergence))
@@ -1430,17 +1480,13 @@ class AutonomousSessionTests(unittest.TestCase):
         )
         exact_status = SimpleNamespace(
             state=AutonomyState.DETERMINISTIC_CANARY_READY,
-            last_reason_code=(
-                "PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"
-            ),
+            last_reason_code=("PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"),
             revision=54,
         )
         engine.controller = SimpleNamespace(status=lambda: exact_status)
         submissions_before = tuple(self.broker.submission_history)
         cancellations_before = tuple(self.broker.cancel_history)
-        intents_before = tuple(
-            self.factory.store.list_intents(run_id=record.run_id)
-        )
+        intents_before = tuple(self.factory.store.list_intents(run_id=record.run_id))
         self.assertTrue(
             any(
                 item.intent.purpose is OrderPurpose.ENTRY
@@ -1500,16 +1546,12 @@ class AutonomousSessionTests(unittest.TestCase):
         )
         exact_status = SimpleNamespace(
             state=AutonomyState.DETERMINISTIC_CANARY_READY,
-            last_reason_code=(
-                "PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"
-            ),
+            last_reason_code=("PRESERVED_PAPER_LIFECYCLE_AND_FRESH_STATE_VERIFIED"),
             revision=54,
         )
         engine.controller = SimpleNamespace(status=lambda: exact_status)
         original_store = self.factory.store
-        original_intents = tuple(
-            original_store.list_intents(run_id=record.run_id)
-        )
+        original_intents = tuple(original_store.list_intents(run_id=record.run_id))
         entry_index = next(
             index
             for index, item in enumerate(original_intents)
@@ -1585,9 +1627,7 @@ class AutonomousSessionTests(unittest.TestCase):
             last_reason_code="AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED",
             revision=17,
         )
-        terminal_intents = tuple(
-            self.factory.store.list_intents(run_id=record.run_id)
-        )
+        terminal_intents = tuple(self.factory.store.list_intents(run_id=record.run_id))
         self.assertTrue(terminal_intents)
 
         class StoreView:
@@ -2019,9 +2059,7 @@ class AutonomousSessionTests(unittest.TestCase):
         )
         session = calendar.session_on(SESSION_DATE)
         assert session is not None
-        record = standard_engine.sessions.ensure(
-            session, calendar.checksum, standard
-        )
+        record = standard_engine.sessions.ensure(session, calendar.checksum, standard)
         record = standard_engine.sessions.lock_candidate(
             record,
             symbol="SPY",
