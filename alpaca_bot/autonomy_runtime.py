@@ -109,8 +109,11 @@ R7_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R8_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r8.json"
 )
-SOURCE_BINDING_AMENDMENT_MANIFEST = (
+R9_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260803_r9.json"
+)
+SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r10.json"
 )
 PINNED_ROOT_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a"
@@ -159,6 +162,12 @@ PINNED_R8_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R8_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "eb7e4fbbc758ba8cd75e066ed66af6c209e6e320b411ddc6af2a7e8b28a86e36"
+)
+PINNED_R9_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "c0cf3519cb267665559ce6dac3e4962e394fab5de583cb7c25d19c70b01a0a4d"
+)
+PINNED_R9_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "2b14fb55be6d98bbe9d6ea1e41faad779b7cc13a9011a53b83e3a75ec8242634"
 )
 PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256 = (
     "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7"
@@ -257,6 +266,11 @@ SOURCE_BINDING_AMENDMENT_R9_REPLACEMENTS = (
         "file_bindings",
         "alpaca_bot/production_session_market_data.py",
     ),
+)
+SOURCE_BINDING_AMENDMENT_R10_REPLACEMENTS = (
+    ("strategy_v1", "source_bindings", "alpaca_bot/autonomous_session.py"),
+    ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+    ("runtime_v9", "file_bindings", "alpaca_bot/production_session_engine.py"),
 )
 SOURCE_BINDING_AMENDMENT_REPLACEMENTS = (
     *SOURCE_BINDING_AMENDMENT_R2_REPLACEMENTS,
@@ -2135,14 +2149,15 @@ def _load_r8_source_binding_amendment(
     )
 
 
-def _load_source_binding_amendment(
+def _load_r9_source_binding_amendment(
     *,
     repository_root: Path,
+    successor_replacements: Mapping[tuple[str, str, str], Mapping[str, object]],
 ) -> SourceBindingAmendment:
-    """Verify r1 -> ... -> r9 causal post-fetch timing lineage."""
+    """Verify additive r1 -> ... -> r9 and successor continuity."""
 
     root = Path(repository_root).resolve()
-    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    path = root.joinpath(*PurePosixPath(R9_SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
     if path.is_symlink() or not path.is_file():
         raise TrustedRuntimeError("source-binding amendment is unavailable")
     raw = path.read_bytes()
@@ -2315,20 +2330,33 @@ def _load_source_binding_amendment(
             raise TrustedRuntimeError(
                 "source-binding amendment file is unavailable or unsafe"
             ) from exc
-        if len(body) != effective_length or not secrets.compare_digest(
-            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        successor_row = successor_replacements.get(key)
+        if successor_row is None:
+            if len(body) != effective_length or not secrets.compare_digest(
+                hashlib.sha256(body).hexdigest(), str(effective_sha256)
+            ):
+                raise TrustedRuntimeError(
+                    "source-binding amendment effective file integrity did not verify"
+                )
+        elif successor_row.get(
+            "prior_length_bytes"
+        ) != effective_length or not secrets.compare_digest(
+            str(successor_row.get("prior_sha256")),
+            str(effective_sha256),
         ):
             raise TrustedRuntimeError(
-                "source-binding amendment effective file integrity did not verify"
+                "source-binding amendment successor lineage did not verify"
             )
         observed[key] = row
     if tuple(observed) != SOURCE_BINDING_AMENDMENT_R9_REPLACEMENTS:
         raise TrustedRuntimeError(
             "source-binding amendment replacement order is invalid"
         )
+    downstream_replacements = dict(successor_replacements)
+    downstream_replacements.update(observed)
     previous = _load_r8_source_binding_amendment(
         repository_root=root,
-        successor_replacements=observed,
+        successor_replacements=downstream_replacements,
     )
     predecessor_path = root.joinpath(
         *PurePosixPath(R8_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
@@ -2338,6 +2366,244 @@ def _load_source_binding_amendment(
         or previous.manifest_byte_sha256
         != PINNED_R8_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
         or previous.content_sha256 != PINNED_R8_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+    ):
+        raise TrustedRuntimeError(
+            "source-binding amendment predecessor chain did not verify"
+        )
+    merged = dict(previous.replacements)
+    for key, successor_row in observed.items():
+        ancestor = previous.replacements.get(key)
+        if ancestor is None:
+            merged[key] = successor_row
+        else:
+            merged[key] = {
+                **successor_row,
+                "prior_length_bytes": ancestor["prior_length_bytes"],
+                "prior_sha256": ancestor["prior_sha256"],
+            }
+    if tuple(merged) != SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
+        raise TrustedRuntimeError("source-binding amendment merged order is invalid")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=merged,
+        path=path,
+    )
+
+
+def _load_source_binding_amendment(
+    *,
+    repository_root: Path,
+) -> SourceBindingAmendment:
+    """Verify r1 -> ... -> r10 quote-completability lineage."""
+
+    root = Path(repository_root).resolve()
+    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("source-binding amendment is unavailable")
+    raw = path.read_bytes()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
+        raise TrustedRuntimeError("source-binding amendment size is invalid")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError("source-binding amendment is invalid JSON") from exc
+    if not isinstance(document, Mapping):
+        raise TrustedRuntimeError("source-binding amendment root is invalid")
+    integrity = document.get("integrity")
+    parents = document.get("immutable_parents")
+    predecessor = document.get("immutable_predecessor")
+    successor = document.get("registered_strategy_successor")
+    authority = document.get("authority")
+    private = document.get("private_material")
+    replacements = document.get("replacements")
+    validated_execution = document.get("validated_paper_execution")
+    verification_scope = document.get("verification_scope")
+    selection_contract = document.get("quote_completability_contract")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(parents, Mapping)
+        or not isinstance(predecessor, Mapping)
+        or not isinstance(successor, Mapping)
+        or not isinstance(authority, Mapping)
+        or not isinstance(private, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(validated_execution, Mapping)
+        or not isinstance(verification_scope, Mapping)
+        or not isinstance(selection_contract, Mapping)
+    ):
+        raise TrustedRuntimeError("source-binding amendment structure is invalid")
+    claimed = str(integrity.get("content_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    strategy_parent = parents.get("strategy_v1")
+    runtime_parent = parents.get("runtime_v9")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+        or hashlib.sha256(canonical).hexdigest() != claimed
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or document.get("schema_version")
+        != "strategy-v1-runtime-v9-source-amendment-v10"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260804-r10"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_AND_BOUNDED_RELOCK"
+        or predecessor.get("path") != R9_SOURCE_BINDING_AMENDMENT_MANIFEST
+        or predecessor.get("manifest_byte_sha256")
+        != PINNED_R9_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or predecessor.get("content_sha256")
+        != PINNED_R9_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or not isinstance(strategy_parent, Mapping)
+        or strategy_parent.get("path")
+        != "artifacts/research/strategy_specification_v1_manifest.json"
+        or strategy_parent.get("manifest_byte_sha256")
+        != PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256
+        or strategy_parent.get("specification_sha256")
+        != PINNED_STRATEGY_V1_SPECIFICATION_SHA256
+        or not isinstance(runtime_parent, Mapping)
+        or runtime_parent.get("path") != PRODUCTION_RUNTIME_V9_MANIFEST
+        or runtime_parent.get("manifest_byte_sha256")
+        != PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256
+        or runtime_parent.get("content_sha256") != PINNED_RUNTIME_V9_CONTENT_SHA256
+        or successor.get("path") != REGISTERED_V1R2_MANIFEST
+        or successor.get("manifest_byte_sha256")
+        != PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256
+        or successor.get("specification_sha256")
+        != PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256
+        or successor.get("ledger_record_sha256")
+        != PINNED_REGISTERED_V1R2_LEDGER_RECORD_SHA256
+        or authority.get("paper_endpoint") != PAPER_HOST
+        or authority.get("strategy_parameters_changed") is not False
+        or authority.get("day_risk_policy_changed") is not False
+        or authority.get("swing_risk_policy_changed") is not False
+        or authority.get("sizing_implementation_changed") is not False
+        or authority.get("market_data_normalization_changed") is not False
+        or authority.get("causal_timestamp_semantics_changed") is not False
+        or authority.get("quote_completability_selection_changed") is not True
+        or authority.get("bounded_data_expiry_relock_changed") is not True
+        or authority.get("recovery_composition_changed") is not False
+        or authority.get("execution_authority_expanded") is not False
+        or authority.get("production_symbol_universe_changed") is not False
+        or authority.get("swing_execution_authority") != "REGISTERED_PAPER_ONLY"
+        or authority.get("adaptive_champion") != "NO_TRADE"
+        or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
+        or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
+        or verification_scope.get("scope") != "SOURCE_BINDING_AND_LOCAL_REGRESSION"
+        or verification_scope.get("strategy_runtime_behavior_revalidated") is not True
+        or verification_scope.get("paper_execution_revalidated") is not False
+        or verification_scope.get("fresh_quote_lock_race_tested") is not True
+        or verification_scope.get("single_data_expiry_relock_tested") is not True
+        or verification_scope.get("price_expiry_terminal_tested") is not True
+        or verification_scope.get("relock_evidence_chain_tested") is not True
+        or verification_scope.get("offline_network_free") is not True
+        or selection_contract.get("fresh_quote_required_at_lock") is not True
+        or selection_contract.get("admitting_quote_event_id_recorded") is not True
+        or selection_contract.get("quote_age_within_registered_maximum") is not True
+        or selection_contract.get("spread_within_registered_maximum") is not True
+        or selection_contract.get("missing_or_stale_expiry_releases_at_most_once")
+        is not True
+        or selection_contract.get("previously_locked_symbols_excluded") is not True
+        or selection_contract.get("second_expiry_terminal") is not True
+        or selection_contract.get("price_or_gate_expiry_retry_authority") != "NONE"
+        or selection_contract.get("maximum_immutable_anchors_per_symbol_session")
+        != 1
+        or selection_contract.get("broker_construction_during_scan") != 0
+        or validated_execution.get("run_id") != PRESERVED_PAPER_VALIDATION_RUN_ID
+        or validated_execution.get("status") != "PAPER_EXECUTION_PATH_VALIDATED"
+        or validated_execution.get("artifact_bundle_sha256")
+        != PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256
+        or validated_execution.get("flat") is not True
+        or validated_execution.get("broker_positions") != 0
+        or validated_execution.get("broker_open_orders") != 0
+        or validated_execution.get("unresolved_intents") != 0
+        or validated_execution.get("unowned_objects_modified") != 0
+        or private.get("credential_values_included") is not False
+        or private.get("private_files_read_or_hashed") is not False
+    ):
+        raise TrustedRuntimeError("source-binding amendment integrity did not verify")
+
+    observed: dict[tuple[str, str, str], Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("source-binding amendment row is invalid")
+        key = (
+            str(row.get("parent_manifest")),
+            str(row.get("binding_group")),
+            str(row.get("path")),
+        )
+        if key in observed or key not in SOURCE_BINDING_AMENDMENT_R10_REPLACEMENTS:
+            raise TrustedRuntimeError("source-binding amendment path set is invalid")
+        prior_length = row.get("prior_length_bytes")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        if (
+            isinstance(prior_length, bool)
+            or not isinstance(prior_length, int)
+            or not 1 <= prior_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or re.fullmatch(r"[0-9a-f]{64}", str(prior_sha256)) is None
+            or re.fullmatch(r"[0-9a-f]{64}", str(effective_sha256)) is None
+            or (
+                prior_length == effective_length
+                and secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            )
+            or row.get("scope")
+            != "HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_PAPER_ONLY"
+        ):
+            raise TrustedRuntimeError("source-binding amendment row is invalid")
+        candidate = root.joinpath(*PurePosixPath(key[2]).parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+            if (
+                resolved != candidate
+                or candidate.is_symlink()
+                or not candidate.is_file()
+                or candidate.stat().st_size > MAX_STRATEGY_BOUND_FILE_BYTES
+            ):
+                raise TrustedRuntimeError(
+                    "source-binding amendment file is unavailable or unsafe"
+                )
+            body = candidate.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                "source-binding amendment file is unavailable or unsafe"
+            ) from exc
+        if len(body) != effective_length or not secrets.compare_digest(
+            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        ):
+            raise TrustedRuntimeError(
+                "source-binding amendment effective file integrity did not verify"
+            )
+        observed[key] = row
+    if tuple(observed) != SOURCE_BINDING_AMENDMENT_R10_REPLACEMENTS:
+        raise TrustedRuntimeError(
+            "source-binding amendment replacement order is invalid"
+        )
+    previous = _load_r9_source_binding_amendment(
+        repository_root=root,
+        successor_replacements=observed,
+    )
+    predecessor_path = root.joinpath(
+        *PurePosixPath(R9_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
+    if (
+        previous.path != predecessor_path
+        or previous.manifest_byte_sha256
+        != PINNED_R9_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or previous.content_sha256 != PINNED_R9_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
     ):
         raise TrustedRuntimeError(
             "source-binding amendment predecessor chain did not verify"
@@ -6416,6 +6682,8 @@ __all__ = [
     "PINNED_R7_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R8_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R8_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_R9_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R9_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256",
     "PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256",
     "PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
@@ -6431,6 +6699,7 @@ __all__ = [
     "R6_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R7_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R8_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R9_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",
@@ -6439,6 +6708,7 @@ __all__ = [
     "SOURCE_BINDING_AMENDMENT_R7_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_R8_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_R9_REPLACEMENTS",
+    "SOURCE_BINDING_AMENDMENT_R10_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_REPLACEMENTS",
     "PhaseWorkStore",
     "ProductionCanaryStack",

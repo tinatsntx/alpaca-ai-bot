@@ -17,7 +17,7 @@ from alpaca_bot.autonomous_session import (
 )
 from alpaca_bot.broker import FakeBroker
 from alpaca_bot.autonomy_runtime import TrustedRuntimeError
-from alpaca_bot.data import DataIntegrityError, Feed, MarketBar
+from alpaca_bot.data import DataIntegrityError, Feed, MarketBar, MarketQuote
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.market_data_adapter import (
     MarketDataAdapterError,
@@ -76,7 +76,13 @@ class ReceiptStampedSource:
     def __init__(self, clock: MutableClock) -> None:
         self.clock = clock
         self.calls: list[tuple[str, datetime]] = []
-        self.breakout_index = 30
+        self.quote_calls: list[str] = []
+        self.breakout_indices: dict[str, int | None] = {
+            symbol: 30 for symbol in FROZEN_UNIVERSE
+        }
+        self.missing_quote_symbols: set[str] = set()
+        self.stale_quote_symbols: set[str] = set()
+        self.wide_quote_symbols: set[str] = set()
         self.regress_on_last_read = False
         self.future_availability = False
         self.gap_symbols: set[str] = set()
@@ -106,7 +112,7 @@ class ReceiptStampedSource:
         bars = []
         for index in range(32):
             start = session.open_utc + timedelta(minutes=index)
-            breakout = index == self.breakout_index
+            breakout = index == self.breakout_indices[symbol]
             bars.append(
                 MarketBar(
                     event_id=f"{symbol}-bar-{index}",
@@ -137,6 +143,34 @@ class ReceiptStampedSource:
             ).bars
         return tuple(bars)
 
+    def latest_quote(self, symbol: str, *, deadline_at_utc: datetime) -> MarketQuote:
+        del deadline_at_utc
+        self.quote_calls.append(symbol)
+        if symbol in self.missing_quote_symbols:
+            raise MarketDataUnavailableError("simulated missing quote")
+        now = self.clock()
+        event_at = now - (
+            timedelta(seconds=10)
+            if symbol in self.stale_quote_symbols
+            else timedelta(seconds=1)
+        )
+        ask = (
+            Decimal("101")
+            if symbol in self.wide_quote_symbols
+            else Decimal("100.01")
+        )
+        return MarketQuote(
+            event_id=f"{symbol}-quote-{len(self.quote_calls)}",
+            symbol=symbol,
+            event_at=event_at,
+            available_at=now,
+            bid=Decimal("100"),
+            ask=ask,
+            bid_size=Decimal("100"),
+            ask_size=Decimal("100"),
+            feed=Feed.IEX,
+        )
+
 
 class CapturingEvidence:
     def __init__(self) -> None:
@@ -150,7 +184,14 @@ class CapturingEvidence:
 
 class CapturingSessions:
     def __init__(self, run_id: str) -> None:
-        self.record = SimpleNamespace(run_id=run_id)
+        self.record = SimpleNamespace(
+            run_id=run_id,
+            session_date=SESSION_DATE.isoformat(),
+            selected_symbol=None,
+            locked_symbols=(),
+            candidate_relock_used=False,
+            last_candidate_release_sha256=None,
+        )
         self.lock_calls: list[dict[str, object]] = []
 
     def get(self, _session_date: str) -> object:
@@ -158,6 +199,7 @@ class CapturingSessions:
 
     def lock_candidate(self, _record: object, **kwargs: object) -> object:
         self.lock_calls.append(kwargs)
+        self.record.selected_symbol = kwargs["symbol"]
         return self.record
 
 
@@ -178,6 +220,27 @@ class AdvancingSessionData(FakeSessionData):
         )
         self.clock.advance(timedelta(milliseconds=1))
         return tuple(replace(bar, available_at=self.clock()) for bar in bars)
+
+
+class ExpiringCandidateSessionData(FakeSessionData):
+    def __init__(self, clock: MutableClock) -> None:
+        super().__init__(clock)
+        self.quote_call_counts: dict[str, int] = {}
+        self.missing_after_admission: set[str] = set()
+        self.expire_after_admission: set[str] = set()
+
+    def latest_quote(self, symbol: str, *, deadline_at_utc: datetime) -> MarketQuote:
+        count = self.quote_call_counts.get(symbol, 0) + 1
+        self.quote_call_counts[symbol] = count
+        if count > 1 and symbol in self.missing_after_admission:
+            raise MarketDataAdapterError("simulated post-lock quote starvation")
+        if count > 1 and symbol in self.expire_after_admission:
+            anchor = self.breakouts[symbol]
+            assert anchor is not None
+            self.clock.value = SESSION.open_utc + timedelta(
+                minutes=anchor + 1 + 5
+            )
+        return super().latest_quote(symbol, deadline_at_utc=deadline_at_utc)
 
 
 class FailingPreBrokerSessionEngine(ProductionCausalSessionEngine):
@@ -325,6 +388,323 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             decision_at,
             engine.sessions.lock_calls[0]["now_utc"],
         )
+        lock_rows = [
+            payload
+            for kind, payload in evidence.rows
+            if kind == "candidate_causal_lock"
+        ]
+        self.assertEqual("SPY-quote-1", lock_rows[0]["admitting_quote_event_id"])
+        self.assertTrue(lock_rows[0]["quote_fresh"])
+        self.assertTrue(lock_rows[0]["spread_within_bound"])
+
+    def test_thin_symbol_without_fresh_quote_loses_lock_race_to_spy(self) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.breakout_indices = {
+            "SPY": 31,
+            "QQQ": None,
+            "IWM": 30,
+            "DIA": None,
+        }
+        source.stale_quote_symbols.add("IWM")
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertEqual(["IWM", "SPY"], source.quote_calls)
+        self.assertEqual("SPY", engine.sessions.lock_calls[0]["symbol"])
+        admission_rows = [
+            payload
+            for kind, payload in evidence.rows
+            if kind == "candidate_quote_admission"
+        ]
+        self.assertEqual(1, len(admission_rows))
+        self.assertEqual("IWM", admission_rows[0]["symbol"])
+        self.assertEqual("admission_quote_stale", admission_rows[0]["reason_code"])
+        lock_row = next(
+            payload
+            for kind, payload in evidence.rows
+            if kind == "candidate_causal_lock"
+        )
+        self.assertEqual("SPY", lock_row["symbol"])
+        self.assertEqual("SPY-quote-2", lock_row["admitting_quote_event_id"])
+
+    def test_data_starved_expiry_relocks_once_and_completes_successor(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=35, seconds=58)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = ExpiringCandidateSessionData(clock)
+            data.broker = broker
+            data.breakouts = {
+                "SPY": 31,
+                "QQQ": None,
+                "IWM": 30,
+                "DIA": None,
+            }
+            data.missing_after_admission.add("IWM")
+            risk = FakeRiskSnapshotSource(clock, broker)
+            factory = PersistentFakeStackFactory(
+                clock=clock,
+                controller=controller,
+                root=root,
+                broker=broker,
+            )
+            try:
+                engine = ProductionCausalSessionEngine(
+                    state_root=root,
+                    controller=controller,
+                    data_source=data,
+                    risk_snapshot_source=risk,
+                    stack_factory=factory,
+                    trade_updates=FakeTradeUpdates(clock, broker),
+                    specification_sha256=SPECIFICATION_SHA256,
+                    manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                    now=clock,
+                    sleeper=clock.sleep,
+                )
+
+                result = engine.run(max_iterations=12)
+
+                self.assertEqual(SessionStatus.COMPLETE, result.status)
+                self.assertEqual("SPY", result.selected_symbol)
+                self.assertEqual(2, len(broker.submission_history))
+                record = engine.sessions.get(SESSION_DATE)
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(("IWM", "SPY"), record.locked_symbols)
+                self.assertTrue(record.candidate_relock_used)
+
+                evidence_root = root / "autonomy" / "session_evidence"
+                lock_documents = [
+                    (path.stem, json.loads(path.read_text(encoding="utf-8")))
+                    for path in evidence_root.joinpath(
+                        "candidate_causal_lock"
+                    ).rglob("*.json")
+                ]
+                lock_documents.sort(
+                    key=lambda item: item[1]["payload"]["lock_ordinal"]
+                )
+                self.assertEqual(2, len(lock_documents))
+                first_lock_sha256, first_lock = lock_documents[0]
+                second_lock_sha256, second_lock = lock_documents[1]
+                self.assertEqual("IWM", first_lock["payload"]["symbol"])
+                self.assertEqual("SPY", second_lock["payload"]["symbol"])
+                self.assertTrue(first_lock["payload"]["admitting_quote_event_id"])
+                self.assertTrue(second_lock["payload"]["admitting_quote_event_id"])
+
+                release_path = next(
+                    evidence_root.joinpath(
+                        "candidate_data_expiry_release"
+                    ).rglob("*.json")
+                )
+                release = json.loads(release_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    first_lock_sha256,
+                    release["payload"]["candidate_lock_sha256"],
+                )
+                self.assertEqual(
+                    release_path.stem,
+                    second_lock["payload"]["prior_candidate_release_sha256"],
+                )
+                self.assertEqual(
+                    ["IWM"],
+                    second_lock["payload"]["previously_locked_symbols"],
+                )
+                self.assertEqual(
+                    second_lock_sha256,
+                    record.last_candidate_lock_sha256,
+                )
+                self.assertEqual(
+                    release_path.stem,
+                    record.last_candidate_release_sha256,
+                )
+                relock_scan_path = next(
+                    evidence_root.joinpath("candidate_relock_scan").rglob(
+                        "*.json"
+                    )
+                )
+                relock_scan = json.loads(
+                    relock_scan_path.read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    release_path.stem,
+                    relock_scan["payload"]["release_evidence_sha256"],
+                )
+                self.assertEqual(
+                    ["IWM"], relock_scan["payload"]["excluded_symbols"]
+                )
+                assert result.receipt_sha256 is not None
+                receipt_path = evidence_root / "session_receipt" / (
+                    result.receipt_sha256[:2]
+                ) / f"{result.receipt_sha256}.json"
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    ["IWM", "SPY"], receipt["payload"]["locked_symbols"]
+                )
+                self.assertEqual(2, receipt["payload"]["candidate_lock_count"])
+                self.assertTrue(receipt["payload"]["candidate_relock_used"])
+                self.assertEqual(
+                    second_lock_sha256,
+                    receipt["payload"]["last_candidate_lock_sha256"],
+                )
+                self.assertEqual(
+                    release_path.stem,
+                    receipt["payload"]["last_candidate_release_sha256"],
+                )
+            finally:
+                factory.close()
+
+    def test_price_timed_expiry_remains_terminal_without_relock(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=35, seconds=58)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = ExpiringCandidateSessionData(clock)
+            data.broker = broker
+            data.breakouts = {
+                "SPY": None,
+                "QQQ": None,
+                "IWM": 30,
+                "DIA": None,
+            }
+            data.expire_after_admission.add("IWM")
+            risk = FakeRiskSnapshotSource(clock, broker)
+            factory = PersistentFakeStackFactory(
+                clock=clock,
+                controller=controller,
+                root=root,
+                broker=broker,
+            )
+            try:
+                engine = ProductionCausalSessionEngine(
+                    state_root=root,
+                    controller=controller,
+                    data_source=data,
+                    risk_snapshot_source=risk,
+                    stack_factory=factory,
+                    trade_updates=FakeTradeUpdates(clock, broker),
+                    specification_sha256=SPECIFICATION_SHA256,
+                    manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                    now=clock,
+                    sleeper=clock.sleep,
+                )
+
+                result = engine.run(max_iterations=3)
+
+                self.assertEqual(SessionStatus.NO_TRADE, result.status)
+                self.assertEqual([], broker.submission_history)
+                record = engine.sessions.get(SESSION_DATE)
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(("IWM",), record.locked_symbols)
+                self.assertFalse(record.candidate_relock_used)
+                evidence_root = root / "autonomy" / "session_evidence"
+                self.assertEqual(
+                    [],
+                    list(
+                        evidence_root.joinpath(
+                            "candidate_data_expiry_release"
+                        ).rglob("*.json")
+                    ),
+                )
+                expiry_path = next(
+                    evidence_root.joinpath("candidate_expiry").rglob("*.json")
+                )
+                expiry = json.loads(expiry_path.read_text(encoding="utf-8"))
+                self.assertEqual("signal_expired", expiry["payload"]["reason_code"])
+                self.assertEqual("NONE", expiry["payload"]["retry_authority"])
+            finally:
+                factory.close()
+
+    def test_second_data_expiry_is_terminal_and_never_scans_a_third_lock(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=35, seconds=58)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = ExpiringCandidateSessionData(clock)
+            data.broker = broker
+            data.breakouts = {
+                "SPY": 31,
+                "QQQ": 32,
+                "IWM": 30,
+                "DIA": None,
+            }
+            data.missing_after_admission.update(("IWM", "SPY"))
+            risk = FakeRiskSnapshotSource(clock, broker)
+            factory = PersistentFakeStackFactory(
+                clock=clock,
+                controller=controller,
+                root=root,
+                broker=broker,
+            )
+            try:
+                engine = ProductionCausalSessionEngine(
+                    state_root=root,
+                    controller=controller,
+                    data_source=data,
+                    risk_snapshot_source=risk,
+                    stack_factory=factory,
+                    trade_updates=FakeTradeUpdates(clock, broker),
+                    specification_sha256=SPECIFICATION_SHA256,
+                    manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                    now=clock,
+                    sleeper=clock.sleep,
+                )
+
+                result = engine.run(max_iterations=75)
+
+                self.assertEqual(SessionStatus.NO_TRADE, result.status)
+                self.assertEqual([], broker.submission_history)
+                record = engine.sessions.get(SESSION_DATE)
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(("IWM", "SPY"), record.locked_symbols)
+                self.assertTrue(record.candidate_relock_used)
+                evidence_root = root / "autonomy" / "session_evidence"
+                self.assertEqual(
+                    2,
+                    len(
+                        list(
+                            evidence_root.joinpath(
+                                "candidate_causal_lock"
+                            ).rglob("*.json")
+                        )
+                    ),
+                )
+                self.assertEqual(
+                    1,
+                    len(
+                        list(
+                            evidence_root.joinpath(
+                                "candidate_data_expiry_release"
+                            ).rglob("*.json")
+                        )
+                    ),
+                )
+                expiry_path = next(
+                    evidence_root.joinpath("candidate_expiry").rglob("*.json")
+                )
+                expiry = json.loads(expiry_path.read_text(encoding="utf-8"))
+                self.assertTrue(expiry["payload"]["second_expiry_terminal"])
+            finally:
+                factory.close()
 
     def test_exact_and_crossing_entry_cutoff_never_lock_or_submit(self) -> None:
         for offset in (timedelta(0), -timedelta(milliseconds=1)):

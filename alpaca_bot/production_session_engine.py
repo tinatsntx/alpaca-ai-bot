@@ -12,13 +12,11 @@ the frozen engine for its existing immediate durable candidate lock.
 from __future__ import annotations
 
 import re
-from dataclasses import replace
 from datetime import datetime
 
 from .bar_gap_policy import BAR_GAP_FILL_CONTRACT
 from .autonomous_session import (
     FROZEN_UNIVERSE,
-    SESSION_EXIT_BUFFER,
     ScheduledPaperSessionEngine,
     SessionEngineError,
 )
@@ -53,6 +51,8 @@ def _is_retryable_market_data_availability_failure(
 
 class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
     """Use actual post-read availability without changing frozen V1 code."""
+
+    _quote_completability_lock_in_scan = True
 
     def _scan_universe(
         self,
@@ -270,84 +270,13 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     evaluated_at_utc=decision_at,
                 )
 
-        eligible = tuple(
-            (symbol, selection)
-            for symbol, selection in selections.items()
-            if selection.signal is not None
-        )
-        if not eligible:
-            return selections, tuple(hashes)
-        if decision_at >= session.close_utc - SESSION_EXIT_BUFFER:
-            hashes.append(
-                self.evidence.append(
-                    "candidate_after_entry_cutoff",
-                    {
-                        "run_id": run_id,
-                        "session_date": session.session_date.isoformat(),
-                        "feed": feed.value,
-                        "decision_at_utc": decision_at,
-                        "entry_cutoff_utc": (
-                            session.close_utc - SESSION_EXIT_BUFFER
-                        ),
-                        "candidate_event_ids": {
-                            symbol: selection.signal.event_id
-                            for symbol, selection in eligible
-                            if selection.signal is not None
-                        },
-                    },
-                )
+        hashes.extend(
+            self._lock_quote_completable_candidate(
+                session=session,
+                strategy=strategy,
+                run_id=run_id,
+                selections=selections,
             )
-            return (
-                {
-                    symbol: (
-                        replace(
-                            selection,
-                            signal=None,
-                            frozen_features=(),
-                            reason_code="candidate_at_or_after_entry_cutoff",
-                        )
-                        if selection.signal is not None
-                        else selection
-                    )
-                    for symbol, selection in selections.items()
-                },
-                tuple(hashes),
-            )
-
-        symbol, selected = min(
-            eligible,
-            key=lambda item: (
-                item[1].signal.end_at,  # type: ignore[union-attr]
-                FROZEN_UNIVERSE.index(item[0]),
-            ),
-        )
-        assert selected.signal is not None
-        record = self.sessions.get(session.session_date.isoformat())
-        if record is None or record.run_id != run_id:
-            raise SessionEngineError(
-                "universe selection has no matching durable session"
-            )
-        hashes.append(
-            self.evidence.append(
-                "candidate_causal_lock",
-                {
-                    "run_id": run_id,
-                    "session_date": session.session_date.isoformat(),
-                    "symbol": symbol,
-                    "feed": feed.value,
-                    "signal_event_id": selected.signal.event_id,
-                    "signal_created_at_utc": selected.signal.end_at,
-                    "decision_at_utc": decision_at,
-                    "deterministic_tie_break": list(FROZEN_UNIVERSE),
-                },
-            )
-        )
-        self.sessions.lock_candidate(
-            record,
-            symbol=symbol,
-            signal_event_id=selected.signal.event_id,
-            signal_created_at_utc=selected.signal.end_at,
-            now_utc=decision_at,
         )
         return selections, tuple(hashes)
 

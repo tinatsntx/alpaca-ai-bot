@@ -94,6 +94,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r7.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260730_r8.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260803_r9.json",
+        "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r10.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",
         "artifacts/experiments/price_vs_sentiment.json",

@@ -46,7 +46,14 @@ from .autonomy import (
     AutonomyState,
     active_production_paper_risk_profile,
 )
-from .data import Feed, MarketBar, MarketQuote, canonical_json, canonical_sha256
+from .data import (
+    Feed,
+    MarketBar,
+    MarketQuote,
+    StaleDataError,
+    canonical_json,
+    canonical_sha256,
+)
 from .domain import (
     AccountSnapshot,
     AssetSnapshot,
@@ -523,6 +530,10 @@ class SessionRecord:
     selected_symbol: str | None = None
     selected_signal_event_id: str | None = None
     selected_signal_created_at_utc: datetime | None = None
+    locked_symbols: tuple[str, ...] = ()
+    candidate_relock_used: bool = False
+    last_candidate_lock_sha256: str | None = None
+    last_candidate_release_sha256: str | None = None
     terminal_reason: str | None = None
     receipt_sha256: str | None = None
     risk_snapshot_sha256: str | None = None
@@ -549,6 +560,36 @@ class SessionRecord:
                 "selected_signal_created_at_utc",
                 require_utc(self.selected_signal_created_at_utc, "selected signal"),
             )
+        locked_symbols = tuple(
+            str(symbol).strip().upper() for symbol in self.locked_symbols
+        )
+        object.__setattr__(self, "locked_symbols", locked_symbols)
+        if (
+            len(locked_symbols) != len(set(locked_symbols))
+            or not set(locked_symbols).issubset(FROZEN_UNIVERSE)
+            or len(locked_symbols) > 2
+        ):
+            raise ValueError("session locked-symbol history is invalid")
+        if not isinstance(self.candidate_relock_used, bool):
+            raise ValueError("candidate_relock_used must be a bool")
+        if self.selected_symbol is not None and (
+            not locked_symbols or locked_symbols[-1] != self.selected_symbol
+        ):
+            raise ValueError("selected symbol differs from locked-symbol history")
+        if len(locked_symbols) > 1 and not self.candidate_relock_used:
+            raise ValueError("a second candidate requires the durable re-lock marker")
+        if self.candidate_relock_used and not locked_symbols:
+            raise ValueError("the durable re-lock marker requires a prior lock")
+        if (
+            self.candidate_relock_used
+            and self.last_candidate_release_sha256 is None
+        ):
+            raise ValueError("the durable re-lock marker requires release evidence")
+        if (
+            self.last_candidate_release_sha256 is not None
+            and not self.candidate_relock_used
+        ):
+            raise ValueError("candidate release evidence requires the re-lock marker")
         if not _SHA256.fullmatch(self.calendar_sha256):
             raise ValueError("calendar hash is invalid")
         if self.strategy_version not in {
@@ -583,6 +624,8 @@ class SessionRecord:
             "risk_decision_sha256",
             "source_candidate_sha256",
             "candidate_proof_sha256",
+            "last_candidate_lock_sha256",
+            "last_candidate_release_sha256",
         ):
             value = getattr(self, name)
             if value is not None and not _SHA256.fullmatch(value):
@@ -620,6 +663,10 @@ class SessionStateStore:
                     selected_symbol TEXT,
                     selected_signal_event_id TEXT,
                     selected_signal_created_at_utc TEXT,
+                    locked_symbols_json TEXT NOT NULL DEFAULT '[]',
+                    candidate_relock_used INTEGER NOT NULL DEFAULT 0,
+                    last_candidate_lock_sha256 TEXT,
+                    last_candidate_release_sha256 TEXT,
                     terminal_reason TEXT,
                     receipt_sha256 TEXT,
                     risk_snapshot_sha256 TEXT,
@@ -645,22 +692,28 @@ class SessionStateStore:
                     "PRAGMA table_info(autonomous_sessions_v1)"
                 ).fetchall()
             }
-            for name in (
-                "risk_snapshot_sha256",
-                "risk_request_sha256",
-                "risk_decision_sha256",
-                "source_candidate_sha256",
-                "candidate_proof_sha256",
-                "approved_quantity",
-                "strategy_version",
-                "strategy_specification_sha256",
-                "strategy_manifest_byte_sha256",
-                "risk_policy_sha256",
-                "active_risk_stage",
-            ):
+            migrations = {
+                "risk_snapshot_sha256": "TEXT",
+                "risk_request_sha256": "TEXT",
+                "risk_decision_sha256": "TEXT",
+                "source_candidate_sha256": "TEXT",
+                "candidate_proof_sha256": "TEXT",
+                "approved_quantity": "TEXT",
+                "strategy_version": "TEXT",
+                "strategy_specification_sha256": "TEXT",
+                "strategy_manifest_byte_sha256": "TEXT",
+                "risk_policy_sha256": "TEXT",
+                "active_risk_stage": "TEXT",
+                "locked_symbols_json": "TEXT NOT NULL DEFAULT '[]'",
+                "candidate_relock_used": "INTEGER NOT NULL DEFAULT 0",
+                "last_candidate_lock_sha256": "TEXT",
+                "last_candidate_release_sha256": "TEXT",
+            }
+            for name, declaration in migrations.items():
                 if name not in existing:
                     connection.execute(
-                        f"ALTER TABLE autonomous_sessions_v1 ADD COLUMN {name} TEXT"
+                        "ALTER TABLE autonomous_sessions_v1 "
+                        f"ADD COLUMN {name} {declaration}"
                     )
 
     def _connect(self) -> sqlite3.Connection:
@@ -687,6 +740,22 @@ class SessionStateStore:
             value = row[name]
             return None if value is None else datetime.fromisoformat(str(value))
 
+        selected_symbol = row["selected_symbol"]
+        try:
+            locked_value = json.loads(str(row["locked_symbols_json"] or "[]"))
+        except json.JSONDecodeError as exc:
+            raise SessionEngineError(
+                "persisted locked-symbol history is invalid"
+            ) from exc
+        if not isinstance(locked_value, list) or any(
+            not isinstance(item, str) for item in locked_value
+        ):
+            raise SessionEngineError("persisted locked-symbol history is invalid")
+        locked_symbols = tuple(locked_value)
+        # Additive migration of a session locked by an older runtime preserves
+        # its immutable symbol even though the legacy row has no history column.
+        if not locked_symbols and selected_symbol is not None:
+            locked_symbols = (str(selected_symbol),)
         return SessionRecord(
             session_date=str(row["session_date"]),
             run_id=str(row["run_id"]),
@@ -712,9 +781,13 @@ class SessionStateStore:
                 if row["active_risk_stage"] is None
                 else str(row["active_risk_stage"])
             ),
-            selected_symbol=row["selected_symbol"],
+            selected_symbol=selected_symbol,
             selected_signal_event_id=row["selected_signal_event_id"],
             selected_signal_created_at_utc=parsed("selected_signal_created_at_utc"),
+            locked_symbols=locked_symbols,
+            candidate_relock_used=bool(int(row["candidate_relock_used"] or 0)),
+            last_candidate_lock_sha256=row["last_candidate_lock_sha256"],
+            last_candidate_release_sha256=row["last_candidate_release_sha256"],
             terminal_reason=row["terminal_reason"],
             receipt_sha256=row["receipt_sha256"],
             risk_snapshot_sha256=row["risk_snapshot_sha256"],
@@ -876,9 +949,17 @@ class SessionStateStore:
         signal_event_id: str,
         signal_created_at_utc: datetime,
         now_utc: datetime,
+        candidate_lock_sha256: str | None = None,
     ) -> SessionRecord:
         created = require_utc(signal_created_at_utc, "signal created")
         now = require_utc(now_utc, "candidate lock time")
+        selected_symbol = str(symbol).strip().upper()
+        if selected_symbol not in FROZEN_UNIVERSE:
+            raise SessionEngineError("candidate symbol is outside the frozen universe")
+        if candidate_lock_sha256 is not None and not _SHA256.fullmatch(
+            candidate_lock_sha256
+        ):
+            raise ValueError("candidate lock evidence hash is invalid")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -890,24 +971,47 @@ class SessionStateStore:
                 raise SessionEngineError("session disappeared before candidate lock")
             current = self._record(row)
             if current.selected_symbol is None:
+                if selected_symbol in current.locked_symbols:
+                    connection.execute("ROLLBACK")
+                    raise SessionEngineError(
+                        "a previously locked symbol cannot be selected again"
+                    )
+                if current.candidate_relock_used:
+                    if (
+                        len(current.locked_symbols) != 1
+                        or current.last_candidate_release_sha256 is None
+                    ):
+                        connection.execute("ROLLBACK")
+                        raise SessionEngineError(
+                            "candidate re-lock lineage is incomplete"
+                        )
+                elif current.locked_symbols:
+                    connection.execute("ROLLBACK")
+                    raise SessionEngineError(
+                        "candidate lock history is inconsistent"
+                    )
+                locked_symbols = (*current.locked_symbols, selected_symbol)
                 connection.execute(
                     """
                     UPDATE autonomous_sessions_v1 SET
                         selected_symbol=?, selected_signal_event_id=?,
                         selected_signal_created_at_utc=?, state='CANDIDATE_LOCKED',
-                        next_run_at_utc=?, revision=revision+1
+                        next_run_at_utc=?, locked_symbols_json=?,
+                        last_candidate_lock_sha256=?, revision=revision+1
                     WHERE session_date=?
                     """,
                     (
-                        symbol,
+                        selected_symbol,
                         signal_event_id,
                         created.isoformat(),
                         now.isoformat(),
+                        json.dumps(list(locked_symbols), separators=(",", ":")),
+                        candidate_lock_sha256,
                         record.session_date,
                     ),
                 )
             elif (
-                current.selected_symbol != symbol
+                current.selected_symbol != selected_symbol
                 or current.selected_signal_event_id != signal_event_id
                 or current.selected_signal_created_at_utc != created
             ):
@@ -919,6 +1023,70 @@ class SessionStateStore:
         locked = self.get(record.session_date)
         assert locked is not None
         return locked
+
+    def release_candidate_for_data_expiry(
+        self,
+        record: SessionRecord,
+        *,
+        now_utc: datetime,
+        release_evidence_sha256: str,
+    ) -> SessionRecord | None:
+        """Release only the first quote-data-starved lock for one re-scan."""
+
+        now = require_utc(now_utc, "candidate release time")
+        if not _SHA256.fullmatch(release_evidence_sha256):
+            raise ValueError("candidate release evidence hash is invalid")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM autonomous_sessions_v1 WHERE session_date=?",
+                (record.session_date,),
+            ).fetchone()
+            if row is None:
+                connection.execute("ROLLBACK")
+                raise SessionEngineError("session disappeared before candidate release")
+            current = self._record(row)
+            releasable = (
+                current.revision == record.revision
+                and current.state == "CANDIDATE_LOCKED"
+                and current.selected_symbol is not None
+                and current.selected_signal_event_id is not None
+                and current.selected_signal_created_at_utc is not None
+                and len(current.locked_symbols) == 1
+                and current.locked_symbols[-1] == current.selected_symbol
+                and not current.candidate_relock_used
+                and current.last_candidate_lock_sha256 is not None
+                and current.risk_decision_sha256 is None
+                and current.candidate_proof_sha256 is None
+                and current.approved_quantity is None
+            )
+            if not releasable:
+                connection.execute("ROLLBACK")
+                return None
+            changed = connection.execute(
+                """
+                UPDATE autonomous_sessions_v1 SET
+                    selected_symbol=NULL,selected_signal_event_id=NULL,
+                    selected_signal_created_at_utc=NULL,state='SCANNING',
+                    next_run_at_utc=?,terminal_reason=?,candidate_relock_used=1,
+                    last_candidate_release_sha256=?,revision=revision+1
+                WHERE session_date=? AND revision=?
+                """,
+                (
+                    now.isoformat(),
+                    "DECISION_DATA_MISSING_AT_EXPIRY_RESCAN",
+                    release_evidence_sha256,
+                    current.session_date,
+                    current.revision,
+                ),
+            ).rowcount
+            if changed != 1:
+                connection.execute("ROLLBACK")
+                return None
+            connection.execute("COMMIT")
+        released = self.get(record.session_date)
+        assert released is not None
+        return released
 
     def update(
         self,
@@ -1267,6 +1435,8 @@ def _next_session(
 
 class ScheduledPaperSessionEngine:
     """Run one official-session deterministic paper canary lifecycle."""
+
+    _quote_completability_lock_in_scan = False
 
     def __init__(
         self,
@@ -2346,7 +2516,29 @@ class ScheduledPaperSessionEngine:
                         for symbol, selection in selections.items()
                         if selection.signal is not None
                     )
-                    if eligible:
+                    if self._quote_completability_lock_in_scan:
+                        refreshed = self.sessions.get(record.session_date)
+                        if refreshed is None or refreshed.run_id != record.run_id:
+                            return self._blocked_receipt(
+                                record,
+                                session,
+                                evidence_hashes,
+                                "CAUSAL_CANDIDATE_LOCK_SESSION_MISMATCH",
+                            )
+                        record = refreshed
+                        if record.selected_symbol is None:
+                            if self._clock() >= (
+                                session.close_utc - SESSION_EXIT_BUFFER
+                            ):
+                                return self._terminal_no_trade(
+                                    record,
+                                    session,
+                                    evidence_hashes,
+                                    "NO_QUOTE_COMPLETABLE_BREAKOUT_BEFORE_CUTOFF",
+                                )
+                            self._sleep(self.poll_interval.total_seconds())
+                            continue
+                    elif eligible:
                         symbol, selected = min(
                             eligible,
                             key=lambda item: (
@@ -2420,18 +2612,49 @@ class ScheduledPaperSessionEngine:
                         symbol,
                         deadline_at_utc=now + timedelta(seconds=5),
                     )
-                except (MarketDataAdapterError, ValueError):
-                    if record.selected_signal_created_at_utc is not None and now >= (
-                        record.selected_signal_created_at_utc + timedelta(minutes=5)
+                except (
+                    MarketDataAdapterError,
+                    StaleDataError,
+                    ConnectionError,
+                    TimeoutError,
+                ) as error:
+                    missing_observed_at = max(now, self._clock())
+                    if record.selected_signal_created_at_utc is not None and (
+                        missing_observed_at
+                        >= record.selected_signal_created_at_utc
+                        + strategy.config.signal_expiry
                     ):
-                        return self._terminal_no_trade(
-                            record,
-                            session,
-                            evidence_hashes,
-                            "DECISION_DATA_MISSING_AT_EXPIRY",
+                        cause = (
+                            "DECISION_DATA_STALE_AT_EXPIRY"
+                            if isinstance(error, StaleDataError)
+                            else "DECISION_DATA_MISSING_AT_EXPIRY"
+                        )
+                        released = self._release_data_starved_candidate(
+                            record=record,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=missing_observed_at,
+                            cause=cause,
+                        )
+                        if released is not None:
+                            record = released
+                            continue
+                        return self._terminal_candidate_expiry(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=missing_observed_at,
+                            cause=cause,
+                            terminal_reason="DECISION_DATA_MISSING_AT_EXPIRY",
                         )
                     self._sleep(self.poll_interval.total_seconds())
                     continue
+                except ValueError:
+                    return self._blocked_receipt(
+                        record,
+                        session,
+                        evidence_hashes,
+                        "DECISION_DATA_INTEGRITY_FAILURE",
+                    )
                 evidence_hashes.append(
                     self.evidence.append(
                         "quote",
@@ -2526,15 +2749,34 @@ class ScheduledPaperSessionEngine:
                     if evaluation.candidate is None or proof is None:
                         expiry = record.selected_signal_created_at_utc
                         if expiry is not None:
-                            expiry += timedelta(minutes=5)
+                            expiry += strategy.config.signal_expiry
                         if "signal_expired" in evaluation.reason_codes or (
                             expiry is not None and max(now, decision_at) >= expiry
                         ):
-                            return self._terminal_no_trade(
-                                record,
-                                session,
-                                evidence_hashes,
-                                "LOCKED_CANDIDATE_EXPIRED_NO_TRADE",
+                            expiry_observed_at = max(now, decision_at, self._clock())
+                            if "stale_decision_quote" in evaluation.reason_codes:
+                                released = self._release_data_starved_candidate(
+                                    record=record,
+                                    evidence_hashes=evidence_hashes,
+                                    observed_at_utc=expiry_observed_at,
+                                    cause="DECISION_DATA_STALE_AT_EXPIRY",
+                                )
+                                if released is not None:
+                                    record = released
+                                    continue
+                            cause = next(
+                                iter(evaluation.reason_codes),
+                                "LOCKED_CANDIDATE_EXPIRED",
+                            )
+                            return self._terminal_candidate_expiry(
+                                record=record,
+                                session=session,
+                                evidence_hashes=evidence_hashes,
+                                observed_at_utc=expiry_observed_at,
+                                cause=cause,
+                                terminal_reason=(
+                                    "LOCKED_CANDIDATE_EXPIRED_NO_TRADE"
+                                ),
                             )
                         self._sleep(self.poll_interval.total_seconds())
                         continue
@@ -2995,6 +3237,289 @@ class ScheduledPaperSessionEngine:
         finally:
             if stack is not None:
                 stack.close()
+
+    def _lock_quote_completable_candidate(
+        self,
+        *,
+        session: MarketSession,
+        strategy: OpeningRangeMomentumStrategy,
+        run_id: str,
+        selections: Mapping[str, QualifyingSignalSelection],
+    ) -> tuple[str, ...]:
+        """Lock the first anchored symbol with a causal decision-grade quote."""
+
+        record = self.sessions.get(session.session_date.isoformat())
+        if record is None or record.run_id != run_id:
+            raise SessionEngineError(
+                "universe selection has no matching durable session"
+            )
+        if record.selected_symbol is not None:
+            return ()
+        excluded = frozenset(record.locked_symbols)
+        eligible = sorted(
+            (
+                (symbol, selection)
+                for symbol, selection in selections.items()
+                if selection.signal is not None and symbol not in excluded
+            ),
+            key=lambda item: (
+                item[1].signal.end_at,  # type: ignore[union-attr]
+                FROZEN_UNIVERSE.index(item[0]),
+            ),
+        )
+        hashes: list[str] = []
+        if record.candidate_relock_used:
+            hashes.append(
+                self.evidence.append(
+                    "candidate_relock_scan",
+                    {
+                        "run_id": run_id,
+                        "session_date": record.session_date,
+                        "release_evidence_sha256": (
+                            record.last_candidate_release_sha256
+                        ),
+                        "previously_locked_symbols": list(record.locked_symbols),
+                        "excluded_symbols": list(record.locked_symbols),
+                        "eligible_successor_symbols": [
+                            symbol for symbol, _selection in eligible
+                        ],
+                        "maximum_relocks": 1,
+                        "relock_ordinal": 1,
+                    },
+                )
+            )
+        if not eligible:
+            return tuple(hashes)
+        cutoff = session.close_utc - SESSION_EXIT_BUFFER
+        for symbol, selected in eligible:
+            assert selected.signal is not None
+            quote_requested_at = self._clock()
+            if quote_requested_at >= cutoff:
+                hashes.append(
+                    self.evidence.append(
+                        "candidate_after_entry_cutoff",
+                        {
+                            "run_id": run_id,
+                            "session_date": record.session_date,
+                            "symbol": symbol,
+                            "decision_at_utc": quote_requested_at,
+                            "entry_cutoff_utc": cutoff,
+                            "signal_event_id": selected.signal.event_id,
+                        },
+                    )
+                )
+                return tuple(hashes)
+            quote: MarketQuote | None = None
+            rejection_reason: str | None = None
+            exception_class: str | None = None
+            try:
+                quote = self.data_source.latest_quote(
+                    symbol,
+                    deadline_at_utc=min(
+                        quote_requested_at + timedelta(seconds=5),
+                        cutoff,
+                    ),
+                )
+            except StaleDataError as error:
+                rejection_reason = "admission_quote_stale"
+                exception_class = type(error).__name__
+            except (MarketDataAdapterError, ConnectionError, TimeoutError) as error:
+                rejection_reason = "admission_quote_missing"
+                exception_class = type(error).__name__
+            quote_observed_at = self._clock()
+            if quote_observed_at < quote_requested_at:
+                raise SessionEngineError(
+                    "session engine clock regressed during quote admission"
+                )
+            if quote is not None:
+                if quote.symbol != symbol:
+                    raise SessionEngineError("admission quote symbol is invalid")
+                if quote.feed is not strategy.config.expected_feed:
+                    raise SessionEngineError("admission quote feed is invalid")
+                if quote.available_at > quote_observed_at:
+                    raise SessionEngineError(
+                        "admission quote is unavailable at the lock clock"
+                    )
+                try:
+                    quote.require_fresh(
+                        quote_observed_at,
+                        strategy.config.max_quote_age,
+                    )
+                except StaleDataError:
+                    rejection_reason = "admission_quote_stale"
+                if (
+                    rejection_reason is None
+                    and quote.spread_bps > strategy.config.max_spread_bps
+                ):
+                    rejection_reason = "admission_quote_spread_too_wide"
+                signal_expires_at = (
+                    selected.signal.end_at + strategy.config.signal_expiry
+                )
+                if rejection_reason is None and quote.event_at < selected.signal.end_at:
+                    rejection_reason = "admission_quote_precedes_signal"
+                if rejection_reason is None and (
+                    quote.event_at >= signal_expires_at
+                    or quote.available_at >= signal_expires_at
+                    or quote_observed_at >= signal_expires_at
+                ):
+                    rejection_reason = "admission_quote_outside_signal_window"
+            if rejection_reason is not None or quote is None:
+                hashes.append(
+                    self.evidence.append(
+                        "candidate_quote_admission",
+                        {
+                            "run_id": run_id,
+                            "session_date": record.session_date,
+                            "symbol": symbol,
+                            "signal_event_id": selected.signal.event_id,
+                            "signal_created_at_utc": selected.signal.end_at,
+                            "quote_requested_at_utc": quote_requested_at,
+                            "quote_observed_at_utc": quote_observed_at,
+                            "admitted": False,
+                            "reason_code": rejection_reason,
+                            "exception_class": exception_class,
+                            "exception_message_recorded": False,
+                            "quote_event_id": (
+                                None if quote is None else quote.event_id
+                            ),
+                            "max_quote_age_seconds": int(
+                                strategy.config.max_quote_age.total_seconds()
+                            ),
+                            "max_spread_bps": strategy.config.max_spread_bps,
+                        },
+                    )
+                )
+                continue
+            quote_age = quote_observed_at - quote.event_at
+            quote_age_microseconds = (
+                quote_age.days * 86_400_000_000
+                + quote_age.seconds * 1_000_000
+                + quote_age.microseconds
+            )
+            lock_ordinal = len(record.locked_symbols) + 1
+            lock_sha256 = self.evidence.append(
+                "candidate_causal_lock",
+                {
+                    "run_id": run_id,
+                    "session_date": record.session_date,
+                    "symbol": symbol,
+                    "feed": quote.feed.value,
+                    "signal_event_id": selected.signal.event_id,
+                    "signal_created_at_utc": selected.signal.end_at,
+                    "decision_at_utc": quote_observed_at,
+                    "admitting_quote_event_id": quote.event_id,
+                    "admitting_quote_event_at_utc": quote.event_at,
+                    "admitting_quote_available_at_utc": quote.available_at,
+                    "admitting_quote_age_microseconds": quote_age_microseconds,
+                    "admitting_quote_spread_bps": quote.spread_bps,
+                    "max_quote_age_seconds": int(
+                        strategy.config.max_quote_age.total_seconds()
+                    ),
+                    "max_spread_bps": strategy.config.max_spread_bps,
+                    "quote_fresh": True,
+                    "spread_within_bound": True,
+                    "lock_ordinal": lock_ordinal,
+                    "previously_locked_symbols": list(record.locked_symbols),
+                    "prior_candidate_release_sha256": (
+                        record.last_candidate_release_sha256
+                    ),
+                    "deterministic_tie_break": list(FROZEN_UNIVERSE),
+                },
+            )
+            hashes.append(lock_sha256)
+            self.sessions.lock_candidate(
+                record,
+                symbol=symbol,
+                signal_event_id=selected.signal.event_id,
+                signal_created_at_utc=selected.signal.end_at,
+                now_utc=quote_observed_at,
+                candidate_lock_sha256=lock_sha256,
+            )
+            return tuple(hashes)
+        return tuple(hashes)
+
+    def _release_data_starved_candidate(
+        self,
+        *,
+        record: SessionRecord,
+        evidence_hashes: list[str],
+        observed_at_utc: datetime,
+        cause: str,
+    ) -> SessionRecord | None:
+        """Persist the sole data-expiry release and its predecessor hash."""
+
+        observed_at = require_utc(observed_at_utc, "candidate expiry observation")
+        if (
+            record.candidate_relock_used
+            or record.last_candidate_lock_sha256 is None
+            or record.selected_symbol is None
+            or record.selected_signal_event_id is None
+            or record.selected_signal_created_at_utc is None
+        ):
+            return None
+        release_sha256 = self.evidence.append(
+            "candidate_data_expiry_release",
+            {
+                "run_id": record.run_id,
+                "session_date": record.session_date,
+                "released_symbol": record.selected_symbol,
+                "released_signal_event_id": record.selected_signal_event_id,
+                "released_signal_created_at_utc": (
+                    record.selected_signal_created_at_utc
+                ),
+                "observed_at_utc": observed_at,
+                "reason_code": cause,
+                "candidate_lock_sha256": record.last_candidate_lock_sha256,
+                "previously_locked_symbols": list(record.locked_symbols),
+                "excluded_symbols_after_release": list(record.locked_symbols),
+                "release_ordinal": 1,
+                "maximum_relocks": 1,
+                "price_or_gate_retry_authority": "NONE",
+            },
+        )
+        released = self.sessions.release_candidate_for_data_expiry(
+            record,
+            now_utc=observed_at,
+            release_evidence_sha256=release_sha256,
+        )
+        if released is None:
+            return None
+        evidence_hashes.append(release_sha256)
+        return released
+
+    def _terminal_candidate_expiry(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: list[str],
+        observed_at_utc: datetime,
+        cause: str,
+        terminal_reason: str,
+    ) -> ScheduledSessionResult:
+        evidence_hashes.append(
+            self.evidence.append(
+                "candidate_expiry",
+                {
+                    "run_id": record.run_id,
+                    "session_date": record.session_date,
+                    "symbol": record.selected_symbol,
+                    "signal_event_id": record.selected_signal_event_id,
+                    "observed_at_utc": observed_at_utc,
+                    "reason_code": cause,
+                    "candidate_lock_sha256": record.last_candidate_lock_sha256,
+                    "candidate_relock_used": record.candidate_relock_used,
+                    "second_expiry_terminal": record.candidate_relock_used,
+                    "retry_authority": "NONE",
+                },
+            )
+        )
+        return self._terminal_no_trade(
+            record,
+            session,
+            evidence_hashes,
+            terminal_reason,
+        )
 
     def _scan_universe(
         self,
@@ -3676,6 +4201,13 @@ class ScheduledPaperSessionEngine:
             "calendar_sha256": record.calendar_sha256,
             "selected_symbol": record.selected_symbol,
             "selected_signal_event_id": record.selected_signal_event_id,
+            "locked_symbols": record.locked_symbols,
+            "candidate_lock_count": len(record.locked_symbols),
+            "candidate_relock_used": record.candidate_relock_used,
+            "last_candidate_lock_sha256": record.last_candidate_lock_sha256,
+            "last_candidate_release_sha256": (
+                record.last_candidate_release_sha256
+            ),
             "status": status.value,
             "reason_codes": reasons,
             "broker_mutations": broker_mutations,

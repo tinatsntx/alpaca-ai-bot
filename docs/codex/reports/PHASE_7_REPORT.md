@@ -904,3 +904,122 @@ validated executor, and commit `c90a075` behavior remain preserved.
 
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files are
 untouched.
+
+## 2026-08-04 — Task E quote-completability and bounded re-lock (r10)
+
+### Status
+
+**PARTIAL — IMPLEMENTATION AND R10 SOURCE BINDING COMPLETE; REQUIRED PYTHON
+VERIFICATION AND LOCAL COMMIT BLOCKED BY THE ISOLATED CLONE ENVIRONMENT.**
+
+Base revision: `cbef195a576c8445691daa853400ef66e6554724`. No fetch, push, live-checkout
+access, runtime-state access, credential read, broker construction, or broker mutation was
+performed.
+
+### Implementation
+
+1. Production candidate locking now requires a causally observed IEX quote whose event age is
+   within the registered five-second `max_quote_age`, whose spread is within the registered
+   20-bps `max_spread_bps`, and whose event/availability/lock clocks remain inside the original
+   anchor's half-open five-minute window. Missing, stale, wide, pre-anchor, or late quotes cannot
+   win the lock race. The admitting quote event ID, clocks, measured age, measured spread, and
+   registered limits are recorded in `candidate_causal_lock` evidence.
+2. The session database now durably retains the ordered locked-symbol history, whether its sole
+   re-lock allowance was consumed, and the latest lock/release evidence hashes. A first expiry
+   caused strictly by missing or stale decision data may clear the active lock once. The next
+   scan excludes every previously locked symbol. The release requires an untouched
+   `CANDIDATE_LOCKED` record with no risk decision, candidate proof, approved quantity, or prior
+   re-lock.
+3. The re-lock path is capped structurally at two distinct symbols. A second expiry is terminal,
+   and all signal-, price/timing-, spread-, feature-, or other gate-based expiries remain
+   terminal on the first occurrence. The Strategy V1/V1R2 anchor selector is unchanged, so each
+   symbol still exposes only its first immutable qualifying anchor.
+4. Evidence links first `candidate_causal_lock` -> `candidate_data_expiry_release` ->
+   `candidate_relock_scan` -> second `candidate_causal_lock`. Terminal receipts expose the
+   ordered symbols and both evidence hashes.
+5. Added regressions for a stale-quote IWM losing to SPY, one data-starved IWM release followed
+   by an executable SPY successor, terminal price/timing expiry, terminal second data expiry,
+   and the complete evidence/receipt chain.
+6. Added additive source-binding amendment r10. It declares no strategy-parameter, risk-policy,
+   sizing, market-normalization, timestamp, universe, execution-authority, or live-money
+   expansion.
+
+### Touched paths
+
+- `alpaca_bot/autonomous_session.py`
+- `alpaca_bot/autonomy_runtime.py`
+- `alpaca_bot/production_session_engine.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r10.json`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_production_session_engine.py`
+- `tests/test_repository_preflight.py`
+- `tools/repository_preflight.py`
+- `docs/codex/reports/PHASE_7_REPORT.md`
+
+### R10 content address
+
+```text
+manifest_id: strategy-v1-runtime-v9-source-amendment-20260804-r10
+canonical content SHA-256: 502f4183961bd39706722ebefcc1e636b916a3d034f09fcc0d615bcea6984cf1
+manifest byte SHA-256: 8a0d1a3096100db40bda91d1cb955736fe67e2e7cf6925c27b0205e883a9a78e
+predecessor: strategy-v1-runtime-v9-source-amendment-20260803-r9
+approval origin: HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_AND_BOUNDED_RELOCK
+live-money execution: STRUCTURALLY_FORBIDDEN
+```
+
+### Verification actually completed
+
+R10 canonical-content, effective-byte, and JSON-integrity check using the available local Node
+runtime:
+
+```text
+R10_CONTENT_SHA256=502f4183961bd39706722ebefcc1e636b916a3d034f09fcc0d615bcea6984cf1
+R10_MANIFEST_BYTE_SHA256=8a0d1a3096100db40bda91d1cb955736fe67e2e7cf6925c27b0205e883a9a78e
+```
+
+Patch whitespace check:
+
+```text
+git diff --check
+PASSED (no output)
+```
+
+### Verification blocker
+
+The master brief requires `.venv\Scripts\python.exe`, but that file is absent in this clone.
+The managed shell also exposes no executable Python or pinned checker:
+
+```text
+NO_VENV
+py      NOT_FOUND
+python  NOT_FOUND
+python3 NOT_FOUND
+ruff    NOT_FOUND
+pyright NOT_FOUND
+```
+
+The host installation exists at
+`C:\Users\mstin\AppData\Local\Programs\Python\Python312\python.exe`, but the managed sandbox
+rejects executing or copying it with `Access is denied`. No package was installed and no
+interpreter or dependency was borrowed from the live checkout. Consequently none of the
+following are claimed as run or passed: the focused Task E regressions, full offline suite,
+static guard, pinned ruff, pinned pyright, deterministic replay, compileall, pip check,
+repository preflight, lock consistency, coverage gate, or Python amendment-chain tests.
+
+### Deviations and smallest unblocker
+
+No local commit was created because the operator explicitly required every verification gate to
+pass before committing. The smallest unblocker is to provision this isolated clone's expected
+`.venv` from the already locked offline dependency set, or otherwise make the provisioned Python
+3.12 interpreter executable inside the managed workspace. Then run every required gate, append
+the verbatim results here, and create the requested `codex(phase-7)` local-main commit without
+pushing.
+
+### Task E safety attestation
+
+Paper-only routing remains fixed and live order routing remains forbidden. No live endpoint,
+endpoint override, shorting, account-wide cancel/liquidation, new broker construction site,
+unowned mutation, credential logging, strategy threshold change, risk-policy change, or
+execution-authority expansion was added. `NO_TRADE` remains fail closed. No edge claim is made.
+Immutable parent manifests and prior amendments r1-r9 are untouched; the explicitly authorized
+bound-source changes are content-addressed by additive r10.
