@@ -64,6 +64,7 @@ from .scalable_historical_capture import (
     BAR_GAP_STRATEGY_POLICY_CONTRACT,
     BAR_ORIGIN_IMPUTED,
     BAR_ORIGIN_OBSERVED,
+    CAPTURE_FAILURE_REASON_CODES,
     CAPTURE_IMPLEMENTATION_FILES,
     CHUNK_COVERAGE_CONTRACT,
     IMPLEMENTATION_HASH_CONTRACT,
@@ -126,11 +127,30 @@ class ResearchInputsUnavailable(AutomatedResearchError):
         *,
         evidence_sha256: str | None = None,
         evidence_path: Path | None = None,
+        missing_symbols: Sequence[str] = (),
     ) -> None:
         super().__init__(reason_code)
+        normalized_missing = tuple(str(symbol) for symbol in missing_symbols)
+        if (
+            len(set(normalized_missing)) != len(normalized_missing)
+            or any(
+                symbol not in FIXED_RESEARCH_UNIVERSE
+                for symbol in normalized_missing
+            )
+            or normalized_missing
+            != tuple(
+                symbol
+                for symbol in FIXED_RESEARCH_UNIVERSE
+                if symbol in normalized_missing
+            )
+        ):
+            raise AutomatedResearchError(
+                "missing capture symbols are not a fixed-universe subset"
+            )
         self.reason_code = reason_code
         self.evidence_sha256 = evidence_sha256
         self.evidence_path = evidence_path
+        self.missing_symbols = normalized_missing
 
 
 class _Invocation(Protocol):
@@ -1043,7 +1063,15 @@ def _fixture_inventory(
     )
 
 
-def _complete_session_inventory(
+def fixture_inventory_from_verified(
+    fixtures: Sequence[VerifiedFixture],
+) -> FixtureInventory:
+    """Seal an already verified subset under the canonical inventory contract."""
+
+    return _fixture_inventory(fixtures)
+
+
+def complete_session_fixture_inventory(
     inventory: FixtureInventory,
     *,
     through_session_date: date,
@@ -1728,6 +1756,8 @@ class PreparedResearchWorkflow:
     cycle_id: str | None = None
     trial_id: str | None = None
     capture_evidence_sha256: str | None = None
+    scheduled_for_utc: datetime | None = None
+    evidence_cutoff_utc: datetime | None = None
 
     @property
     def fixture_count(self) -> int:
@@ -2134,6 +2164,7 @@ class AutomatedResearchCoordinator:
             fixture = _mapping(payload.get("fixture"), "capture fixture")
             if (
                 status != "CAPTURED"
+                or payload.get("reason_code") != "GET_ONLY_CAPTURE_COMPLETE"
                 or payload.get("symbol") != symbol
                 or payload.get("feed") != CAPTURE_FEED
                 or payload.get("scenario") != CAPTURE_SCENARIO
@@ -2162,31 +2193,36 @@ class AutomatedResearchCoordinator:
                 "fixture_sha256": fixture.get("sha256"),
             }
         error_type = payload.get("error_type")
-        if status != "FAILED_SAFE" or not isinstance(error_type, str):
+        reason_code = payload.get("reason_code")
+        if (
+            status != "FAILED_SAFE"
+            or not isinstance(error_type, str)
+            or reason_code not in CAPTURE_FAILURE_REASON_CODES
+        ):
             raise AutomatedResearchError("capture-history failure output is invalid")
         return {
             "session_date": session_date.isoformat(),
             "symbol": symbol,
             "status": "FAILED_SAFE",
-            "reason_code": f"CAPTURE_{error_type.upper()}",
-            "error_type": error_type,
+            "reason_code": reason_code,
         }
 
     def _acquire_latest_prior_session(
         self,
         *,
         scheduled_for_utc: datetime,
-    ) -> tuple[FixtureInventory, str | None]:
+    ) -> tuple[FixtureInventory, str | None, datetime]:
         scheduled = _require_utc(scheduled_for_utc, "scheduled research slot")
+        initial_cutoff = self._now_utc()
         initial = discover_completed_iex_fixtures(
-            self.fixture_root, as_of_utc=scheduled
+            self.fixture_root, as_of_utc=initial_cutoff
         )
         indexed = initial.by_key()
         reference_date = min(
             scheduled.astimezone(NEW_YORK).date(),
             self._now_utc().astimezone(NEW_YORK).date(),
         )
-        newest_allowed = reference_date - timedelta(days=1)
+        newest_allowed = reference_date
         target: date | None = None
         attempts: list[dict[str, object]] = []
         probes: list[dict[str, object]] = []
@@ -2208,8 +2244,9 @@ class AutomatedResearchCoordinator:
                 target = candidate
                 attempts.append(probe)
                 break
-            if probe.get("error_type") == "MarketClosed":
+            if probe.get("reason_code") == "CAPTURE_MARKET_CLOSED":
                 continue
+            attempts.append(probe)
             capture_failure = True
             break
 
@@ -2238,31 +2275,51 @@ class AutomatedResearchCoordinator:
                 if result["status"] != "CAPTURED":
                     capture_failure = True
 
+        verification_cutoff = self._now_utc()
         refreshed: FixtureInventory | None = None
         integrity_reason: str | None = None
         try:
             refreshed = discover_completed_iex_fixtures(
-                self.fixture_root, as_of_utc=scheduled
+                self.fixture_root, as_of_utc=verification_cutoff
             )
         except AutomatedResearchError as exc:
             integrity_reason = type(exc).__name__
         complete = False
         eligible_inventory: FixtureInventory | None = None
+        missing_symbols = tuple(FIXED_RESEARCH_UNIVERSE)
         if target is not None and refreshed is not None:
             refreshed_index = refreshed.by_key()
-            complete = all(
-                (target, symbol) in refreshed_index
+            missing_symbols = tuple(
+                symbol
                 for symbol in FIXED_RESEARCH_UNIVERSE
+                if (target, symbol) not in refreshed_index
             )
+            complete = not missing_symbols
             if complete:
-                eligible_inventory = _complete_session_inventory(
+                eligible_inventory = complete_session_fixture_inventory(
                     refreshed,
                     through_session_date=target,
                 )
+        refreshed_index = {} if refreshed is None else refreshed.by_key()
+        for result in attempts:
+            result_symbol = result.get("symbol")
+            result_date = result.get("session_date")
+            verified = bool(
+                target is not None
+                and result_date == target.isoformat()
+                and isinstance(result_symbol, str)
+                and (target, result_symbol) in refreshed_index
+            )
+            result["verification_reason_code"] = (
+                "VERIFIED_CONTENT_PRESENT"
+                if verified
+                else "VERIFIED_CONTENT_MISSING"
+            )
         evidence_path, evidence_sha256 = _publish_capture_evidence(
             self.state_root,
             {
                 "scheduled_for_utc": _utc_text(scheduled),
+                "verification_cutoff_utc": _utc_text(verification_cutoff),
                 "target_session_date": None if target is None else target.isoformat(),
                 "fixed_universe": list(FIXED_RESEARCH_UNIVERSE),
                 "feed": CAPTURE_FEED,
@@ -2272,6 +2329,7 @@ class AutomatedResearchCoordinator:
                 "lookback_days": MAX_CAPTURE_LOOKBACK_DAYS,
                 "calendar_probes": probes,
                 "symbol_results": attempts,
+                "missing_symbols": list(missing_symbols),
                 "target_complete": complete,
                 "capture_failure": capture_failure,
                 "integrity_failure_type": integrity_reason,
@@ -2299,10 +2357,10 @@ class AutomatedResearchCoordinator:
                 "LATEST_OFFICIAL_SESSION_NOT_CAPTURED",
                 evidence_sha256=evidence_sha256,
                 evidence_path=evidence_path,
+                missing_symbols=missing_symbols,
             )
         if (
-            capture_failure
-            or not complete
+            not complete
             or refreshed is None
             or eligible_inventory is None
             or not eligible_inventory.fixtures
@@ -2311,8 +2369,9 @@ class AutomatedResearchCoordinator:
                 "FOUR_SYMBOL_CAPTURE_INCOMPLETE",
                 evidence_sha256=evidence_sha256,
                 evidence_path=evidence_path,
+                missing_symbols=missing_symbols,
             )
-        return eligible_inventory, evidence_sha256
+        return eligible_inventory, evidence_sha256, verification_cutoff
 
     def prepare(
         self,
@@ -2323,7 +2382,11 @@ class AutomatedResearchCoordinator:
         scheduled = _require_utc(scheduled_for_utc, "scheduled research slot")
         if workflow == "nightly":
             try:
-                inventory, capture_sha256 = self._acquire_latest_prior_session(
+                (
+                    inventory,
+                    capture_sha256,
+                    evidence_cutoff,
+                ) = self._acquire_latest_prior_session(
                     scheduled_for_utc=scheduled
                 )
             except ResearchInputsUnavailable:
@@ -2331,8 +2394,8 @@ class AutomatedResearchCoordinator:
                 raise
             if not inventory.fixtures:
                 raise ResearchInputsUnavailable("NIGHTLY_VERIFIED_FIXTURES_MISSING")
-            dataset_id = _dataset_id(inventory, scheduled)
-            arguments: list[str] = ["--as-of", scheduled.isoformat()]
+            dataset_id = _dataset_id(inventory, evidence_cutoff)
+            arguments: list[str] = ["--as-of", evidence_cutoff.isoformat()]
             suffix = ("--dataset-id", dataset_id)
             arguments.extend(
                 _fixture_transport_arguments(
@@ -2346,6 +2409,7 @@ class AutomatedResearchCoordinator:
                 "schema_version": AUTOMATED_RESEARCH_SCHEMA,
                 "workflow": workflow,
                 "scheduled_for_utc": _utc_text(scheduled),
+                "evidence_cutoff_utc": _utc_text(evidence_cutoff),
                 "inventory_sha256": inventory.inventory_sha256,
                 "dataset_id": dataset_id,
                 "capture_evidence_sha256": capture_sha256,
@@ -2358,6 +2422,8 @@ class AutomatedResearchCoordinator:
                 fixture_sha256s=inventory.fixture_sha256s,
                 dataset_id=dataset_id,
                 capture_evidence_sha256=capture_sha256,
+                scheduled_for_utc=scheduled,
+                evidence_cutoff_utc=evidence_cutoff,
             )
         if workflow != "weekly":
             raise AutomatedResearchError(
@@ -2370,7 +2436,7 @@ class AutomatedResearchCoordinator:
             scheduled.astimezone(NEW_YORK).date(),
             self._now_utc().astimezone(NEW_YORK).date(),
         ) - timedelta(days=1)
-        inventory = _complete_session_inventory(
+        inventory = complete_session_fixture_inventory(
             discovered,
             through_session_date=weekly_cutoff,
         )
@@ -2439,6 +2505,8 @@ class AutomatedResearchCoordinator:
             dataset_sha256=dataset.dataset_sha256,
             cycle_id=cycle_id,
             trial_id=trial_id,
+            scheduled_for_utc=scheduled,
+            evidence_cutoff_utc=scheduled,
         )
 
     def verify_outcome(
@@ -2449,6 +2517,21 @@ class AutomatedResearchCoordinator:
         payload: Mapping[str, object],
         scheduled_for_utc: datetime,
     ) -> ResearchWorkflowOutcome:
+        scheduled = _require_utc(scheduled_for_utc, "research schedule")
+        if plan.scheduled_for_utc is not None and (
+            _require_utc(plan.scheduled_for_utc, "planned research schedule")
+            != scheduled
+        ):
+            raise AutomatedResearchError("research schedule differs from its plan")
+        evidence_cutoff = (
+            scheduled
+            if plan.evidence_cutoff_utc is None
+            else _require_utc(plan.evidence_cutoff_utc, "research evidence cutoff")
+        )
+        if evidence_cutoff < scheduled:
+            raise AutomatedResearchError(
+                "research evidence cutoff precedes its schedule"
+            )
         if return_code != 0:
             raise AutomatedResearchError(f"{plan.workflow} CLI workflow failed")
         if (
@@ -2491,7 +2574,7 @@ class AutomatedResearchCoordinator:
                 raise ResearchInputsUnavailable("NIGHTLY_FIXTURE_ACCOUNTING_INCOMPLETE")
             discovered = discover_completed_iex_fixtures(
                 self.fixture_root,
-                as_of_utc=_require_utc(scheduled_for_utc, "nightly cutoff"),
+                as_of_utc=evidence_cutoff,
             )
             discovered_by_hash = {
                 item.fixture_sha256: item for item in discovered.fixtures
@@ -2519,13 +2602,13 @@ class AutomatedResearchCoordinator:
             dataset = _load_exact_dataset(
                 state_root=self.state_root,
                 inventory=inventory,
-                scheduled_for_utc=_require_utc(scheduled_for_utc, "nightly cutoff"),
+                scheduled_for_utc=evidence_cutoff,
                 require_observations=False,
             )
             if dataset.dataset_id != plan.dataset_id:
                 raise AutomatedResearchError("nightly finalized a different dataset")
             self._append_ladder_report_only(
-                _require_utc(scheduled_for_utc, "nightly cutoff")
+                scheduled
             )
             evidence = {
                 "workflow_input_sha256": plan.input_sha256,
@@ -2647,5 +2730,7 @@ __all__ = [
     "ResearchInputsUnavailable",
     "ResearchWorkflowOutcome",
     "VerifiedFixture",
+    "complete_session_fixture_inventory",
     "discover_completed_iex_fixtures",
+    "fixture_inventory_from_verified",
 ]

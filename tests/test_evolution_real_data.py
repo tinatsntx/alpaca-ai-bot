@@ -183,7 +183,7 @@ class HistoricalEvolutionAdapterTests(unittest.TestCase):
     def test_split_policy_is_registered_automatic_and_blocks_low_evidence(self) -> None:
         signature = inspect.signature(load_verified_historical_episodes)
         self.assertEqual(
-            ("fixture_root", "as_of_utc"),
+            ("fixture_root", "as_of_utc", "library_only"),
             tuple(signature.parameters),
         )
         self.assertNotIn("HistoricalSplitPlan", real_data.__all__)

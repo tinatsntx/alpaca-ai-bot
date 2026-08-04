@@ -1023,3 +1023,141 @@ unowned mutation, credential logging, strategy threshold change, risk-policy cha
 execution-authority expansion was added. `NO_TRADE` remains fail closed. No edge claim is made.
 Immutable parent manifests and prior amendments r1-r9 are untouched; the explicitly authorized
 bound-source changes are content-addressed by additive r10.
+
+## 2026-08-04 — Task D nightly capture and evolution recovery (r11)
+
+### Status
+
+**PARTIAL — IMPLEMENTATION, TEST AUTHORING, AND R11 SOURCE BINDING COMPLETE;
+REQUIRED PYTHON VERIFICATION AND INDEX REGISTRATION ARE BLOCKED BY THE MANAGED
+SANDBOX.**
+
+Base revision: `c0a9bb415145c8998270e5f9eabcaa7c07248aec`. The requested fetch,
+checkout, and hard reset could not write `.git/FETCH_HEAD`; the existing checkout was already
+on `main` at the expected `c0a9bb4` commit. No push or commit was performed. No live runtime,
+credential, broker, or provider state was read.
+
+### Capture defect identified and repaired
+
+The coordinator used the nominal schedule as both fixture discovery cutoffs and deliberately
+started at `reference_date - 1` (`alpaca_bot/automated_research.py` at base lines 2181-2189 and
+2244-2245). A successful capture is published after that nominal instant, so the immediate
+verification pass could not see the file it had just created. The capture CLI independently
+rejected every same-New-York-date request before consulting the official calendar
+(`alpaca_bot/scalable_historical_capture.py` at base line 1125), even after the official close.
+Together these rules forced the 23:00Z lane one session behind and produced a deterministic
+receipt/verification mismatch for newly published symbol captures.
+
+The coordinator now discovers and re-verifies at injected actual cutoffs, permits the scheduled
+New York date as the first candidate, and binds the nightly dataset to the post-capture cutoff.
+The capture CLI permits same-day work only through a GET-only official-calendar adapter that
+proves the official close is not later than the injected capture time. Future dates, incomplete
+sessions, incomplete pagination, sparse-minute normalization overflow, close-boundary
+inconsistency, implementation drift, and provider/deadline failures still reject without
+widening any normalization bound.
+
+Capture evidence now records reviewed per-symbol reason-code literals, missing symbols, and a
+separate verification result for every attempted target symbol. The outer 15-minute subprocess
+deadline also becomes `CAPTURE_DEADLINE_EXHAUSTED` rather than losing the entire nightly
+receipt. Provider messages and payloads are not persisted.
+
+### Library-only evolution recovery
+
+When nightly preparation reports an incomplete or uncaptured latest session with valid capture
+evidence, the research lane invokes the existing bounded brokerless evolution sidecar against
+the accumulated verified fixture library. The selector excludes incomplete date blocks and
+chooses the largest deterministic cohort with one homogeneous capture-contract fingerprint.
+The durable receipt records `ACCUMULATED_VERIFIED_LIBRARY_ONLY`, the capture evidence hash,
+the missing symbols, and the complete-session/fixture counts. An empty or insufficient library
+skips cleanly. Nightly holdout evaluation remains forbidden, weekly behavior is unchanged,
+adaptive authority remains `SHADOW_ONLY`, and all sidecar failures are reduced to safe receipts
+without propagating into trading authority.
+
+### Touched paths
+
+- `alpaca_bot/automated_research.py`
+- `alpaca_bot/autonomy_runtime.py`
+- `alpaca_bot/evolution/real_data.py`
+- `alpaca_bot/evolution/scheduled.py`
+- `alpaca_bot/research_worker.py`
+- `alpaca_bot/scalable_historical_capture.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r11.json`
+- `tests/test_automated_research.py`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_repository_preflight.py`
+- `tests/test_scalable_historical_capture.py`
+- `tests/test_scheduled_evolution.py`
+- `tools/repository_preflight.py`
+- `docs/codex/reports/PHASE_7_REPORT.md`
+
+### R11 content address
+
+```text
+manifest_id: strategy-v1-runtime-v9-source-amendment-20260804-r11
+canonical content SHA-256: 31a9be90e2580a77248c742fa9e7b989497b4855b6858782b1dd73d574da442d
+manifest byte SHA-256: aed8d4a912bcbf1254a3a1dcd257436dc083874d578e3c861e490210d4f4f6c5
+predecessor: strategy-v1-runtime-v9-source-amendment-20260804-r10
+approval origin: HUMAN_AUTHORIZED_NIGHTLY_CAPTURE_AND_EVOLUTION_RECOVERY
+live-money execution: STRUCTURALLY_FORBIDDEN
+```
+
+The effective `alpaca_bot/autonomy_runtime.py` binding is 309605 bytes with SHA-256
+`6cf98b6da91839be22912e3b22d80f47d2e8920d5a976f62f08796adcef9bcb2`.
+
+### Verification actually completed
+
+- `git diff --check` — passed with no output.
+- Node canonical-JSON recomputation — claimed and observed r11 content hashes both
+  `31a9be90e2580a77248c742fa9e7b989497b4855b6858782b1dd73d574da442d`.
+- PowerShell byte checks — r11 byte hash and effective runtime length/hash match the amendment.
+- Python, ruff, and pyright discovery — all unavailable in the managed shell.
+
+`git add -f` was attempted for r11 as explicitly required, but the sandbox denied creation of
+`.git/index.lock`. `git status --ignored` therefore still reports the r11 file as ignored. The
+orchestrator must force-add it and verify it is tracked before committing.
+
+### Exact orchestrator verification and registration commands
+
+```powershell
+git add -f -- artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r11.json
+git ls-files --error-unmatch artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r11.json
+git status --short -- artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r11.json
+python -m unittest tests.test_scalable_historical_capture tests.test_automated_research tests.test_scheduled_evolution tests.test_autonomy_runtime tests.test_repository_preflight -v
+python -m unittest discover -s tests -v
+python -m unittest test_connection.py test_x_sentiment.py -v
+python -m alpaca_bot.static_guard
+python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
+python -m compileall -q alpaca_bot tests
+python -m pip check
+python tools\repository_preflight.py --root . --json
+python tools\check_lock_consistency.py --root .
+python -m ruff check alpaca_bot tests tools
+python -m pyright
+$env:AAB4_CI_OFFLINE = "true"; python tools\offline_test_runner.py
+python tools\coverage_gate.py
+git diff --check
+git status --short
+```
+
+Do not commit unless all commands pass and the first `git status` entry for r11 is `A`, not
+`!!` or absent.
+
+### Deviations and operator follow-up
+
+The requested repository synchronization and force-add were not possible because `.git` is
+read-only in this managed workspace. The required Python tests and checkers were not run because
+there is no Python interpreter. The orchestrator must run the commands above with the pinned
+environment, resolve any failures without weakening capture/evolution contracts, append the
+verbatim results, and commit without pushing.
+
+### Task D safety attestation
+
+Paper-only routing remains fixed and live order routing remains forbidden. Historical capture
+is GET-only, IEX-only, bounded, content-addressed, and classified
+`HISTORICAL_RECONSTRUCTION_ONLY`; reconstructed availability was not relabeled. No
+normalization bound, cost, strategy gate, risk limit, weekly holdout rule, or broker authority
+was widened. No broker client is constructed by capture verification or evolution. No secret,
+provider payload, raw social text, full account ID, or unrestricted reasoning was logged. Empty,
+partial, heterogeneous, stale, invalid, and failed evidence remains fail-closed. Adaptive output
+remains `SHADOW_ONLY`, deterministic execution authority is unchanged, `NO_TRADE` remains the
+fallback, and no edge claim is made.

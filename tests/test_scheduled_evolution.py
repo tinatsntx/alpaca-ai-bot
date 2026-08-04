@@ -100,6 +100,78 @@ class ScheduledEvolutionTests(unittest.TestCase):
         )
         self.assertEqual(result["receipt_sha256"], latest["receipt_sha256"])
 
+    def test_incomplete_night_uses_only_prior_complete_library_blocks(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixtures = root / "research" / "fixtures"
+            fixtures.mkdir(parents=True)
+            for day in range(1, 11):
+                for symbol in ("DIA", "IWM", "QQQ", "SPY"):
+                    _capture_session(fixtures, date(2026, 7, day), symbol)
+            for symbol in ("QQQ", "IWM"):
+                _capture_session(fixtures, date(2026, 7, 11), symbol)
+
+            with patch.object(scheduled, "_CAMPAIGN_LIMITS", SMALL_LIMITS):
+                weekly = run_scheduled_evolution(
+                    state_root=root,
+                    phase="weekly",
+                    scheduled_for_utc=WEEKLY_AT,
+                )
+                result = run_scheduled_evolution(
+                    state_root=root,
+                    phase="nightly",
+                    scheduled_for_utc=NIGHTLY_AT,
+                    source_basis=scheduled.LIBRARY_ONLY_SOURCE_BASIS,
+                    missing_symbols=("SPY", "DIA"),
+                    capture_evidence_sha256="a" * 64,
+                )
+
+        self.assertEqual("SKIPPED_SAFE", weekly["status"])
+        self.assertEqual(
+            "VERIFIED_REAL_FIXTURES_INSUFFICIENT_OR_INVALID",
+            weekly["reason_code"],
+        )
+        self.assertEqual("CAMPAIGN_COMPLETED", result["status"])
+        self.assertEqual(
+            "NIGHTLY_LIBRARY_ONLY_EVOLUTION_COMPLETED",
+            result["reason_code"],
+        )
+        self.assertEqual(
+            scheduled.LIBRARY_ONLY_SOURCE_BASIS,
+            result["source_basis"],
+        )
+        self.assertTrue(result["capture_incomplete"])
+        self.assertEqual(["SPY", "DIA"], result["missing_symbols"])
+        self.assertEqual("a" * 64, result["capture_evidence_sha256"])
+        self.assertEqual(10, result["library_complete_session_count"])
+        self.assertEqual(40, result["library_fixture_count"])
+        self.assertEqual("FORBIDDEN_NIGHTLY", result["holdout_access_state"])
+        self.assertFalse(result["holdout_access"])
+
+    def test_empty_library_only_basis_skips_with_missing_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = run_scheduled_evolution(
+                state_root=Path(temporary),
+                phase="nightly",
+                scheduled_for_utc=NIGHTLY_AT,
+                source_basis=scheduled.LIBRARY_ONLY_SOURCE_BASIS,
+                missing_symbols=("SPY", "DIA"),
+                capture_evidence_sha256="b" * 64,
+            )
+
+        self.assertEqual("SKIPPED_SAFE", result["status"])
+        self.assertEqual(
+            "VERIFIED_REAL_FIXTURES_UNAVAILABLE",
+            result["reason_code"],
+        )
+        self.assertEqual(
+            scheduled.LIBRARY_ONLY_SOURCE_BASIS,
+            result["source_basis"],
+        )
+        self.assertEqual(["SPY", "DIA"], result["missing_symbols"])
+
     def test_weekly_holdout_is_accessed_once_and_append_only(self) -> None:
         with patch.object(scheduled, "_CAMPAIGN_LIMITS", SMALL_LIMITS):
             first = run_scheduled_evolution(
@@ -271,6 +343,48 @@ class ScheduledEvolutionTests(unittest.TestCase):
                     )
                 )
         self.assertEqual(expected, observed)
+
+    def test_research_sidecar_seals_library_only_capture_basis(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            expected = scheduled.persist_scheduled_skip(
+                state_root=root,
+                phase="nightly",
+                scheduled_for_utc=NIGHTLY_AT,
+                reason_code="VERIFIED_LIBRARY_ONLY_FIXTURES_INSUFFICIENT_OR_INVALID",
+                source_basis=scheduled.LIBRARY_ONLY_SOURCE_BASIS,
+                missing_symbols=("SPY", "DIA"),
+                capture_evidence_sha256="c" * 64,
+            )
+            completed = research_worker.subprocess.CompletedProcess(
+                args=("python",),
+                returncode=0,
+                stdout=json.dumps(
+                    expected,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8"),
+                stderr=b"",
+            )
+            with patch.object(
+                research_worker.subprocess,
+                "run",
+                return_value=completed,
+            ) as run:
+                observed = (
+                    research_worker.run_nightly_library_evolution_fallback(
+                        state_root=root,
+                        as_of=NIGHTLY_AT,
+                        missing_symbols=("SPY", "DIA"),
+                        capture_evidence_sha256="c" * 64,
+                    )
+                )
+
+        self.assertEqual(expected, observed)
+        command = run.call_args.args[0]
+        self.assertIn(scheduled.LIBRARY_ONLY_SOURCE_BASIS, command)
+        self.assertEqual(2, command.count("--missing-symbol"))
+        self.assertIn("c" * 64, command)
 
     def test_research_sidecar_timeout_and_disk_failure_still_return_skip(
         self,

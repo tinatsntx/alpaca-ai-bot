@@ -41,6 +41,9 @@ EVOLUTION_TIMEOUT_SECONDS = {
     "weekly": 20 * 60,
 }
 MAX_EVOLUTION_OUTPUT_BYTES = 128 * 1024
+STANDARD_EVOLUTION_SOURCE_BASIS = "VERIFIED_CAPTURE_LIBRARY"
+LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS = "ACCUMULATED_VERIFIED_LIBRARY_ONLY"
+_FIXED_RESEARCH_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA")
 
 
 class ResearchWorkerError(RuntimeError):
@@ -51,12 +54,21 @@ def _evolution_skip_fallback(
     workflow: str,
     *,
     reason_code: str,
+    source_basis: str = STANDARD_EVOLUTION_SOURCE_BASIS,
+    missing_symbols: Sequence[str] = (),
+    capture_evidence_sha256: str | None = None,
 ) -> dict[str, object]:
     return {
         "schema_version": "SCHEDULED_OFF_HOURS_EVOLUTION_V1",
         "phase": workflow,
         "status": "SKIPPED_SAFE",
         "reason_code": reason_code,
+        "source_basis": source_basis,
+        "capture_incomplete": (
+            source_basis == LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS
+        ),
+        "missing_symbols": list(missing_symbols),
+        "capture_evidence_sha256": capture_evidence_sha256,
         "adaptive_authority": "SHADOW_ONLY",
         "automatic_promotion": False,
         "paper_order_authority": "NONE",
@@ -73,11 +85,48 @@ def _run_scheduled_evolution_sidecar(
     state_root: Path,
     workflow: str,
     as_of: datetime,
+    source_basis: str = STANDARD_EVOLUTION_SOURCE_BASIS,
+    missing_symbols: Sequence[str] = (),
+    capture_evidence_sha256: str | None = None,
 ) -> dict[str, object]:
     """Run the optional learner with a hard bound; never fail research."""
 
     if workflow not in EVOLUTION_TIMEOUT_SECONDS:
         raise ResearchWorkerError("evolution workflow is not allowlisted")
+    normalized_missing = tuple(str(symbol) for symbol in missing_symbols)
+    library_only = source_basis == LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS
+    if (
+        source_basis
+        not in {
+            STANDARD_EVOLUTION_SOURCE_BASIS,
+            LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS,
+        }
+        or normalized_missing
+        != tuple(
+            symbol
+            for symbol in _FIXED_RESEARCH_SYMBOLS
+            if symbol in normalized_missing
+        )
+        or len(set(normalized_missing)) != len(normalized_missing)
+        or (
+            library_only
+            and (
+                workflow != "nightly"
+                or not normalized_missing
+                or not isinstance(capture_evidence_sha256, str)
+                or len(capture_evidence_sha256) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in capture_evidence_sha256
+                )
+            )
+        )
+        or (
+            not library_only
+            and (normalized_missing or capture_evidence_sha256 is not None)
+        )
+    ):
+        raise ResearchWorkerError("evolution source context is invalid")
     command = [
         sys.executable,
         "-m",
@@ -88,7 +137,15 @@ def _run_scheduled_evolution_sidecar(
         workflow,
         "--scheduled-for-utc",
         as_of.isoformat(),
+        "--source-basis",
+        source_basis,
     ]
+    for symbol in normalized_missing:
+        command.extend(("--missing-symbol", symbol))
+    if capture_evidence_sha256 is not None:
+        command.extend(
+            ("--capture-evidence-sha256", capture_evidence_sha256)
+        )
     try:
         completed = subprocess.run(
             command,
@@ -139,6 +196,11 @@ def _run_scheduled_evolution_sidecar(
             or material.get("orders_submitted") != 0
             or material.get("network_calls") != 0
             or material.get("secret_values_included") is not False
+            or material.get("source_basis") != source_basis
+            or material.get("capture_incomplete") is not library_only
+            or material.get("missing_symbols") != list(normalized_missing)
+            or material.get("capture_evidence_sha256")
+            != capture_evidence_sha256
         ):
             raise ResearchWorkerError(
                 "scheduled evolution receipt did not verify"
@@ -153,12 +215,37 @@ def _run_scheduled_evolution_sidecar(
                 phase=workflow,
                 scheduled_for_utc=as_of,
                 reason_code="EVOLUTION_FAILURE_SKIPPED_SAFE",
+                source_basis=source_basis,
+                missing_symbols=normalized_missing,
+                capture_evidence_sha256=capture_evidence_sha256,
             )
         except Exception:
             return _evolution_skip_fallback(
                 workflow,
                 reason_code="EVOLUTION_FAILURE_RECEIPT_UNAVAILABLE",
+                source_basis=source_basis,
+                missing_symbols=normalized_missing,
+                capture_evidence_sha256=capture_evidence_sha256,
             )
+
+
+def run_nightly_library_evolution_fallback(
+    *,
+    state_root: Path,
+    as_of: datetime,
+    missing_symbols: Sequence[str],
+    capture_evidence_sha256: str,
+) -> dict[str, object]:
+    """Run the bounded accumulated-library path after capture incompleteness."""
+
+    return _run_scheduled_evolution_sidecar(
+        state_root=state_root,
+        workflow="nightly",
+        as_of=as_of,
+        source_basis=LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS,
+        missing_symbols=missing_symbols,
+        capture_evidence_sha256=capture_evidence_sha256,
+    )
 
 
 def _job_id(workflow: str, as_of: datetime, arguments: Mapping[str, object]) -> str:
@@ -436,4 +523,5 @@ __all__ = [
     "execute_nightly",
     "execute_weekly",
     "main",
+    "run_nightly_library_evolution_fallback",
 ]

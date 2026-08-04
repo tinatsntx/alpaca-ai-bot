@@ -18,7 +18,11 @@ from alpaca_bot.historical_capture import (
     MODEL_ID,
     HistoricalCaptureRequest,
 )
-from alpaca_bot.market_data_adapter import AlpacaEventContext, EventBatch
+from alpaca_bot.market_data_adapter import (
+    AlpacaEventContext,
+    EventBatch,
+    MarketDataUnavailableError,
+)
 from alpaca_bot.scalable_historical_capture import (
     BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS,
     BAR_GAP_FILL_CONTRACT,
@@ -35,6 +39,8 @@ from alpaca_bot.scalable_historical_capture import (
     TRANSPORT_MODE,
     ChunkedQuoteMarketDataAdapter,
     ScalableHistoricalCaptureError,
+    _capture_failure_reason_code,
+    _CompletedSessionCalendarAdapter,
     capture_scalable_fixture,
 )
 from tests.test_historical_capture import (
@@ -191,6 +197,75 @@ def _normalize_bar_batch(
 
 
 class ScalableHistoricalCaptureTests(unittest.TestCase):
+    def test_official_close_gate_allows_same_day_only_after_close(self) -> None:
+        session = _calendar().require_session(SESSION_DATE)
+        calendar = _InjectedCalendar()
+        completed = _CompletedSessionCalendarAdapter(
+            calendar,  # type: ignore[arg-type]
+            session_date=SESSION_DATE,
+            completed_at_utc=session.close_utc,
+        )
+        self.assertEqual(
+            session,
+            completed.calendar(SESSION_DATE, SESSION_DATE).require_session(
+                SESSION_DATE
+            ),
+        )
+
+        bars, quotes = _source_batches(
+            received_at=RETRIEVED_AT,
+            retrieval_marker="same-day-close-gate",
+        )
+        market = _ChunkedMarketData(bars, quotes)
+        incomplete = _CompletedSessionCalendarAdapter(
+            calendar,  # type: ignore[arg-type]
+            session_date=SESSION_DATE,
+            completed_at_utc=session.close_utc - timedelta(microseconds=1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(
+                ScalableHistoricalCaptureError,
+                "official session is not complete",
+            ):
+                capture_scalable_fixture(
+                    request=HistoricalCaptureRequest(
+                        SESSION_DATE,
+                        "SPY",
+                        Feed.IEX,
+                        Path(directory),
+                    ),
+                    calendar_rest=incomplete,  # type: ignore[arg-type]
+                    market_data_rest=market,  # type: ignore[arg-type]
+                )
+        self.assertEqual([], market.calls)
+        self.assertEqual(0, market.provider_writes)
+        self.assertEqual(0, market.orders_submitted)
+
+    def test_capture_failures_reduce_to_reviewed_reason_literals(self) -> None:
+        cases = (
+            (
+                MarketDataUnavailableError(
+                    "Alpaca read deadline already expired"
+                ),
+                "CAPTURE_DEADLINE_EXHAUSTED",
+            ),
+            (
+                ScalableHistoricalCaptureError(
+                    "provider bar absences exceed the fixed session fraction bound"
+                ),
+                "CAPTURE_NORMALIZATION_FRACTION_BOUND_EXCEEDED",
+            ),
+            (
+                ScalableHistoricalCaptureError(
+                    "provider close-boundary bar evidence is inconsistent"
+                ),
+                "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID",
+            ),
+        )
+        for failure, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(expected, _capture_failure_reason_code(failure))
+
     def test_capture_publishes_strict_replay_and_chunk_lineage_get_only(self) -> None:
         bars, quotes = _source_batches(
             received_at=RETRIEVED_AT,

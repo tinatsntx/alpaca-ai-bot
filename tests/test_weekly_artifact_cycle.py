@@ -23,7 +23,7 @@ class WeeklyArtifactCycleTests(unittest.TestCase):
             state = root / "state"
             fixtures = state / "research" / "fixtures"
             fixtures.mkdir(parents=True)
-            coordinator, plan, _ = _prepare_weekly_plan(state, fixtures)
+            coordinator, plan, _, _ = _prepare_weekly_plan(state, fixtures)
             payload = _weekly_success_payload(state, plan)
             weekly_at = datetime(2026, 7, 5, 12, tzinfo=UTC)
 

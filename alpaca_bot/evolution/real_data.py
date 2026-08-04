@@ -20,7 +20,9 @@ from ..automated_research import (
     AutomatedResearchError,
     FixtureInventory,
     VerifiedFixture,
+    complete_session_fixture_inventory,
     discover_completed_iex_fixtures,
+    fixture_inventory_from_verified,
 )
 from ..data import Feed
 from ..fixture_io import LoadedReplay, load_replay_fixture
@@ -937,6 +939,45 @@ def _automatic_split_by_date(
     )
 
 
+def select_compatible_complete_fixture_library(
+    inventory: FixtureInventory,
+) -> FixtureInventory:
+    """Select the largest deterministic homogeneous complete-date cohort."""
+
+    if not inventory.fixtures:
+        return fixture_inventory_from_verified(())
+    complete = complete_session_fixture_inventory(
+        inventory,
+        through_session_date=max(item.session_date for item in inventory.fixtures),
+    )
+    by_date: dict[date, list[VerifiedFixture]] = {}
+    for fixture in complete.fixtures:
+        by_date.setdefault(fixture.session_date, []).append(fixture)
+    by_contract: dict[
+        HistoricalContractFingerprints,
+        list[VerifiedFixture],
+    ] = {}
+    contract_dates: dict[HistoricalContractFingerprints, set[date]] = {}
+    for session_date, fixtures in by_date.items():
+        fingerprints = {_contract_fingerprints(item) for item in fixtures}
+        if len(fingerprints) != 1:
+            continue
+        fingerprint = next(iter(fingerprints))
+        by_contract.setdefault(fingerprint, []).extend(fixtures)
+        contract_dates.setdefault(fingerprint, set()).add(session_date)
+    if not by_contract:
+        return fixture_inventory_from_verified(())
+    selected = max(
+        by_contract,
+        key=lambda fingerprint: (
+            len(contract_dates[fingerprint]),
+            max(contract_dates[fingerprint]),
+            content_sha256(fingerprint.to_payload()),
+        ),
+    )
+    return fixture_inventory_from_verified(tuple(by_contract[selected]))
+
+
 def _sealed_holdout_from_inventory(
     inventory: FixtureInventory,
     holdout_dates: tuple[date, ...],
@@ -1029,12 +1070,15 @@ def load_verified_historical_episodes(
     fixture_root: Path,
     *,
     as_of_utc: datetime,
+    library_only: bool = False,
 ) -> HistoricalEpisodeSet:
     """Load completed immutable IEX capture pairs into leakage-free episodes."""
 
     if not isinstance(as_of_utc, datetime) or as_of_utc.tzinfo is None:
         raise HistoricalEvolutionDataError("as_of_utc must be timezone-aware")
     cutoff = as_of_utc.astimezone(UTC)
+    if not isinstance(library_only, bool):
+        raise HistoricalEvolutionDataError("library_only must be boolean")
     try:
         inventory = discover_completed_iex_fixtures(
             fixture_root,
@@ -1044,6 +1088,8 @@ def load_verified_historical_episodes(
         raise HistoricalEvolutionDataError(
             "historical fixture/manifest verification failed"
         ) from exc
+    if library_only:
+        inventory = select_compatible_complete_fixture_library(inventory)
     if not inventory.fixtures:
         raise HistoricalEvolutionDataError(
             "no completed verified IEX fixture/manifest pairs are available"
@@ -1171,4 +1217,5 @@ __all__ = [
     "NUMERIC_CONVERSION_CONTRACT",
     "SealedHistoricalHoldout",
     "load_verified_historical_episodes",
+    "select_compatible_complete_fixture_library",
 ]

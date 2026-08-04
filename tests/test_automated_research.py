@@ -154,13 +154,41 @@ def _rewrite_pair_strategy(result: object) -> None:
     manifest_path.unlink()
 
 
-class _NoCallsInvoker:
-    def __init__(self) -> None:
+class _MarketClosedProbeInvoker:
+    def __init__(self, *, session_date: date = date(2026, 7, 4)) -> None:
+        self.session_date = session_date
         self.calls: list[tuple[str, tuple[str, ...]]] = []
 
     def invoke(self, workflow: str, arguments: tuple[str, ...]) -> WorkflowInvocation:
-        self.calls.append((workflow, tuple(arguments)))
-        raise AssertionError("pre-captured evidence should not invoke capture-history")
+        values = tuple(arguments)
+        self.calls.append((workflow, values))
+        _CaptureInvoker.assert_capture_shape(workflow, values)
+        requested_date = date.fromisoformat(values[1])
+        symbol = values[3]
+        if requested_date != self.session_date:
+            raise AssertionError(
+                "verified prior-session evidence must not be recaptured"
+            )
+        return WorkflowInvocation(
+            1,
+            {
+                "schema_version": 1,
+                "requested_operation": "capture-history",
+                "classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+                "symbol": symbol,
+                "feed": "iex",
+                "fixed_alpaca_get_adapters_only": True,
+                "provider_writes": 0,
+                "orders_submitted": 0,
+                "active_order_authority": "NO_TRADE",
+                "secret_values_included": False,
+                "provider_response_payloads_included": False,
+                "status": "FAILED_SAFE",
+                "session_date": requested_date.isoformat(),
+                "error_type": "MarketClosed",
+                "reason_code": "CAPTURE_MARKET_CLOSED",
+            },
+        )
 
 
 class _CaptureInvoker:
@@ -188,6 +216,19 @@ class _CaptureInvoker:
             "secret_values_included": False,
             "provider_response_payloads_included": False,
         }
+        if session_date > SESSION_DATE:
+            return WorkflowInvocation(
+                1,
+                {
+                    **common,
+                    "status": "FAILED_SAFE",
+                    "session_date": session_date.isoformat(),
+                    "error_type": "MarketClosed",
+                    "reason_code": "CAPTURE_MARKET_CLOSED",
+                },
+            )
+        if session_date != SESSION_DATE:
+            raise AssertionError("unexpected historical session probe")
         if symbol == self.fail_symbol:
             return WorkflowInvocation(
                 1,
@@ -196,6 +237,7 @@ class _CaptureInvoker:
                     "status": "FAILED_SAFE",
                     "session_date": session_date.isoformat(),
                     "error_type": "TimeoutError",
+                    "reason_code": "CAPTURE_DEADLINE_EXHAUSTED",
                 },
             )
         result = _capture_fixture(self.fixture_root, symbol)
@@ -204,6 +246,7 @@ class _CaptureInvoker:
             {
                 **common,
                 "status": "CAPTURED",
+                "reason_code": "GET_ONLY_CAPTURE_COMPLETE",
                 "scenario": "base",
                 "seed": 17,
                 "session": {"date": session_date.isoformat()},
@@ -230,14 +273,27 @@ class _CaptureInvoker:
 def _prepare_weekly_plan(
     state: Path,
     fixtures: Path,
-) -> tuple[AutomatedResearchCoordinator, PreparedResearchWorkflow, str]:
+) -> tuple[
+    AutomatedResearchCoordinator,
+    PreparedResearchWorkflow,
+    str,
+    _MarketClosedProbeInvoker,
+]:
     _capture_all(fixtures)
+    invoker = _MarketClosedProbeInvoker()
     coordinator = AutomatedResearchCoordinator(
         state_root=state,
-        invoker=_NoCallsInvoker(),
+        invoker=invoker,
         now=lambda: CUTOFF,
     )
     nightly = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+    if [
+        (date.fromisoformat(arguments[1]), arguments[3])
+        for _, arguments in invoker.calls
+    ] != [(date(2026, 7, 4), "SPY")]:
+        raise AssertionError(
+            "nightly should probe the latest date without recapturing July 3"
+        )
     if nightly.dataset_id is None:
         raise AssertionError("nightly plan did not bind a dataset")
     dataset_root = state / "meta-training" / "datasets"
@@ -273,6 +329,7 @@ def _prepare_weekly_plan(
         coordinator,
         coordinator.prepare("weekly", scheduled_for_utc=weekly_at),
         dataset_sha,
+        invoker,
     )
 
 
@@ -362,8 +419,11 @@ class AutomatedResearchTests(unittest.TestCase):
 
         self.assertFalse(first["reused"])
         self.assertTrue(retry["reused"])
+        # The nightly lane now reports the specific upstream capture gap
+        # (with missing symbols recorded in evidence) instead of running
+        # through to the generic machine-evidence governance boundary.
         self.assertEqual(
-            "MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED",
+            "LATEST_OFFICIAL_SESSION_NOT_CAPTURED",
             first["result"]["reason_code"],
         )
         self.assertNotEqual(
@@ -434,10 +494,14 @@ class AutomatedResearchTests(unittest.TestCase):
         plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
 
         self.assertEqual(4, plan.fixture_count)
-        self.assertEqual(4, len(invoker.calls))
+        self.assertEqual(5, len(invoker.calls))
         self.assertEqual(
-            FIXED_RESEARCH_UNIVERSE,
+            ("SPY", *FIXED_RESEARCH_UNIVERSE),
             tuple(call[1][3] for call in invoker.calls),
+        )
+        self.assertEqual(
+            (date(2026, 7, 4),) + (SESSION_DATE,) * 4,
+            tuple(date.fromisoformat(call[1][1]) for call in invoker.calls),
         )
         fixture_arguments = [
             plan.arguments[index + 1]
@@ -446,6 +510,34 @@ class AutomatedResearchTests(unittest.TestCase):
         ]
         self.assertEqual(4, len(fixture_arguments))
         self.assertIsNotNone(plan.capture_evidence_sha256)
+        assert plan.capture_evidence_sha256 is not None
+        capture_receipt = json.loads(
+            (
+                self.state
+                / "research"
+                / "automated-capture"
+                / plan.capture_evidence_sha256[:2]
+                / f"{plan.capture_evidence_sha256}.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(0, capture_receipt["broker_clients_constructed"])
+        self.assertEqual(0, capture_receipt["orders_submitted"])
+        self.assertEqual(
+            ["CAPTURE_MARKET_CLOSED", "GET_ONLY_CAPTURE_COMPLETE"],
+            [
+                item["reason_code"]
+                for item in capture_receipt["payload"]["calendar_probes"]
+            ],
+        )
+        self.assertEqual([], capture_receipt["payload"]["missing_symbols"])
+        self.assertTrue(capture_receipt["payload"]["target_complete"])
+        self.assertEqual(
+            ["VERIFIED_CONTENT_PRESENT"] * 4,
+            [
+                item["verification_reason_code"]
+                for item in capture_receipt["payload"]["symbol_results"]
+            ],
+        )
 
         with tempfile.TemporaryDirectory() as directory:
             failed_state = Path(directory)
@@ -460,8 +552,10 @@ class AutomatedResearchTests(unittest.TestCase):
             with self.assertRaises(ResearchInputsUnavailable) as caught:
                 failed.prepare("nightly", scheduled_for_utc=CUTOFF)
             self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", caught.exception.reason_code)
-            self.assertEqual(4, len(failed_invoker.calls))
+            self.assertEqual(("QQQ",), caught.exception.missing_symbols)
+            self.assertEqual(5, len(failed_invoker.calls))
             self.assertIsNotNone(caught.exception.evidence_path)
+            assert caught.exception.evidence_path is not None
             receipt = json.loads(
                 caught.exception.evidence_path.read_text(encoding="utf-8")
             )
@@ -471,6 +565,16 @@ class AutomatedResearchTests(unittest.TestCase):
                 [item["symbol"] for item in symbol_results],
             )
             self.assertEqual("FAILED_SAFE", symbol_results[1]["status"])
+            self.assertEqual(
+                "CAPTURE_DEADLINE_EXHAUSTED",
+                symbol_results[1]["reason_code"],
+            )
+            self.assertEqual(
+                "VERIFIED_CONTENT_MISSING",
+                symbol_results[1]["verification_reason_code"],
+            )
+            self.assertEqual(["QQQ"], receipt["payload"]["missing_symbols"])
+            self.assertFalse(receipt["payload"]["target_complete"])
             self.assertNotIn("message", symbol_results[1])
 
     def test_partial_future_session_is_preserved_but_excluded_everywhere(
@@ -504,9 +608,10 @@ class AutomatedResearchTests(unittest.TestCase):
             strategy_contract_sha256=complete.strategy_contract_sha256,
         )
         nightly_at = datetime(2026, 7, 5, 3, 59, tzinfo=UTC)
+        nightly_invoker = _MarketClosedProbeInvoker()
         nightly = AutomatedResearchCoordinator(
             state_root=self.state,
-            invoker=_NoCallsInvoker(),
+            invoker=nightly_invoker,
             now=lambda: nightly_at,
         )
 
@@ -514,37 +619,71 @@ class AutomatedResearchTests(unittest.TestCase):
             "alpaca_bot.automated_research.discover_completed_iex_fixtures",
             return_value=mixed,
         ):
-            nightly_plan = nightly.prepare(
-                "nightly",
-                scheduled_for_utc=nightly_at,
-            )
+            with self.assertRaises(ResearchInputsUnavailable) as caught:
+                nightly.prepare(
+                    "nightly",
+                    scheduled_for_utc=nightly_at,
+                )
 
         self.assertEqual(5, len(mixed.fixtures))
-        self.assertEqual(4, nightly_plan.fixture_count)
-        self.assertNotIn(partial.fixture_sha256, nightly_plan.fixture_sha256s)
-        assert nightly_plan.capture_evidence_sha256 is not None
-        capture_receipt_path = (
-            self.state
-            / "research"
-            / "automated-capture"
-            / nightly_plan.capture_evidence_sha256[:2]
-            / f"{nightly_plan.capture_evidence_sha256}.json"
+        self.assertEqual(
+            "FOUR_SYMBOL_CAPTURE_INCOMPLETE",
+            caught.exception.reason_code,
         )
-        capture_receipt = json.loads(capture_receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(("QQQ", "IWM", "DIA"), caught.exception.missing_symbols)
+        self.assertEqual(
+            [(date(2026, 7, 4), symbol) for symbol in ("QQQ", "IWM", "DIA")],
+            [
+                (date.fromisoformat(arguments[1]), arguments[3])
+                for _, arguments in nightly_invoker.calls
+            ],
+        )
+        assert caught.exception.evidence_path is not None
+        capture_receipt = json.loads(
+            caught.exception.evidence_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(0, capture_receipt["broker_clients_constructed"])
+        self.assertEqual(0, capture_receipt["orders_submitted"])
         self.assertEqual(5, capture_receipt["payload"]["verified_fixture_count"])
         self.assertEqual(
-            4,
+            0,
             capture_receipt["payload"]["eligible_complete_session_fixture_count"],
         )
         self.assertEqual(
-            1,
+            0,
             capture_receipt["payload"]["partial_or_future_fixtures_excluded"],
+        )
+        self.assertEqual([], capture_receipt["payload"]["calendar_probes"])
+        self.assertEqual(
+            ["SPY", "QQQ", "IWM", "DIA"],
+            [
+                item["symbol"]
+                for item in capture_receipt["payload"]["symbol_results"]
+            ],
+        )
+        self.assertEqual(
+            "ALREADY_CAPTURED",
+            capture_receipt["payload"]["symbol_results"][0]["status"],
+        )
+        self.assertEqual(
+            "VERIFIED_CONTENT_PRESENT",
+            capture_receipt["payload"]["symbol_results"][0][
+                "verification_reason_code"
+            ],
+        )
+        self.assertEqual(
+            ["VERIFIED_CONTENT_MISSING"] * 3,
+            [
+                item["verification_reason_code"]
+                for item in capture_receipt["payload"]["symbol_results"][1:]
+            ],
         )
 
         weekly_at = datetime(2026, 7, 12, 22, 30, tzinfo=UTC)
+        weekly_invoker = _MarketClosedProbeInvoker()
         weekly = AutomatedResearchCoordinator(
             state_root=self.state,
-            invoker=_NoCallsInvoker(),
+            invoker=weekly_invoker,
             now=lambda: weekly_at,
         )
         dataset = SimpleNamespace(
@@ -571,16 +710,17 @@ class AutomatedResearchTests(unittest.TestCase):
             )
 
         weekly_inventory = load_dataset.call_args.kwargs["inventory"]
+        self.assertEqual([], weekly_invoker.calls)
         self.assertEqual(4, len(weekly_inventory.fixtures))
         self.assertEqual(
-            nightly_plan.fixture_sha256s,
+            complete.fixture_sha256s,
             weekly_inventory.fixture_sha256s,
         )
         self.assertEqual(4, weekly_plan.fixture_count)
         self.assertNotIn(partial.fixture_sha256, weekly_plan.fixture_sha256s)
 
     def test_weekly_uses_all_fixtures_and_the_exact_latest_dataset(self) -> None:
-        coordinator, first, dataset_sha = _prepare_weekly_plan(
+        coordinator, first, dataset_sha, invoker = _prepare_weekly_plan(
             self.state, self.fixtures
         )
         weekly_at = datetime(2026, 7, 5, 12, tzinfo=UTC)
@@ -591,15 +731,24 @@ class AutomatedResearchTests(unittest.TestCase):
         self.assertEqual(dataset_sha, first.dataset_sha256)
         self.assertIn("--observations", first.arguments)
         self.assertEqual(4, first.arguments.count("--fixture"))
+        self.assertEqual(1, len(invoker.calls))
 
     def test_nightly_verifies_an_empty_no_candidate_dataset(self) -> None:
         _capture_all(self.fixtures)
+        invoker = _MarketClosedProbeInvoker()
         coordinator = AutomatedResearchCoordinator(
             state_root=self.state,
-            invoker=_NoCallsInvoker(),
+            invoker=invoker,
             now=lambda: CUTOFF,
         )
         plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+        self.assertEqual(
+            [(date(2026, 7, 4), "SPY")],
+            [
+                (date.fromisoformat(arguments[1]), arguments[3])
+                for _, arguments in invoker.calls
+            ],
+        )
         assert plan.dataset_id is not None
         dataset_root = self.state / "meta-training" / "datasets"
         dataset_root.mkdir(parents=True)
@@ -677,7 +826,7 @@ class AutomatedResearchTests(unittest.TestCase):
                     )
 
     def test_weekly_verification_publishes_idempotent_evaluation_evidence(self) -> None:
-        coordinator, plan, dataset_sha = _prepare_weekly_plan(
+        coordinator, plan, dataset_sha, invoker = _prepare_weekly_plan(
             self.state, self.fixtures
         )
         payload = _weekly_success_payload(self.state, plan)
@@ -697,6 +846,7 @@ class AutomatedResearchTests(unittest.TestCase):
         )
 
         self.assertEqual(first, second)
+        self.assertEqual(1, len(invoker.calls))
         self.assertTrue(first.did_work)
         self.assertEqual(dataset_sha, first.dataset_sha256)
         self.assertIsNotNone(first.evaluation_artifact_sha256)
@@ -723,7 +873,9 @@ class AutomatedResearchTests(unittest.TestCase):
         )
 
     def test_weekly_evaluation_integrity_error_blocks_instead_of_omitting(self) -> None:
-        coordinator, plan, _ = _prepare_weekly_plan(self.state, self.fixtures)
+        coordinator, plan, _, invoker = _prepare_weekly_plan(
+            self.state, self.fixtures
+        )
         payload = _weekly_success_payload(self.state, plan)
         fixture = plan.fixture_paths[0]
         fixture.write_bytes(fixture.read_bytes() + b" ")
@@ -738,6 +890,7 @@ class AutomatedResearchTests(unittest.TestCase):
                 payload=payload,
                 scheduled_for_utc=datetime(2026, 7, 5, 12, tzinfo=UTC),
             )
+        self.assertEqual(1, len(invoker.calls))
         self.assertFalse((self.state / "research" / "evaluations").exists())
 
 

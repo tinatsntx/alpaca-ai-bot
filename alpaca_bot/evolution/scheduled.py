@@ -40,8 +40,12 @@ from .worlds import WorldGenerationConfig
 
 SCHEDULED_EVOLUTION_SCHEMA = "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
 HOLDOUT_LEDGER_SCHEMA = "WEEKLY_HOLDOUT_ACCESS_LEDGER_V1"
+STANDARD_SOURCE_BASIS = "VERIFIED_CAPTURE_LIBRARY"
+LIBRARY_ONLY_SOURCE_BASIS = "ACCUMULATED_VERIFIED_LIBRARY_ONLY"
 NEW_YORK = ZoneInfo("America/New_York")
 _PHASES = frozenset({"nightly", "weekly"})
+_FIXED_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA")
+_SHA256 = frozenset("0123456789abcdef")
 _CAMPAIGN_LIMITS: Mapping[str, Mapping[str, int]] = {
     "nightly": {
         "generations": 2,
@@ -159,6 +163,39 @@ def _week_id(scheduled_for_utc: datetime) -> str:
     local_date = scheduled_for_utc.astimezone(NEW_YORK).date()
     year, week, _ = local_date.isocalendar()
     return f"{year:04d}-W{week:02d}"
+
+
+def _validated_source_context(
+    *,
+    phase: str,
+    source_basis: str,
+    missing_symbols: Sequence[str],
+    capture_evidence_sha256: str | None,
+) -> tuple[tuple[str, ...], str | None]:
+    normalized = tuple(str(symbol) for symbol in missing_symbols)
+    if (
+        source_basis not in {STANDARD_SOURCE_BASIS, LIBRARY_ONLY_SOURCE_BASIS}
+        or len(set(normalized)) != len(normalized)
+        or normalized
+        != tuple(symbol for symbol in _FIXED_SYMBOLS if symbol in normalized)
+    ):
+        raise ScheduledEvolutionError("evolution source context is invalid")
+    library_only = source_basis == LIBRARY_ONLY_SOURCE_BASIS
+    valid_digest = bool(
+        isinstance(capture_evidence_sha256, str)
+        and len(capture_evidence_sha256) == 64
+        and set(capture_evidence_sha256) <= _SHA256
+    )
+    if library_only:
+        if phase != "nightly" or not normalized or not valid_digest:
+            raise ScheduledEvolutionError(
+                "library-only evolution source context is incomplete"
+            )
+    elif normalized or capture_evidence_sha256 is not None:
+        raise ScheduledEvolutionError(
+            "standard evolution cannot claim an incomplete capture"
+        )
+    return normalized, capture_evidence_sha256
 
 
 class HoldoutAccessLedger:
@@ -488,6 +525,9 @@ def _skip(
     phase: str,
     scheduled_for_utc: datetime,
     reason_code: str,
+    source_basis: str = STANDARD_SOURCE_BASIS,
+    missing_symbols: Sequence[str] = (),
+    capture_evidence_sha256: str | None = None,
 ) -> dict[str, object]:
     slot = (
         _week_id(scheduled_for_utc)
@@ -505,6 +545,12 @@ def _skip(
             "source_inventory_sha256": None,
             "holdout_access_state": "NOT_ACCESSED",
             "top_candidate_genome_ids": [],
+            "source_basis": source_basis,
+            "capture_incomplete": source_basis == LIBRARY_ONLY_SOURCE_BASIS,
+            "missing_symbols": list(missing_symbols),
+            "capture_evidence_sha256": capture_evidence_sha256,
+            "library_complete_session_count": 0,
+            "library_fixture_count": 0,
         },
     )
     return _persist_receipt(
@@ -521,11 +567,20 @@ def persist_scheduled_skip(
     phase: str,
     scheduled_for_utc: datetime,
     reason_code: str,
+    source_basis: str = STANDARD_SOURCE_BASIS,
+    missing_symbols: Sequence[str] = (),
+    capture_evidence_sha256: str | None = None,
 ) -> dict[str, object]:
     """Persist one sanitized skip without evaluating a campaign."""
 
     if phase not in _PHASES:
         raise ScheduledEvolutionError("scheduled evolution phase is invalid")
+    normalized_missing, normalized_evidence = _validated_source_context(
+        phase=phase,
+        source_basis=source_basis,
+        missing_symbols=missing_symbols,
+        capture_evidence_sha256=capture_evidence_sha256,
+    )
     return _skip(
         state_root=Path(state_root).resolve(),
         phase=phase,
@@ -533,6 +588,9 @@ def persist_scheduled_skip(
             scheduled_for_utc, "scheduled_for_utc"
         ),
         reason_code=reason_code,
+        source_basis=source_basis,
+        missing_symbols=normalized_missing,
+        capture_evidence_sha256=normalized_evidence,
     )
 
 
@@ -577,6 +635,10 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         if key != "receipt_sha256"
     }
     top_candidates = material.get("top_candidate_genome_ids")
+    source_basis = material.get("source_basis", STANDARD_SOURCE_BASIS)
+    missing_symbols = material.get("missing_symbols", [])
+    capture_incomplete = material.get("capture_incomplete", False)
+    capture_evidence_sha256 = material.get("capture_evidence_sha256")
     try:
         observed_sha256 = content_sha256(material)
     except Exception:
@@ -598,6 +660,27 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         and isinstance(top_candidates, list)
         and len(top_candidates) <= 3
         and all(isinstance(item, str) for item in top_candidates)
+        and source_basis in {STANDARD_SOURCE_BASIS, LIBRARY_ONLY_SOURCE_BASIS}
+        and isinstance(missing_symbols, list)
+        and missing_symbols
+        == [symbol for symbol in _FIXED_SYMBOLS if symbol in missing_symbols]
+        and len(set(missing_symbols)) == len(missing_symbols)
+        and isinstance(capture_incomplete, bool)
+        and capture_incomplete == (source_basis == LIBRARY_ONLY_SOURCE_BASIS)
+        and (
+            (
+                source_basis == LIBRARY_ONLY_SOURCE_BASIS
+                and bool(missing_symbols)
+                and isinstance(capture_evidence_sha256, str)
+                and len(capture_evidence_sha256) == 64
+                and set(capture_evidence_sha256) <= _SHA256
+            )
+            or (
+                source_basis == STANDARD_SOURCE_BASIS
+                and not missing_symbols
+                and capture_evidence_sha256 is None
+            )
+        )
     )
     if not valid:
         return {
@@ -615,6 +698,10 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
             "source_dataset_manifest_sha256"
         ),
         "holdout_access_state": material.get("holdout_access_state"),
+        "source_basis": source_basis,
+        "capture_incomplete": capture_incomplete,
+        "missing_symbols": missing_symbols,
+        "capture_evidence_sha256": capture_evidence_sha256,
         "top_candidate_genome_ids": top_candidates,
         "receipt_sha256": claimed,
         "adaptive_authority": "SHADOW_ONLY",
@@ -627,6 +714,9 @@ def run_scheduled_evolution(
     state_root: Path,
     phase: str,
     scheduled_for_utc: datetime,
+    source_basis: str = STANDARD_SOURCE_BASIS,
+    missing_symbols: Sequence[str] = (),
+    capture_evidence_sha256: str | None = None,
 ) -> dict[str, object]:
     """Run one bounded REAL-fixture campaign and persist sanitized evidence."""
 
@@ -634,12 +724,22 @@ def run_scheduled_evolution(
     scheduled = _require_utc(scheduled_for_utc, "scheduled_for_utc")
     if phase not in _PHASES:
         raise ScheduledEvolutionError("scheduled evolution phase is invalid")
+    normalized_missing, normalized_evidence = _validated_source_context(
+        phase=phase,
+        source_basis=source_basis,
+        missing_symbols=missing_symbols,
+        capture_evidence_sha256=capture_evidence_sha256,
+    )
+    library_only = source_basis == LIBRARY_ONLY_SOURCE_BASIS
     if not _outside_regular_hours(scheduled):
         return _skip(
             state_root=root,
             phase=phase,
             scheduled_for_utc=scheduled,
             reason_code="REGULAR_HOURS_EVOLUTION_FORBIDDEN",
+            source_basis=source_basis,
+            missing_symbols=normalized_missing,
+            capture_evidence_sha256=normalized_evidence,
         )
     fixture_root = root / "research" / "fixtures"
     if not fixture_root.is_dir() or fixture_root.is_symlink():
@@ -648,18 +748,29 @@ def run_scheduled_evolution(
             phase=phase,
             scheduled_for_utc=scheduled,
             reason_code="VERIFIED_REAL_FIXTURES_UNAVAILABLE",
+            source_basis=source_basis,
+            missing_symbols=normalized_missing,
+            capture_evidence_sha256=normalized_evidence,
         )
     try:
         dataset = load_verified_historical_episodes(
             fixture_root,
             as_of_utc=scheduled,
+            library_only=library_only,
         )
     except HistoricalEvolutionDataError:
         return _skip(
             state_root=root,
             phase=phase,
             scheduled_for_utc=scheduled,
-            reason_code="VERIFIED_REAL_FIXTURES_INSUFFICIENT_OR_INVALID",
+            reason_code=(
+                "VERIFIED_LIBRARY_ONLY_FIXTURES_INSUFFICIENT_OR_INVALID"
+                if library_only
+                else "VERIFIED_REAL_FIXTURES_INSUFFICIENT_OR_INVALID"
+            ),
+            source_basis=source_basis,
+            missing_symbols=normalized_missing,
+            capture_evidence_sha256=normalized_evidence,
         )
 
     limits = _CAMPAIGN_LIMITS[phase]
@@ -781,7 +892,11 @@ def run_scheduled_evolution(
         scheduled_for_utc=scheduled,
         status=status,
         reason_code=(
-            f"{phase.upper()}_EVOLUTION_COMPLETED"
+            (
+                "NIGHTLY_LIBRARY_ONLY_EVOLUTION_COMPLETED"
+                if library_only
+                else f"{phase.upper()}_EVOLUTION_COMPLETED"
+            )
             if status == "CAMPAIGN_COMPLETED"
             else "WEEKLY_HOLDOUT_FAILED_SAFE"
         ),
@@ -793,6 +908,14 @@ def run_scheduled_evolution(
                 dataset.metadata.dataset_manifest_sha256
             ),
             "source_inventory_sha256": dataset.metadata.inventory_sha256,
+            "source_basis": source_basis,
+            "capture_incomplete": library_only,
+            "missing_symbols": list(normalized_missing),
+            "capture_evidence_sha256": normalized_evidence,
+            "library_complete_session_count": len(dataset.metadata.date_blocks),
+            "library_fixture_count": (
+                len(dataset.metadata.date_blocks) * len(_FIXED_SYMBOLS)
+            ),
             "source_episode_set_sha256": (
                 campaign.source_episode_set_sha256
             ),
@@ -828,20 +951,42 @@ def _safe_main(
     state_root: Path,
     phase: str,
     scheduled_for_utc: datetime,
+    source_basis: str = STANDARD_SOURCE_BASIS,
+    missing_symbols: Sequence[str] = (),
+    capture_evidence_sha256: str | None = None,
 ) -> dict[str, object]:
     try:
         return run_scheduled_evolution(
             state_root=state_root,
             phase=phase,
             scheduled_for_utc=scheduled_for_utc,
+            source_basis=source_basis,
+            missing_symbols=missing_symbols,
+            capture_evidence_sha256=capture_evidence_sha256,
         )
     except Exception:
         try:
+            try:
+                normalized_missing, normalized_evidence = (
+                    _validated_source_context(
+                        phase=phase if phase in _PHASES else "nightly",
+                        source_basis=source_basis,
+                        missing_symbols=missing_symbols,
+                        capture_evidence_sha256=capture_evidence_sha256,
+                    )
+                )
+            except Exception:
+                source_basis = STANDARD_SOURCE_BASIS
+                normalized_missing = ()
+                normalized_evidence = None
             return _skip(
                 state_root=state_root.resolve(),
                 phase=phase if phase in _PHASES else "nightly",
                 scheduled_for_utc=scheduled_for_utc,
                 reason_code="EVOLUTION_FAILURE_SKIPPED_SAFE",
+                source_basis=source_basis,
+                missing_symbols=normalized_missing,
+                capture_evidence_sha256=normalized_evidence,
             )
         except Exception:
             return {
@@ -867,6 +1012,18 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, required=True)
     parser.add_argument("--phase", choices=sorted(_PHASES), required=True)
     parser.add_argument("--scheduled-for-utc", required=True)
+    parser.add_argument(
+        "--source-basis",
+        choices=(STANDARD_SOURCE_BASIS, LIBRARY_ONLY_SOURCE_BASIS),
+        default=STANDARD_SOURCE_BASIS,
+    )
+    parser.add_argument(
+        "--missing-symbol",
+        action="append",
+        choices=_FIXED_SYMBOLS,
+        default=[],
+    )
+    parser.add_argument("--capture-evidence-sha256")
     return parser
 
 
@@ -877,6 +1034,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         state_root=args.state_root,
         phase=args.phase,
         scheduled_for_utc=scheduled,
+        source_basis=args.source_basis,
+        missing_symbols=tuple(args.missing_symbol),
+        capture_evidence_sha256=args.capture_evidence_sha256,
     )
     print(
         json.dumps(
@@ -896,7 +1056,9 @@ if __name__ == "__main__":
 
 __all__ = [
     "HOLDOUT_LEDGER_SCHEMA",
+    "LIBRARY_ONLY_SOURCE_BASIS",
     "SCHEDULED_EVOLUTION_SCHEMA",
+    "STANDARD_SOURCE_BASIS",
     "HoldoutAccessLedger",
     "ScheduledEvolutionError",
     "load_scheduled_evolution_status",

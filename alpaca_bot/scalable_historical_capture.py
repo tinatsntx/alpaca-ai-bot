@@ -19,7 +19,7 @@ import math
 from pathlib import Path
 import stat
 import tempfile
-from typing import Mapping, Sequence
+from typing import Mapping, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
 from .bar_gap_policy import (
@@ -41,6 +41,7 @@ from .historical_capture import (
     MAX_SOURCE_EVENTS,
     PAGE_SIZE,
     QUOTE_BUCKET_SECONDS,
+    HistoricalCaptureError,
     HistoricalCaptureRequest,
     HistoricalCaptureResult,
     HistoricalFixtureCapture,
@@ -49,11 +50,13 @@ from .historical_capture import (
     _source_bar,
     _source_quote,
 )
+from .market_calendar import MarketClosed, OfficialSessionCalendar
 from .market_data_adapter import (
     AlpacaEventContext,
     AlpacaMarketDataRest,
     AlpacaOfficialCalendarRest,
     EventBatch,
+    MarketDataUnavailableError,
 )
 
 
@@ -78,10 +81,151 @@ CAPTURE_IMPLEMENTATION_FILES = (
     "scalable_historical_capture.py",
     "strategy.py",
 )
+CAPTURE_FAILURE_REASON_CODES = frozenset(
+    {
+        "CAPTURE_BAR_PAGINATION_INCOMPLETE",
+        "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID",
+        "CAPTURE_DEADLINE_EXHAUSTED",
+        "CAPTURE_FIXTURE_SIZE_BOUND_EXCEEDED",
+        "CAPTURE_FULL_SESSION_QUOTES_INCOMPLETE",
+        "CAPTURE_IMPLEMENTATION_CHANGED",
+        "CAPTURE_MARKET_CLOSED",
+        "CAPTURE_NORMALIZATION_CONSECUTIVE_BOUND_EXCEEDED",
+        "CAPTURE_NORMALIZATION_FRACTION_BOUND_EXCEEDED",
+        "CAPTURE_NORMALIZATION_OPEN_BAR_ABSENT",
+        "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED",
+        "CAPTURE_OFFICIAL_SESSION_NOT_COMPLETE",
+        "CAPTURE_PROVIDER_READ_UNAVAILABLE",
+        "CAPTURE_QUOTE_PAGINATION_INCOMPLETE",
+        "CAPTURE_SCALABLE_FAILED_CLOSED",
+        "CREDENTIAL_ROTATION_REQUIRED",
+        "LOCAL_SECRET_FILE_INVALID",
+        "LOCAL_SECRET_FILE_MISSING",
+        "PAPER_RISK_CAPITAL_CEILING_INVALID",
+        "ROTATED_ALPACA_CREDENTIALS_MISSING",
+    }
+)
 
 
 class ScalableHistoricalCaptureError(RuntimeError):
     """The scalable read-only capture lost completeness or lineage."""
+
+
+class _CalendarRest(Protocol):
+    def calendar(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        deadline_at_utc: datetime | None = None,
+    ) -> OfficialSessionCalendar: ...
+
+
+class _CompletedSessionCalendarAdapter:
+    """Allow provider reads only after the requested official close."""
+
+    def __init__(
+        self,
+        delegate: _CalendarRest,
+        *,
+        session_date: date,
+        completed_at_utc: datetime,
+    ) -> None:
+        self._delegate = delegate
+        self._session_date = session_date
+        self._completed_at_utc = require_utc(
+            completed_at_utc,
+            "capture completion cutoff",
+        )
+
+    def calendar(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        deadline_at_utc: datetime | None = None,
+    ) -> OfficialSessionCalendar:
+        if start_date != self._session_date or end_date != self._session_date:
+            raise ScalableHistoricalCaptureError(
+                "completed-session calendar request changed date"
+            )
+        calendar = self._delegate.calendar(
+            start_date,
+            end_date,
+            deadline_at_utc=deadline_at_utc,
+        )
+        session = calendar.require_session(self._session_date)
+        if session.close_utc > self._completed_at_utc:
+            raise ScalableHistoricalCaptureError(
+                "official session is not complete"
+            )
+        return calendar
+
+
+def _capture_failure_reason_code(exc: BaseException) -> str:
+    """Collapse failures to reviewed literals without provider text."""
+
+    message = str(exc)
+    if isinstance(exc, MarketClosed):
+        return "CAPTURE_MARKET_CLOSED"
+    if isinstance(exc, (TimeoutError, MarketDataUnavailableError)):
+        if "deadline" in message.lower() or isinstance(exc, TimeoutError):
+            return "CAPTURE_DEADLINE_EXHAUSTED"
+        return "CAPTURE_PROVIDER_READ_UNAVAILABLE"
+    if isinstance(exc, (ScalableHistoricalCaptureError, HistoricalCaptureError)):
+        exact = {
+            "historical bar pagination did not complete": (
+                "CAPTURE_BAR_PAGINATION_INCOMPLETE"
+            ),
+            "historical bar pagination was incomplete": (
+                "CAPTURE_BAR_PAGINATION_INCOMPLETE"
+            ),
+            "a bounded quote chunk did not paginate completely": (
+                "CAPTURE_QUOTE_PAGINATION_INCOMPLETE"
+            ),
+            "historical quote pagination was incomplete": (
+                "CAPTURE_QUOTE_PAGINATION_INCOMPLETE"
+            ),
+            "full-session quote evidence is incomplete": (
+                "CAPTURE_FULL_SESSION_QUOTES_INCOMPLETE"
+            ),
+            "the first official-session bar is absent and cannot be filled causally": (
+                "CAPTURE_NORMALIZATION_OPEN_BAR_ABSENT"
+            ),
+            "provider bar absences exceed the fixed total bound": (
+                "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"
+            ),
+            "provider bar absences exceed the fixed consecutive bound": (
+                "CAPTURE_NORMALIZATION_CONSECUTIVE_BOUND_EXCEEDED"
+            ),
+            "provider bar absences exceed the fixed session fraction bound": (
+                "CAPTURE_NORMALIZATION_FRACTION_BOUND_EXCEEDED"
+            ),
+            "provider close-boundary bar evidence is inconsistent": (
+                "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID"
+            ),
+            "provider bars are duplicated or outside the official session": (
+                "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID"
+            ),
+            "capture implementation changed before provider reads began": (
+                "CAPTURE_IMPLEMENTATION_CHANGED"
+            ),
+            "capture implementation changed during provider reads": (
+                "CAPTURE_IMPLEMENTATION_CHANGED"
+            ),
+            "normalized fixture exceeds the strict replay size bound": (
+                "CAPTURE_FIXTURE_SIZE_BOUND_EXCEEDED"
+            ),
+            "official session is not complete": (
+                "CAPTURE_OFFICIAL_SESSION_NOT_COMPLETE"
+            ),
+        }
+        return exact.get(message, "CAPTURE_SCALABLE_FAILED_CLOSED")
+    if isinstance(exc, ValueError) and message == (
+        "capture requires an official session that has completed"
+    ):
+        return "CAPTURE_OFFICIAL_SESSION_NOT_COMPLETE"
+    return "CAPTURE_SCALABLE_FAILED_CLOSED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -885,7 +1029,7 @@ def _normalized_fixture_bytes(
 def capture_scalable_fixture(
     *,
     request: HistoricalCaptureRequest,
-    calendar_rest: AlpacaOfficialCalendarRest,
+    calendar_rest: _CalendarRest,
     market_data_rest: AlpacaMarketDataRest,
     implementation: CaptureImplementationEvidence | None = None,
 ) -> HistoricalCaptureResult:
@@ -1122,12 +1266,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     try:
         now = datetime.now(UTC)
-        if arguments.date >= now.astimezone(NEW_YORK).date():
-            raise ValueError("capture requires a completed prior session date")
+        if arguments.date > now.astimezone(NEW_YORK).date():
+            raise ValueError(
+                "capture requires an official session that has completed"
+            )
         api_key, secret_key = _require_rotated_credentials(arguments.env_file)
         deadline_at = now + timedelta(seconds=arguments.deadline_seconds)
         output = arguments.state_root.resolve() / "research" / "fixtures"
         implementation = capture_implementation_evidence()
+        official_calendar = AlpacaOfficialCalendarRest(
+            api_key=api_key,
+            secret_key=secret_key,
+            clock=lambda: datetime.now(UTC),
+        )
         result = capture_scalable_fixture(
             request=HistoricalCaptureRequest(
                 session_date=arguments.date,
@@ -1138,10 +1289,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scenario=arguments.scenario,
                 deadline_at_utc=deadline_at,
             ),
-            calendar_rest=AlpacaOfficialCalendarRest(
-                api_key=api_key,
-                secret_key=secret_key,
-                clock=lambda: datetime.now(UTC),
+            calendar_rest=_CompletedSessionCalendarAdapter(
+                official_calendar,
+                session_date=arguments.date,
+                completed_at_utc=now,
             ),
             market_data_rest=AlpacaMarketDataRest(
                 api_key=api_key,
@@ -1153,6 +1304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload: dict[str, object] = {
             **common,
             "status": "CAPTURED",
+            "reason_code": "GET_ONLY_CAPTURE_COMPLETE",
             "scenario": arguments.scenario,
             "seed": arguments.seed,
             "session": {
@@ -1191,12 +1343,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         exit_code = 0
     except CliBlocked as exc:
+        reason_code = (
+            exc.reason_code
+            if exc.reason_code in CAPTURE_FAILURE_REASON_CODES
+            else "CAPTURE_SCALABLE_FAILED_CLOSED"
+        )
         payload = {
             **common,
             "status": "FAILED_SAFE",
             "session_date": arguments.date.isoformat(),
             "error_type": type(exc).__name__,
-            "reason_code": exc.reason_code,
+            "reason_code": reason_code,
         }
         exit_code = 1
     except Exception as exc:
@@ -1205,7 +1362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "status": "FAILED_SAFE",
             "session_date": arguments.date.isoformat(),
             "error_type": type(exc).__name__,
-            "reason_code": "SCALABLE_CAPTURE_FAILED_CLOSED",
+            "reason_code": _capture_failure_reason_code(exc),
         }
         exit_code = 1
     report = _write_runtime_json(
@@ -1235,6 +1392,7 @@ __all__ = [
     "BAR_ORIGIN_OBSERVED",
     "BarGapFillEvidence",
     "BarGapFillInterval",
+    "CAPTURE_FAILURE_REASON_CODES",
     "CAPTURE_IMPLEMENTATION_FILES",
     "CHUNK_COVERAGE_CONTRACT",
     "CaptureImplementationEvidence",

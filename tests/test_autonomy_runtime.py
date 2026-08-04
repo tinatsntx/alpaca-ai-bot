@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -38,6 +39,8 @@ from alpaca_bot.autonomy_runtime import (
     PINNED_R7_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R9_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R9_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    PINNED_R10_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R10_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PREVIOUS_SOURCE_BINDING_AMENDMENT_MANIFEST,
@@ -49,6 +52,7 @@ from alpaca_bot.autonomy_runtime import (
     R7_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R8_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R9_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R10_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -104,9 +108,13 @@ class FakeAutomatedResearch:
         *,
         fixture_count: int = 1,
         unavailable_reason: str | None = None,
+        unavailable_evidence_sha256: str | None = None,
+        unavailable_missing_symbols: tuple[str, ...] = (),
     ) -> None:
         self.fixture_count = fixture_count
         self.unavailable_reason = unavailable_reason
+        self.unavailable_evidence_sha256 = unavailable_evidence_sha256
+        self.unavailable_missing_symbols = unavailable_missing_symbols
         self.prepared: list[tuple[str, datetime]] = []
         self.verified: list[tuple[str, int]] = []
 
@@ -115,7 +123,11 @@ class FakeAutomatedResearch:
     ) -> PreparedResearchWorkflow:
         self.prepared.append((workflow, scheduled_for_utc))
         if self.unavailable_reason is not None:
-            raise ResearchInputsUnavailable(self.unavailable_reason)
+            raise ResearchInputsUnavailable(
+                self.unavailable_reason,
+                evidence_sha256=self.unavailable_evidence_sha256,
+                missing_symbols=self.unavailable_missing_symbols,
+            )
         paths = tuple(
             Path(f"C:/verified/{index}.replay.json")
             for index in range(self.fixture_count)
@@ -384,6 +396,35 @@ class FixedCliWorkflowInvokerTests(unittest.TestCase):
         self.assertEqual("--date", command[5])
         self.assertEqual(960, run.call_args.kwargs["timeout"])
         self.assertNotIn("--env-file", command)
+
+    def test_capture_process_timeout_returns_sanitized_symbol_reason(self) -> None:
+        arguments = (
+            "--date",
+            "2026-07-20",
+            "--symbol",
+            "DIA",
+            "--feed",
+            "iex",
+            "--scenario",
+            "base",
+            "--seed",
+            "17",
+            "--deadline-seconds",
+            "900",
+        )
+        with patch(
+            "alpaca_bot.autonomy_runtime.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("capture", 960),
+        ):
+            result = self.invoker.invoke("capture-history", arguments)
+
+        self.assertEqual(1, result.return_code)
+        self.assertEqual("DIA", result.payload["symbol"])
+        self.assertEqual(
+            "CAPTURE_DEADLINE_EXHAUSTED",
+            result.payload["reason_code"],
+        )
+        self.assertNotIn("message", result.payload)
 
     def test_autonomy_research_uses_unscheduled_worker_under_outer_lease(self) -> None:
         arguments = ("--as-of", NOW.isoformat())
@@ -1499,6 +1540,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(R7_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R8_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R9_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R10_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
@@ -2279,7 +2321,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         r9_replacements = {row["path"]: row for row in r9_document["replacements"]}
         r10_document = json.loads(
-            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(encoding="utf-8")
+            (self.repo / R10_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
         )
         r10_replacements = {
             row["path"]: row for row in r10_document["replacements"]
@@ -2385,7 +2429,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         r9_replacements = {row["path"]: row for row in r9_document["replacements"]}
         r10_document = json.loads(
-            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(encoding="utf-8")
+            (self.repo / R10_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
         )
         r10_replacements = {
             row["path"]: row for row in r10_document["replacements"]
@@ -2531,7 +2577,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r10_source_binding_is_content_addressed_and_chained(self) -> None:
-        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        path = self.repo / R10_SOURCE_BINDING_AMENDMENT_MANIFEST
         raw = path.read_bytes()
         document = json.loads(raw)
         material = {key: value for key, value in document.items() if key != "integrity"}
@@ -2567,14 +2613,33 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             },
             {row["path"] for row in document["replacements"]},
         )
+        successor_document = json.loads(
+            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        successor_replacements = {
+            row["path"]: row for row in successor_document["replacements"]
+        }
         for row in document["replacements"]:
             with self.subTest(path=row["path"]):
-                body = (self.repo / row["path"]).read_bytes()
-                self.assertEqual(len(body), row["effective_length_bytes"])
-                self.assertEqual(
-                    hashlib.sha256(body).hexdigest(),
-                    row["effective_sha256"],
-                )
+                successor = successor_replacements.get(row["path"])
+                if successor is not None:
+                    self.assertEqual(
+                        row["effective_length_bytes"],
+                        successor["prior_length_bytes"],
+                    )
+                    self.assertEqual(
+                        row["effective_sha256"],
+                        successor["prior_sha256"],
+                    )
+                else:
+                    body = (self.repo / row["path"]).read_bytes()
+                    self.assertEqual(len(body), row["effective_length_bytes"])
+                    self.assertEqual(
+                        hashlib.sha256(body).hexdigest(),
+                        row["effective_sha256"],
+                    )
         authority = document["authority"]
         self.assertFalse(authority["market_data_normalization_changed"])
         self.assertFalse(authority["causal_timestamp_semantics_changed"])
@@ -2595,7 +2660,61 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(0, contract["broker_construction_during_scan"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
-    def test_r10_source_binding_rejects_resealed_tamper_and_broken_lineage(
+    def test_r11_source_binding_is_content_addressed_and_chained(self) -> None:
+        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        material = {key: value for key, value in document.items() if key != "integrity"}
+        content_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(content_sha256, document["integrity"]["content_sha256"])
+        self.assertEqual(
+            f"sha256:{content_sha256}",
+            document["integrity"]["content_address"],
+        )
+        predecessor = document["immutable_predecessor"]
+        self.assertEqual(R10_SOURCE_BINDING_AMENDMENT_MANIFEST, predecessor["path"])
+        self.assertEqual(
+            PINNED_R10_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            predecessor["manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R10_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            predecessor["content_sha256"],
+        )
+        self.assertEqual(
+            {"alpaca_bot/autonomy_runtime.py"},
+            {row["path"] for row in document["replacements"]},
+        )
+        row = document["replacements"][0]
+        body = (self.repo / row["path"]).read_bytes()
+        self.assertEqual(len(body), row["effective_length_bytes"])
+        self.assertEqual(hashlib.sha256(body).hexdigest(), row["effective_sha256"])
+        authority = document["authority"]
+        self.assertTrue(authority["nightly_capture_orchestration_changed"])
+        self.assertTrue(authority["scheduled_evolution_fallback_changed"])
+        self.assertFalse(authority["market_data_normalization_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual("STRUCTURALLY_FORBIDDEN", authority["live_money_execution"])
+        contract = document["nightly_research_recovery_contract"]
+        self.assertTrue(contract["same_day_requires_official_close"])
+        self.assertTrue(contract["verification_uses_post_capture_cutoff"])
+        self.assertTrue(contract["failure_reasons_are_sanitized_literals"])
+        self.assertTrue(contract["incomplete_night_uses_library_only"])
+        self.assertEqual("FORBIDDEN", contract["nightly_holdout_access"])
+        self.assertFalse(contract["evolution_failure_blocks_trading"])
+        self.assertEqual(0, contract["broker_construction"])
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r11_source_binding_rejects_resealed_tamper_and_broken_lineage(
         self,
     ) -> None:
         def reseal(document: dict[str, object]) -> None:
@@ -3411,6 +3530,38 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_VERIFIED_FIXTURES_MISSING", result.reason_code)
         self.assertIsNotNone(result.due_job_id)
         self.assertEqual([], invoker.calls)
+
+    def test_incomplete_capture_runs_nonblocking_library_only_evolution(
+        self,
+    ) -> None:
+        invoker = FakeInvoker()
+        automated = FakeAutomatedResearch(
+            unavailable_reason="FOUR_SYMBOL_CAPTURE_INCOMPLETE",
+            unavailable_evidence_sha256="f" * 64,
+            unavailable_missing_symbols=("SPY", "DIA"),
+        )
+        with patch(
+            "alpaca_bot.research_worker.run_nightly_library_evolution_fallback",
+            return_value={"status": "CAMPAIGN_COMPLETED"},
+        ) as fallback:
+            result = self.runner(
+                invoker,
+                automated_research=automated,
+            ).run_phase(
+                "nightly",
+                state=AutonomyState.DETERMINISTIC_CANARY_READY,
+                scheduled_for_utc=NOW,
+            )
+
+        self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", result.reason_code)
+        self.assertIsNotNone(result.due_job_id)
+        self.assertEqual([], invoker.calls)
+        fallback.assert_called_once_with(
+            state_root=self.state,
+            as_of=NOW,
+            missing_symbols=("SPY", "DIA"),
+            capture_evidence_sha256="f" * 64,
+        )
 
     def test_nightly_passes_the_verified_four_symbol_fixture_set(self) -> None:
         invoker = FakeInvoker(
