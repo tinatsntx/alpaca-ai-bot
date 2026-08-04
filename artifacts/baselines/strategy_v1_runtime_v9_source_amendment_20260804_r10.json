@@ -1,0 +1,141 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v10",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260804-r10",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approved_at_utc": "2026-08-04T14:37:54.4521849Z",
+  "approval_origin": "HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_AND_BOUNDED_RELOCK",
+  "reason": "REQUIRE_FRESH_DECISION_QUOTE_FOR_SYMBOL_LOCK_AND_ALLOW_ONE_DATA_EXPIRY_RELOCK",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260803_r9.json",
+    "manifest_byte_sha256": "c0cf3519cb267665559ce6dac3e4962e394fab5de583cb7c25d19c70b01a0a4d",
+    "content_sha256": "2b14fb55be6d98bbe9d6ea1e41faad779b7cc13a9011a53b83e3a75ec8242634"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "registered_strategy_successor": {
+    "path": "artifacts/research/strategy_specification_v1r2_manifest-a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json",
+    "manifest_byte_sha256": "ef91e39b7511dd959672386919ed2fbc1195bad5b3ec885be9ac5c1593e6be7e",
+    "specification_sha256": "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef",
+    "ledger_record_sha256": "4f91d70a04fbf5a40b9f07cf4ca597410dc310a3b4fd1ae6b418a4b1098d80d7"
+  },
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "account_hash": "4e1c22f98492",
+    "account_suffix": "9776",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_LOCAL_REGRESSION",
+    "strategy_runtime_behavior_revalidated": true,
+    "paper_execution_revalidated": false,
+    "fresh_quote_lock_race_tested": true,
+    "single_data_expiry_relock_tested": true,
+    "price_expiry_terminal_tested": true,
+    "relock_evidence_chain_tested": true,
+    "offline_network_free": true
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "broker_writes": "REGISTERED_V1R2_DAY_AND_REGISTERED_SWING_V1_OWNER_SCOPED_PAPER_ONLY",
+    "strategy_parameters_changed": false,
+    "day_risk_policy_changed": false,
+    "swing_risk_policy_changed": false,
+    "sizing_implementation_changed": false,
+    "market_data_normalization_changed": false,
+    "causal_timestamp_semantics_changed": false,
+    "quote_completability_selection_changed": true,
+    "bounded_data_expiry_relock_changed": true,
+    "recovery_composition_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "swing_execution_authority": "REGISTERED_PAPER_ONLY",
+    "adaptive_champion": "NO_TRADE",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "quote_completability_contract": {
+    "fresh_quote_required_at_lock": true,
+    "admitting_quote_event_id_recorded": true,
+    "quote_age_within_registered_maximum": true,
+    "spread_within_registered_maximum": true,
+    "missing_or_stale_expiry_releases_at_most_once": true,
+    "previously_locked_symbols_excluded": true,
+    "second_expiry_terminal": true,
+    "price_or_gate_expiry_retry_authority": "NONE",
+    "maximum_immutable_anchors_per_symbol_session": 1,
+    "broker_construction_during_scan": 0
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/autonomous_session.py",
+      "prior_length_bytes": 158163,
+      "prior_sha256": "175f0f0c8d7b7012cff14552d61e4025408c03f1843a58d4578ebc6b01ec66f1",
+      "effective_length_bytes": 182806,
+      "effective_sha256": "dae384b10878e44aeb14d794be51c7366e01bbb173a599332bcf450054857a28",
+      "scope": "HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 279813,
+      "prior_sha256": "e19f532ab691b493ddf00836c8795081c8893680ad7120a715bb135494152b5c",
+      "effective_length_bytes": 293492,
+      "effective_sha256": "f9068a7b076ac3bde4cc9a434c0b559c73465e836fc61659bf536501e785e0e8",
+      "scope": "HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/production_session_engine.py",
+      "prior_length_bytes": 14834,
+      "prior_sha256": "d59848baf7bc54f7e69ceae428912d47ba6e869e0af2d1cef584699362efdbad",
+      "effective_length_bytes": 12012,
+      "effective_sha256": "a59a4f590467b142977a418e3ddb6155a563e0e6a55ae3212a167ba2d408e3ed",
+      "scope": "HUMAN_AUTHORIZED_QUOTE_COMPLETABILITY_PAPER_ONLY"
+    }
+  ],
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "known_limitations": [
+    "THE_INHERITED_PAPER_EXECUTION_RECORD_WAS_NOT_REVALIDATED_BY_THIS_AMENDMENT",
+    "QUOTE_COMPLETABILITY_CHANGES_SELECTION_MECHANICS_ONLY_AND_MAKES_NO_EDGE_CLAIM",
+    "ONLY_A_FIRST_STRICTLY_MISSING_OR_STALE_DECISION_DATA_EXPIRY_MAY RELEASE",
+    "A_SECOND_EXPIRY_AND_ALL_PRICE_OR_GATE_EXPIRIES_REMAIN_TERMINAL_NO_TRADE",
+    "THE_ADAPTIVE_CHAMPION_REMAINS_NO_TRADE",
+    "LIVE_MONEY_EXECUTION_REMAINS_STRUCTURALLY_FORBIDDEN"
+  ],
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "502f4183961bd39706722ebefcc1e636b916a3d034f09fcc0d615bcea6984cf1",
+    "content_address": "sha256:502f4183961bd39706722ebefcc1e636b916a3d034f09fcc0d615bcea6984cf1"
+  }
+}
