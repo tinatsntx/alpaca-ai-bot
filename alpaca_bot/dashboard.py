@@ -1450,6 +1450,26 @@ def _premarket_rejection_table(rows: Sequence[object]) -> str:
     )
 
 
+def render_brain_page(payload: Mapping[str, object]) -> bytes:
+    """Render the verified generated wiki without interpreting embedded HTML."""
+
+    brain = _mapping(payload.get("brain"))
+    markdown = brain.get("wiki_markdown")
+    if not isinstance(markdown, str):
+        markdown = "# Brain\n\nMachine memory has not been initialized.\n"
+    body = f"""<!doctype html>
+<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Alpaca Brain</title><style>
+:root{{--bg:#0a1020;--panel:#121b2f;--line:#263451;--text:#edf3ff;--muted:#9eacc6;--accent:#6da8ff}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}}
+main{{max-width:1100px;margin:auto;padding:26px 18px 50px}}a{{color:var(--accent)}}header{{display:flex;justify-content:space-between;gap:18px;align-items:start;margin-bottom:18px}}
+.card{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}}.counts{{color:var(--muted)}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace}}
+</style></head><body><main><header><div><h1>Brain</h1><p class='counts'>Verified machine memory · generated wiki mirror · read-only</p></div><a href='/'>Dashboard</a></header>
+<section class='card'><p class='counts'>Status {_safe(brain.get('status'))} · failures {_safe(brain.get('failure_count'))} · performance {_safe(brain.get('performance_count'))} · lessons {_safe(brain.get('lesson_count'))}</p><pre>{_safe(markdown)}</pre></section>
+</main></body></html>"""
+    return body.encode("utf-8")
+
+
 def render_dashboard(payload: Mapping[str, object]) -> bytes:
     view = _mapping(payload.get("operator_view"))
     refresh = _mapping(payload.get("dashboard_refresh"))
@@ -1531,7 +1551,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 .scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;border-bottom:1px solid var(--line);padding:8px;white-space:nowrap}}th{{color:var(--muted);font-size:12px}}details{{margin-top:14px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#070c16;padding:14px;border-radius:8px;color:#b9c7df}}
 @media(max-width:760px){{.card,.third{{grid-column:span 12}}header{{display:block}}.funnel{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><main>
-<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry</p><p class='muted'>Snapshot {_safe(refresh.get('status'))} · {_safe(refresh.get('observed_at_utc'))}</p></div>{_pill(safety.get('status'))}</header>
+<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry · <a href='/brain' style='color:var(--accent)'>Brain</a></p><p class='muted'>Snapshot {_safe(refresh.get('status'))} · {_safe(refresh.get('observed_at_utc'))}</p></div>{_pill(safety.get('status'))}</header>
 <div class='grid'>
 <section class='card'><h2>Safety &amp; runtime</h2>
 {_kv('Mode', safety.get('mode'))}{_kv('Paper only', safety.get('paper_only'))}{_kv('Live routing', safety.get('live_order_routing'))}{_kv('Kill switch', safety.get('kill_switch'))}
@@ -1659,10 +1679,15 @@ def build_server(
             if path == "/api/status":
                 self._send_json(HTTPStatus.OK, state.sanitized())
                 return
-            if path != "/":
+            if path not in {"/", "/brain"}:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
-            page = render_dashboard(state.sanitized())
+            snapshot = state.sanitized()
+            page = (
+                render_brain_page(snapshot)
+                if path == "/brain"
+                else render_dashboard(snapshot)
+            )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))

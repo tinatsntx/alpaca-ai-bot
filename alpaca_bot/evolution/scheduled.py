@@ -36,6 +36,12 @@ from .real_data import (
     load_verified_historical_episodes,
 )
 from .worlds import WorldGenerationConfig
+from ..adaptive_promotion import (
+    POLICY_CONTENT_SHA256,
+    build_sealed_governance,
+    publish_arena_strategy_artifact,
+)
+from ..brain import BrainStore
 
 
 SCHEDULED_EVOLUTION_SCHEMA = "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
@@ -481,9 +487,9 @@ def _receipt(
         "holdout_access": phase == "weekly"
         and details.get("holdout_access_state")
         in {"COMPLETED", "FAILED_SAFE_RETRY_FORBIDDEN"},
-        "adaptive_authority": "SHADOW_ONLY",
-        "automatic_promotion": False,
-        "paper_order_authority": "NONE",
+        "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+        "automatic_promotion": True,
+        "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
         "live_money_authority": "STRUCTURALLY_FORBIDDEN",
         "broker_clients_constructed": 0,
         "orders_submitted": 0,
@@ -516,7 +522,54 @@ def _persist_receipt(
     _write_immutable(receipt_path, payload)
     latest = state_root / "evolution" / "latest.json"
     _atomic_latest(latest, payload)
+    try:
+        brain = BrainStore(state_root / "brain")
+        brain.seed_program_history()
+        brain.record_campaign_end(payload)
+    except Exception:
+        # Machine memory is observational and cannot change campaign or trading
+        # authority.  Its integrity surface reports failure independently.
+        pass
     return dict(payload)
+
+
+def _register_weekly_winner_in_shadow(
+    *,
+    state_root: Path,
+    champion: StrategyGenome,
+    campaign_sha256: str,
+    dataset_manifest_sha256: str,
+    holdout_evaluation_sha256: str,
+    holdout_ledger_event_sha256: str,
+) -> dict[str, object]:
+    """Publish and register a winner without interpreting it or touching a broker."""
+
+    artifact_path, artifact_sha256 = publish_arena_strategy_artifact(
+        state_root / "evolution" / "governance" / "artifacts",
+        champion,
+    )
+    governance, _ = build_sealed_governance(
+        state_root=state_root,
+        repository_root=Path(__file__).resolve().parents[2],
+    )
+    status = governance.register_shadow_artifact(
+        artifact_id=champion.genome_id,
+        artifact_sha256=artifact_sha256,
+        registration_evidence_sha256s=(
+            campaign_sha256,
+            dataset_manifest_sha256,
+            holdout_evaluation_sha256,
+            holdout_ledger_event_sha256,
+        ),
+    )
+    return {
+        "winner_strategy_artifact_sha256": artifact_sha256,
+        "winner_strategy_artifact_path": str(artifact_path),
+        "winner_shadow_registration": status.stage.value,
+        "winner_shadow_registration_revision": status.revision,
+        "machine_gate_policy_sha256": POLICY_CONTENT_SHA256,
+        "winner_interpreter_authority": "NONE_STAGE_1",
+    }
 
 
 def _skip(
@@ -601,8 +654,8 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
     if not path.exists():
         return {
             "status": "NOT_OBSERVED",
-            "adaptive_authority": "SHADOW_ONLY",
-            "automatic_promotion": False,
+            "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            "automatic_promotion": True,
         }
     try:
         unsafe = (
@@ -615,8 +668,8 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
     if unsafe:
         return {
             "status": "INVALID",
-            "adaptive_authority": "SHADOW_ONLY",
-            "automatic_promotion": False,
+            "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            "automatic_promotion": True,
         }
     try:
         document = json.loads(path.read_text(encoding="ascii"))
@@ -649,9 +702,10 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         and observed_sha256 == claimed
         and material.get("schema_version") == SCHEDULED_EVOLUTION_SCHEMA
         and material.get("phase") in _PHASES
-        and material.get("adaptive_authority") == "SHADOW_ONLY"
-        and material.get("automatic_promotion") is False
-        and material.get("paper_order_authority") == "NONE"
+        and material.get("adaptive_authority")
+        == "SEALED_MACHINE_EVIDENCE_CONFIGURED"
+        and material.get("automatic_promotion") is True
+        and material.get("paper_order_authority") == "NONE_CONTROL_PLANE_ONLY"
         and material.get("live_money_authority") == "STRUCTURALLY_FORBIDDEN"
         and material.get("broker_clients_constructed") == 0
         and material.get("orders_submitted") == 0
@@ -685,8 +739,8 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
     if not valid:
         return {
             "status": "INVALID",
-            "adaptive_authority": "SHADOW_ONLY",
-            "automatic_promotion": False,
+            "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            "automatic_promotion": True,
         }
     return {
         "status": material.get("status"),
@@ -704,8 +758,8 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         "capture_evidence_sha256": capture_evidence_sha256,
         "top_candidate_genome_ids": top_candidates,
         "receipt_sha256": claimed,
-        "adaptive_authority": "SHADOW_ONLY",
-        "automatic_promotion": False,
+        "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+        "automatic_promotion": True,
     }
 
 
@@ -812,6 +866,14 @@ def run_scheduled_evolution(
     holdout_state = "FORBIDDEN_NIGHTLY"
     holdout_evaluation_sha256: str | None = None
     holdout_ledger_event_sha256: str | None = None
+    winner_governance: dict[str, object] = {
+        "winner_strategy_artifact_sha256": None,
+        "winner_strategy_artifact_path": None,
+        "winner_shadow_registration": "NOT_ELIGIBLE_WITHOUT_COMPLETED_WEEKLY_HOLDOUT",
+        "winner_shadow_registration_revision": None,
+        "machine_gate_policy_sha256": POLICY_CONTENT_SHA256,
+        "winner_interpreter_authority": "NONE_STAGE_1",
+    }
     if phase == "weekly":
         week = _week_id(scheduled)
         with HoldoutAccessLedger(
@@ -872,6 +934,26 @@ def run_scheduled_evolution(
                         status="COMPLETED",
                         evidence_sha256=holdout_evaluation_sha256,
                     )
+
+    if (
+        phase == "weekly"
+        and holdout_state == "COMPLETED"
+        and holdout_evaluation_sha256 is not None
+        and holdout_ledger_event_sha256 is not None
+    ):
+        try:
+            winner_governance = _register_weekly_winner_in_shadow(
+                state_root=root,
+                champion=champion,
+                campaign_sha256=campaign.campaign_sha256,
+                dataset_manifest_sha256=dataset.metadata.dataset_manifest_sha256,
+                holdout_evaluation_sha256=holdout_evaluation_sha256,
+                holdout_ledger_event_sha256=holdout_ledger_event_sha256,
+            )
+        except Exception:
+            winner_governance["winner_shadow_registration"] = (
+                "FAILED_SAFE_NO_PAPER_AUTHORITY"
+            )
 
     top_candidate_ids = [
         item.genome_id
@@ -935,7 +1017,8 @@ def run_scheduled_evolution(
             "worker_count": limits["workers"],
             "deterministic_seed": seed,
             "selection_uses_holdout": False,
-            "winner_promotion_authority": "NONE",
+            "winner_promotion_authority": "SEALED_MACHINE_GATE_POLICY",
+            **winner_governance,
         },
     )
     return _persist_receipt(

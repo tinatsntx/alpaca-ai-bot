@@ -87,9 +87,14 @@ class ScheduledEvolutionTests(unittest.TestCase):
         self.assertEqual("FORBIDDEN_NIGHTLY", result["holdout_access_state"])
         self.assertFalse(result["holdout_access"])
         self.assertFalse(result["selection_uses_holdout"])
-        self.assertEqual("NONE", result["winner_promotion_authority"])
-        self.assertEqual("SHADOW_ONLY", result["adaptive_authority"])
-        self.assertFalse(result["automatic_promotion"])
+        self.assertEqual(
+            "SEALED_MACHINE_GATE_POLICY", result["winner_promotion_authority"]
+        )
+        self.assertEqual(
+            "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            result["adaptive_authority"],
+        )
+        self.assertTrue(result["automatic_promotion"])
         self.assertEqual(0, result["broker_clients_constructed"])
         self.assertEqual(0, result["orders_submitted"])
         self.assertEqual(0, result["network_calls"])
@@ -187,6 +192,9 @@ class ScheduledEvolutionTests(unittest.TestCase):
 
         self.assertEqual("COMPLETED", first["holdout_access_state"])
         self.assertTrue(first["holdout_access"])
+        self.assertEqual("LIVE_SHADOW", first["winner_shadow_registration"])
+        self.assertEqual(64, len(str(first["winner_strategy_artifact_sha256"])))
+        self.assertEqual("NONE_STAGE_1", first["winner_interpreter_authority"])
         self.assertEqual(
             "ALREADY_ACCESSED_THIS_WEEK",
             second["holdout_access_state"],
@@ -437,9 +445,9 @@ class ScheduledEvolutionTests(unittest.TestCase):
             "phase": "nightly",
             "status": "SKIPPED_SAFE",
             "reason_code": "TEST",
-            "adaptive_authority": "SHADOW_ONLY",
-            "automatic_promotion": False,
-            "paper_order_authority": "NONE",
+            "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            "automatic_promotion": True,
+            "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
             "live_money_authority": "STRUCTURALLY_FORBIDDEN",
             "broker_clients_constructed": 0,
             "orders_submitted": 0,
@@ -503,8 +511,11 @@ class ScheduledEvolutionTests(unittest.TestCase):
             state = status_monitor.build_status_state(self.state_root)
             observed = state.snapshot["scheduled_evolution"]
         self.assertEqual(expected, observed)
-        self.assertEqual("SHADOW_ONLY", observed["adaptive_authority"])
-        self.assertFalse(observed["automatic_promotion"])
+        self.assertEqual(
+            "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            observed["adaptive_authority"],
+        )
+        self.assertTrue(observed["automatic_promotion"])
 
     def test_scheduled_cli_persists_missing_fixture_skip(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -552,8 +563,11 @@ class ScheduledEvolutionTests(unittest.TestCase):
             )
             status = scheduled.load_scheduled_evolution_status(root)
         self.assertEqual("INVALID", status["status"])
-        self.assertEqual("SHADOW_ONLY", status["adaptive_authority"])
-        self.assertFalse(status["automatic_promotion"])
+        self.assertEqual(
+            "SEALED_MACHINE_EVIDENCE_CONFIGURED",
+            status["adaptive_authority"],
+        )
+        self.assertTrue(status["automatic_promotion"])
 
     def test_scheduled_module_has_no_trading_network_or_promotion_authority(
         self,

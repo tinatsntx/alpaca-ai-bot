@@ -685,7 +685,7 @@ def _verify_dynamic_cohort_capture_source_successor(
         or audit_mapping.get("retained_snapshot_sha256")
         != "6eb3611cdbf1de70f126484e00a20a3358bc2de20f2f8c80c5d1ea359470084e"
         or audit_mapping.get("current_source_sha256_at_review")
-        != "b35b6f0816c51098066c9af133f0b52beb5ca8adde41883de5a8e58cb080d86e"
+        != "05cf5c02b81ad9fcdbc612e3ae0f2997f0f958a04f1fdef9b74a99d80b3c22e4"
         or audit_mapping.get("hash_matches_retained_snapshot") is not False
         or audit_mapping.get(
             "separate_successor_required_for_current_source_attestation"

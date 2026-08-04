@@ -187,9 +187,12 @@ def _run_scheduled_evolution_sidecar(
             or material.get("schema_version")
             != "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
             or material.get("phase") != workflow
-            or material.get("adaptive_authority") != "SHADOW_ONLY"
-            or material.get("automatic_promotion") is not False
-            or material.get("paper_order_authority") != "NONE"
+            or _parse_utc(str(material.get("scheduled_for_utc", ""))) != as_of
+            or material.get("adaptive_authority")
+            != "SEALED_MACHINE_EVIDENCE_CONFIGURED"
+            or material.get("automatic_promotion") is not True
+            or material.get("paper_order_authority")
+            != "NONE_CONTROL_PLANE_ONLY"
             or material.get("live_money_authority")
             != "STRUCTURALLY_FORBIDDEN"
             or material.get("broker_clients_constructed") != 0

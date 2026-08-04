@@ -27,7 +27,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterator, Mapping, Protocol, Sequence
+from typing import Callable, Iterator, Mapping, Protocol, Sequence, cast
 
 from .autonomy import (
     AUTONOMOUS_CANARY_LIMITS,
@@ -115,8 +115,11 @@ R9_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R10_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r10.json"
 )
-SOURCE_BINDING_AMENDMENT_MANIFEST = (
+R11_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r11.json"
+)
+SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r12.json"
 )
 PINNED_ROOT_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a"
@@ -177,6 +180,21 @@ PINNED_R10_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R10_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "502f4183961bd39706722ebefcc1e636b916a3d034f09fcc0d615bcea6984cf1"
+)
+PINNED_R11_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "aed8d4a912bcbf1254a3a1dcd257436dc083874d578e3c861e490210d4f4f6c5"
+)
+PINNED_R11_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "31a9be90e2580a77248c742fa9e7b989497b4855b6858782b1dd73d574da442d"
+)
+ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST = (
+    "artifacts/baselines/adaptive_machine_gate_policy_v1.json"
+)
+PINNED_ADAPTIVE_MACHINE_GATE_POLICY_BYTE_SHA256 = (
+    "ac746cec2c779bde7a0042efb3a0eee43f214668b3327ca34dc44d9244e8b42c"
+)
+PINNED_ADAPTIVE_MACHINE_GATE_POLICY_CONTENT_SHA256 = (
+    "0981ed9609f405c9d34b796147f92f2546102c2339706fb4fed2ac0286338c48"
 )
 PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256 = (
     "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7"
@@ -283,6 +301,31 @@ SOURCE_BINDING_AMENDMENT_R10_REPLACEMENTS = (
 )
 SOURCE_BINDING_AMENDMENT_R11_REPLACEMENTS = (
     ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+)
+SOURCE_BINDING_AMENDMENT_R12_REPLACEMENTS = (
+    ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+)
+PHASE8_SEALED_FRAMEWORK_BINDINGS = (
+    (
+        "alpaca_bot/adaptive_governance.py",
+        97660,
+        "05cf5c02b81ad9fcdbc612e3ae0f2997f0f958a04f1fdef9b74a99d80b3c22e4",
+    ),
+    (
+        "alpaca_bot/adaptive_promotion.py",
+        42267,
+        "9c262819b737fb34c96fcb037c74bc4fe3c00bd226f1f4d0e9420d9fc599723b",
+    ),
+    (
+        "alpaca_bot/brain.py",
+        28572,
+        "47b23c3e052fa74aa98c69523b41712ae4ac49fe7cf8384171df0913a6ac5c46",
+    ),
+    (
+        "alpaca_bot/evolution/scheduled.py",
+        40378,
+        "31cd8b5b5f2091ca31850d8d9b7424830934f3d84f2e92a2ede06e98e8f4a44c",
+    ),
 )
 SOURCE_BINDING_AMENDMENT_REPLACEMENTS = (
     *SOURCE_BINDING_AMENDMENT_R2_REPLACEMENTS,
@@ -2659,14 +2702,19 @@ def _load_r10_source_binding_amendment(
     )
 
 
-def _load_source_binding_amendment(
+def _load_r11_source_binding_amendment(
     *,
     repository_root: Path,
+    successor_replacements: Mapping[
+        tuple[str, str, str], Mapping[str, object]
+    ],
 ) -> SourceBindingAmendment:
     """Verify r1 -> ... -> r11 nightly research recovery lineage."""
 
     root = Path(repository_root).resolve()
-    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    path = root.joinpath(
+        *PurePosixPath(R11_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
     if path.is_symlink() or not path.is_file():
         raise TrustedRuntimeError("source-binding amendment is unavailable")
     raw = path.read_bytes()
@@ -2852,20 +2900,31 @@ def _load_source_binding_amendment(
             raise TrustedRuntimeError(
                 "source-binding amendment file is unavailable or unsafe"
             ) from exc
-        if len(body) != effective_length or not secrets.compare_digest(
-            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        successor_row = successor_replacements.get(key)
+        if successor_row is None:
+            if len(body) != effective_length or not secrets.compare_digest(
+                hashlib.sha256(body).hexdigest(), str(effective_sha256)
+            ):
+                raise TrustedRuntimeError(
+                    "source-binding amendment effective file integrity did not verify"
+                )
+        elif (
+            successor_row.get("prior_length_bytes") != effective_length
+            or successor_row.get("prior_sha256") != effective_sha256
         ):
             raise TrustedRuntimeError(
-                "source-binding amendment effective file integrity did not verify"
+                "source-binding amendment successor lineage did not verify"
             )
         observed[key] = row
     if tuple(observed) != SOURCE_BINDING_AMENDMENT_R11_REPLACEMENTS:
         raise TrustedRuntimeError(
             "source-binding amendment replacement order is invalid"
         )
+    downstream_replacements = dict(successor_replacements)
+    downstream_replacements.update(observed)
     previous = _load_r10_source_binding_amendment(
         repository_root=root,
-        successor_replacements=observed,
+        successor_replacements=downstream_replacements,
     )
     predecessor_path = root.joinpath(
         *PurePosixPath(R10_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
@@ -2876,6 +2935,322 @@ def _load_source_binding_amendment(
         != PINNED_R10_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
         or previous.content_sha256
         != PINNED_R10_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+    ):
+        raise TrustedRuntimeError(
+            "source-binding amendment predecessor chain did not verify"
+        )
+    merged = dict(previous.replacements)
+    for key, successor_row in observed.items():
+        ancestor = previous.replacements.get(key)
+        if ancestor is None:
+            merged[key] = successor_row
+        else:
+            merged[key] = {
+                **successor_row,
+                "prior_length_bytes": ancestor["prior_length_bytes"],
+                "prior_sha256": ancestor["prior_sha256"],
+            }
+    if tuple(merged) != SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
+        raise TrustedRuntimeError("source-binding amendment merged order is invalid")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=merged,
+        path=path,
+    )
+
+
+def _load_source_binding_amendment(
+    *,
+    repository_root: Path,
+) -> SourceBindingAmendment:
+    """Verify r1 -> ... -> r12 machine-governance and brain lineage."""
+
+    root = Path(repository_root).resolve()
+    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("source-binding amendment is unavailable")
+    raw = path.read_bytes()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
+        raise TrustedRuntimeError("source-binding amendment size is invalid")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError("source-binding amendment is invalid JSON") from exc
+    if not isinstance(document, Mapping):
+        raise TrustedRuntimeError("source-binding amendment root is invalid")
+    integrity = document.get("integrity")
+    parents = document.get("immutable_parents")
+    predecessor = document.get("immutable_predecessor")
+    successor = document.get("registered_strategy_successor")
+    policy = document.get("adaptive_machine_gate_policy")
+    framework_bindings = document.get("phase8_framework_bindings")
+    authority = document.get("authority")
+    brain_contract = document.get("brain_contract")
+    private = document.get("private_material")
+    replacements = document.get("replacements")
+    validated_execution = document.get("validated_paper_execution")
+    verification_scope = document.get("verification_scope")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(parents, Mapping)
+        or not isinstance(predecessor, Mapping)
+        or not isinstance(successor, Mapping)
+        or not isinstance(policy, Mapping)
+        or not isinstance(framework_bindings, list)
+        or not isinstance(authority, Mapping)
+        or not isinstance(brain_contract, Mapping)
+        or not isinstance(private, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(validated_execution, Mapping)
+        or not isinstance(verification_scope, Mapping)
+    ):
+        raise TrustedRuntimeError("source-binding amendment structure is invalid")
+    claimed = str(integrity.get("content_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    strategy_parent = parents.get("strategy_v1")
+    runtime_parent = parents.get("runtime_v9")
+    predecessor_path = root.joinpath(
+        *PurePosixPath(R11_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
+    policy_path = root.joinpath(
+        *PurePosixPath(ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST).parts
+    )
+    if (
+        predecessor_path.is_symlink()
+        or not predecessor_path.is_file()
+        or policy_path.is_symlink()
+        or not policy_path.is_file()
+    ):
+        raise TrustedRuntimeError("r12 sealed predecessor path is unsafe")
+    try:
+        predecessor_raw = predecessor_path.read_bytes()
+        policy_raw = policy_path.read_bytes()
+        policy_document = json.loads(policy_raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError("r12 sealed predecessor is unavailable") from exc
+    if not isinstance(policy_document, Mapping):
+        raise TrustedRuntimeError("adaptive machine gate policy is invalid")
+    policy_integrity = policy_document.get("integrity")
+    policy_material = {
+        key: value for key, value in policy_document.items() if key != "integrity"
+    }
+    policy_canonical = json.dumps(
+        policy_material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+        or hashlib.sha256(canonical).hexdigest() != claimed
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or document.get("schema_version")
+        != "strategy-v1-runtime-v9-source-amendment-v12"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260804-r12"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_PHASE8_MACHINE_EVIDENCE_AND_BRAIN"
+        or predecessor.get("path") != R11_SOURCE_BINDING_AMENDMENT_MANIFEST
+        or predecessor.get("manifest_byte_sha256")
+        != PINNED_R11_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or predecessor.get("content_sha256")
+        != PINNED_R11_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or hashlib.sha256(predecessor_raw).hexdigest()
+        != PINNED_R11_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or not isinstance(strategy_parent, Mapping)
+        or strategy_parent.get("path")
+        != "artifacts/research/strategy_specification_v1_manifest.json"
+        or strategy_parent.get("manifest_byte_sha256")
+        != PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256
+        or strategy_parent.get("specification_sha256")
+        != PINNED_STRATEGY_V1_SPECIFICATION_SHA256
+        or not isinstance(runtime_parent, Mapping)
+        or runtime_parent.get("path") != PRODUCTION_RUNTIME_V9_MANIFEST
+        or runtime_parent.get("manifest_byte_sha256")
+        != PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256
+        or runtime_parent.get("content_sha256") != PINNED_RUNTIME_V9_CONTENT_SHA256
+        or successor.get("path") != REGISTERED_V1R2_MANIFEST
+        or successor.get("manifest_byte_sha256")
+        != PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256
+        or successor.get("specification_sha256")
+        != PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256
+        or successor.get("ledger_record_sha256")
+        != PINNED_REGISTERED_V1R2_LEDGER_RECORD_SHA256
+        or policy.get("path") != ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST
+        or policy.get("manifest_byte_sha256")
+        != PINNED_ADAPTIVE_MACHINE_GATE_POLICY_BYTE_SHA256
+        or policy.get("content_sha256")
+        != PINNED_ADAPTIVE_MACHINE_GATE_POLICY_CONTENT_SHA256
+        or hashlib.sha256(policy_raw).hexdigest()
+        != PINNED_ADAPTIVE_MACHINE_GATE_POLICY_BYTE_SHA256
+        or hashlib.sha256(policy_canonical).hexdigest()
+        != PINNED_ADAPTIVE_MACHINE_GATE_POLICY_CONTENT_SHA256
+        or not isinstance(policy_integrity, Mapping)
+        or policy_integrity.get("content_sha256")
+        != PINNED_ADAPTIVE_MACHINE_GATE_POLICY_CONTENT_SHA256
+        or authority.get("paper_endpoint") != PAPER_HOST
+        or authority.get("paper_only") is not True
+        or authority.get("long_only") is not True
+        or authority.get("no_trade_fallback") != "NO_TRADE"
+        or authority.get("holdout_access") != "WEEKLY_ONLY_APPEND_ONLY_LEDGER"
+        or authority.get("machine_evidence_authority_configured") is not True
+        or authority.get("automatic_shadow_registration") is not True
+        or authority.get("automatic_paper_canary_registration") is not True
+        or authority.get("automatic_demotion_on_decay") is not True
+        or authority.get("maximum_active_paper_challengers") != 1
+        or authority.get("strategy_data_interpreter_authority") != "NONE_STAGE_1"
+        or authority.get("paper_order_authority") != "NONE_CONTROL_PLANE_ONLY"
+        or authority.get("execution_authority_expanded") is not False
+        or authority.get("production_symbol_universe_changed") is not False
+        or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
+        or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
+        or brain_contract.get("machine_truth")
+        != "CONTENT_ADDRESSED_APPEND_ONLY_JSON"
+        or brain_contract.get("wiki_mirror") != "GENERATED_READ_ONLY_DERIVATIVE"
+        or brain_contract.get("seeded_failures") != 15
+        or brain_contract.get("seeded_lessons") != 8
+        or brain_contract.get("seeded_performance_records") != 2
+        or brain_contract.get("session_end_hook") is not True
+        or brain_contract.get("campaign_end_hook") is not True
+        or brain_contract.get("governance_transition_hook") is not True
+        or brain_contract.get("secret_values_included") is not False
+        or verification_scope.get("scope")
+        != "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION"
+        or verification_scope.get("implementation_tests_authored") is not True
+        or verification_scope.get("orchestrator_verification_required") is not True
+        or verification_scope.get("paper_execution_revalidated") is not False
+        or verification_scope.get("offline_network_free") is not True
+        or validated_execution.get("run_id") != PRESERVED_PAPER_VALIDATION_RUN_ID
+        or validated_execution.get("status") != "PAPER_EXECUTION_PATH_VALIDATED"
+        or validated_execution.get("artifact_bundle_sha256")
+        != PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256
+        or validated_execution.get("flat") is not True
+        or validated_execution.get("broker_positions") != 0
+        or validated_execution.get("broker_open_orders") != 0
+        or validated_execution.get("unresolved_intents") != 0
+        or validated_execution.get("unowned_objects_modified") != 0
+        or private.get("credential_values_included") is not False
+        or private.get("private_files_read_or_hashed") is not False
+    ):
+        raise TrustedRuntimeError("source-binding amendment integrity did not verify")
+
+    if len(framework_bindings) != len(PHASE8_SEALED_FRAMEWORK_BINDINGS):
+        raise TrustedRuntimeError("r12 sealed framework binding count is invalid")
+    for row, expected_binding in zip(
+        framework_bindings,
+        PHASE8_SEALED_FRAMEWORK_BINDINGS,
+        strict=True,
+    ):
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "length_bytes",
+            "sha256",
+            "scope",
+        }:
+            raise TrustedRuntimeError("r12 sealed framework binding is invalid")
+        expected_path, expected_length, expected_sha256 = expected_binding
+        if (
+            row.get("path") != expected_path
+            or row.get("length_bytes") != expected_length
+            or row.get("sha256") != expected_sha256
+            or row.get("scope") != "SEALED_ADAPTIVE_GOVERNANCE_FRAMEWORK"
+        ):
+            raise TrustedRuntimeError("r12 sealed framework binding differs")
+        candidate = root.joinpath(*PurePosixPath(expected_path).parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+            body = candidate.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                "r12 sealed framework file is unavailable or unsafe"
+            ) from exc
+        if (
+            resolved != candidate
+            or candidate.is_symlink()
+            or not candidate.is_file()
+            or len(body) != expected_length
+            or not secrets.compare_digest(
+                hashlib.sha256(body).hexdigest(), expected_sha256
+            )
+        ):
+            raise TrustedRuntimeError("r12 sealed framework file integrity differs")
+
+    observed: dict[tuple[str, str, str], Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("source-binding amendment row is invalid")
+        key = (
+            str(row.get("parent_manifest")),
+            str(row.get("binding_group")),
+            str(row.get("path")),
+        )
+        prior_length = row.get("prior_length_bytes")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        if (
+            key in observed
+            or key not in SOURCE_BINDING_AMENDMENT_R12_REPLACEMENTS
+            or prior_length != 309605
+            or prior_sha256
+            != "6cf98b6da91839be22912e3b22d80f47d2e8920d5a976f62f08796adcef9bcb2"
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or re.fullmatch(r"[0-9a-f]{64}", str(effective_sha256)) is None
+            or row.get("scope")
+            != "HUMAN_AUTHORIZED_PHASE8_MACHINE_EVIDENCE_AND_BRAIN_PAPER_ONLY"
+        ):
+            raise TrustedRuntimeError("source-binding amendment row is invalid")
+        candidate = root.joinpath(*PurePosixPath(key[2]).parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+            body = candidate.read_bytes()
+            if (
+                resolved != candidate
+                or candidate.is_symlink()
+                or not candidate.is_file()
+                or len(body) != effective_length
+                or not secrets.compare_digest(
+                    hashlib.sha256(body).hexdigest(), str(effective_sha256)
+                )
+            ):
+                raise TrustedRuntimeError(
+                    "source-binding amendment effective file integrity did not verify"
+                )
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                "source-binding amendment file is unavailable or unsafe"
+            ) from exc
+        observed[key] = row
+    if tuple(observed) != SOURCE_BINDING_AMENDMENT_R12_REPLACEMENTS:
+        raise TrustedRuntimeError(
+            "source-binding amendment replacement order is invalid"
+        )
+    previous = _load_r11_source_binding_amendment(
+        repository_root=root,
+        successor_replacements=observed,
+    )
+    if (
+        previous.path != predecessor_path
+        or previous.manifest_byte_sha256
+        != PINNED_R11_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or previous.content_sha256
+        != PINNED_R11_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
     ):
         raise TrustedRuntimeError(
             "source-binding amendment predecessor chain did not verify"
@@ -4540,15 +4915,13 @@ class ProductionPhaseRunner:
                 now=self._now,
             )
         self.automated_research = automated_research
+        self._sealed_machine_governance = adaptive_governance is None
         if adaptive_governance is None:
-            # No machine-evidence authority is installed by default.  The
-            # durable governance engine therefore remains SHADOW_ONLY while
-            # still performing journal verification and stale-evidence
-            # demotion.  Arbitrary local JSON can never become gate authority.
-            from .adaptive_governance import AutomaticAdaptiveGovernance
+            from .adaptive_promotion import build_sealed_governance
 
-            adaptive_governance = AutomaticAdaptiveGovernance(
-                self.state_root / "autonomy" / "adaptive_governance.sqlite3",
+            adaptive_governance, _ = build_sealed_governance(
+                state_root=self.state_root,
+                repository_root=self.repository_root,
                 now=self._now,
             )
         self.adaptive_governance = adaptive_governance
@@ -4604,18 +4977,44 @@ class ProductionPhaseRunner:
                         "paper_overlay_enabled": bool(
                             getattr(value, "paper_overlay_enabled", False)
                         ),
+                        "paper_canary_registered": bool(
+                            getattr(value, "paper_canary_registered", False)
+                        ),
+                        "artifact_kind": str(
+                            getattr(value, "artifact_kind", "MODEL_ARTIFACT")
+                        ),
                         "reason_code": str(
                             getattr(value, "reason_code", "GOVERNANCE_STATUS_UNKNOWN")
                         ),
                     }
                 )
+            machine_status_method = getattr(
+                self.adaptive_governance,
+                "machine_evidence_authority_status",
+                None,
+            )
+            machine_status = (
+                machine_status_method()
+                if callable(machine_status_method)
+                else {"configured": False}
+            )
+            configured = machine_status.get("configured") is True
             return {
                 "status": "VERIFIED" if artifact_ids else "NO_GOVERNED_ARTIFACT",
                 "integrity_ok": True,
                 "artifact_count": len(artifact_ids),
                 "artifacts": snapshots,
-                "machine_evidence_authority": "NOT_CONFIGURED_FAIL_CLOSED",
-                "automatic_advancement": "HELD_SHADOW_ONLY",
+                "machine_evidence_authority": (
+                    "CONFIGURED_AND_VERIFIED"
+                    if configured
+                    else "NOT_CONFIGURED_FAIL_CLOSED"
+                ),
+                "machine_gate_policy_sha256": machine_status.get("policy_sha256"),
+                "automatic_advancement": (
+                    "ENABLED_BY_SEALED_MACHINE_GATES"
+                    if configured
+                    else "HELD_SHADOW_ONLY"
+                ),
                 "automatic_demotion": "ENABLED_FOR_REGISTERED_ARTIFACTS",
             }
         except Exception:
@@ -4630,16 +5029,55 @@ class ProductionPhaseRunner:
             }
 
     def _maintain_adaptive_governance(self) -> dict[str, object]:
-        """Invoke durable startup recovery/demotion for every known artifact."""
+        """Recover governed artifacts and consume sealed proposals automatically."""
 
         recover_method = getattr(self.adaptive_governance, "recover_on_startup", None)
         if not callable(recover_method):
             raise TrustedRuntimeError("adaptive governance recovery is unavailable")
         for artifact_id in self._adaptive_artifact_ids():
             recover_method(artifact_id)
+        proposal_counts = {
+            "processed": 0,
+            "rejected": 0,
+            "already_processed": 0,
+        }
+        if self._sealed_machine_governance:
+            from .adaptive_governance import AutomaticAdaptiveGovernance
+            from .adaptive_promotion import (
+                AutomaticPromotionCoordinator,
+                PromotionProposalInbox,
+                load_sealed_machine_gate_policy,
+            )
+
+            governance_root = self.state_root / "evolution" / "governance"
+            policy = load_sealed_machine_gate_policy(self.repository_root)
+            inbox = PromotionProposalInbox(
+                governance_root / "promotion_inbox",
+                governance_root / "artifacts",
+                policy=policy,
+            )
+            from .brain import BrainStore
+
+            brain = BrainStore(self.state_root / "brain", now=self._now)
+            try:
+                brain.seed_program_history()
+            except Exception:
+                # Brain memory is observational and never gates governance.
+                pass
+            coordinator = AutomaticPromotionCoordinator(
+                governance=cast(
+                    AutomaticAdaptiveGovernance,
+                    self.adaptive_governance,
+                ),
+                inbox=inbox,
+                receipt_root=governance_root / "promotion_receipts",
+                transition_recorder=brain.record_governance_transition,
+            )
+            proposal_counts = coordinator.process_pending()
         status = self._adaptive_governance_status()
         if status.get("integrity_ok") is not True:
             raise TrustedRuntimeError("adaptive governance integrity failed")
+        status["promotion_inbox"] = proposal_counts
         return status
 
     def run_phase(
@@ -4701,6 +5139,17 @@ class ProductionPhaseRunner:
                 self.work.release_due(claim, now_utc=self._now_utc())
             raise
         self.work.append_receipt(result.receipt)
+        if phase == "session-end":
+            try:
+                from .brain import BrainStore
+
+                brain = BrainStore(self.state_root / "brain", now=self._now)
+                brain.seed_program_history()
+                brain.record_session_end(result.receipt)
+            except Exception:
+                # The brain is observational only and cannot alter a session
+                # result, execution authority, or fail-closed trade decision.
+                pass
         if claim is not None:
             # A result that rescheduled the same stable job has already reset
             # it to DUE and cleared the claim token, so this fenced completion
@@ -6045,10 +6494,10 @@ class ProductionPhaseRunner:
         scheduled: datetime,
     ) -> TrustedPhaseResult:
         # This is the production call site for the durable adaptive-governance
-        # engine.  It verifies its hash-chained journal and automatically
-        # demotes registered artifacts whose evidence is stale.  Advancement
-        # remains held because no independent machine-evidence authority is
-        # configured; a training command's own JSON cannot self-attest gates.
+        # engine.  It verifies its hash-chained journal, consumes only strict
+        # content-addressed proposals through the sealed evidence authority,
+        # and automatically advances or demotes registered artifacts.  A
+        # training command's own JSON still cannot self-attest any gate.
         governance = self._maintain_adaptive_governance()
         from .automated_research import (
             AutomatedResearchError,
@@ -7010,6 +7459,9 @@ __all__ = [
     "PINNED_R9_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R10_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R10_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_R11_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R11_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST",
     "PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256",
     "PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256",
     "PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
@@ -7027,6 +7479,7 @@ __all__ = [
     "R8_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R9_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R10_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R11_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",
@@ -7037,6 +7490,7 @@ __all__ = [
     "SOURCE_BINDING_AMENDMENT_R9_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_R10_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_R11_REPLACEMENTS",
+    "SOURCE_BINDING_AMENDMENT_R12_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_REPLACEMENTS",
     "PhaseWorkStore",
     "ProductionCanaryStack",

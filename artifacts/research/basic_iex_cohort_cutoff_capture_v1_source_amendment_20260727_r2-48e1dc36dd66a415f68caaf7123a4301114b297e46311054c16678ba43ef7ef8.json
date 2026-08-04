@@ -42,8 +42,8 @@
       "binding_group": "source_binding_amendment.replacements_for_parent_source_bindings",
       "path": "alpaca_bot/dashboard.py",
       "prior_sha256": "d4c6b212b51e0c4697e9638595b68fb6a89e852297fca65b045d872688af3725",
-      "effective_length_bytes": 81384,
-      "effective_sha256": "bf8067a6ee141f48a6f1f164c9cc50c29f9511d20675de5869b5d30875bddd41",
+      "effective_length_bytes": 83299,
+      "effective_sha256": "358dcb4be1eefedf7da49d9a7c423517c89b483f15c304a7db4192534267ecde",
       "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
     },
     {
@@ -75,7 +75,7 @@
       "path": "alpaca_bot/autonomy_service.py",
       "prior_sha256": "34caa8aca778194ae4110b5d5037bb3e9ba3190b97eb88ac1319c549a4f60406",
       "effective_length_bytes": 107778,
-      "effective_sha256": "a546f12bb4f72d10599c7373209188db93ba8cd9d7f5ca115588f8a1ff76708d",
+      "effective_sha256": "0c47337b39a6bb80fcbd705b3b6134b1e90dbfad65a55bd3dc85257a22866920",
       "scope": "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
     }
   ],
@@ -83,7 +83,7 @@
     "retained_audit_path": "artifacts/audits/percentage_equity_risk_audit.json",
     "retained_snapshot_sha256": "6eb3611cdbf1de70f126484e00a20a3358bc2de20f2f8c80c5d1ea359470084e",
     "current_source_path": "alpaca_bot/adaptive_governance.py",
-    "current_source_sha256_at_review": "b35b6f0816c51098066c9af133f0b52beb5ca8adde41883de5a8e58cb080d86e",
+    "current_source_sha256_at_review": "05cf5c02b81ad9fcdbc612e3ae0f2997f0f958a04f1fdef9b74a99d80b3c22e4",
     "hash_matches_retained_snapshot": false,
     "separate_successor_required_for_current_source_attestation": true,
     "retained_audit_rewritten": false,
@@ -109,7 +109,7 @@
     "algorithm": "sha256",
     "canonicalization": "UTF-8 JSON sorted keys separators comma and colon ensure_ascii false allow_nan false",
     "scope": "canonical_json_excluding_top_level_integrity",
-    "content_sha256": "7a280352da60a913a6bf2100b3625b2293d4e6eeb0ec16cdcc66ed2c162d34d2",
-    "content_address": "sha256:7a280352da60a913a6bf2100b3625b2293d4e6eeb0ec16cdcc66ed2c162d34d2"
+    "content_sha256": "a3f39d97d5144f948d756b1a877156ca3a5a607b1bb35177337e77c0acc49e11",
+    "content_address": "sha256:a3f39d97d5144f948d756b1a877156ca3a5a607b1bb35177337e77c0acc49e11"
   }
 }

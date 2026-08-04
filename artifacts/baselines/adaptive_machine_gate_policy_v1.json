@@ -1,0 +1,84 @@
+{
+  "schema_version": "adaptive-machine-gate-policy-v1",
+  "policy_id": "adaptive-machine-gate-policy-20260804-v1",
+  "status": "SEALED_FRAMEWORK_POLICY",
+  "amendment_revision": "r12",
+  "authority": {
+    "automatic_shadow_registration": true,
+    "automatic_paper_canary_promotion": true,
+    "automatic_demotion_on_decay": true,
+    "maximum_active_paper_challengers": 1,
+    "paper_only": true,
+    "long_only": true,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
+    "strategy_edge": "NO_EDGE_CLAIM"
+  },
+  "gates": {
+    "minimum_holdout_score_bps": {
+      "value": 25,
+      "comparison": "greater_than_or_equal",
+      "unit": "net_return_basis_points_after_all_declared_costs",
+      "rationale": "Requires a positive 25-basis-point buffer after costs without treating a synthetic or zero-margin result as evidence of edge."
+    },
+    "minimum_holdout_sample_count": {
+      "value": 60,
+      "comparison": "greater_than_or_equal",
+      "unit": "independent_holdout_sessions",
+      "rationale": "Matches the existing sixty-session out-of-sample floor while keeping holdout access weekly and ledgered."
+    },
+    "minimum_live_shadow_sessions": {
+      "value": 20,
+      "comparison": "greater_than_or_equal",
+      "unit": "consecutive_official_sessions",
+      "rationale": "Preserves the existing twenty-session live-shadow soak floor before any paper registration."
+    },
+    "minimum_live_shadow_decisions": {
+      "value": 100,
+      "comparison": "greater_than_or_equal",
+      "unit": "causally_matched_decisions",
+      "rationale": "Preserves the existing one-hundred-decision floor so a few quiet sessions cannot qualify a challenger."
+    },
+    "maximum_shadow_realized_divergence_bps": {
+      "value": 500,
+      "comparison": "less_than_or_equal",
+      "unit": "basis_points_of_matched_decisions",
+      "rationale": "Caps shadow-versus-realized decision disagreement at five percent while allowing bounded timing and data-availability differences."
+    },
+    "maximum_drawdown_bps": {
+      "value": 500,
+      "comparison": "less_than_or_equal",
+      "unit": "basis_points_from_peak",
+      "rationale": "A five-percent ceiling is conservative relative to the bounded paper sleeve and rejects unstable winners before paper registration."
+    },
+    "maximum_turnover_bps_per_session": {
+      "value": 1500,
+      "comparison": "less_than_or_equal",
+      "unit": "gross_notional_turnover_basis_points_per_session",
+      "rationale": "Allows one bounded five-percent round trip plus limited execution drift while rejecting churn that can dominate costs."
+    },
+    "minimum_evidence_maturity_days": {
+      "value": 28,
+      "comparison": "greater_than_or_equal",
+      "unit": "calendar_days_since_first_independent_observation",
+      "rationale": "Forces evidence to span at least four calendar weeks rather than qualifying from a short favorable cluster."
+    }
+  },
+  "evidence_contract": {
+    "holdout_access": "WEEKLY_ONLY_APPEND_ONLY_LEDGER",
+    "gate_reports": "CONTENT_ADDRESSED_STRICT_JSON",
+    "source_reports": "CONTENT_ADDRESSED_STRICT_JSON",
+    "promotion_requires_every_gate": true,
+    "missing_or_tampered_evidence": "REJECT_OR_DEMOTE_TO_LIVE_SHADOW",
+    "receipt_requires_exact_gate_hashes": true,
+    "provider_payloads": "FORBIDDEN",
+    "secrets": "FORBIDDEN"
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON with sorted keys, separators comma and colon, ensure_ascii false, allow_nan false",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "0981ed9609f405c9d34b796147f92f2546102c2339706fb4fed2ac0286338c48",
+    "content_address": "sha256:0981ed9609f405c9d34b796147f92f2546102c2339706fb4fed2ac0286338c48"
+  }
+}

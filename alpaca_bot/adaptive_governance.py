@@ -826,6 +826,7 @@ class GovernanceEvaluation:
     reason_codes: tuple[str, ...]
     evidence_id: str
     revision: int
+    receipt_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,6 +857,8 @@ class AdaptiveAuthoritySnapshot:
     live_money_authority: str
     reason_code: str
     policy_hash: str = GOVERNANCE_POLICY_HASH
+    artifact_kind: str = "MODEL_ARTIFACT"
+    paper_canary_registered: bool = False
 
 
 class AutomaticAdaptiveGovernance:
@@ -876,6 +879,29 @@ class AutomaticAdaptiveGovernance:
 
     def _now_utc(self) -> datetime:
         return _require_utc(self._now(), "governance_clock")
+
+    def machine_evidence_authority_status(self) -> Mapping[str, object]:
+        policy_sha256 = getattr(self._authority, "policy_sha256", None)
+        automatic = getattr(
+            self._authority, "automatic_advancement_enabled", False
+        )
+        configured = bool(
+            self._authority is not None
+            and isinstance(policy_sha256, str)
+            and _SHA256_RE.fullmatch(policy_sha256)
+            and automatic is True
+        )
+        return MappingProxyType(
+            {
+                "configured": configured,
+                "authority_id": getattr(self._authority, "authority_id", None),
+                "policy_sha256": policy_sha256,
+                "automatic_advancement": configured,
+                "automatic_demotion": True,
+                "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
+                "live_money_authority": LIVE_MONEY_AUTHORITY,
+            }
+        )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=5.0, isolation_level=None)
@@ -1128,6 +1154,37 @@ class AutomaticAdaptiveGovernance:
                 raise EvidenceRejected("artifact is not registered")
             return self._status_from_row(row)
 
+    @classmethod
+    def _artifact_kind_locked(
+        cls, connection: sqlite3.Connection, artifact_id: str
+    ) -> str:
+        kind = "MODEL_ARTIFACT"
+        found = False
+        for payload in cls._payloads_locked(connection):
+            state = payload.get("artifact_state")
+            state_id = state.get("artifact_id") if isinstance(state, dict) else None
+            if state_id != artifact_id:
+                continue
+            candidate = payload.get("artifact_kind")
+            if candidate is None and isinstance(payload.get("artifact"), dict):
+                candidate = payload["artifact"].get("artifact_kind")
+            if candidate is not None:
+                if candidate not in {"MODEL_ARTIFACT", "STRATEGY_DATA"}:
+                    raise GovernanceIntegrityError("artifact kind is not recognized")
+                kind = str(candidate)
+            found = True
+        if not found:
+            raise GovernanceIntegrityError("artifact has no journaled registration")
+        return kind
+
+    def artifact_kind(self, artifact_id: str) -> str:
+        """Return the hash-journaled artifact class, defaulting legacy rows safely."""
+
+        artifact_id = _require_identifier(artifact_id, "artifact_id")
+        with self._connection() as connection:
+            self._verify_locked(connection)
+            return self._artifact_kind_locked(connection, artifact_id)
+
     def register_artifact(self, artifact: GovernedArtifact) -> ArtifactStatus:
         now = self._now_utc()
         with self._connection() as connection:
@@ -1186,7 +1243,114 @@ class AutomaticAdaptiveGovernance:
                         "event_type": "artifact_registered",
                         "occurred_at_utc": now,
                         "artifact": artifact.to_dict(),
+                        "artifact_kind": "MODEL_ARTIFACT",
                         "registration_origin": "AUTOMATED_GOVERNED_RESEARCH_PIPELINE",
+                        "artifact_state": self._state_dict(row),
+                    },
+                )
+                connection.execute("COMMIT")
+                return self._status_from_row(row)
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def register_shadow_artifact(
+        self,
+        *,
+        artifact_id: str,
+        artifact_sha256: str,
+        registration_evidence_sha256s: Sequence[str],
+        artifact_kind: str = "STRATEGY_DATA",
+    ) -> ArtifactStatus:
+        """Register immutable arena strategy data directly into live shadow.
+
+        This is a control-plane lifecycle registration only.  It grants no
+        interpreter or order authority, and it cannot occupy the exclusive
+        adaptive paper pointer until separately attested machine gates pass.
+        """
+
+        artifact_id = _require_identifier(artifact_id, "artifact_id")
+        artifact_sha256 = _require_sha256(artifact_sha256, "artifact_sha256")
+        if artifact_kind != "STRATEGY_DATA":
+            raise EvidenceRejected("automatic shadow registration accepts strategy data only")
+        evidence_hashes = tuple(
+            _require_sha256(value, "registration_evidence_sha256")
+            for value in registration_evidence_sha256s
+        )
+        if not evidence_hashes or len(evidence_hashes) != len(set(evidence_hashes)):
+            raise EvidenceRejected("shadow registration requires unique content evidence")
+        now = self._now_utc()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._verify_locked(connection)
+                existing = connection.execute(
+                    "SELECT * FROM adaptive_governance_artifacts_v1 WHERE artifact_id=?",
+                    (artifact_id,),
+                ).fetchone()
+                if existing is not None:
+                    conflict = bool(
+                        str(existing["artifact_sha256"]) != artifact_sha256
+                        or self._artifact_kind_locked(connection, artifact_id)
+                        != artifact_kind
+                    )
+                    self._append_event(
+                        connection,
+                        {
+                            "event_type": (
+                                "shadow_registration_conflict"
+                                if conflict
+                                else "shadow_registration_replayed"
+                            ),
+                            "occurred_at_utc": now,
+                            "artifact_id": artifact_id,
+                            "attempted_artifact_sha256": artifact_sha256,
+                            "artifact_kind": artifact_kind,
+                            "registration_evidence_sha256s": evidence_hashes,
+                        },
+                    )
+                    connection.execute("COMMIT")
+                    if conflict:
+                        raise ArtifactConflict(
+                            "artifact ID is already bound to different content"
+                        )
+                    return self._status_from_row(existing)
+                connection.execute(
+                    """
+                    INSERT INTO adaptive_governance_artifacts_v1(
+                        artifact_id,artifact_sha256,stage,disposition,revision,
+                        registered_at_utc,updated_at_utc,last_evidence_id,
+                        last_evidence_sha256,last_evidence_valid_until_utc,last_reason_code
+                    ) VALUES(?,?,?,?,0,?,?,NULL,NULL,NULL,?)
+                    """,
+                    (
+                        artifact_id,
+                        artifact_sha256,
+                        AdaptiveStage.LIVE_SHADOW.value,
+                        ArtifactDisposition.ACTIVE.value,
+                        now.isoformat(),
+                        now.isoformat(),
+                        "ARENA_WINNER_REGISTERED_LIVE_SHADOW_AUTOMATICALLY",
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM adaptive_governance_artifacts_v1 WHERE artifact_id=?",
+                    (artifact_id,),
+                ).fetchone()
+                assert row is not None
+                self._append_event(
+                    connection,
+                    {
+                        "event_type": "arena_winner_registered_live_shadow_automatically",
+                        "occurred_at_utc": now,
+                        "artifact_id": artifact_id,
+                        "artifact_sha256": artifact_sha256,
+                        "artifact_kind": artifact_kind,
+                        "registration_evidence_sha256s": evidence_hashes,
+                        "interpreter_authority": "NONE_STAGE_1",
+                        "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
+                        "live_money_authority": LIVE_MONEY_AUTHORITY,
                         "artifact_state": self._state_dict(row),
                     },
                 )
@@ -1687,7 +1851,7 @@ class AutomaticAdaptiveGovernance:
                     EvaluationOutcome.REJECTED: "artifact_rejected_automatically",
                     EvaluationOutcome.DEMOTED_TO_SHADOW: "artifact_demoted_automatically",
                 }[outcome]
-                self._append_event(
+                receipt_sha256 = self._append_event(
                     connection,
                     {
                         "event_type": event_type,
@@ -1701,6 +1865,15 @@ class AutomaticAdaptiveGovernance:
                         "machine_attestation_sha256": (
                             None if attestation is None else attestation.attestation_sha256
                         ),
+                        "machine_authority_id": (
+                            None if attestation is None else attestation.authority_id
+                        ),
+                        "machine_policy_sha256": getattr(
+                            self._authority, "policy_sha256", None
+                        ),
+                        "source_report_sha256s": report.source_report_sha256s,
+                        "gate_report_sha256s": dict(report.gate_report_sha256s),
+                        "gate_results": dict(report.gate_results),
                         "outcome": outcome.value,
                         "reason_codes": reasons,
                         "artifact_state": self._state_dict(updated),
@@ -1716,6 +1889,7 @@ class AutomaticAdaptiveGovernance:
                     reason_codes=reasons,
                     evidence_id=report.evidence_id,
                     revision=status.revision,
+                    receipt_sha256=receipt_sha256,
                 )
             except Exception:
                 if connection.in_transaction:
@@ -1778,6 +1952,22 @@ class AutomaticAdaptiveGovernance:
                     AdaptiveStage.BOUNDED_PAPER_CHAMPION,
                 }
                 if paper_stage and stale:
+                    last_gate_hashes: Mapping[str, object] = {}
+                    last_source_hashes: Sequence[object] = ()
+                    last_machine_policy_sha256: object = None
+                    for payload in reversed(self._payloads_locked(connection)):
+                        if (
+                            payload.get("artifact_id") == artifact_id
+                            and isinstance(payload.get("gate_report_sha256s"), dict)
+                        ):
+                            last_gate_hashes = dict(payload["gate_report_sha256s"])
+                            sources = payload.get("source_report_sha256s")
+                            if isinstance(sources, list):
+                                last_source_hashes = tuple(sources)
+                            last_machine_policy_sha256 = payload.get(
+                                "machine_policy_sha256"
+                            )
+                            break
                     updated = self._update_state_locked(
                         connection,
                         status,
@@ -1795,6 +1985,10 @@ class AutomaticAdaptiveGovernance:
                             "occurred_at_utc": now,
                             "artifact_id": artifact_id,
                             "reason_codes": ("STARTUP_EVIDENCE_STALE_FAIL_CLOSED",),
+                            "last_evidence_sha256": status.last_evidence_sha256,
+                            "machine_policy_sha256": last_machine_policy_sha256,
+                            "source_report_sha256s": last_source_hashes,
+                            "gate_report_sha256s": last_gate_hashes,
                             "artifact_state": self._state_dict(updated),
                         },
                     )
@@ -1828,6 +2022,8 @@ class AutomaticAdaptiveGovernance:
             strategy_edge_claim=STRATEGY_EDGE_CLAIM,
             live_money_authority=LIVE_MONEY_AUTHORITY,
             reason_code=reason_code,
+            artifact_kind="UNKNOWN",
+            paper_canary_registered=False,
         )
 
     def authority_snapshot(self, artifact_id: str) -> AdaptiveAuthoritySnapshot:
@@ -1837,6 +2033,7 @@ class AutomaticAdaptiveGovernance:
         now = self._now_utc()
         try:
             status = self.status(artifact_id)
+            artifact_kind = self.artifact_kind(artifact_id)
             fresh = (
                 status.last_evidence_valid_until_utc is not None
                 and now <= status.last_evidence_valid_until_utc
@@ -1850,9 +2047,12 @@ class AutomaticAdaptiveGovernance:
                 }
                 and fresh
             )
-            if enabled and status.stage is AdaptiveStage.TINY_PAPER_CANARY:
+            overlay_enabled = enabled and artifact_kind == "MODEL_ARTIFACT"
+            if enabled and artifact_kind == "STRATEGY_DATA":
+                authority = "PAPER_CANARY_REGISTRATION_CONTROL_PLANE_ONLY"
+            elif overlay_enabled and status.stage is AdaptiveStage.TINY_PAPER_CANARY:
                 authority = "TINY_PAPER_CANARY_OVERLAY"
-            elif enabled:
+            elif overlay_enabled:
                 authority = "BOUNDED_PAPER_CHAMPION_OVERLAY"
             else:
                 authority = SHADOW_ONLY
@@ -1867,12 +2067,14 @@ class AutomaticAdaptiveGovernance:
                 artifact_sha256=status.artifact_sha256,
                 stage=status.stage.value,
                 adaptive_model_authority=authority,
-                paper_overlay_enabled=enabled,
+                paper_overlay_enabled=overlay_enabled,
                 allowed_actions=tuple(sorted(action.value for action in MetaAction)),
                 deterministic_execution_policy=STRATEGY_ID,
                 strategy_edge_claim=STRATEGY_EDGE_CLAIM,
                 live_money_authority=LIVE_MONEY_AUTHORITY,
                 reason_code=reason,
+                artifact_kind=artifact_kind,
+                paper_canary_registered=enabled,
             )
         except (GovernanceError, sqlite3.Error, ValueError):
             return self._shadow_snapshot(artifact_id, "GOVERNANCE_INTEGRITY_FAILURE")

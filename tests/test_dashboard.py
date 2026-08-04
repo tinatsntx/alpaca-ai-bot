@@ -23,6 +23,27 @@ class DashboardTests(unittest.TestCase):
             with self.subTest(host=host), self.assertRaises(ValueError):
                 validate_bind(host)
 
+    def test_brain_page_is_read_only_and_escapes_generated_wiki(self) -> None:
+        state = DashboardState(
+            {
+                "brain": {
+                    "status": "VERIFIED",
+                    "failure_count": 15,
+                    "performance_count": 2,
+                    "lesson_count": 8,
+                    "wiki_markdown": "# Brain\n<script>alert(1)</script>",
+                }
+            }
+        )
+        server, _, _ = self._serve(state=state)
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{server.server_port}/brain", timeout=2
+        ) as response:
+            body = response.read().decode("utf-8")
+        self.assertIn("Verified machine memory", body)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
+        self.assertNotIn("<script>alert(1)</script>", body)
+
     def test_status_is_sanitized_and_has_no_cors(self) -> None:
         state = DashboardState(
             {
