@@ -434,3 +434,38 @@ commit `4acfa2f`) into the existing off-hours autonomy lanes:
 
 Scheduling should reuse `autonomy_service`'s existing nightly/weekly lane
 mechanics (unpinned) rather than new Windows tasks if feasible.
+
+## 8. Task E — quote-completability in symbol selection (operator, 2026-08-04)
+
+Two consecutive live sessions (2026-08-03, 2026-08-04) terminated NO_TRADE
+within the first hour: IWM won the daily candidate lock (its bars are now
+gap-repaired per Task C) but its sparse IEX quote stream could not produce
+a decision-grade quote inside the five-minute window
+(LOCKED_CANDIDATE_EXPIRED_NO_TRADE, DECISION_DATA_MISSING_AT_EXPIRY).
+The single-opportunity design then burned the whole day on a symbol that
+could anchor but not complete, while SPY never got a turn.
+
+Two changes, both causally clean:
+
+1. **Completability admission at lock time**: a symbol may win the daily
+   candidate lock only if a decision-grade-fresh quote (age within
+   max_quote_age, spread within max_spread_bps) was causally observed for
+   it at or immediately before the lock decision. Record the admitting
+   quote's event id in the candidate_causal_lock evidence. A symbol
+   without demonstrable quote freshness loses the race to the next
+   qualifying symbol.
+2. **Data-starved expiry releases the session for one bounded re-scan**:
+   when the locked candidate expires specifically for missing/stale
+   decision data (never for price- or gate-based rejection), the session
+   may unlock once and re-run the universe scan excluding every
+   previously locked symbol. At most one re-lock per session; the second
+   expiry of any kind is terminal. Preregistration integrity holds: each
+   symbol still gets at most one immutable anchor per session, the
+   re-lock is recorded with its own evidence chain, and a price-driven
+   outcome can never be retried.
+
+Bound files (strategy.py/autonomous_session.py/production_session_engine.py
+as needed) go through the next amendment revision. Tests must cover: thin
+symbol without fresh quote loses the race to SPY; data-starved expiry
+re-locks exactly once and trades the successor symbol; price-based expiry
+stays terminal; re-lock evidence chain is complete.
