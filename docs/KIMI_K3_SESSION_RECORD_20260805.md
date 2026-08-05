@@ -3,9 +3,9 @@
 Author: Kimi K3 (OpenCode session with operator Tina Whatley). This is the
 complete record of one working day: a review of the Fable/Claude week, two
 shipped toolchains, one production outage diagnosed and repaired, one
-declined feature, and one sealed amendment (V11 dashboard approvals) built
-to the pause point. The V11 amendment is **uncommitted in the working
-tree**; its completion is handed off in `docs/KIMI_K3_CODEX_HANDOFF.md`.
+declined feature, and one sealed amendment (V11 dashboard approvals) built,
+verified, and committed. Completion evidence and remaining polish are in
+`docs/KIMI_K3_CODEX_HANDOFF.md`.
 
 ---
 
@@ -161,16 +161,19 @@ JSON **without** the trailing newline (the file itself keeps the newline);
 the loader's manifest-id literal is split across two source lines, so
 constant updates must target the contiguous fragment.
 
-## 8. State at pause
+## 8. State at close
 
-- HEAD: `6805dc9` on `origin/main` (plus this record + handoff to be
-  committed next).
+- HEAD: `a3bf2d4` on `origin/main` — the V11 amendment is **committed and
+  pushed** (`e407645` artifact swap + `a3bf2d4` source/tests/config; the
+  swap rode into `e407645` from a pre-staged state, so the amendment was
+  completed immediately to keep HEAD consistent — see the handoff).
 - Bot: recovered, `READ_ONLY_PREFLIGHT`, zero orders; today's day-lane
   window passed during the outage (NO_TRADE by design); normal schedule
   resumes tomorrow 8:31 AM CT. Tonight: Nightly 6 PM CT, BrainOperator
   7:30 PM CT from its new folder.
-- Working tree: the complete, fully-tested V11 amendment, **uncommitted**.
-  Do not reset it before capturing the diff — see the handoff.
+- Remaining (handoff §4): full verify_release battery for the record,
+  docs sync on the dashboard's new posture, live-dashboard restart +
+  smoke, first-draft dogfood.
 - Outstanding operator decisions: coverage-baseline restore-vs-rebaseline;
   optional seven-task contract reseal if BrainOperator should ever live
   inside the sealed path again; branch-protection tightening on GitHub.

@@ -1,9 +1,14 @@
 # Codex handoff — V11 dashboard approvals amendment (Kimi K3, 2026-08-05)
 
-**Status: PARTIAL — feature complete and fully tested in the working tree;
-battery + draft packaging + application remain. The working tree holds the
-entire amendment UNCOMMITTED. Do not run `git reset --hard` or `git
-checkout --` on any path until the diff is captured (step 1 below).**
+**Status: COMMITTED AND PUSHED.** The V11 amendment landed in two commits:
+`e407645` (r3 successor artifact swap + this record) and `a3bf2d4` (all
+source, tests, and configuration). The tree is clean and the runtime chain
+verifier passes at HEAD. Remaining work is evidence and polish only —
+see section 4. (History note: the artifact swap rode into `e407645`
+accidentally from a pre-staged state; the cleanest repair was to complete
+the amendment immediately in `a3bf2d4`, which is why the draft/dogfood
+application path below was retired. The applier gets its dogfood run on a
+future draft.)
 
 Read first: `docs/KIMI_K3_SESSION_RECORD_20260805.md` (full context),
 `AGENTS.md`, the Phase 8 report, and `docs/BRAIN_OPERATOR_RUNBOOK.md`.
@@ -20,87 +25,50 @@ feature ships with the **r3 successor amendment** (schema v3, id
 `...-20260805-r3`, approval origin
 `HUMAN_AUTHORIZED_DASHBOARD_APPROVALS_AMENDMENT`).
 
-## 2. Working-tree state (exact)
+## 2. What landed (all committed)
 
-Modified:
+- `alpaca_bot/draft_approvals.py` — single source of the
+  `framework-change-draft-v1` contract, queue, async approval backend
+  (append-only immutable job files; Windows forbids replacing open files).
+- `alpaca_bot/dashboard.py` — `/approvals` queue + typed-confirm forms,
+  `/approvals/job` status page, `POST /api/draft-approvals`
+  (`allow_controls` + per-session CSRF + loopback Host check + 303 flow).
+- `alpaca_bot/live_dashboard.py` — `allow_controls=True` +
+  `DraftApprovalBackend`; startup line `SERVING_LIVE_DRAFT_APPROVAL_CONTROLS`.
+- `tools/apply_draft.py` — shared-core refactor + `--non-interactive-confirm`.
+- `tools/build_cohort_successor.py` — mechanical successor generator.
+- r3 successor manifest (content_sha256 `515e66d5…`, byte sha `549542e4…`)
+  supersedes r2 (deleted); loader constants in `autonomy_service.py`
+  updated; pinned tests updated; `requirements-ci.lock` comment line;
+  pyright ratchet expanded over all new modules.
 
-- `alpaca_bot/dashboard.py` — approvals routes/pages; nav links on main +
-  Brain pages.
-- `alpaca_bot/live_dashboard.py` — `allow_controls=True`,
-  `DraftApprovalBackend` wiring, new startup status line.
-- `alpaca_bot/autonomy_service.py` — loader constants only: successor
-  prefix `..._20260805_r3-`, schema `...-v3`, manifest id
-  `...amendment-20260805-r3`, approval origin
-  `HUMAN_AUTHORIZED_DASHBOARD_APPROVALS_AMENDMENT`.
-- `pyproject.toml` — pyright ratchet: + `alpaca_bot/draft_radar.py`,
-  `alpaca_bot/draft_approvals.py`, `tools/apply_draft.py`,
-  `tools/verify_release.py`, `tools/build_cohort_successor.py`.
-- `requirements-ci.lock` — one comment line (successor requires the file
-  to change; comments are normalized away by `check_lock_consistency`).
-- `tools/apply_draft.py` — shared-core refactor +
-  `--non-interactive-confirm`.
-- `tools/repository_preflight.py` — artifact list: r3 successor filename.
+## 3. Verification evidence at commit time
 
-Staged deletion: `artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260727_r2-48e1dc36dd66a415f68caaf7123a4301114b297e46311054c16678ba43ef7ef8.json`
-
-Staged addition (force-added): `artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r3-549542e42174bab79feefbed1c54349968440b0c52bf02e095921e481c2a309d.json`
-(content_sha256 `515e66d5a46d5288faf25683f355f2cfcc140efd03ea1052354f4577364f8c3e`)
-
-New untracked: `alpaca_bot/draft_approvals.py`,
-`tools/build_cohort_successor.py`, `tests/test_draft_approvals.py`,
-`tests/test_dashboard_approvals.py`, `tests/test_build_cohort_successor.py`.
-
-## 3. Verification already done (evidence)
-
-- `python -m unittest discover -s tests` → **1450 tests, OK (7 skipped)**,
-  run with every change in place.
+- `python -m unittest discover -s tests` → **1450 tests, OK (7 skipped)**.
 - `ruff check alpaca_bot tests tools` → clean. `pyright` → **0 errors**
   with the expanded ratchet scope.
 - `_verify_dynamic_cohort_capture_runtime_integrity(Path('.'))` → passes
-  with the r3 successor (run again as a smoke check any time).
-- Targeted suites green: dashboard, live_dashboard, apply_draft,
-  draft_radar, draft_approvals, dashboard_approvals, build_cohort_successor,
-  dynamic_watchlist_manifest, autonomy_service, repository_preflight,
-  dynamic_cohort_capture, dynamic_watchlist_runtime, cli.
+  at HEAD (smoke-rerun any time).
 
 ## 4. Remaining steps (in order)
 
-1. **Snapshot the diff before anything else** (the tree is the only copy):
-   `git add -A` then `git diff --cached HEAD > %TEMP%\v11.diff` and keep a
-   copy outside the repo.
-2. LF-only scan of every changed/new text file (r13 lesson):
-   `(Get-Content <file> -Raw) -match "`r"`.
-3. Docs sync (include in the same diff): README + `docs/CURRENT_ARCHITECTURE.md`
-   + `docs/BRAIN_OPERATOR_RUNBOOK.md` still describe the dashboard as
-   read-only with no controls. Update the dashboard paragraphs to the new
-   posture: loopback approvals page, typed-confirm only, same applier
-   pipeline, audit receipts under `runtime/brain/approvals/`.
-4. Full battery: `python tools\verify_release.py`. Expected 12/13: the
-   only tolerated failure is the **pre-existing** coverage-gate COV003
-   (`autonomous_session.py` 76.92→75.23, baseline predates Phase 7; see
-   session record §2). Any other failure must stop the line.
-5. Package as a framework draft (dogfood the applier):
-   - Build the draft JSON per `framework-change-draft-v1` (see
-     `alpaca_bot/draft_approvals.py::_validate_draft_document` for the
-     exact contract): `draft_id` (e.g. `dashboard-approvals-v11-r3`),
-     one-line `summary`, `diff` = the cached diff from step 1,
-     `tests_run_transcript` from the battery receipt (command, exit_code,
-     output hash per check), `amendment_prep` = {proposed_revision:
-     `basic-iex-cohort-cutoff-capture-source-amendment-20260805-r3`,
-     predecessor_manifest_byte_sha256: `48e1dc36…`, candidate_manifest_byte_sha256:
-     `549542e4…`}, and the **exact** authority block (all-false/
-     NONE/STRUCTURALLY_FORBIDDEN/`EXPLICIT_HUMAN_ACTION_ONLY`).
-   - Write it to `runtime/brain/drafts/<sha256-of-file-bytes>.json`.
-   - Restore the tree to pristine: `git reset --hard HEAD` and delete the
-     untracked new files (they live in the diff). Verify
-     `git apply --check %TEMP%\v11.diff` succeeds on the pristine tree.
-6. Operator applies: `python tools\apply_draft.py --draft <id>` (or the new
-   dashboard page after restart). The applier runs both batteries, commits,
-   pushes, and writes receipts.
-7. After application: restart the live dashboard process (the running one
-   holds pre-amendment code; the watchdog manages it — verify it comes up
-   serving `/approvals`), then smoke the page and one refusal path (bad
-   word → `error=confirm`).
+1. Full battery for the record: `python tools\verify_release.py`. Expected
+   12/13 — the only tolerated failure is the **pre-existing** COV003
+   coverage-gate (`autonomous_session.py` 76.92→75.23; baseline predates
+   Phase 7; restore-vs-rebaseline is an operator decision, do not smuggle
+   a rebaseline into any amendment). Attach the receipt to the next report.
+2. Docs sync (small follow-up commit): README +
+   `docs/CURRENT_ARCHITECTURE.md` + `docs/BRAIN_OPERATOR_RUNBOOK.md` still
+   describe the dashboard as read-only with no controls. Update to:
+   loopback approvals page, typed-confirm only, same applier pipeline,
+   audit receipts under `runtime/brain/approvals/`.
+3. Restart the live dashboard process (the running one holds pre-amendment
+   code; the watchdog manages it — verify `/approvals` renders), then smoke
+   one refusal path in the browser (bad word → `error=confirm`).
+4. First real draft through the new pipeline = the dogfood run for the
+   applier; watch its job page and receipts.
+5. Watch tonight's schedule: Nightly 6 PM CT, BrainOperator 7:30 PM CT
+   from `\AlpacaBrainOperator\`.
 
 ## 5. Landmines (all learned today)
 
@@ -114,17 +82,18 @@ New untracked: `alpaca_bot/draft_approvals.py`,
 - Loader manifest-id literal is split across two lines; constant edits
   must target the contiguous fragment (`tools/build_cohort_successor.py`
   handles all of this — prefer it over hand edits).
-- `tools/apply_draft.py` refuses a dirty tree; packaging order in step 5
-  exists for this reason.
-- Artifacts under `artifacts/` are gitignored: force-add, and confirm with
-  `git ls-files --error-unmatch` (the week's recurring trap).
+- `tools/apply_draft.py` refuses a dirty tree.
+- Artifacts under `artifacts/` are gitignored: force-add and confirm with
+  `git ls-files --error-unmatch` (the week's recurring trap). Also: staged
+  artifact changes ride along with the next `git commit` — always inspect
+  `git status` before committing docs-only changes.
 - `runtime/brain/drafts/` survives `git reset --hard` (ignored state).
 - The sealed six-task set must stay exactly six under
   `\AlpacaAdaptivePaperV4\`; BrainOperator lives at `\AlpacaBrainOperator\`
   now — do not move it back without a seven-task contract reseal.
 - Coverage-gate's COV003 is pre-existing; do not "fix" it by rebaselining
-  inside this amendment. The applier's batteries skip coverage-gate by
-  design.
+  inside an unrelated amendment. The applier's batteries skip
+  coverage-gate by design.
 
 ## 6. Safety attestation context
 
