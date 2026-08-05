@@ -67,6 +67,12 @@ fail-closed; follow-up tests compare directory identity rather than spelling
 and keep the scheduler test scoped to non-contention/idempotency. No runtime
 authority or trading behavior changed in that CI-only correction.
 
+The corrective GitHub run then passed the complete offline suite and reached
+the inherited `autonomous_session.py` coverage floor. Additional deterministic
+tests exercise the durable candidate-lock lineage, impossible-state rejection,
+data-expiry release, duplicate-lock suppression, and sole successor re-lock.
+The frozen coverage baseline is retained; it is not weakened or rebaselined.
+
 ## Touched paths
 
 - `README.md`
