@@ -19,6 +19,7 @@ from alpaca_bot.automated_research import (
     AutomatedResearchError,
     FIXED_RESEARCH_UNIVERSE,
     FixtureInventory,
+    MAX_CAPTURE_LOOKBACK_DAYS,
     PreparedResearchWorkflow,
     ResearchInputsUnavailable,
     discover_completed_iex_fixtures,
@@ -270,6 +271,39 @@ class _CaptureInvoker:
             raise AssertionError("unexpected capture-history invocation")
 
 
+class _AllSessionsClosedInvoker:
+    """Capture invoker reporting every probed date as market-closed."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def invoke(self, workflow: str, arguments: tuple[str, ...]) -> WorkflowInvocation:
+        values = tuple(arguments)
+        self.calls.append((workflow, values))
+        _CaptureInvoker.assert_capture_shape(workflow, values)
+        requested_date = date.fromisoformat(values[1])
+        return WorkflowInvocation(
+            1,
+            {
+                "schema_version": 1,
+                "requested_operation": "capture-history",
+                "classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+                "symbol": values[3],
+                "feed": "iex",
+                "fixed_alpaca_get_adapters_only": True,
+                "provider_writes": 0,
+                "orders_submitted": 0,
+                "active_order_authority": "NO_TRADE",
+                "secret_values_included": False,
+                "provider_response_payloads_included": False,
+                "status": "FAILED_SAFE",
+                "session_date": requested_date.isoformat(),
+                "error_type": "MarketClosed",
+                "reason_code": "CAPTURE_MARKET_CLOSED",
+            },
+        )
+
+
 def _prepare_weekly_plan(
     state: Path,
     fixtures: Path,
@@ -419,27 +453,55 @@ class AutomatedResearchTests(unittest.TestCase):
 
         self.assertFalse(first["reused"])
         self.assertTrue(retry["reused"])
-        # This test proves scheduler non-contention; the terminal reason is
-        # incidental and order-sensitive across suites (calendar/inventory
-        # module state decides whether the flow stops at the specific
-        # upstream capture gap or proceeds to the governance boundary).
-        # Both are truthful fail-closed boundaries with zero orders.
-        self.assertIn(
-            first["result"]["reason_code"],
-            (
-                "LATEST_OFFICIAL_SESSION_NOT_CAPTURED",
-                "MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED",
-            ),
-        )
-        self.assertNotEqual(
-            "NIGHTLY_WORKFLOW_EVIDENCE_REJECTED",
-            first["result"]["reason_code"],
+        # The terminal state is deterministic: the four verified fixtures
+        # cover SESSION_DATE 2026-07-03, the latest official session before
+        # CUTOFF, and the sealed r12 machine gate policy artifact configures
+        # the machine evidence authority, so a fresh service completes
+        # nightly work.  This outcome reproduced identically in a full-suite
+        # run, a single-file run, and a single-test run; the retired
+        # "order-sensitive" comment predates the r12 authority configuration
+        # (the research path holds no mutable module-level caches, so no
+        # cross-test state can select a different boundary).  The fail-closed
+        # boundaries LATEST_OFFICIAL_SESSION_NOT_CAPTURED and
+        # MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED keep dedicated coverage
+        # in this file and in tests/test_autonomy_runtime.py respectively.
+        self.assertEqual(
+            "NIGHTLY_WORK_COMPLETED", first["result"]["reason_code"]
         )
         self.assertEqual(0, first["broker_clients_created"])
         self.assertEqual(0, first["orders_submitted"])
         jobs = service.scheduler.jobs()
         self.assertEqual(1, len(jobs))
         self.assertTrue(str(jobs[0]["job_name"]).startswith("autonomy_nightly_"))
+
+    def test_nightly_without_any_captured_session_fails_closed(self) -> None:
+        invoker = _AllSessionsClosedInvoker()
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invoker,
+            now=lambda: CUTOFF,
+        )
+
+        with self.assertRaises(ResearchInputsUnavailable) as caught:
+            coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual(
+            "LATEST_OFFICIAL_SESSION_NOT_CAPTURED", caught.exception.reason_code
+        )
+        self.assertEqual(
+            tuple(FIXED_RESEARCH_UNIVERSE), tuple(caught.exception.missing_symbols)
+        )
+        self.assertEqual(MAX_CAPTURE_LOOKBACK_DAYS, len(invoker.calls))
+        self.assertIsNotNone(caught.exception.evidence_path)
+        assert caught.exception.evidence_path is not None
+        receipt = json.loads(
+            caught.exception.evidence_path.read_text(encoding="utf-8")
+        )
+        self.assertFalse(receipt["payload"]["target_complete"])
+        self.assertFalse(receipt["payload"]["capture_failure"])
+        self.assertEqual(
+            MAX_CAPTURE_LOOKBACK_DAYS, len(receipt["payload"]["calendar_probes"])
+        )
 
     def test_autonomy_research_worker_has_no_nested_scheduler_dependency(self) -> None:
         source = Path(research_worker.__file__).read_text(encoding="utf-8")
