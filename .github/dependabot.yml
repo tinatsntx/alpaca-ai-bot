@@ -1,10 +1,16 @@
 version: 2
 updates:
+  # Version-update PRs are disabled (limit 0).  The dependency set is
+  # amendment-sealed: pyproject.toml is hash-bound, and requirements.lock /
+  # requirements-ci.lock must stay consistent via tools/check_lock_consistency.py.
+  # Dependabot edits pyproject.toml alone, so every automated bump fails the
+  # offline-verification gate by construction (see PR #7).  Dependency changes
+  # arrive as prepared, fully verified amendments instead.
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: monthly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     labels:
       - dependencies
     commit-message:
@@ -14,7 +20,7 @@ updates:
     directory: /
     schedule:
       interval: monthly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     labels:
       - dependencies
     commit-message:
