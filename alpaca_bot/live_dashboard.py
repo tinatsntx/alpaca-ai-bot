@@ -19,6 +19,7 @@ from typing import Mapping, Sequence
 from .advancement_evidence import load_advancement_evidence
 from .cli import _status_payload
 from .dashboard import DashboardState, build_server
+from .draft_approvals import DraftApprovalBackend
 from .dynamic_cohort_capture import (
     DynamicCohortCaptureError,
     load_latest_cohort_capture,
@@ -841,17 +842,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         state,
         host=args.host,
         port=args.port,
-        allow_controls=False,
+        allow_controls=True,
+        approvals=DraftApprovalBackend(
+            Path(__file__).resolve().parents[1],
+            args.state_root,
+        ),
     )
     host, port = server.server_address[:2]
     print(
         json.dumps(
             {
-                "status": "SERVING_LIVE_READ_ONLY",
+                "status": "SERVING_LIVE_DRAFT_APPROVAL_CONTROLS",
                 "url": f"http://{host}:{port}/",
                 "loopback_only": True,
                 "order_entry": False,
-                "controls_enabled": False,
+                "controls_enabled": True,
+                "draft_approval": "TYPED_CONFIRM_ONLY_SAME_APPLIER_PIPELINE",
                 "refresh_source": "LOCAL_RUNTIME_ARTIFACTS",
             },
             sort_keys=True,

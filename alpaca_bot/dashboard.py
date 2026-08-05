@@ -18,7 +18,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import RLock
 from typing import Callable, Iterable, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+from .draft_approvals import (
+    ApprovalJob,
+    DraftApprovalBackend,
+    DraftApprovalError,
+    QueueEntry,
+)
 
 
 _SENSITIVE_PARTS = ("secret", "token", "credential", "api_key", "account_id")
@@ -1464,10 +1471,187 @@ def render_brain_page(payload: Mapping[str, object]) -> bytes:
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}}
 main{{max-width:1100px;margin:auto;padding:26px 18px 50px}}a{{color:var(--accent)}}header{{display:flex;justify-content:space-between;gap:18px;align-items:start;margin-bottom:18px}}
 .card{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}}.counts{{color:var(--muted)}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace}}
-</style></head><body><main><header><div><h1>Brain</h1><p class='counts'>Verified machine memory · generated wiki mirror · read-only</p></div><a href='/'>Dashboard</a></header>
+</style></head><body><main><header><div><h1>Brain</h1><p class='counts'>Verified machine memory · generated wiki mirror · read-only</p></div><div><a href='/'>Dashboard</a> · <a href='/approvals'>Draft approvals</a></div></header>
 <section class='card'><p class='counts'>Status {_safe(brain.get('status'))} · failures {_safe(brain.get('failure_count'))} · performance {_safe(brain.get('performance_count'))} · lessons {_safe(brain.get('lesson_count'))}</p><pre>{_safe(markdown)}</pre></section>
 </main></body></html>"""
     return body.encode("utf-8")
+
+
+_APPROVAL_ERROR_TEXT: Mapping[str, str] = {
+    "forbidden": "The approval token did not match this dashboard session.",
+    "confirm": "The confirmation word was not entered exactly.",
+    "busy": "Another approval is already running.",
+    "invalid": "The draft could not be approved; review the queue entry.",
+}
+
+
+def _approvals_styles() -> str:
+    return (
+        ":root{--bg:#0a1020;--panel:#121b2f;--line:#263451;--text:#edf3ff;"
+        "--muted:#9eacc6;--accent:#6da8ff;--bad:#ff7b7b;--ok:#7be3a8}"
+        "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);"
+        "font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}"
+        "main{max-width:1100px;margin:auto;padding:26px 18px 50px}a{color:var(--accent)}"
+        "header{display:flex;justify-content:space-between;gap:18px;align-items:start;margin-bottom:18px}"
+        ".card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}"
+        ".counts,.muted{color:var(--muted)}.error{color:var(--bad)}.critical{color:var(--bad);font-weight:700}"
+        ".routine{color:var(--ok);font-weight:700}"
+        "pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px/1.55 ui-monospace,Consolas,monospace}"
+        "table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left}"
+        ".approve{display:flex;gap:10px;align-items:center;margin-top:10px}"
+        ".approve input{padding:6px 8px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px}"
+        ".approve button{padding:7px 14px;background:var(--accent);color:#06101f;border:0;border-radius:8px;font-weight:700;cursor:pointer}"
+    )
+
+
+def render_approvals_page(
+    payload: Mapping[str, object],
+    *,
+    queue: Sequence[QueueEntry] | None,
+    jobs: Sequence[ApprovalJob],
+    csrf_token: str,
+    controls_enabled: bool,
+    error: str | None,
+) -> bytes:
+    """Render the pending-drafts queue with human-gated approval forms."""
+    cards: list[str] = []
+    if queue is not None:
+        for entry in queue:
+            title = _safe(entry.draft_id or entry.file)
+            verdict = (
+                "<span class='critical'>SAFETY_CRITICAL</span>"
+                if entry.verdict == "SAFETY_CRITICAL"
+                else "<span class='routine'>ROUTINE</span>"
+            )
+            reseal = " &middot; reseal" if entry.requires_reseal else ""
+            if entry.error is not None:
+                action = "<p class='error'>INVALID: " + _safe(entry.error) + "</p>"
+            elif controls_enabled:
+                action = (
+                    "<form method='post' action='/api/draft-approvals' class='approve'>"
+                    + "<input type='hidden' name='csrf' value='"
+                    + _safe(csrf_token)
+                    + "'><input type='hidden' name='draft_id' value='"
+                    + _safe(entry.draft_id or "")
+                    + "'><label>type <code>apply</code> to approve "
+                    + "<input name='confirm' autocomplete='off' required></label>"
+                    + "<button type='submit'>Approve</button></form>"
+                )
+            else:
+                action = "<p class='muted'>approvals unavailable in this read-only view</p>"
+            critical = ""
+            if entry.safety_critical_files:
+                critical = (
+                    "<p class='muted'>critical paths: "
+                    + _safe(", ".join(entry.safety_critical_files))
+                    + "</p>"
+                )
+            cards.append(
+                "<section class='card'><h2>"
+                + title
+                + " "
+                + verdict
+                + reseal
+                + "</h2><p>"
+                + _safe(entry.summary)
+                + "</p>"
+                + critical
+                + action
+                + "</section>"
+            )
+    if queue is None:
+        queue_html = "<p class='muted'>The approvals backend is unavailable.</p>"
+    elif not cards:
+        queue_html = "<p class='muted'>No pending framework drafts.</p>"
+    else:
+        queue_html = "".join(cards)
+    notice = ""
+    if error is not None:
+        notice = (
+            "<p class='error'>"
+            + _safe(_APPROVAL_ERROR_TEXT.get(error, _APPROVAL_ERROR_TEXT["invalid"]))
+            + "</p>"
+        )
+    job_rows = "".join(
+        "<tr><td><a href='/approvals/job?id="
+        + _safe(job.job_id)
+        + "'>"
+        + _safe(job.job_id)
+        + "</a></td><td>"
+        + _safe(job.draft_id)
+        + "</td><td>"
+        + _safe(job.state)
+        + "</td><td>"
+        + _safe(job.started_at_utc)
+        + "</td></tr>"
+        for job in jobs
+    )
+    jobs_html = (
+        "<table><thead><tr><th>Job</th><th>Draft</th><th>State</th><th>Started</th>"
+        "</tr></thead><tbody>" + job_rows + "</tbody></table>"
+        if job_rows
+        else "<p class='muted'>No approval jobs yet.</p>"
+    )
+    skeleton = """<!doctype html>
+<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Draft approvals</title><style>__STYLES__</style></head><body><main>
+<header><div><h1>Framework draft approvals</h1><p class='counts'>human-gated &middot; typed confirmation &middot; scratch battery before any live change</p></div><div><a href='/'>Dashboard</a> &middot; <a href='/brain'>Brain</a></div></header>
+__NOTICE__
+__QUEUE__
+<h2>Approval jobs</h2>
+<section class='card'>__JOBS__</section>
+</main></body></html>"""
+    page = (
+        skeleton.replace("__STYLES__", _approvals_styles())
+        .replace("__NOTICE__", notice)
+        .replace("__QUEUE__", queue_html)
+        .replace("__JOBS__", jobs_html)
+    )
+    return page.encode("utf-8")
+
+
+def render_approval_job_page(job: ApprovalJob | None, *, job_id: str) -> bytes:
+    """Render one approval job; refreshes while the applier is running."""
+    if job is None:
+        refresh = ""
+        content = (
+            "<section class='card'><p class='muted'>Unknown or invalid approval job: "
+            + _safe(job_id)
+            + "</p></section>"
+        )
+    else:
+        refresh = (
+            "<meta http-equiv='refresh' content='5'>" if job.state == "RUNNING" else ""
+        )
+        content = (
+            "<section class='card'><h2>Job "
+            + _safe(job.job_id)
+            + "</h2><p>draft "
+            + _safe(job.draft_id)
+            + " &middot; state <strong>"
+            + _safe(job.state)
+            + "</strong></p><p class='muted'>started "
+            + _safe(job.started_at_utc)
+            + " &middot; finished "
+            + _safe(job.finished_at_utc)
+            + " &middot; exit "
+            + _safe(job.exit_code)
+            + "</p><pre>"
+            + _safe(job.detail)
+            + "</pre></section>"
+        )
+    skeleton = """<!doctype html>
+<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>__REFRESH__
+<title>Approval job</title><style>__STYLES__</style></head><body><main>
+<header><div><h1>Approval job</h1></div><div><a href='/approvals'>Approvals</a> &middot; <a href='/'>Dashboard</a></div></header>
+__CONTENT__
+</main></body></html>"""
+    page = (
+        skeleton.replace("__REFRESH__", refresh)
+        .replace("__STYLES__", _approvals_styles())
+        .replace("__CONTENT__", content)
+    )
+    return page.encode("utf-8")
 
 
 def render_dashboard(payload: Mapping[str, object]) -> bytes:
@@ -1551,7 +1735,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
 .scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;border-bottom:1px solid var(--line);padding:8px;white-space:nowrap}}th{{color:var(--muted);font-size:12px}}details{{margin-top:14px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#070c16;padding:14px;border-radius:8px;color:#b9c7df}}
 @media(max-width:760px){{.card,.third{{grid-column:span 12}}header{{display:block}}.funnel{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><main>
-<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry · <a href='/brain' style='color:var(--accent)'>Brain</a></p><p class='muted'>Snapshot {_safe(refresh.get('status'))} · {_safe(refresh.get('observed_at_utc'))}</p></div>{_pill(safety.get('status'))}</header>
+<header><div><h1>Alpaca Adaptive V4</h1><p class='muted'>Local operator view · read-only · no manual order entry · <a href='/brain' style='color:var(--accent)'>Brain</a> · <a href='/approvals' style='color:var(--accent)'>Approvals</a></p><p class='muted'>Snapshot {_safe(refresh.get('status'))} · {_safe(refresh.get('observed_at_utc'))}</p></div>{_pill(safety.get('status'))}</header>
 <div class='grid'>
 <section class='card'><h2>Safety &amp; runtime</h2>
 {_kv('Mode', safety.get('mode'))}{_kv('Paper only', safety.get('paper_only'))}{_kv('Live routing', safety.get('live_order_routing'))}{_kv('Kill switch', safety.get('kill_switch'))}
@@ -1645,6 +1829,7 @@ def build_server(
     auth_token: str | None = None,
     csrf_token: str | None = None,
     on_kill: Callable[[], None] | None = None,
+    approvals: DraftApprovalBackend | None = None,
 ) -> tuple[ThreadingHTTPServer, str, str]:
     bind_host = validate_bind(host)
     if not 0 <= port <= 65535:
@@ -1679,15 +1864,32 @@ def build_server(
             if path == "/api/status":
                 self._send_json(HTTPStatus.OK, state.sanitized())
                 return
-            if path not in {"/", "/brain"}:
+            if path not in {"/", "/brain", "/approvals", "/approvals/job"}:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
             snapshot = state.sanitized()
-            page = (
-                render_brain_page(snapshot)
-                if path == "/brain"
-                else render_dashboard(snapshot)
-            )
+            if path == "/approvals":
+                query = parse_qs(urlsplit(self.path).query)
+                error = query.get("error", [None])[0]
+                if error is not None and error not in _APPROVAL_ERROR_TEXT:
+                    error = "invalid"
+                page = render_approvals_page(
+                    snapshot,
+                    queue=None if approvals is None else approvals.queue(),
+                    jobs=() if approvals is None else tuple(approvals.list_jobs()),
+                    csrf_token=csrf,
+                    controls_enabled=bool(allow_controls and approvals is not None),
+                    error=error,
+                )
+            elif path == "/approvals/job":
+                query = parse_qs(urlsplit(self.path).query)
+                job_id = query.get("id", [""])[0]
+                job = None if approvals is None else approvals.get(job_id)
+                page = render_approval_job_page(job, job_id=job_id)
+            elif path == "/brain":
+                page = render_brain_page(snapshot)
+            else:
+                page = render_dashboard(snapshot)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
@@ -1700,8 +1902,67 @@ def build_server(
             self.end_headers()
             self.wfile.write(page)
 
+        def _redirect(self, location: str) -> None:
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+        def _handle_draft_approval(self) -> None:
+            if not allow_controls or approvals is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "read_only"})
+                return
+            host_header = self.headers.get("Host", "")
+            if not host_header.startswith(("127.0.0.1", "localhost")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                length = -1
+            if not 0 < length <= 16384:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body_size"}
+                )
+                return
+            content_type = self.headers.get("Content-Type", "")
+            if not content_type.startswith("application/x-www-form-urlencoded"):
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "content_type"}
+                )
+                return
+            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            try:
+                fields = parse_qs(body, keep_blank_values=True, max_num_fields=8)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "form_invalid"})
+                return
+            draft_id = fields.get("draft_id", [""])[0]
+            token = fields.get("csrf", [""])[0]
+            confirm = fields.get("confirm", [""])[0]
+            if not token or not secrets.compare_digest(token, csrf):
+                self._redirect("/approvals?error=forbidden")
+                return
+            try:
+                job = approvals.start(draft_id, confirm)
+            except DraftApprovalError as exc:
+                message = str(exc)
+                if "confirmation" in message:
+                    code = "confirm"
+                elif "another approval" in message:
+                    code = "busy"
+                else:
+                    code = "invalid"
+                self._redirect(f"/approvals?error={code}")
+                return
+            self._redirect(f"/approvals/job?id={job.job_id}")
+
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
+            if path == "/api/draft-approvals":
+                self._handle_draft_approval()
+                return
             if path != "/api/kill-switch":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return

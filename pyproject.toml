@@ -37,6 +37,8 @@ include = [
   "alpaca_bot/production_risk.py",
   "alpaca_bot/production_session_engine.py",
   "alpaca_bot/static_guard.py",
+  "alpaca_bot/draft_radar.py",
+  "alpaca_bot/draft_approvals.py",
   "alpaca_bot/dynamic_market_data_adapter.py",
   "alpaca_bot/dynamic_cohort_capture.py",
   "alpaca_bot/dynamic_watchlist.py",
@@ -51,4 +53,7 @@ include = [
   "tools/check_lock_consistency.py",
   "tools/offline_test_runner.py",
   "tools/repository_preflight.py",
+  "tools/apply_draft.py",
+  "tools/verify_release.py",
+  "tools/build_cohort_successor.py",
 ]

@@ -36,7 +36,6 @@ import html
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -44,36 +43,34 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from alpaca_bot.draft_radar import SAFETY_CRITICAL, radar_report  # noqa: E402
+from alpaca_bot.draft_approvals import (  # noqa: E402
+    Draft,
+    DraftValidationError,
+    drafts_directory,
+    list_queue,
+    load_draft,
+    resolve_draft,
+)
+from alpaca_bot.draft_radar import radar_report  # noqa: E402
 
-DRAFT_SCHEMA = "framework-change-draft-v1"
 RECEIPT_SCHEMA = "framework-draft-application-receipt-v1"
 APPLY_WORD = "apply"
-MAX_DRAFT_BYTES = 512 * 1024
-MAX_SUMMARY_CHARS = 240
+
+__all__ = [
+    "APPLY_WORD",
+    "BatteryOutcome",
+    "ExecResult",
+    "load_draft",
+    "main",
+]
 
 UTC = timezone.utc
 
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-_EXPECTED_AUTHORITY = {
-    "auto_apply": False,
-    "auto_merge": False,
-    "git_write_authority": "NONE",
-    "runtime_source_authority": "NONE",
-    "paper_order_authority": "NONE",
-    "live_money_authority": "STRUCTURALLY_FORBIDDEN",
-    "activation": "EXPLICIT_HUMAN_ACTION_ONLY",
-}
+ApplyDraftError = DraftValidationError
 
 _COPY_IGNORE = shutil.ignore_patterns(
     ".git", ".venv", "runtime", "logs", "__pycache__", ".ruff_cache", "node_modules"
 )
-
-
-class ApplyDraftError(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -88,15 +85,6 @@ class BatteryOutcome:
     status: str
     receipt_sha256: str | None
     receipt_path: str | None
-
-
-@dataclass(frozen=True)
-class Draft:
-    path: Path
-    file_sha256: str
-    draft_id: str
-    summary: str
-    diff: str
 
 
 Executor = Callable[[tuple[str, ...], Path, bytes | None], ExecResult]
@@ -175,189 +163,48 @@ def _utc_text(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _validate_draft_document(payload: object, path: Path, file_sha256: str) -> Draft:
-    if not isinstance(payload, dict):
-        raise ApplyDraftError("draft document is not an object")
-    expected_keys = {
-        "schema_version",
-        "draft_id",
-        "summary",
-        "diff",
-        "tests_run_transcript",
-        "amendment_prep",
-        "authority",
-    }
-    if set(payload) != expected_keys:
-        raise ApplyDraftError("draft schema is not exact")
-    if payload["schema_version"] != DRAFT_SCHEMA:
-        raise ApplyDraftError("draft schema_version is unsupported")
-    draft_id = payload["draft_id"]
-    if not isinstance(draft_id, str) or _IDENTIFIER_RE.fullmatch(draft_id) is None:
-        raise ApplyDraftError("draft_id is invalid")
-    summary = payload["summary"]
-    if (
-        not isinstance(summary, str)
-        or not summary.strip()
-        or len(summary) > MAX_SUMMARY_CHARS
-        or "\n" in summary
-        or "\r" in summary
-        or "http://" in summary
-        or "https://" in summary
-    ):
-        raise ApplyDraftError("draft summary is invalid")
-    diff = payload["diff"]
-    if not isinstance(diff, str) or not diff.strip():
-        raise ApplyDraftError("draft diff is invalid")
-    transcript = payload["tests_run_transcript"]
-    if (
-        not isinstance(transcript, list)
-        or not transcript
-        or len(transcript) > 16
-        or any(
-            not isinstance(row, dict) or not isinstance(row.get("command"), str)
-            for row in transcript
-        )
-    ):
-        raise ApplyDraftError("draft tests-run transcript is invalid")
-    amendment_prep = payload["amendment_prep"]
-    if not isinstance(amendment_prep, dict):
-        raise ApplyDraftError("draft amendment preparation is invalid")
-    if payload["authority"] != _EXPECTED_AUTHORITY:
-        raise ApplyDraftError("draft authority block is not the exact human-gated contract")
-    report = radar_report(diff)
-    if report["parse_error"] is not None:
-        raise ApplyDraftError(f"draft diff is unusable: {report['parse_error']}")
-    return Draft(
-        path=path,
-        file_sha256=file_sha256,
-        draft_id=draft_id,
-        summary=summary.strip(),
-        diff=diff,
-    )
-
-
-def load_draft(path: Path) -> Draft:
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise ApplyDraftError(f"draft is unreadable: {path}") from exc
-    if not raw or len(raw) > MAX_DRAFT_BYTES:
-        raise ApplyDraftError("draft size is invalid")
-    file_sha256 = hashlib.sha256(raw).hexdigest()
-    if _SHA256_RE.fullmatch(path.stem) is None or path.stem != file_sha256:
-        raise ApplyDraftError("draft filename is not its content address")
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ApplyDraftError("draft is not valid JSON") from exc
-    return _validate_draft_document(payload, path, file_sha256)
-
-
-def _drafts_directory(state_root: Path) -> Path:
-    return state_root / "brain" / "drafts"
-
-
-def _resolve_draft(state_root: Path, selector: str) -> Path:
-    candidate = Path(selector)
-    if candidate.is_file():
-        return candidate
-    directory = _drafts_directory(state_root)
-    matches: list[Path] = []
-    if directory.is_dir():
-        for path in sorted(directory.glob("*.json")):
-            if path.stem.startswith(selector):
-                matches.append(path)
-                continue
-            try:
-                if load_draft(path).draft_id == selector:
-                    matches.append(path)
-            except ApplyDraftError:
-                continue
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise ApplyDraftError(f"no staged draft matches: {selector}")
-    raise ApplyDraftError(f"selector is ambiguous: {selector}")
-
-
-def _queue_rows(state_root: Path) -> list[dict[str, object]]:
-    directory = _drafts_directory(state_root)
-    rows: list[dict[str, object]] = []
-    if not directory.is_dir():
-        return rows
-    for path in sorted(directory.glob("*.json")):
-        try:
-            draft = load_draft(path)
-            report = radar_report(draft.diff)
-            rows.append(
-                {
-                    "draft_id": draft.draft_id,
-                    "file": path.name,
-                    "verdict": report["verdict"],
-                    "requires_reseal": report["requires_reseal"],
-                    "file_count": report["file_count"],
-                    "safety_critical_files": report["safety_critical_files"],
-                    "summary": draft.summary,
-                    "error": None,
-                }
-            )
-        except ApplyDraftError as exc:
-            rows.append(
-                {
-                    "draft_id": None,
-                    "file": path.name,
-                    "verdict": SAFETY_CRITICAL,
-                    "requires_reseal": True,
-                    "file_count": 0,
-                    "safety_critical_files": [],
-                    "summary": "",
-                    "error": str(exc),
-                }
-            )
-    return rows
-
-
 def _print_queue(state_root: Path) -> None:
-    rows = _queue_rows(state_root)
-    if not rows:
+    entries = list_queue(state_root)
+    if not entries:
         print("no pending framework drafts")
         return
-    print(f"pending framework drafts: {len(rows)}")
-    for row in rows:
-        marker = "INVALID" if row["error"] else row["verdict"]
-        reseal = " reseal" if row["requires_reseal"] else ""
-        print(f"- {row['draft_id'] or row['file']} [{marker}{reseal}] {row['summary']}")
+    print(f"pending framework drafts: {len(entries)}")
+    for entry in entries:
+        marker = "INVALID" if entry.error else entry.verdict
+        reseal = " reseal" if entry.requires_reseal else ""
+        print(f"- {entry.draft_id or entry.file} [{marker}{reseal}] {entry.summary}")
 
 
 def _write_digest(state_root: Path, generated_at: datetime) -> Path:
-    rows = _queue_rows(state_root)
+    entries = list_queue(state_root)
     parts = [
         "<!doctype html><html><head><meta charset='utf-8'>",
         "<title>Pending framework drafts</title></head><body>",
         "<h1>Pending framework drafts</h1>",
         f"<p>generated {html.escape(_utc_text(generated_at))} &middot; "
-        f"{len(rows)} staged &middot; read-only digest; apply only via "
+        f"{len(entries)} staged &middot; read-only digest; apply only via "
         "<code>python tools\\apply_draft.py --draft &lt;id&gt;</code></p>",
     ]
-    if not rows:
+    if not entries:
         parts.append("<p><strong>Queue is empty.</strong></p>")
-    for row in rows:
-        verdict = html.escape(str(row["verdict"]))
-        parts.append(f"<h2>{html.escape(str(row['draft_id'] or row['file']))} [{verdict}]</h2>")
-        if row["error"]:
-            parts.append(f"<p>INVALID: {html.escape(str(row['error']))}</p>")
+    for entry in entries:
+        verdict = html.escape(entry.verdict)
+        parts.append(f"<h2>{html.escape(entry.draft_id or entry.file)} [{verdict}]</h2>")
+        if entry.error:
+            parts.append(f"<p>INVALID: {html.escape(entry.error)}</p>")
         else:
-            parts.append(f"<p>{html.escape(str(row['summary']))}</p>")
-            critical = row["safety_critical_files"]
-            if critical:
-                listing = "".join(f"<li>{html.escape(str(p))}</li>" for p in critical)
+            parts.append(f"<p>{html.escape(entry.summary)}</p>")
+            if entry.safety_critical_files:
+                listing = "".join(
+                    f"<li>{html.escape(path)}</li>" for path in entry.safety_critical_files
+                )
                 parts.append(f"<p>SAFETY-CRITICAL paths:</p><ul>{listing}</ul>")
             else:
                 parts.append("<p>routine paths only</p>")
-            if row["requires_reseal"]:
+            if entry.requires_reseal:
                 parts.append("<p><strong>touches sealed files; amendment reseal required</strong></p>")
     parts.append("</body></html>")
-    target = _drafts_directory(state_root).parent / "draft_digest.html"
+    target = drafts_directory(state_root).parent / "draft_digest.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(parts), encoding="utf-8")
     return target
@@ -446,20 +293,37 @@ def _apply_flow(
     state_root = args.state_root
     if not state_root.is_absolute():
         state_root = root / state_root
-    draft_path = _resolve_draft(state_root, args.draft)
-    draft = load_draft(draft_path)
+    draft = resolve_draft(state_root, args.draft)
+    draft_path = draft.path
     report = radar_report(draft.diff)
-    touched = tuple(str(item["path"]) for item in report["files"])
+    raw_files = report["files"]
+    raw_critical = report["safety_critical_files"]
+    raw_sealed = report["sealed_bound_files"]
+    touched = (
+        tuple(
+            str(item["path"])
+            for item in raw_files
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        )
+        if isinstance(raw_files, list)
+        else ()
+    )
+    critical_files = (
+        tuple(str(p) for p in raw_critical) if isinstance(raw_critical, list) else ()
+    )
+    sealed_files = (
+        tuple(str(p) for p in raw_sealed) if isinstance(raw_sealed, list) else ()
+    )
 
     print(f"draft: {draft.draft_id}")
     print(f"summary: {draft.summary}")
     print(f"draft file: {draft_path.name} (sha256 verified)")
     print(f"radar verdict: {report['verdict']} ({report['file_count']} file(s))")
-    for path in report["safety_critical_files"]:
+    for path in critical_files:
         print(f"  SAFETY-CRITICAL: {path}")
     if report["requires_reseal"]:
         print("  touches sealed files; amendment reseal required:")
-        for path in report["sealed_bound_files"]:
+        for path in sealed_files:
             print(f"  SEALED: {path}")
 
     _require_clean_tree(executor, root)
@@ -519,8 +383,8 @@ def _apply_flow(
         message = (
             f"Apply framework draft {draft.draft_id} (human-approved)\n\n"
             f"radar verdict: {report['verdict']}\n"
-            f"safety-critical files: {', '.join(report['safety_critical_files']) or 'none'}\n"
-            f"sealed files (reseal required): {', '.join(report['sealed_bound_files']) or 'none'}\n"
+            f"safety-critical files: {', '.join(critical_files) or 'none'}\n"
+            f"sealed files (reseal required): {', '.join(sealed_files) or 'none'}\n"
             f"scratch battery receipt: {scratch_outcome.receipt_sha256}\n"
             f"post-apply battery receipt: {post_outcome.receipt_sha256}\n"
             f"draft archive: runtime/brain/drafts/{draft_path.name}"
@@ -578,6 +442,16 @@ def main(
         action="store_true",
         help="apply to the working tree without committing or pushing",
     )
+    parser.add_argument(
+        "--non-interactive-confirm",
+        default=None,
+        metavar="WORD",
+        help=(
+            "supply the confirmation word without a TTY prompt; only the "
+            "exact word proceeds.  Used by the dashboard approval job after "
+            "the human types the word in the browser."
+        ),
+    )
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
@@ -605,7 +479,13 @@ def main(
         return 2
 
     execute = _real_executor if executor is None else executor
-    ask = (lambda prompt: input(prompt)) if prompter is None else prompter
+    if prompter is not None:
+        ask = prompter
+    elif args.non_interactive_confirm is not None:
+        provided = args.non_interactive_confirm
+        ask = lambda prompt: provided  # noqa: E731
+    else:
+        ask = lambda prompt: input(prompt)  # noqa: E731
     battery = _real_battery_runner if battery_runner is None else battery_runner
     try:
         return _apply_flow(
