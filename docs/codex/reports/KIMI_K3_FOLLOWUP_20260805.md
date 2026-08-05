@@ -60,6 +60,13 @@ passed 1,455 tests, 7 skipped, and the coverage gate reported only:
 That session-engine regression predates this follow-up and was not rebaselined.
 No dashboard coverage regression remains.
 
+The first GitHub Actions run on commit `cab2964` exposed four Windows-runner
+test assumptions that were not portable to the runner's 8.3 temporary-path
+alias and official-session fixture boundary. The production code behaved
+fail-closed; follow-up tests compare directory identity rather than spelling
+and keep the scheduler test scoped to non-contention/idempotency. No runtime
+authority or trading behavior changed in that CI-only correction.
+
 ## Touched paths
 
 - `README.md`

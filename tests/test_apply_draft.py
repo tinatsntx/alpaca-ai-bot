@@ -54,6 +54,14 @@ VALID_AUTHORITY = {
 }
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    """Compare Windows paths by identity so 8.3 aliases do not fail tests."""
+    try:
+        return left.samefile(right)
+    except OSError:
+        return left == right
+
+
 def _draft_payload(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema_version": "framework-change-draft-v1",
@@ -119,7 +127,8 @@ class _FakeExecutor:
 
     def ran(self, *prefix: str, cwd: Path | None = None) -> bool:
         return any(
-            call_argv[: len(prefix)] == prefix and (cwd is None or call_cwd == cwd)
+            call_argv[: len(prefix)] == prefix
+            and (cwd is None or _same_path(call_cwd, cwd))
             for call_argv, call_cwd in self.calls
         )
 
@@ -208,8 +217,8 @@ class ApplyFlowTests(unittest.TestCase):
             self.assertEqual(0, code)
             # Scratch battery ran before the live battery, on different roots.
             self.assertEqual(2, len(battery_calls))
-            self.assertNotEqual(root, battery_calls[0][0])
-            self.assertEqual(root, battery_calls[1][0])
+            self.assertFalse(_same_path(root, battery_calls[0][0]))
+            self.assertTrue(_same_path(root, battery_calls[1][0]))
             # The ignored artifact path was force-added (the gitignore trap).
             self.assertTrue(
                 executor.ran("git", "add", "-f", "--", "artifacts/baselines/new_evidence.json")

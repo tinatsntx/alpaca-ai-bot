@@ -3723,11 +3723,17 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", result.reason_code)
         self.assertIsNotNone(result.due_job_id)
         self.assertEqual([], invoker.calls)
-        fallback.assert_called_once_with(
-            state_root=self.state,
-            as_of=NOW,
-            missing_symbols=("SPY", "DIA"),
-            capture_evidence_sha256="f" * 64,
+        fallback.assert_called_once()
+        fallback_arguments = dict(fallback.call_args.kwargs)
+        observed_state_root = fallback_arguments.pop("state_root")
+        self.assertTrue(self.state.samefile(observed_state_root))
+        self.assertEqual(
+            {
+                "as_of": NOW,
+                "missing_symbols": ("SPY", "DIA"),
+                "capture_evidence_sha256": "f" * 64,
+            },
+            fallback_arguments,
         )
 
     def test_nightly_passes_the_verified_four_symbol_fixture_set(self) -> None:
