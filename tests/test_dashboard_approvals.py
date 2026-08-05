@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
+from http import HTTPStatus
 from pathlib import Path
 import tempfile
 import threading
@@ -12,8 +14,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from alpaca_bot.dashboard import DashboardState, build_server
-from alpaca_bot.draft_approvals import EXPECTED_AUTHORITY, DraftApprovalBackend
+from alpaca_bot.dashboard import DashboardState, build_server, render_approvals_page
+from alpaca_bot.draft_approvals import (
+    EXPECTED_AUTHORITY,
+    DraftApprovalBackend,
+    QueueEntry,
+)
 
 
 ROUTINE_DIFF = """\
@@ -143,6 +149,53 @@ class ApprovalsRouteTests(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertIn("backend is unavailable", body)
 
+    def test_renderer_explains_invalid_critical_read_only_and_empty_states(self) -> None:
+        entries = (
+            QueueEntry(
+                draft_id=None,
+                file="invalid.json",
+                verdict="ROUTINE",
+                requires_reseal=False,
+                file_count=0,
+                safety_critical_files=(),
+                summary="Rejected draft",
+                error="invalid authority",
+            ),
+            QueueEntry(
+                draft_id="draft-critical",
+                file="critical.json",
+                verdict="SAFETY_CRITICAL",
+                requires_reseal=True,
+                file_count=1,
+                safety_critical_files=("alpaca_bot/strategy.py",),
+                summary="Safety-critical proposal",
+                error=None,
+            ),
+        )
+        body = render_approvals_page(
+            {"schema_version": 1},
+            queue=entries,
+            jobs=(),
+            csrf_token="unused",
+            controls_enabled=False,
+            error="busy",
+        ).decode("utf-8")
+        self.assertIn("INVALID: invalid authority", body)
+        self.assertIn("SAFETY_CRITICAL", body)
+        self.assertIn("critical paths: alpaca_bot/strategy.py", body)
+        self.assertIn("approvals unavailable in this read-only view", body)
+        self.assertIn("Another approval is already running", body)
+
+        empty = render_approvals_page(
+            {"schema_version": 1},
+            queue=(),
+            jobs=(),
+            csrf_token="unused",
+            controls_enabled=False,
+            error=None,
+        ).decode("utf-8")
+        self.assertIn("No pending framework drafts", empty)
+
     def test_post_is_forbidden_in_read_only_mode(self) -> None:
         server = _Server(self._backend(), allow_controls=False)
         try:
@@ -179,14 +232,18 @@ class ApprovalsRouteTests(unittest.TestCase):
     def test_post_rejects_a_foreign_host_header(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
         try:
-            result = server.post(
-                {"csrf": server.csrf, "draft_id": "draft-20260805-beta", "confirm": "apply"},
-                headers={"Host": "evil.example"},
+            handler = object.__new__(server.server.RequestHandlerClass)
+            handler.headers = {"Host": "evil.example"}
+            responses: list[tuple[HTTPStatus, dict[str, str]]] = []
+            handler._send_json = lambda status, payload: responses.append(  # type: ignore[method-assign]
+                (status, payload)
             )
+            handler._handle_draft_approval()
         finally:
             server.close()
-        self.assertEqual(403, result.code)
-        self.assertIn("host_rejected", result.read().decode("utf-8"))
+        self.assertEqual(
+            [(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})], responses
+        )
 
     def test_post_rejects_non_form_bodies(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
@@ -204,6 +261,25 @@ class ApprovalsRouteTests(unittest.TestCase):
         finally:
             server.close()
         self.assertEqual(415, result.code)
+
+    def test_post_rejects_a_noninteger_content_length(self) -> None:
+        server = _Server(self._backend(), allow_controls=True)
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server.server_port, timeout=2
+        )
+        try:
+            connection.putrequest("POST", "/api/draft-approvals")
+            connection.putheader("Host", f"127.0.0.1:{server.server.server_port}")
+            connection.putheader("Content-Type", "application/x-www-form-urlencoded")
+            connection.putheader("Content-Length", "nope")
+            connection.endheaders()
+            response = connection.getresponse()
+            body = response.read().decode("utf-8")
+        finally:
+            connection.close()
+            server.close()
+        self.assertEqual(413, response.status)
+        self.assertIn("body_size", body)
 
     def test_valid_post_starts_a_tracked_job_and_the_job_page_settles(self) -> None:
         server = _Server(self._backend(exit_code=0), allow_controls=True)

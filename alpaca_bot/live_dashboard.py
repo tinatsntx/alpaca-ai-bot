@@ -842,7 +842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         state,
         host=args.host,
         port=args.port,
-        allow_controls=True,
+        allow_controls=False,
         approvals=DraftApprovalBackend(
             Path(__file__).resolve().parents[1],
             args.state_root,
@@ -852,12 +852,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         json.dumps(
             {
-                "status": "SERVING_LIVE_DRAFT_APPROVAL_CONTROLS",
+                "status": "SERVING_LIVE_DRAFT_QUEUE_READ_ONLY",
                 "url": f"http://{host}:{port}/",
                 "loopback_only": True,
                 "order_entry": False,
-                "controls_enabled": True,
-                "draft_approval": "TYPED_CONFIRM_ONLY_SAME_APPLIER_PIPELINE",
+                "controls_enabled": False,
+                "draft_approval": "DISPLAY_ONLY_OPERATOR_TERMINAL_REQUIRED",
                 "refresh_source": "LOCAL_RUNTIME_ARTIFACTS",
             },
             sort_keys=True,

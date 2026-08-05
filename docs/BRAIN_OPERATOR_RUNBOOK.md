@@ -52,7 +52,7 @@ Drafts are `framework-change-draft-v1` documents stored under `runtime/brain/dra
 - amendment preparation with proposed revision, predecessor hash, candidate-manifest hash, and explicit authority-change declaration;
 - an exact authority block stating no auto-apply, auto-merge, Git write, runtime-source, paper-order, or live-money authority.
 
-Sync validates and stores the document. It never parses the diff as a patch, writes a source file, creates or switches a branch, invokes a test command, writes Git state, merges, pushes, updates an amendment head, or activates a draft. Applying a draft is a separate explicit human action followed by normal review, source sealing, and the full repository verification gates.
+Sync validates and stores the document. It never parses the diff as a patch, writes a source file, creates or switches a branch, invokes a test command, writes Git state, merges, pushes, updates an amendment head, or activates a draft. Applying a draft is a separate explicit human action followed by normal review, source sealing, and the full repository verification gates. The authorized path is the operator-run terminal applier. V11 can display the same queue and receipts at the loopback `/approvals` route, but its browser application backend must remain disabled while the runtime source/Git-authority prohibition in `AGENTS.md` is in force.
 
 ## Operator prohibitions
 

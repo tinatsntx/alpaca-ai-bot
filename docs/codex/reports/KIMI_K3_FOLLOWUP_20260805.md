@@ -1,0 +1,90 @@
+# Kimi K3 handoff follow-up — 2026-08-05
+
+## Status
+
+`COMPLETE_WITH_PREEXISTING_COVERAGE_EXCEPTION`
+
+The V11 handoff was audited against the repository authority contract. The
+draft queue and immutable approval-job receipts remain available on the
+loopback `/approvals` page, but the installed watchdog-managed dashboard now
+passes `allow_controls=False`. Runtime source and Git authority therefore
+remain `NONE`; a reviewed draft may be applied only by an explicit operator-run
+terminal invocation of `tools/apply_draft.py`.
+
+No strategy, risk, universe, market-data, scheduler, executor, broker, or order
+behavior changed.
+
+## Root decisions
+
+1. The V11 browser backend could spawn the applier and thereby edit source,
+   commit, and push from a runtime process. That conflicts with `AGENTS.md`
+   authority rule 11. The standing repository contract wins: the live
+   dashboard displays the queue but cannot submit an approval job.
+2. The V11 dashboard coverage regression was restored with focused renderer
+   edge-state and malformed-body tests. Targeted dashboard coverage is now 94%,
+   above the frozen 93.80% floor.
+3. A Windows socket race in the foreign-Host test was replaced by a
+   deterministic request-handler contract. The replacement passed 20
+   consecutive isolated runs.
+4. The source-binding successor was advanced from r3 to r4 without changing
+   strategy, risk, capture parameters, data feed, order authority, or
+   live-money authority.
+
+## Source binding
+
+- Manifest:
+  `artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r4-e8912e89ad9f9687d5b6dc4d68cdc2cbf44de76b8dcbe619d0d9b8a6ec569ef5.json`
+- Manifest byte SHA-256:
+  `e8912e89ad9f9687d5b6dc4d68cdc2cbf44de76b8dcbe619d0d9b8a6ec569ef5`
+- Content SHA-256:
+  `a17f29324e9b3adeea33f2a6c9a12d8b41d3107697f7ec5c91cc35b07b4e6fa0`
+- Approval origin: `HUMAN_AUTHORIZED_RUNTIME_GIT_BOUNDARY_RESTORATION`
+
+## Verification evidence
+
+Full final-tree battery receipt
+`runtime/verification/verify-release-20260805T183436Z-4da685148914.json`
+passed 11 of 13 gates. Repository preflight, static guard, replay determinism,
+compileall, pip consistency, lock consistency, Ruff, Pyright, the complete
+offline suite, and `git diff --check` passed. Ordinary discovery encountered
+the now-removed Windows socket race; coverage reported the pre-existing
+`alpaca_bot/autonomous_session.py` floor only.
+
+Affected-check receipt
+`runtime/verification/verify-release-20260805T190523Z-d049455e2949.json`
+then passed ordinary discovery: 1,453 tests, 7 skipped. Its instrumented suite
+passed 1,455 tests, 7 skipped, and the coverage gate reported only:
+
+`COV003 module regression: alpaca_bot/autonomous_session.py 76.92% -> 75.23%`
+
+That session-engine regression predates this follow-up and was not rebaselined.
+No dashboard coverage regression remains.
+
+## Touched paths
+
+- `README.md`
+- `alpaca_bot/autonomy_service.py`
+- `alpaca_bot/dashboard.py`
+- `alpaca_bot/live_dashboard.py`
+- r3 successor removed; r4 successor added under `artifacts/research/`
+- `docs/BRAIN_OPERATOR_RUNBOOK.md`
+- `docs/CURRENT_ARCHITECTURE.md`
+- `docs/OPERATIONS_RUNBOOK.md`
+- `docs/codex/reports/KIMI_K3_FOLLOWUP_20260805.md`
+- `pyproject.toml`
+- `requirements-ci.lock`
+- focused tests for dashboard approvals, live dashboard, successor binding,
+  autonomy integrity, repository preflight, and manifest integrity
+- `tools/repository_preflight.py`
+
+## Safety attestation
+
+- PAPER-ONLY SAFETY LOCK: ENABLED
+- ADAPTIVE CHAMPION: NO_TRADE
+- STRATEGY EDGE: NO_EDGE_CLAIM
+- LIVE-MONEY EXECUTION: STRUCTURALLY FORBIDDEN
+- RUNTIME GITHUB AUTHORITY: NONE
+- BROKER CLIENTS CONSTRUCTED: 0
+- ORDER INTENTS / CLIENT ORDER IDS / SUBMISSIONS / CANCELLATIONS / REPLACEMENTS:
+  0
+- CREDENTIAL OR PRIVATE-MATERIAL EXPOSURE: NONE

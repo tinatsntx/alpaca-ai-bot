@@ -5,7 +5,7 @@ import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from alpaca_bot.dashboard import DashboardState
 from alpaca_bot.dynamic_watchlist import DynamicWatchlistError
@@ -46,6 +46,31 @@ class LiveDashboardTests(unittest.TestCase):
         ):
             self.assertEqual(0, main(["--snapshot-only"]))
         server.assert_not_called()
+
+    def test_installed_server_displays_drafts_without_runtime_apply_authority(self) -> None:
+        state = DashboardState({"sequence": 1})
+        fake_server = SimpleNamespace(
+            server_address=("127.0.0.1", 8765),
+            serve_forever=Mock(),
+            server_close=Mock(),
+        )
+        with (
+            patch("alpaca_bot.live_dashboard.build_live_state", return_value=state),
+            patch(
+                "alpaca_bot.live_dashboard.build_server",
+                return_value=(fake_server, "unused", "unused"),
+            ) as build,
+            patch("builtins.print") as emit,
+        ):
+            self.assertEqual(0, main([]))
+
+        self.assertFalse(build.call_args.kwargs["allow_controls"])
+        self.assertIsNotNone(build.call_args.kwargs["approvals"])
+        startup = emit.call_args.args[0]
+        self.assertIn('"controls_enabled":false', startup)
+        self.assertIn('"status":"SERVING_LIVE_DRAFT_QUEUE_READ_ONLY"', startup)
+        fake_server.serve_forever.assert_called_once_with(poll_interval=0.25)
+        fake_server.server_close.assert_called_once_with()
 
     def test_verified_hybrid_health_is_projected_without_secret_material(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

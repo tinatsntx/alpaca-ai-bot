@@ -222,7 +222,7 @@ class MainTests(unittest.TestCase):
                     "--date",
                     "20260806",
                     "--revision",
-                    "r4",
+                    "r5",
                     "--approval-origin",
                     "HUMAN_AUTHORIZED_NEXT_AMENDMENT",
                     "--reason",
@@ -230,18 +230,18 @@ class MainTests(unittest.TestCase):
                     "--approved-at",
                     "2026-08-06T00:00:00Z",
                     "--schema-version",
-                    "basic-iex-cohort-cutoff-capture-source-amendment-v4",
+                    "basic-iex-cohort-cutoff-capture-source-amendment-v5",
                     "--update-loader",
                 ]
             )
             self.assertEqual(0, code)
             emitted = [
                 path
-                for path in (root / "artifacts" / "research").glob("*_r4-*.json")
+                for path in (root / "artifacts" / "research").glob("*_r5-*.json")
             ]
             self.assertEqual(1, len(emitted))
             updated = (loader / "autonomy_service.py").read_text(encoding="utf-8")
-            self.assertIn("source-amendment-v4", updated)
+            self.assertIn("source-amendment-v5", updated)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Fully pinned Windows/Python 3.12 CI environment resolved on 2026-07-21.
 # Runtime direct pins remain authoritative in requirements.lock and pyproject.toml.
-# Amendment 20260805-r3: dashboard draft-approval controls bound; pins unchanged.
+# Amendment 20260805-r4: live draft queue is read-only; pins unchanged.
 alpaca-py==0.43.5
 annotated-types==0.7.0
 anyio==4.14.2

@@ -1,8 +1,10 @@
-"""Loopback-only, read-only operator dashboard.
+"""Loopback-only operator dashboard.
 
 The dashboard turns sanitized runtime and research artifacts into a compact
 operator view.  It deliberately has no order-entry route.  The existing local
 kill-switch endpoint remains opt-in for callers that explicitly enable it.
+Draft-approval controls are likewise opt-in; the installed runtime keeps them
+disabled so it cannot acquire source or Git authority.
 """
 
 from __future__ import annotations

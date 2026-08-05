@@ -41,7 +41,7 @@ immutable JSON artifacts + registered trusted evidence
 
 installed Session task -> typed preflight/validation transitions
                        -> one continuously supervised session worker
-installed Watchdog task -> health check/recovery + live read-only dashboard
+installed Watchdog task -> health check/recovery + live loopback dashboard
 
 verified IEX fixture/manifest pairs -> automatic nightly label dataset
                                     -> automatic weekly research/meta inputs
@@ -121,7 +121,9 @@ GitHub at runtime.
 
 `train-meta` consumes that strict causal JSONL (or another observation file with a preregistered schema), applies purged chronological splits and train-only normalization, evaluates the fixed four-trial logistic grid, and writes an immutable `ACCEPT`/`VETO`/`REDUCE`/`ABSTAIN` research overlay plus report. Repeat `--feature` for every feature in the preregistered schema. Minimum row/class/split gates remain explicit; insufficient evidence cannot become an active overlay. The command has no network or broker authority. Any automatic lifecycle progression is a separate durable governance operation that requires independently verified, content-addressed machine evidence.
 
-The dashboard is a loopback-only, read-only operator view. The installed watchdog health-checks `127.0.0.1:8765` and starts the hidden `alpaca_bot.live_dashboard` process when it is absent. Each request rebuilds its view from sanitized local runtime artifacts; it does not retain a startup-only snapshot. It renders the safety state, champion/challengers and failed gates, historical-capture classification/counts/hash, latest research metrics and cost scenarios, meta-dataset/meta-training state, replay/decision funnel, feed/session/freshness state when available, scheduler history, and reconciliation status. Missing evidence is shown as `UNKNOWN` or `NOT_RUN`. Local verification returned HTTP 200, but the dashboard is not an executor console and exposes no controls or order-entry action.
+The dashboard is a loopback-only operator view. The installed watchdog health-checks `127.0.0.1:8765` and starts the hidden `alpaca_bot.live_dashboard` process when it is absent. Each request rebuilds its view from sanitized local runtime artifacts; it does not retain a startup-only snapshot. It renders the safety state, champion/challengers and failed gates, historical-capture classification/counts/hash, latest research metrics and cost scenarios, meta-dataset/meta-training state, replay/decision funnel, feed/session/freshness state when available, scheduler history, and reconciliation status. Missing evidence is shown as `UNKNOWN` or `NOT_RUN`.
+
+The V11 `/approvals` page also renders queued `framework-change-draft-v1` records and prior approval-job receipts from `runtime/brain/approvals/`. Its browser submission path requires a loopback Host, a per-process CSRF token, and the exact typed word `apply`; it delegates to the same scratch-battery, live-apply, post-battery, commit/push, and immutable-receipt tool used by `tools/apply_draft.py`. It is not an executor console and exposes no broker client, order entry, cancellation, liquidation, or kill control. The repository's source-control boundary remains stricter than that implemented browser path: runtime processes have no source or Git authority. Until that conflict is resolved by a separately reviewed architecture amendment, leave browser application disabled and use only the explicit operator-run terminal applier for a reviewed draft.
 
 The ladder, manifest, coverage, soak, and path-audit commands above are evidence and hygiene
 tools, not authorization. First ladder use is a reviewed dry run; only a separately reviewed
