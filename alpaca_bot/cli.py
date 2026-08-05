@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Mapping, Sequence
 
+from .brain_operator import BrainOperatorSync
 from .dashboard import DashboardState, build_server
 from .fixture_io import load_replay_fixture
 from .fixture_manifest import load_fixture_manifest
@@ -2226,6 +2227,29 @@ def _command_dashboard(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
+    return 0
+
+
+def _command_brain_operator_sync(args: argparse.Namespace) -> int:
+    """Expose fixed read-only evidence and ingest data-only operator outputs."""
+
+    sync = BrainOperatorSync(Path(args.state_root))
+    proposals = tuple(Path(value) for value in (args.proposal or ()))
+    attribution_reports = tuple(
+        Path(value) for value in (args.attribution_report or ())
+    )
+    drafts = tuple(Path(value) for value in (args.draft or ()))
+    if not proposals and not attribution_reports and not drafts:
+        _emit(sync.evidence_manifest())
+        return 0
+    payload = sync.sync(
+        proposals=proposals,
+        attribution_reports=attribution_reports,
+        drafts=drafts,
+    )
+    if args.include_evidence_manifest:
+        payload["evidence_manifest"] = sync.evidence_manifest()
+    _emit(payload)
     return 0
 
 
@@ -4905,6 +4929,16 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--port", type=int, default=8765)
     dashboard.add_argument("--snapshot-only", action="store_true", help=argparse.SUPPRESS)
     dashboard.set_defaults(handler=_command_dashboard)
+
+    operator_sync = subparsers.add_parser(
+        "brain-operator-sync",
+        help="inspect read-only evidence or validate external operator data",
+    )
+    operator_sync.add_argument("--proposal", action="append")
+    operator_sync.add_argument("--attribution-report", action="append")
+    operator_sync.add_argument("--draft", action="append")
+    operator_sync.add_argument("--include-evidence-manifest", action="store_true")
+    operator_sync.set_defaults(handler=_command_brain_operator_sync)
 
     for name in ("nightly", "weekly"):
         job = subparsers.add_parser(name, help=f"run the idempotent {name} research job")

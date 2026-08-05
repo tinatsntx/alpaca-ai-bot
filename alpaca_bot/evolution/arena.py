@@ -19,6 +19,12 @@ from .domain import (
     require_sha256,
 )
 from .evaluator import EvaluationConfig, evaluate_split
+from .grammar import (
+    ArenaGenome,
+    GrammarGenome,
+    grammar_distance_bps,
+    is_arena_genome,
+)
 from .worlds import (
     MarketWorld,
     MarketWorldSet,
@@ -26,7 +32,7 @@ from .worlds import (
 )
 
 
-ARENA_SCHEMA_VERSION = "MARKET_EVOLUTION_ARENA_V1"
+ARENA_SCHEMA_VERSION = "MARKET_EVOLUTION_ARENA_V2"
 ARENA_FITNESS_CONTRACT = "ROBUST_PRETAX_AFTER_COST_FITNESS_V1"
 MAX_ARENA_POPULATION = 4_096
 MAX_ARENA_WORLDS = 4_096
@@ -562,7 +568,7 @@ def _failure_signature(
 
 
 def _evaluate_season(
-    genome: StrategyGenome,
+    genome: ArenaGenome,
     world: MarketWorld,
     *,
     arena_contract_sha256: str,
@@ -651,7 +657,7 @@ def _median(values: Sequence[int]) -> int:
 
 
 def _aggregate_candidate(
-    genome: StrategyGenome,
+    genome: ArenaGenome,
     seasons: Sequence[ArenaSeasonResult],
     *,
     world_set_sha256: str,
@@ -754,7 +760,13 @@ _GENOME_NUMERIC_BOUNDS: dict[str, tuple[int, int]] = {
 }
 
 
-def _genome_distance_bps(first: StrategyGenome, second: StrategyGenome) -> int:
+def _genome_distance_bps(first: ArenaGenome, second: ArenaGenome) -> int:
+    if isinstance(first, GrammarGenome) and isinstance(second, GrammarGenome):
+        return grammar_distance_bps(first, second)
+    if type(first) is not type(second):
+        return 10_000
+    if not isinstance(first, StrategyGenome) or not isinstance(second, StrategyGenome):
+        raise MarketArenaError("arena genome family is invalid")
     components = [10_000 if first.entry_style != second.entry_style else 0]
     for field, (lower, upper) in _GENOME_NUMERIC_BOUNDS.items():
         components.append(
@@ -766,7 +778,7 @@ def _genome_distance_bps(first: StrategyGenome, second: StrategyGenome) -> int:
     return _round_div(sum(components), len(components))
 
 
-def _novelty_scores(genomes: Sequence[StrategyGenome]) -> dict[str, int]:
+def _novelty_scores(genomes: Sequence[ArenaGenome]) -> dict[str, int]:
     ordered = tuple(sorted(genomes, key=lambda item: item.genome_id))
     if len(ordered) == 1:
         return {ordered[0].genome_id: 0}
@@ -784,7 +796,7 @@ def _novelty_scores(genomes: Sequence[StrategyGenome]) -> dict[str, int]:
 
 
 def evaluate_market_arena(
-    genomes: Sequence[StrategyGenome],
+    genomes: Sequence[ArenaGenome],
     world_set: MarketWorldSet,
     *,
     config: ArenaConfig | None = None,
@@ -796,7 +808,7 @@ def evaluate_market_arena(
         raise MarketArenaError("config must be ArenaConfig")
     if not isinstance(world_set, MarketWorldSet):
         raise MarketArenaError("world_set must be MarketWorldSet")
-    if any(not isinstance(item, StrategyGenome) for item in genomes):
+    if any(not is_arena_genome(item) for item in genomes):
         raise MarketArenaError("arena candidates contain an invalid item")
     candidates = tuple(sorted(genomes, key=lambda item: item.genome_id))
     if not candidates:
@@ -823,7 +835,7 @@ def evaluate_market_arena(
     )
     tasks = tuple((candidate, world) for candidate in candidates for world in worlds)
 
-    def run_task(task: tuple[StrategyGenome, MarketWorld]) -> ArenaSeasonResult:
+    def run_task(task: tuple[ArenaGenome, MarketWorld]) -> ArenaSeasonResult:
         candidate, world = task
         return _evaluate_season(
             candidate,

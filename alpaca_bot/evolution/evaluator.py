@@ -24,6 +24,8 @@ from .domain import (
     content_sha256,
     require_int,
 )
+from .grammar import ArenaGenome, GrammarGenome, is_arena_genome
+from .grammar_interpreter import EvaluationBudget, SealedGrammarInterpreter
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +87,7 @@ def _drawdown_pct(*, peak: float, current: float) -> float:
 
 
 def _evaluate_episode(
-    genome: StrategyGenome,
+    genome: ArenaGenome,
     episode: Episode,
     *,
     starting_equity: float,
@@ -99,7 +101,18 @@ def _evaluate_episode(
         peak=starting_peak,
         current=starting_equity,
     )
-    if genome.opening_range_bars >= len(bars) - 1:
+    grammar_program = (
+        SealedGrammarInterpreter().compile(genome)
+        if isinstance(genome, GrammarGenome)
+        else None
+    )
+    if isinstance(genome, StrategyGenome):
+        warmup_bars = genome.opening_range_bars
+    else:
+        if grammar_program is None:
+            raise EvolutionContractError("grammar interpreter did not compile")
+        warmup_bars = grammar_program.warmup_bars
+    if warmup_bars >= len(bars) - 1:
         return _EpisodeOutcome(
             ending_equity=starting_equity,
             peak_equity=starting_peak,
@@ -112,13 +125,34 @@ def _evaluate_episode(
     peak = starting_peak
     maximum_drawdown = inherited_drawdown
     trades: list[TradeResult] = []
-    range_bars = bars[: genome.opening_range_bars]
-    range_high = max(bar.high for bar in range_bars)
-    threshold = range_high * (1.0 + _bps_multiplier(genome.breakout_buffer_bps))
-    retest_ceiling = threshold * (1.0 + _bps_multiplier(genome.retest_tolerance_bps))
+    if isinstance(genome, StrategyGenome):
+        range_bars = bars[: genome.opening_range_bars]
+        range_high = max(bar.high for bar in range_bars)
+        threshold = range_high * (1.0 + _bps_multiplier(genome.breakout_buffer_bps))
+        retest_ceiling = threshold * (
+            1.0 + _bps_multiplier(genome.retest_tolerance_bps)
+        )
+        stop_loss_bps = genome.stop_loss_bps
+        take_profit_bps = genome.take_profit_bps
+        max_hold_bars = genome.max_hold_bars
+        cooldown_bars = genome.cooldown_bars
+        risk_fraction_bps = genome.risk_fraction_bps
+        leverage_bps = genome.leverage_bps
+    else:
+        if grammar_program is None:
+            raise EvolutionContractError("grammar interpreter did not compile")
+        threshold = 0.0
+        retest_ceiling = 0.0
+        stop_loss_bps = grammar_program.stop_loss_bps
+        take_profit_bps = grammar_program.take_profit_bps
+        max_hold_bars = grammar_program.max_hold_bars
+        cooldown_bars = grammar_program.cooldown_bars
+        risk_fraction_bps = grammar_program.risk_fraction_bps
+        leverage_bps = grammar_program.leverage_bps
     breakout_armed = False
-    cooldown_until = genome.opening_range_bars
-    index = genome.opening_range_bars
+    cooldown_until = warmup_bars
+    index = warmup_bars
+    grammar_budget = EvaluationBudget()
 
     while index < len(bars) and equity > 0:
         bar = bars[index]
@@ -127,7 +161,15 @@ def _evaluate_episode(
             continue
 
         entry_price: float | None = None
-        if genome.entry_style == "breakout":
+        if isinstance(genome, GrammarGenome):
+            if grammar_program is None:
+                raise EvolutionContractError("grammar interpreter did not compile")
+            entry_price = grammar_program.entry_reference_price(
+                bars,
+                index,
+                budget=grammar_budget,
+            )
+        elif genome.entry_style == "breakout":
             if bar.high >= threshold and bar.close >= threshold:
                 entry_price = max(threshold, bar.close)
         else:
@@ -148,11 +190,11 @@ def _evaluate_episode(
             exit_reference_price=entry_reference_price,
             schedule=config.cost_schedule,
         )
-        per_share_risk = entry_price * _bps_multiplier(genome.stop_loss_bps)
+        per_share_risk = entry_price * _bps_multiplier(stop_loss_bps)
         if per_share_risk <= 0:
             raise EvolutionContractError("computed per-share risk must be positive")
-        risk_budget = equity * _bps_multiplier(genome.risk_fraction_bps)
-        leverage_cap = _bps_multiplier(genome.leverage_bps)
+        risk_budget = equity * _bps_multiplier(risk_fraction_bps)
+        leverage_cap = _bps_multiplier(leverage_bps)
         risk_quantity = math.floor(risk_budget / per_share_risk)
         notional_quantity = math.floor((equity * leverage_cap) / entry_price)
         quantity = max(0, min(risk_quantity, notional_quantity))
@@ -160,9 +202,9 @@ def _evaluate_episode(
             index += 1
             continue
 
-        stop_price = entry_price * (1.0 - _bps_multiplier(genome.stop_loss_bps))
-        target_price = entry_price * (1.0 + _bps_multiplier(genome.take_profit_bps))
-        exit_index = min(len(bars) - 1, index + genome.max_hold_bars)
+        stop_price = entry_price * (1.0 - _bps_multiplier(stop_loss_bps))
+        target_price = entry_price * (1.0 + _bps_multiplier(take_profit_bps))
+        exit_index = min(len(bars) - 1, index + max_hold_bars)
         exit_price = bars[exit_index].close
         exit_reason = "MAX_HOLD"
 
@@ -228,7 +270,7 @@ def _evaluate_episode(
                 trades=tuple(trades),
                 blown_up=True,
             )
-        cooldown_until = exit_index + genome.cooldown_bars + 1
+        cooldown_until = exit_index + cooldown_bars + 1
         index = exit_index + 1
         breakout_armed = False
 
@@ -242,12 +284,14 @@ def _evaluate_episode(
 
 
 def evaluate_split(
-    genome: StrategyGenome,
+    genome: ArenaGenome,
     episodes: Sequence[Episode],
     *,
     split: SplitName,
     config: EvaluationConfig,
 ) -> SplitMetrics:
+    if not is_arena_genome(genome):
+        raise EvolutionContractError("evaluation genome is invalid")
     selected = tuple(
         sorted(
             (episode for episode in episodes if episode.split == split),
@@ -344,7 +388,7 @@ def selection_score(
 
 
 def evaluate_candidate(
-    genome: StrategyGenome,
+    genome: ArenaGenome,
     episodes: Sequence[Episode],
     *,
     parent_genome_id: str | None,

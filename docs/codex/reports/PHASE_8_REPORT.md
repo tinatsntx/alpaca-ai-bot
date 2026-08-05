@@ -132,3 +132,141 @@ Do not commit unless every verification command passes and both new artifact pat
 ### Safety attestation
 
 PAPER-ONLY SAFETY LOCK remains enabled. Live order routing remains forbidden. The fixed Alpaca paper endpoint and fixed `paper=True` invariant were not changed. No broker client is constructed by the new policy, promotion, brain, scheduled-evolution, status, dashboard, or test paths. Strategy data has no Stage 1 interpreter or paper-order authority. `NO_TRADE` remains fail closed; long-only and ownership boundaries are unchanged. Holdout access remains weekly-only and append-only ledgered. No secret, raw social text, provider payload, full account ID, unrestricted reasoning, credential value, or runtime GitHub authority was added. No source self-modification, pull, push, merge, auto-merge, or live-money path was introduced. No gate, cost, test, or limit was weakened, and no edge claim is made.
+
+## 2026-08-04 — Stage 2 Tasks G and H
+
+### Status
+
+**PARTIAL — TASK G/TASK H IMPLEMENTATION, COMPLETE TEST AUTHORING, DOCUMENTATION, AND R13 SOURCE BINDING ARE PREPARED; PYTHON VERIFICATION WAS NOT RUN BECAUSE THIS MANAGED SANDBOX HAS NO PYTHON.**
+
+No fetch, push, commit, broker construction, network call, runtime campaign, runtime operator sync, or framework-draft application was performed. The working tree is intentionally left for orchestrator verification and commit.
+
+### Task G — strategy-as-data grammar
+
+1. Added immutable `strategy-grammar-v1` JSON artifacts with a semantic `grammar-<hash>` identity, canonical-content integrity, and a separate whole-file content address for proposal-inbox storage.
+2. Added a bounded grammar over the arena's causal OHLCV feature set:
+   - numeric nodes: `BAR_VALUE`, `OPENING_RANGE_HIGH`, `OPENING_RANGE_LOW`, `ROLLING_MEAN`, `ROLLING_HIGH`, `ROLLING_LOW`, `BPS_OFFSET`, `RATIO_BPS`, and `CONSTANT`;
+   - boolean nodes: `COMPARE`, `ALL`, `ANY`, and `NOT`;
+   - `CONDITION_ON_CLOSED_BAR` entry, `FIXED_TARGET_MAX_HOLD` exit, `FIXED_BPS` stop, and `RISK_FRACTION_WITH_LEVERAGE_CAP` sizing templates.
+3. Kept symbols, sides, order types, destinations, files, commands, URLs, prompts, providers, and broker operations out of the grammar schema. Grammar artifacts are long-only, fail closed to `NO_TRADE`, and have `ARENA_ENTRY_ONLY`, no paper-order, no runtime-source, and no live-money authority.
+4. Added `sealed-grammar-interpreter-v1`. All controls live in interpreter source, never artifacts: 65,536 artifact bytes, depth 8, 64 nodes, complexity 512, 60-bar indicator windows, 60-bar feature lag, and 100,000 evaluation steps per episode, plus the existing arena stop/target/hold/cooldown/risk/leverage bounds.
+5. The interpreter reads only the closed decision bar or earlier bars. It reuses the existing evaluator's execution-price adversity, complete cost schedule, stop/target ordering, sizing, equity, and drawdown mechanics. A parameter-genome translator provides exact breakout timing parity on the same fixture.
+6. Upgraded arena/campaign schemas to V2 and made parameter and grammar genomes compete in the same worlds. Campaigns can mutate grammar fields and compose `ALL`/`ANY` conditions; every child recompiles under sealed caps before evaluation. Mixed-family crossover is forbidden, while existing parameter crossover remains unchanged.
+7. Extended archive and once-weekly holdout finalization to exact grammar winners. Stage 1's strategy-data publisher and promotion inbox now verify grammar payloads and their sealed interpreter, allowing Task F gates to register a grammar winner through the same control-plane path. The adaptive paper overlay remains disabled and no executor receives grammar data.
+
+### Task H — external AI research operator
+
+1. Added `brain-operator-sync` to the existing CLI. With no input files it returns a read-only path/length/SHA-256 inventory of the fixed evidence corpus. With explicit input paths it validates and stores data into fixed destinations; it never invokes an agent, model, shell, Git, provider, broker, or network.
+2. Added `runtime/brain/proposal_inbox/<file-sha256>.json`. The next valid campaign re-verifies canonical bytes, filename hash, artifact integrity, exact schema, authority, and every interpreter cap. Each actual proposal byte hash is claimed once, with content-addressed acceptance or rejection receipts under `runtime/brain/proposal_receipts/`. Acceptance grants only next-campaign seed status.
+3. Added `runtime/brain/attribution_reports/<sha256>.json`. Reports require session/campaign identity, exact source-evidence hashes, bounded structured observations, one-line sanitized prose, and a no-authority block. Campaign search priors consume only allowlisted factor/direction/weight fields and can only reweight sealed grammar mutation operators; prose is never interpreted.
+4. Added `runtime/brain/drafts/<sha256>.json`. The exact contract requires `summary`, inert `diff`, `tests_run_transcript`, `amendment_prep`, and an authority block that fixes `auto_apply=false`, `auto_merge=false`, Git/runtime-source/paper-order authority to none, and activation to `EXPLICIT_HUMAN_ACTION_ONLY`.
+5. Added the external nightly-agent runbook. The tests prove a stored draft's diff does not modify the named source file, and the implementation has no patch, branch, merge, push, source-write, test-execution, or activation code path.
+
+### Tests authored but not run
+
+- Grammar artifact round-trip, canonical content address, interpreter depth/node/complexity/window/risk caps, and sealed evaluation-cost budget.
+- Causal-timing and full split-metric parity between the registered arena breakout parameter genome and its grammar form on the same fixture, plus a future-bar mutation that cannot change the current decision.
+- Grammar-only campaign mutation/composition under a bounded search prior.
+- Valid proposal sync, durable next-campaign arena seed intake, and actual campaign population inclusion.
+- Tampered proposal rejection with a content-addressed durable receipt.
+- Attribution archive intake and bounded search-prior derivation.
+- Complete draft contract and proof that nothing auto-applies.
+- Read-only evidence-manifest behavior and CLI entry-point exposure.
+- Grammar-winner passage through the same Task F machine-gate/paper-registration control plane.
+- R13 content, LF predecessor, framework binding, successor lineage, tamper, and sealed-interpreter drift checks.
+
+Synthetic fixtures in these tests prove mechanics only. They do not establish strategy edge, provider validation, entitlement, live-session evidence, or paper readiness.
+
+### R13 source-binding amendment
+
+Prepared additive amendment revision: **r13**
+
+- manifest: `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json`
+- predecessor: tracked r12, LF-normalized length `5727`, byte SHA-256 `76d72a0944d43c2277cbbc6d15eb208dad47f03293d3ff85fb8f8bd70350bbfc`
+- predecessor canonical content SHA-256: `b9450d571aee0b0f9e737f231e3f67f90a912ab739cb0961f6c6a95f6b20c767`
+- r13 canonical content SHA-256: `25f66c4f6cb99176afebd1f3c015f8de12a359b43d5987e35521977a2f25c0b7`
+- r13 manifest byte length/SHA-256: `9803` / `1f414453f6c31687fb0d3e6e67ed3cdf39da53bb5fddd0836971dc57c9e4a78b`
+- bound `alpaca_bot/cli.py` effective length/SHA-256: `204067` / `c5a10fc3b9eebf6b88164c37c8933f2739eaaa6c70b29cd9865fca97165bcfec`
+- bound `alpaca_bot/autonomy_runtime.py` effective length/SHA-256: `351316` / `9768b315cf3c80a4b1ff3d58ffb1c4e85929a8a7cbcf977589eee074ea1ef72e`
+- sealed Stage 2 framework files: 12, all observed at their declared LF byte length and SHA-256
+
+R13 declares no deterministic-strategy parameter change, risk-policy change, production-universe change, execution-authority expansion, paper-order authority, or live-money authority. It preserves Task F's fixed machine gates, one governed paper challenger, automatic demotion, and weekly-only append-only-ledger holdout discipline.
+
+### Touched paths
+
+- `alpaca_bot/adaptive_promotion.py`
+- `alpaca_bot/autonomy_runtime.py`
+- `alpaca_bot/brain_operator.py`
+- `alpaca_bot/cli.py`
+- `alpaca_bot/evolution/__init__.py`
+- `alpaca_bot/evolution/archive.py`
+- `alpaca_bot/evolution/arena.py`
+- `alpaca_bot/evolution/campaign.py`
+- `alpaca_bot/evolution/evaluator.py`
+- `alpaca_bot/evolution/grammar.py`
+- `alpaca_bot/evolution/grammar_interpreter.py`
+- `alpaca_bot/evolution/holdout.py`
+- `alpaca_bot/evolution/scheduled.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json`
+- `docs/ADAPTIVE_MACHINE_PROMOTION.md`
+- `docs/BRAIN_OPERATOR_RUNBOOK.md`
+- `docs/BRAIN_WIKI.md`
+- `docs/STRATEGY_GRAMMAR.md`
+- `docs/codex/reports/PHASE_8_REPORT.md`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_brain_operator.py`
+- `tests/test_phase8_machine_promotion.py`
+- `tests/test_repository_preflight.py`
+- `tests/test_strategy_grammar.py`
+- `tools/repository_preflight.py`
+
+The V10 dynamic-watchlist successor files `alpaca_bot/dashboard.py`, `alpaca_bot/adaptive_governance.py`, and `alpaca_bot/autonomy_service.py` were not touched, so no V10 successor rename or pin update was required.
+
+### Actual verification in this clone
+
+- `git diff --check` — passed with no output, including after the final test/report edits.
+- LF scan over every changed/untracked text file — no carriage-return bytes found.
+- Local PowerShell SHA-256 checks — all 12 Stage 2 framework files and both r13 replacement rows equal their declared length/hash.
+- Local Node canonical-JSON recomputation — r13 claimed content hash equals observed content hash.
+- R13 raw byte check — length `9803`, SHA-256 `1f414453f6c31687fb0d3e6e67ed3cdf39da53bb5fddd0836971dc57c9e4a78b`, LF-only.
+- Required `git add -f` was attempted and failed because the managed sandbox denied creation of `.git/index.lock`; `git ls-files --error-unmatch` confirmed r13 is not yet tracked, and `git check-ignore -v` confirmed the repository's `artifacts/**` rule is the reason it remains hidden from ordinary status.
+- No Python test, static guard, replay, compileall, dependency check, repository preflight, lock check, ruff, pyright, offline runner, or coverage gate was run or claimed passed.
+
+### Exact orchestrator commands
+
+Run from the repository root with the pinned Python 3.12 environment activated:
+
+```powershell
+git add -f -- artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json
+git ls-files --error-unmatch artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json
+git status --short -- artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json
+python -m unittest tests.test_strategy_grammar tests.test_brain_operator tests.test_phase8_machine_promotion tests.test_evolution_arena tests.test_evolution_campaign tests.test_evolution_evaluator tests.test_evolution_holdout tests.test_scheduled_evolution tests.test_autonomy_runtime tests.test_cli tests.test_repository_preflight -v
+python -m unittest discover -s tests -v
+python -m unittest test_connection.py test_x_sentiment.py -v
+python -m alpaca_bot.static_guard
+python -m alpaca_bot.cli replay --fixture tests\fixtures\replay_session.json --verify-determinism
+python -m compileall -q alpaca_bot tests
+python -m pip check
+python tools\repository_preflight.py --root . --json
+python tools\check_lock_consistency.py --root .
+python -m ruff check alpaca_bot tests tools
+python -m pyright
+$env:AAB4_CI_OFFLINE = "true"; python tools\offline_test_runner.py
+python tools\coverage_gate.py
+git diff --check
+git diff --name-only 6f6cb7d -- | Select-String -Pattern "alpaca_bot/(market_data_adapter|production_session_engine|production_session_market_data|strategy|autonomy_ladder)\.py$"
+git status --short
+```
+
+The pinned-file diff command must produce no output. Do not commit unless every verification command passes and the r13 artifact appears as tracked/staged rather than ignored.
+
+### Findings and operator follow-up
+
+1. The orchestrator must run every command above. Any source correction to a Stage 2 framework file requires updating its r13 binding; any edit to `alpaca_bot/cli.py` or `alpaca_bot/autonomy_runtime.py` additionally requires updating its r13 replacement row and re-sealing canonical integrity.
+2. The smallest index unblocker is for the orchestrator to run the listed `git add -f` command in a checkout where `.git/index.lock` is writable, then confirm the artifact is tracked before any verification or commit.
+3. The external operator scheduler remains an operator-owned deployment action. This run authored the entry point and runbook but did not install or enable any scheduled task.
+4. Grammar paper-canary status remains lifecycle registration/control-plane state. The sealed interpreter is arena/holdout-only and the adaptive paper overlay remains disabled; no grammar path submits an order.
+
+### Safety attestation
+
+PAPER-ONLY SAFETY LOCK remains enabled. Live order routing remains forbidden. The fixed Alpaca paper endpoint and fixed `paper=True` invariant were not changed. No broker client is constructed by the grammar, interpreter, operator, campaign, archive, promotion, CLI, or test paths. `NO_TRADE` remains fail closed; long-only, ownership, costs, limits, and weekly-only ledgered holdout boundaries are unchanged. Operator prose is inert; proposals receive arena-entry-only authority; drafts require explicit human application. No secret, raw social text, provider payload, full account ID, unrestricted reasoning, credential value, or runtime GitHub authority was added. No source self-modification, pull, push, merge, auto-merge, framework auto-activation, or live-money path was introduced. No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files outside the authorized additive r13 successor are untouched.

@@ -23,6 +23,7 @@ from alpaca_bot.adaptive_promotion import (
     publish_content_addressed_json,
 )
 from alpaca_bot.evolution.domain import StrategyGenome
+from alpaca_bot.evolution.grammar import GrammarGenome, default_grammar_genome
 
 
 UTC = timezone.utc
@@ -42,7 +43,7 @@ class MachinePromotionHarness:
         self,
         root: Path,
         clock: MutableClock,
-        genome: StrategyGenome | None = None,
+        genome: StrategyGenome | GrammarGenome | None = None,
     ) -> None:
         self.root = root
         self.clock = clock
@@ -247,6 +248,30 @@ class Phase8MachinePromotionTests(unittest.TestCase):
             {"processed": 0, "rejected": 0, "already_processed": 1},
             harness.coordinator.process_pending(),
         )
+
+    def test_grammar_winner_uses_the_same_machine_gate_and_registration_path(self) -> None:
+        harness = MachinePromotionHarness(
+            self.root / "grammar-promote",
+            self.clock,
+            genome=default_grammar_genome(),
+        )
+        artifact = json.loads(harness.artifact_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            "SEALED_ARENA_ONLY_GRAMMAR_INTERPRETER_V1",
+            artifact["interpreter_authority"],
+        )
+
+        proposal = harness.proposal()
+        self.assertEqual(
+            {"processed": 1, "rejected": 0, "already_processed": 0},
+            harness.coordinator.process_pending(),
+        )
+        snapshot = harness.governance.authority_snapshot(harness.artifact_id)
+        self.assertEqual(AdaptiveStage.TINY_PAPER_CANARY, snapshot.stage)
+        self.assertTrue(snapshot.paper_canary_registered)
+        self.assertFalse(snapshot.paper_overlay_enabled)
+        self.assertEqual("STRATEGY_DATA", snapshot.artifact_kind)
+        self.assertTrue(proposal.is_file())
 
     def test_failure_of_any_single_gate_blocks_promotion(self) -> None:
         for gate in MANDATORY_GATES:

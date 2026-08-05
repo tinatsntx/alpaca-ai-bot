@@ -1,14 +1,14 @@
 """Deterministic, multi-generation breeding for the market evolution arena.
 
 The campaign is an in-memory, offline simulation. It may breed and mutate
-``StrategyGenome`` values, but it has no authority to inspect holdout data,
+parameter or grammar genomes, but it has no authority to inspect holdout data,
 reach a broker or network, read the environment, modify source, use GitHub, or
 promote a survivor.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 import random
 from typing import Literal, Sequence
 
@@ -34,6 +34,13 @@ from .domain import (
     require_int,
     require_sha256,
 )
+from .grammar import (
+    ArenaGenome,
+    GrammarGenome,
+    GrammarSearchPrior,
+    is_arena_genome,
+    mutate_grammar_genome,
+)
 from .mutation import mutate_genome
 from .worlds import (
     WORLD_EVIDENCE_CLASSIFICATION,
@@ -43,8 +50,8 @@ from .worlds import (
 )
 
 
-CAMPAIGN_SCHEMA_VERSION = "MARKET_EVOLUTION_CAMPAIGN_V1"
-BREEDING_CONTRACT = "DETERMINISTIC_TWO_PARENT_BOUNDED_MUTATION_V1"
+CAMPAIGN_SCHEMA_VERSION = "MARKET_EVOLUTION_CAMPAIGN_V2"
+BREEDING_CONTRACT = "DETERMINISTIC_FAMILY_SAFE_BOUNDED_MUTATION_V2"
 MAX_CAMPAIGN_GENERATIONS = 1_000
 MAX_CAMPAIGN_TOTAL_SEASON_EVALUATIONS = 10_000_000
 MAX_UNIQUE_CHILD_ATTEMPTS_PER_SLOT = 256
@@ -94,6 +101,9 @@ class CampaignConfig:
     workers: int = 1
     starting_equity: float = 100_000.0
     blowup_drawdown_pct: float = 95.0
+    grammar_search_prior: GrammarSearchPrior = field(
+        default_factory=GrammarSearchPrior
+    )
     maximum_total_season_evaluations: int = (
         MAX_CAMPAIGN_TOTAL_SEASON_EVALUATIONS
     )
@@ -155,6 +165,10 @@ class CampaignConfig:
             raise EvolutionCampaignError(
                 "campaign season evaluations exceed the configured total bound"
             )
+        if not isinstance(self.grammar_search_prior, GrammarSearchPrior):
+            raise EvolutionCampaignError(
+                "grammar_search_prior must be a bounded GrammarSearchPrior"
+            )
         # ArenaConfig owns the canonical validation for these numeric controls.
         ArenaConfig(
             survivor_count=self.survivor_count,
@@ -181,6 +195,7 @@ class CampaignConfig:
             "maximum_total_season_evaluations": (
                 self.maximum_total_season_evaluations
             ),
+            "grammar_search_prior": self.grammar_search_prior.to_payload(),
         }
 
 
@@ -247,15 +262,15 @@ def crossover_genomes(
 
     values: dict[str, object] = {}
     events: list[CrossoverEvent] = []
-    for field in _GENOME_FIELDS:
-        source = forced_sources.get(field)
+    for genome_field in _GENOME_FIELDS:
+        source = forced_sources.get(genome_field)
         if source is None:
             source = parents[rng.randrange(2)]
-        value = getattr(source, field)
-        values[field] = value
+        value = getattr(source, genome_field)
+        values[genome_field] = value
         events.append(
             CrossoverEvent(
-                field=field,
+                field=genome_field,
                 source_parent_genome_id=source.genome_id,
                 value=value,
             )
@@ -367,7 +382,7 @@ class CandidateLineage:
 def _lineage(
     *,
     generation: int,
-    genome: StrategyGenome,
+    genome: ArenaGenome,
     birth_kind: BirthKind,
     parent_genome_ids: tuple[str, ...] = (),
     crossover_events: tuple[CrossoverEvent, ...] = (),
@@ -443,7 +458,7 @@ class FailureMemory:
 class CampaignGeneration:
     generation: int
     parent_genome_ids: tuple[str, ...]
-    population: tuple[StrategyGenome, ...]
+    population: tuple[ArenaGenome, ...]
     lineage: tuple[CandidateLineage, ...]
     world_set: MarketWorldSet
     arena: MarketArenaRecord
@@ -458,7 +473,7 @@ class CampaignGeneration:
             maximum=MAX_CAMPAIGN_GENERATIONS,
         )
         if not self.population or any(
-            not isinstance(item, StrategyGenome) for item in self.population
+            not is_arena_genome(item) for item in self.population
         ):
             raise EvolutionCampaignError("generation population is invalid")
         population_ids = tuple(item.genome_id for item in self.population)
@@ -625,17 +640,17 @@ class MarketEvolutionCampaign:
 
 
 def _breed_population(
-    parents: tuple[StrategyGenome, ...],
+    parents: tuple[ArenaGenome, ...],
     *,
     generation: int,
     config: CampaignConfig,
     seed_population: bool,
-) -> tuple[tuple[StrategyGenome, ...], tuple[CandidateLineage, ...]]:
+) -> tuple[tuple[ArenaGenome, ...], tuple[CandidateLineage, ...]]:
     if len(parents) > config.population_size:
         raise EvolutionCampaignError(
             "parent population exceeds configured population_size"
         )
-    population: dict[str, StrategyGenome] = {
+    population: dict[str, ArenaGenome] = {
         item.genome_id: item for item in parents
     }
     lineage_by_id: dict[str, CandidateLineage] = {
@@ -664,7 +679,14 @@ def _breed_population(
             )
             if len(ordered_parents) == 1:
                 parent = ordered_parents[0]
-                child, mutations = mutate_genome(parent, rng=rng)
+                if isinstance(parent, GrammarGenome):
+                    child, mutations = mutate_grammar_genome(
+                        parent,
+                        rng=rng,
+                        search_prior=config.grammar_search_prior,
+                    )
+                else:
+                    child, mutations = mutate_genome(parent, rng=rng)
                 parent_ids = (parent.genome_id,)
                 crossover_events: tuple[CrossoverEvent, ...] = ()
                 birth_kind: BirthKind = "MUTATION"
@@ -676,15 +698,33 @@ def _breed_population(
                     ordered_parents[first_index],
                     ordered_parents[second_index],
                 )
-                crossover_seed = rng.randrange(2**63)
-                crossed, crossover_events = crossover_genomes(
-                    selected[0],
-                    selected[1],
-                    seed=crossover_seed,
-                )
-                child, mutations = mutate_genome(crossed, rng=rng)
-                parent_ids = tuple(item.genome_id for item in selected)
-                birth_kind = "CROSSOVER_MUTATION"
+                if isinstance(selected[0], StrategyGenome) and isinstance(
+                    selected[1], StrategyGenome
+                ):
+                    first = selected[0]
+                    second = selected[1]
+                    crossover_seed = rng.randrange(2**63)
+                    crossed, crossover_events = crossover_genomes(
+                        first,
+                        second,
+                        seed=crossover_seed,
+                    )
+                    child, mutations = mutate_genome(crossed, rng=rng)
+                    parent_ids = tuple(item.genome_id for item in selected)
+                    birth_kind = "CROSSOVER_MUTATION"
+                else:
+                    parent = selected[rng.randrange(2)]
+                    if isinstance(parent, GrammarGenome):
+                        child, mutations = mutate_grammar_genome(
+                            parent,
+                            rng=rng,
+                            search_prior=config.grammar_search_prior,
+                        )
+                    else:
+                        child, mutations = mutate_genome(parent, rng=rng)
+                    parent_ids = (parent.genome_id,)
+                    crossover_events = ()
+                    birth_kind = "MUTATION"
             if child.genome_id in population:
                 continue
             population[child.genome_id] = child
@@ -744,7 +784,7 @@ def _updated_failure_memory(
 
 
 def run_market_evolution_campaign(
-    seed_genomes: Sequence[StrategyGenome],
+    seed_genomes: Sequence[ArenaGenome],
     source_episodes: Sequence[Episode],
     *,
     config: CampaignConfig,
@@ -759,7 +799,7 @@ def run_market_evolution_campaign(
         raise EvolutionCampaignError(
             "world_config must be WorldGenerationConfig"
         )
-    if any(not isinstance(item, StrategyGenome) for item in seed_genomes):
+    if any(not is_arena_genome(item) for item in seed_genomes):
         raise EvolutionCampaignError("seed genomes contain an invalid item")
     seeds = tuple(sorted(seed_genomes, key=lambda item: item.genome_id))
     if not seeds:

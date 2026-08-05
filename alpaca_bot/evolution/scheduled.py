@@ -26,6 +26,11 @@ from .campaign import (
 )
 from .costs import TradingCostSchedule
 from .domain import StrategyGenome, canonical_json, content_sha256
+from .grammar import (
+    GRAMMAR_INTERPRETER_AUTHORITY,
+    ArenaGenome,
+    GrammarGenome,
+)
 from .holdout import (
     create_experiment_close_receipt,
     finalize_champion_holdout,
@@ -42,6 +47,7 @@ from ..adaptive_promotion import (
     publish_arena_strategy_artifact,
 )
 from ..brain import BrainStore
+from ..brain_operator import GrammarProposalInbox, load_campaign_search_prior
 
 
 SCHEDULED_EVOLUTION_SCHEMA = "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
@@ -536,7 +542,7 @@ def _persist_receipt(
 def _register_weekly_winner_in_shadow(
     *,
     state_root: Path,
-    champion: StrategyGenome,
+    champion: ArenaGenome,
     campaign_sha256: str,
     dataset_manifest_sha256: str,
     holdout_evaluation_sha256: str,
@@ -568,7 +574,11 @@ def _register_weekly_winner_in_shadow(
         "winner_shadow_registration": status.stage.value,
         "winner_shadow_registration_revision": status.revision,
         "machine_gate_policy_sha256": POLICY_CONTENT_SHA256,
-        "winner_interpreter_authority": "NONE_STAGE_1",
+        "winner_interpreter_authority": (
+            GRAMMAR_INTERPRETER_AUTHORITY
+            if isinstance(champion, GrammarGenome)
+            else "NONE_STAGE_1"
+        ),
     }
 
 
@@ -829,8 +839,22 @@ def run_scheduled_evolution(
 
     limits = _CAMPAIGN_LIMITS[phase]
     seed = _campaign_seed(phase, scheduled)
+    campaign_slot = (
+        _week_id(scheduled)
+        if phase == "weekly"
+        else scheduled.astimezone(NEW_YORK).date().isoformat()
+    )
+    proposal_intake = GrammarProposalInbox(root / "brain").ingest_for_campaign(
+        f"{phase}-{campaign_slot}".lower(),
+        maximum_candidates=limits["population_size"] - 1,
+    )
+    grammar_search_prior = load_campaign_search_prior(root / "brain")
+    seed_genomes: tuple[ArenaGenome, ...] = (
+        StrategyGenome(),
+        *proposal_intake.accepted_genomes,
+    )
     campaign = run_market_evolution_campaign(
-        (StrategyGenome(),),
+        seed_genomes,
         dataset.episodes,
         config=CampaignConfig(
             generations=limits["generations"],
@@ -839,6 +863,7 @@ def run_scheduled_evolution(
             world_count=limits["world_count"],
             seed=seed,
             workers=limits["workers"],
+            grammar_search_prior=grammar_search_prior,
         ),
         world_config=WorldGenerationConfig(
             as_of_utc=scheduled,
@@ -851,11 +876,7 @@ def run_scheduled_evolution(
     champion = next(
         item for item in final.population if item.genome_id == champion_id
     )
-    slot = (
-        _week_id(scheduled)
-        if phase == "weekly"
-        else scheduled.astimezone(NEW_YORK).date().isoformat()
-    )
+    slot = campaign_slot
     archive = EvolutionArchive(
         root / "evolution" / "archive" / phase / slot
     )
@@ -872,7 +893,11 @@ def run_scheduled_evolution(
         "winner_shadow_registration": "NOT_ELIGIBLE_WITHOUT_COMPLETED_WEEKLY_HOLDOUT",
         "winner_shadow_registration_revision": None,
         "machine_gate_policy_sha256": POLICY_CONTENT_SHA256,
-        "winner_interpreter_authority": "NONE_STAGE_1",
+        "winner_interpreter_authority": (
+            GRAMMAR_INTERPRETER_AUTHORITY
+            if isinstance(champion, GrammarGenome)
+            else "NONE_STAGE_1"
+        ),
     }
     if phase == "weekly":
         week = _week_id(scheduled)
@@ -1016,6 +1041,16 @@ def run_scheduled_evolution(
             "world_count": limits["world_count"],
             "worker_count": limits["workers"],
             "deterministic_seed": seed,
+            "proposal_seed_genome_ids": [
+                item.genome_id for item in proposal_intake.accepted_genomes
+            ],
+            "proposal_accepted_receipt_sha256s": list(
+                proposal_intake.accepted_receipt_sha256s
+            ),
+            "proposal_rejected_receipt_sha256s": list(
+                proposal_intake.rejected_receipt_sha256s
+            ),
+            "grammar_search_prior": grammar_search_prior.to_payload(),
             "selection_uses_holdout": False,
             "winner_promotion_authority": "SEALED_MACHINE_GATE_POLICY",
             **winner_governance,

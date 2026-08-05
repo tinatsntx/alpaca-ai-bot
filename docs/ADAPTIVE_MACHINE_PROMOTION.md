@@ -21,7 +21,7 @@ Every mandatory gate has a strict, content-addressed JSON report tied to the pol
 
 ## Lifecycle and capacity
 
-Completed weekly arena campaigns publish a content-addressed `STRATEGY_DATA` artifact and automatically register it in `LIVE_SHADOW`. The artifact explicitly declares `NOT_IMPLEMENTED_STAGE_1` interpreter authority and no paper-order authority; Tasks G and H can add their separately sealed components later without weakening this boundary.
+Completed weekly arena campaigns publish a content-addressed `STRATEGY_DATA` artifact and automatically register it in `LIVE_SHADOW`. Parameter genomes retain `NOT_IMPLEMENTED_STAGE_1` interpreter authority. Phase 8 Stage 2 grammar winners declare `SEALED_ARENA_ONLY_GRAMMAR_INTERPRETER_V1`; the interpreter can evaluate causal strategy data in the brokerless arena and weekly holdout path, but has no paper-order authority and does not enable the adaptive paper overlay.
 
 The runtime scans `runtime/evolution/governance/promotion_inbox/` for direct, canonical, content-addressed proposal files. A proposal has no authority by itself. The inbox verifies its strategy artifact and the evidence authority independently re-verifies every source, metric, threshold, timestamp, and hash. Verified advancement moves `LIVE_SHADOW` to `TINY_PAPER_CANARY`; failed advancement stays shadow. Continuous-health failure or staleness demotes paper registration to shadow.
 
@@ -32,3 +32,5 @@ The existing exclusive paper pointer permits at most one adaptive challenger in 
 Each evaluation is appended to the hash-chained SQLite governance journal. Promotion and demotion receipts include the proposal hash, policy hash, exact source-report hashes, the exact report hash for each mandatory gate, gate results, prior/resulting stage, outcome, and the governance journal receipt hash. Content-addressed mirror receipts make inbox processing idempotent.
 
 Malformed inbox entries are counted as rejected and remain available for operator inspection. Journal corruption, unsafe paths, policy drift, evidence inconsistency, or an unavailable authority fails closed. None of these paths can create broker or live-money authority.
+
+The external research operator proposal inbox is separate from this promotion inbox. A verified grammar proposal receives only next-campaign seed status. It must win the ordinary arena, pass the ledgered weekly holdout boundary, accumulate independent live-shadow evidence, and satisfy every sealed machine gate before lifecycle registration can advance.

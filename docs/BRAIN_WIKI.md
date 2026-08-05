@@ -18,3 +18,9 @@ Session-end and campaign-end hooks append allowlisted numeric/status fields and 
 The detailed local dashboard exposes `/brain`. It renders the verified generated Markdown as escaped read-only text, shows record counts and integrity state, and provides no mutation endpoint. Missing memory is shown as not initialized; content-address or canonicalization failure is shown as `INVALID_FAIL_CLOSED`.
 
 The brain is observational. A write or render failure cannot alter a session result, a campaign result, a `NO_TRADE` decision, governance state, or execution authority.
+
+## External operator archive
+
+Phase 8 Stage 2 adds three content-addressed data-plane areas under `runtime/brain/`: `proposal_inbox/`, `attribution_reports/`, and `drafts/`. Proposal intake receipts live in `proposal_receipts/`. The external nightly agent uses `brain-operator-sync`; the bot does not run the agent itself.
+
+Verified proposals are grammar data with arena-entry-only authority. Attribution prose is archived but never interpreted; only bounded allowlisted observation fields can influence grammar mutation search priors. Framework drafts require a summary, inert diff, tests-run transcript, and amendment preparation. Draft sync cannot apply a patch, write source or Git state, merge, push, or activate a draft. See `docs/BRAIN_OPERATOR_RUNBOOK.md`.

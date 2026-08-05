@@ -24,7 +24,6 @@ from .costs import TradingCostSchedule
 from .domain import (
     Episode,
     SplitMetrics,
-    StrategyGenome,
     canonical_json,
     content_sha256,
     require_finite,
@@ -33,6 +32,7 @@ from .domain import (
     require_sha256,
 )
 from .evaluator import EvaluationConfig, evaluate_split
+from .grammar import ArenaGenome, is_arena_genome
 from .real_data import (
     HISTORICAL_SPLIT_POLICY_VERSION,
     HistoricalEpisodeSet,
@@ -85,14 +85,14 @@ def _dataset_episode_set_sha256(dataset: HistoricalEpisodeSet) -> str:
 
 def _validate_campaign_champion(
     campaign: MarketEvolutionCampaign,
-    champion: StrategyGenome,
+    champion: ArenaGenome,
 ) -> None:
     if not isinstance(campaign, MarketEvolutionCampaign):
         raise HoldoutFinalizationError(
             "campaign must be an immutable MarketEvolutionCampaign"
         )
-    if not isinstance(champion, StrategyGenome):
-        raise HoldoutFinalizationError("champion must be a StrategyGenome")
+    if not is_arena_genome(champion):
+        raise HoldoutFinalizationError("champion must be an arena genome")
     final_generation = campaign.generations[-1]
     if final_generation.arena.champion_genome_id != champion.genome_id:
         raise HoldoutFinalizationError(
@@ -362,7 +362,7 @@ class FinalHoldoutEvaluation:
 def create_experiment_close_receipt(
     dataset: HistoricalEpisodeSet,
     campaign: MarketEvolutionCampaign,
-    champion: StrategyGenome,
+    champion: ArenaGenome,
 ) -> ExperimentCloseReceipt:
     """Freeze one exact campaign champion without opening the holdout."""
 
@@ -461,7 +461,7 @@ def _validate_close_bindings(
     *,
     dataset: HistoricalEpisodeSet,
     campaign: MarketEvolutionCampaign,
-    champion: StrategyGenome,
+    champion: ArenaGenome,
     receipt: ExperimentCloseReceipt,
 ) -> None:
     _validate_campaign_champion(campaign, champion)
@@ -553,7 +553,7 @@ def finalize_champion_holdout(
     *,
     dataset: HistoricalEpisodeSet,
     campaign: MarketEvolutionCampaign,
-    champion: StrategyGenome,
+    champion: ArenaGenome,
     receipt: ExperimentCloseReceipt,
     cost_schedule: TradingCostSchedule,
     output_path: Path,

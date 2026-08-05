@@ -1,0 +1,236 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v13",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260804-r13",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approval_origin": "HUMAN_AUTHORIZED_PHASE8_STRATEGY_GRAMMAR_AND_EXTERNAL_OPERATOR",
+  "reason": "SEAL_STRATEGY_AS_DATA_GRAMMAR_AND_EXTERNAL_AI_RESEARCH_OPERATOR_BOUNDARY",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r12.json",
+    "manifest_byte_sha256": "76d72a0944d43c2277cbbc6d15eb208dad47f03293d3ff85fb8f8bd70350bbfc",
+    "content_sha256": "b9450d571aee0b0f9e737f231e3f67f90a912ab739cb0961f6c6a95f6b20c767"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "registered_strategy_successor": {
+    "path": "artifacts/research/strategy_specification_v1r2_manifest-a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json",
+    "manifest_byte_sha256": "ef91e39b7511dd959672386919ed2fbc1195bad5b3ec885be9ac5c1593e6be7e",
+    "specification_sha256": "a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef",
+    "ledger_record_sha256": "4f91d70a04fbf5a40b9f07cf4ca597410dc310a3b4fd1ae6b418a4b1098d80d7"
+  },
+  "phase8_stage2_framework_bindings": [
+    {
+      "path": "alpaca_bot/adaptive_promotion.py",
+      "length_bytes": 44296,
+      "sha256": "75a5fcb0bdf7a7aeddaad35c00e3930d891667173e00dc5c78b7a9f114ba2356",
+      "prior_length_bytes": 42267,
+      "prior_sha256": "9c262819b737fb34c96fcb037c74bc4fe3c00bd226f1f4d0e9420d9fc599723b",
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/brain_operator.py",
+      "length_bytes": 29300,
+      "sha256": "54803e55750913f8116c318e008b846ad0ded32d9e279bd551dadd93c4e0b3ba",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/cli.py",
+      "length_bytes": 204067,
+      "sha256": "c5a10fc3b9eebf6b88164c37c8933f2739eaaa6c70b29cd9865fca97165bcfec",
+      "prior_length_bytes": 202687,
+      "prior_sha256": "de01f9e5351f4f12c81c8f23b5b77fd35e3a7857ab5545cba5f00add8b2bf8ce",
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/__init__.py",
+      "length_bytes": 4166,
+      "sha256": "a504b96298bebd92b767e5d5027862f74c5a25cf13efe1ba659531a22ddf1bbf",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/archive.py",
+      "length_bytes": 8737,
+      "sha256": "2f862a99f981fea2b4b775002383b78c7c6c3c739e5996c4e2c83fd38e759359",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/arena.py",
+      "length_bytes": 36296,
+      "sha256": "500884d4dd052c13d4ec681a9f8c1af9d71c6496fca57520e933685939c62176",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/campaign.py",
+      "length_bytes": 35507,
+      "sha256": "1e68c177f5141883209f3cd40b9fd19f0f3a5b6dec08b82d86da1f70f5bb9963",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/evaluator.py",
+      "length_bytes": 16350,
+      "sha256": "255083e528ff42be4480ad1eeaed2291ce38c72267bbfd35eff38098f68a5f71",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/grammar.py",
+      "length_bytes": 26429,
+      "sha256": "3d6497f20e48fff2c8565d0e475fd69573d07c9ebe5b3667e433bc86e3a72104",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/grammar_interpreter.py",
+      "length_bytes": 13243,
+      "sha256": "0a89d195bec205f6c9af5605ac6bdc9c08af2b2d7cbe55e8c7578c6c4d6e5e83",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/holdout.py",
+      "length_bytes": 25172,
+      "sha256": "0394b401a321e14ac2eed24f976c38d434b5e2b5e9e73d0ae71279324865831f",
+      "prior_length_bytes": null,
+      "prior_sha256": null,
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    },
+    {
+      "path": "alpaca_bot/evolution/scheduled.py",
+      "length_bytes": 41712,
+      "sha256": "f3c0fd00e25844b82db2981b3050b60e6aa7b106d960335e2841971676e74f6d",
+      "prior_length_bytes": 40378,
+      "prior_sha256": "31cd8b5b5f2091ca31850d8d9b7424830934f3d84f2e92a2ede06e98e8f4a44c",
+      "scope": "SEALED_PHASE8_STAGE2_FRAMEWORK"
+    }
+  ],
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "paper_only": true,
+    "long_only": true,
+    "no_trade_fallback": "NO_TRADE",
+    "holdout_access": "WEEKLY_ONLY_APPEND_ONLY_LEDGER",
+    "machine_evidence_authority_configured": true,
+    "automatic_shadow_registration": true,
+    "automatic_paper_canary_registration": true,
+    "automatic_demotion_on_decay": true,
+    "maximum_active_paper_challengers": 1,
+    "strategy_data_interpreter_authority": "SEALED_ARENA_ONLY_GRAMMAR_INTERPRETER_V1",
+    "adaptive_paper_overlay_enabled": false,
+    "external_operator_authority": "DATA_PLANE_ONLY_OUTSIDE_BOT",
+    "proposal_authority": "ARENA_ENTRY_ONLY",
+    "framework_draft_activation": "EXPLICIT_HUMAN_ACTION_ONLY",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
+    "strategy_edge": "NO_EDGE_CLAIM",
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN"
+  },
+  "strategy_grammar_contract": {
+    "schema_version": "strategy-grammar-v1",
+    "interpreter_id": "sealed-grammar-interpreter-v1",
+    "artifact_authority": "ARENA_ENTRY_ONLY",
+    "causal_timing": "CLOSED_BAR_INDEX_OR_EARLIER",
+    "maximum_artifact_bytes": 65536,
+    "maximum_depth": 8,
+    "maximum_nodes": 64,
+    "maximum_complexity": 512,
+    "maximum_indicator_window": 60,
+    "maximum_feature_lag": 60,
+    "maximum_evaluation_steps_per_episode": 100000,
+    "paper_order_authority": "NONE",
+    "runtime_source_authority": "NONE"
+  },
+  "external_operator_contract": {
+    "entry_point": "brain-operator-sync",
+    "evidence_access": "READ_ONLY_FIXED_CORPUS",
+    "proposal_inbox": "runtime/brain/proposal_inbox",
+    "attribution_archive": "runtime/brain/attribution_reports",
+    "drafts_archive": "runtime/brain/drafts",
+    "proposal_authority": "ARENA_ENTRY_ONLY",
+    "draft_activation": "EXPLICIT_HUMAN_ACTION_ONLY",
+    "bot_invokes_external_agent": false,
+    "source_auto_apply": false,
+    "git_write_authority": "NONE",
+    "network_authority": "NONE",
+    "broker_authority": "NONE"
+  },
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/cli.py",
+      "prior_length_bytes": 202687,
+      "prior_sha256": "de01f9e5351f4f12c81c8f23b5b77fd35e3a7857ab5545cba5f00add8b2bf8ce",
+      "effective_length_bytes": 204067,
+      "effective_sha256": "c5a10fc3b9eebf6b88164c37c8933f2739eaaa6c70b29cd9865fca97165bcfec",
+      "scope": "HUMAN_AUTHORIZED_PHASE8_STRATEGY_GRAMMAR_AND_EXTERNAL_OPERATOR_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 330001,
+      "prior_sha256": "bf4f5d417d14b425a34fd80d028cc1627857f6ee3febfc2ee632539a251b3039",
+      "effective_length_bytes": 351316,
+      "effective_sha256": "c5047be99318ce36ff52b1a0e28cb27facbe7e3fbc8d93120907be3857fe965f",
+      "scope": "HUMAN_AUTHORIZED_PHASE8_STRATEGY_GRAMMAR_AND_EXTERNAL_OPERATOR_PAPER_ONLY"
+    }
+  ],
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION",
+    "implementation_tests_authored": true,
+    "orchestrator_verification_required": true,
+    "paper_execution_revalidated": false,
+    "offline_network_free": true
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "37156bd08dd341127402747fbdb547fa6f73c76024c800081ce6500475fcd542",
+    "content_address": "sha256:37156bd08dd341127402747fbdb547fa6f73c76024c800081ce6500475fcd542"
+  }
+}

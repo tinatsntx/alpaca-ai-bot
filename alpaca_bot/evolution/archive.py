@@ -20,6 +20,7 @@ from .domain import (
     require_int,
     require_sha256,
 )
+from .grammar import ArenaGenome, GrammarGenome, is_arena_genome
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +96,9 @@ class EvolutionArchive:
             raise EvolutionContractError("archived JSON must be an object")
         return cast(dict[str, object], raw)
 
-    def write_genome(self, genome: StrategyGenome) -> Path:
+    def write_genome(self, genome: ArenaGenome) -> Path:
+        if not is_arena_genome(genome):
+            raise EvolutionContractError("archive genome is invalid")
         return self._write_immutable(
             Path("genomes") / f"{genome.genome_id}.json",
             {
@@ -195,7 +198,7 @@ class EvolutionArchive:
             raise EvolutionContractError("archived generation content hash mismatch")
         return payload
 
-    def read_genome(self, genome_id: str) -> StrategyGenome:
+    def read_genome(self, genome_id: str) -> ArenaGenome:
         require_identifier(genome_id, field="genome_id")
         payload = self._read_mapping(Path("genomes") / f"{genome_id}.json")
         if payload.get("genome_id") != genome_id:
@@ -204,7 +207,11 @@ class EvolutionArchive:
         if not isinstance(genome_payload_raw, dict):
             raise EvolutionContractError("archived genome payload is invalid")
         genome_payload = cast(dict[str, Any], genome_payload_raw)
-        genome = StrategyGenome.from_payload(genome_payload)
+        genome = (
+            GrammarGenome.from_payload(genome_payload)
+            if genome_payload.get("artifact_kind") == "STRATEGY_GRAMMAR"
+            else StrategyGenome.from_payload(genome_payload)
+        )
         if genome.genome_id != genome_id:
             raise EvolutionContractError("archived genome content hash mismatch")
         return genome

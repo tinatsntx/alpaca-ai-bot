@@ -97,6 +97,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r10.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r11.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r12.json",
+        "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json",
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",

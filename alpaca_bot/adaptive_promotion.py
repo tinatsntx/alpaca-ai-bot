@@ -726,13 +726,44 @@ class PromotionProposalInbox:
             or artifact_document.get("artifact_kind") != "STRATEGY_DATA"
             or artifact_document.get("artifact_id") != document.get("artifact_id")
             or artifact_document.get("strategy_id") != ARENA_STRATEGY_ID
-            or artifact_document.get("interpreter_authority")
-            != "NOT_IMPLEMENTED_STAGE_1"
             or artifact_document.get("paper_order_authority") != "NONE"
             or artifact_document.get("live_money_authority")
             != "STRUCTURALLY_FORBIDDEN"
         ):
             raise ProposalRejected("proposal framework binding is invalid")
+        artifact_payload = artifact_document.get("payload")
+        try:
+            from .evolution.domain import StrategyGenome
+            from .evolution.grammar import (
+                GRAMMAR_INTERPRETER_AUTHORITY,
+                GrammarGenome,
+            )
+            from .evolution.grammar_interpreter import SealedGrammarInterpreter
+
+            if (
+                isinstance(artifact_payload, Mapping)
+                and artifact_payload.get("artifact_kind") == "STRATEGY_GRAMMAR"
+            ):
+                grammar_genome = GrammarGenome.from_payload(artifact_payload)
+                SealedGrammarInterpreter().compile(grammar_genome)
+                if (
+                    grammar_genome.genome_id != artifact_document.get("artifact_id")
+                    or artifact_document.get("interpreter_authority")
+                    != GRAMMAR_INTERPRETER_AUTHORITY
+                ):
+                    raise AdaptivePromotionError("grammar artifact binding differs")
+            else:
+                if not isinstance(artifact_payload, Mapping):
+                    raise AdaptivePromotionError("parameter artifact payload is invalid")
+                parameter_genome = StrategyGenome.from_payload(artifact_payload)
+                if (
+                    parameter_genome.genome_id != artifact_document.get("artifact_id")
+                    or artifact_document.get("interpreter_authority")
+                    != "NOT_IMPLEMENTED_STAGE_1"
+                ):
+                    raise AdaptivePromotionError("parameter artifact binding differs")
+        except (ValueError, AdaptivePromotionError) as exc:
+            raise ProposalRejected("proposal strategy artifact is invalid") from exc
         source_run_ids = document.get("source_run_ids")
         source_hashes = document.get("source_report_sha256s")
         gate_results = document.get("gate_results")
@@ -811,9 +842,19 @@ def publish_arena_strategy_artifact(artifact_root: Path, genome: object) -> tupl
     """Publish one arena genome as immutable strategy data, not executable code."""
 
     from .evolution.domain import StrategyGenome
+    from .evolution.grammar import (
+        GRAMMAR_INTERPRETER_AUTHORITY,
+        GrammarGenome,
+    )
+    from .evolution.grammar_interpreter import SealedGrammarInterpreter
 
-    if not isinstance(genome, StrategyGenome):
-        raise AdaptivePromotionError("arena artifact requires a StrategyGenome")
+    if not isinstance(genome, StrategyGenome | GrammarGenome):
+        raise AdaptivePromotionError("arena artifact requires an arena genome")
+    if isinstance(genome, GrammarGenome):
+        SealedGrammarInterpreter().compile(genome)
+        interpreter_authority = GRAMMAR_INTERPRETER_AUTHORITY
+    else:
+        interpreter_authority = "NOT_IMPLEMENTED_STAGE_1"
     document: dict[str, object] = {
         "schema_version": ARENA_ARTIFACT_SCHEMA,
         "artifact_kind": "STRATEGY_DATA",
@@ -821,7 +862,7 @@ def publish_arena_strategy_artifact(artifact_root: Path, genome: object) -> tupl
         "strategy_id": ARENA_STRATEGY_ID,
         "strategy_schema_version": genome.schema_version,
         "payload": genome.to_payload(),
-        "interpreter_authority": "NOT_IMPLEMENTED_STAGE_1",
+        "interpreter_authority": interpreter_authority,
         "paper_order_authority": "NONE",
         "live_money_authority": "STRUCTURALLY_FORBIDDEN",
     }
