@@ -42,6 +42,10 @@ def payload(
         },
         "autonomy": {
             "status": "READY",
+            "scheduler_heartbeat": {
+                "fresh": True,
+                "observed_at_utc": observed.isoformat(),
+            },
             "scheduler_executor_worker": {
                 "status": (
                     "ACTIVE_SESSION_WORKER" if worker_active else "INACTIVE"
@@ -183,6 +187,27 @@ class StatusProjectionTests(unittest.TestCase):
 
         self.assertEqual(RED, status.lamp)
         self.assertEqual("AUTONOMOUS_RUNTIME_NOT_READY", status.reason_code)
+
+    def test_read_only_preflight_with_fresh_watchdog_is_green_ready(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="DUE_WORK_NOT_READY",
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("READY FOR PREMARKET", status.headline)
+        self.assertEqual("PRESESSION_PREFLIGHT_READY", status.reason_code)
+        self.assertEqual(
+            "No strategy order expected before the session", status.trade_status
+        )
 
     def test_no_new_entries_with_zero_orders_is_red(self) -> None:
         status = project_compact_status(

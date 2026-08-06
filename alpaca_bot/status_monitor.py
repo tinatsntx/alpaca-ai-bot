@@ -215,6 +215,8 @@ def project_compact_status(
     feed_status = _label(market.get("feed_status"), "UNKNOWN")
     freshness = _label(market.get("freshness_status"), "UNKNOWN")
     worker_active = executor_worker.get("active") is True
+    scheduler_heartbeat = _mapping(raw_autonomy.get("scheduler_heartbeat"))
+    watchdog_fresh = scheduler_heartbeat.get("fresh") is True
     latest_phase = _label(latest_receipt.get("phase"), "NOT RECORDED")
     latest_phase_status = _label(
         latest_receipt.get("status"), "NOT RECORDED"
@@ -404,6 +406,32 @@ def project_compact_status(
             last_verified=refresh.get("observed_at_utc"),
             age_seconds=_age_seconds(refresh.get("observed_at_utc"), now),
             reason_code=latest_reason,
+        )
+
+    if (
+        not worker_active
+        and state == "READ_ONLY_PREFLIGHT"
+        and control_plane == "ACTIVE"
+        and watchdog_fresh
+    ):
+        return _status(
+            GREEN,
+            "READY FOR PREMARKET",
+            "The watchdog is healthy and the scheduled premarket check is pending.",
+            activity="Scheduler ready; session worker starts on schedule",
+            data="Live session data is not required before the session",
+            broker=broker,
+            trade_status="No strategy order expected before the session",
+            last_verified=(
+                scheduler_heartbeat.get("observed_at_utc")
+                or refresh.get("observed_at_utc")
+            ),
+            age_seconds=_age_seconds(
+                scheduler_heartbeat.get("observed_at_utc")
+                or refresh.get("observed_at_utc"),
+                now,
+            ),
+            reason_code="PRESESSION_PREFLIGHT_READY",
         )
 
     expected_session = now.astimezone(_NEW_YORK).date().isoformat()
