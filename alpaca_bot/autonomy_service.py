@@ -109,7 +109,7 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX}*.json"
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX = (
-    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r4-"
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-"
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}*.json"
@@ -627,16 +627,16 @@ def _verify_dynamic_cohort_capture_source_successor(
     claimed = str(integrity.get("content_sha256", ""))
     if (
         document.get("schema_version")
-        != "basic-iex-cohort-cutoff-capture-source-amendment-v4"
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v5"
         or document.get("manifest_id")
         != (
             "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
-            "amendment-20260805-r4"
+            "amendment-20260805-r5"
         )
         or document.get("status")
         != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
         or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_RUNTIME_GIT_BOUNDARY_RESTORATION"
+        != "HUMAN_AUTHORIZED_DASHBOARD_SINGLE_INSTANCE_RECOVERY"
         or integrity.get("algorithm") != "sha256"
         or integrity.get("scope")
         != "canonical_json_excluding_top_level_integrity"

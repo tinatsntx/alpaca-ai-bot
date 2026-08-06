@@ -107,6 +107,14 @@ class WindowsAutonomyContractTests(unittest.TestCase):
         self.assertIn("127.0.0.1", text)
         self.assertIn("alpaca_bot.live_dashboard", text)
         self.assertIn("-WindowStyle Hidden", text)
+        self.assertIn("/api/health", text)
+        self.assertIn("AAB4_DASHBOARD_HEALTH_V1", text)
+        self.assertIn("approvals_route", text)
+        self.assertIn("controls_enabled -eq $false", text)
+        self.assertIn("read_only -eq $true", text)
+        self.assertIn("netstat -ano -p TCP", text)
+        self.assertIn("refusing to start a duplicate", text)
+        self.assertNotIn('Invoke-WebRequest -Uri "http://127.0.0.1:8765/"', text)
         self.assertNotIn("0.0.0.0", text)
 
     def test_manual_start_opens_or_restores_read_only_status_monitor(self) -> None:

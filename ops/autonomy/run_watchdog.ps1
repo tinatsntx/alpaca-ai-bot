@@ -15,14 +15,27 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+$dashboardHealthUri = "http://127.0.0.1:8765/api/health"
 $dashboardHealthy = $false
 try {
-    $response = Invoke-WebRequest -Uri "http://127.0.0.1:8765/" -UseBasicParsing -TimeoutSec 2
-    $dashboardHealthy = $response.StatusCode -eq 200
+    $health = Invoke-RestMethod -Uri $dashboardHealthUri -TimeoutSec 2
+    $dashboardHealthy = (
+        $health.status -eq "ok" -and
+        $health.protocol -eq "AAB4_DASHBOARD_HEALTH_V1" -and
+        $health.approvals_route -eq $true -and
+        $health.controls_enabled -eq $false -and
+        $health.read_only -eq $true
+    )
 } catch {
     $dashboardHealthy = $false
 }
 if (-not $dashboardHealthy) {
+    $occupied = @(netstat -ano -p TCP | Select-String `
+        '^\s*TCP\s+127\.0\.0\.1:8765\s+\S+\s+LISTENING\s+\d+\s*$')
+    if ($occupied.Count -gt 0) {
+        Write-Error "Dashboard port 8765 is occupied by an untrusted or stale listener; refusing to start a duplicate."
+        exit 1
+    }
     $stdout = Join-Path $logRoot "dashboard-stdout.log"
     $stderr = Join-Path $logRoot "dashboard-stderr.log"
     foreach ($path in @($stdout, $stderr)) {
@@ -43,5 +56,26 @@ if (-not $dashboardHealthy) {
     )
     Start-Process -FilePath $python -ArgumentList $dashboardArguments -WorkingDirectory $repoRoot `
         -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr | Out-Null
+
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 250
+        try {
+            $health = Invoke-RestMethod -Uri $dashboardHealthUri -TimeoutSec 2
+            $dashboardHealthy = (
+                $health.status -eq "ok" -and
+                $health.protocol -eq "AAB4_DASHBOARD_HEALTH_V1" -and
+                $health.approvals_route -eq $true -and
+                $health.controls_enabled -eq $false -and
+                $health.read_only -eq $true
+            )
+        } catch {
+            $dashboardHealthy = $false
+        }
+    } while (-not $dashboardHealthy -and [DateTimeOffset]::UtcNow -lt $deadline)
+    if (-not $dashboardHealthy) {
+        Write-Error "Dashboard did not publish the trusted read-only health contract within 15 seconds."
+        exit 1
+    }
 }
 exit 0

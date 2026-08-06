@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 from http import HTTPStatus
 from pathlib import Path
 import tempfile
@@ -117,6 +118,56 @@ class ApprovalsRouteTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_health_is_lightweight_versioned_and_read_only(self) -> None:
+        calls = 0
+
+        def load() -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            return {"sequence": calls}
+
+        state = DashboardState(snapshot={"sequence": 0}, snapshot_loader=load)
+        server, _, _ = build_server(
+            state,
+            port=0,
+            allow_controls=False,
+            approvals=self._backend(),
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{server.server_port}/api/health",
+                timeout=2,
+            ) as response:
+                payload = json.loads(response.read())
+                status = response.status
+            self.assertEqual(200, status)
+            self.assertEqual(
+                {
+                    "approvals_route": True,
+                    "controls_enabled": False,
+                    "protocol": "AAB4_DASHBOARD_HEALTH_V1",
+                    "read_only": True,
+                    "status": "ok",
+                },
+                payload,
+            )
+            self.assertEqual(0, calls)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    @unittest.skipUnless(os.name == "nt", "Windows exclusive bind contract")
+    def test_dashboard_port_cannot_be_shared_by_two_processes(self) -> None:
+        first, _, _ = build_server(DashboardState({}), port=0)
+        try:
+            with self.assertRaises(OSError):
+                build_server(DashboardState({}), port=first.server_port)
+        finally:
+            first.server_close()
 
     def _backend(self, exit_code: int = 0) -> DraftApprovalBackend:
         return DraftApprovalBackend(

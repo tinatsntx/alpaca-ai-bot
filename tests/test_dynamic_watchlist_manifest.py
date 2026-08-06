@@ -28,10 +28,10 @@ CAPTURE_SOURCE_AMENDMENT_CONTENT_SHA256 = (
     "92a290ffb582efe41e3319e829a1267ffd37c8163b9b2d3e0008af4464d48f4c"
 )
 CAPTURE_SOURCE_SUCCESSOR_BYTE_SHA256 = (
-    "e8912e89ad9f9687d5b6dc4d68cdc2cbf44de76b8dcbe619d0d9b8a6ec569ef5"
+    "a4b5e7b5541cb7d490e4c7e36d5aa9337bdcd7594c5090a283c00904d66e3eaf"
 )
 CAPTURE_SOURCE_SUCCESSOR_CONTENT_SHA256 = (
-    "a17f29324e9b3adeea33f2a6c9a12d8b41d3107697f7ec5c91cc35b07b4e6fa0"
+    "d51f1696c5d9b4ecf557a15639d5f13a7c5460aa3a41a01983c3db2073ccbfe1"
 )
 CAPTURE_MANIFEST = (
     ROOT
@@ -53,7 +53,7 @@ CAPTURE_SOURCE_SUCCESSOR = (
     / "artifacts"
     / "research"
     / (
-        "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r4-"
+        "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-"
         f"{CAPTURE_SOURCE_SUCCESSOR_BYTE_SHA256}.json"
     )
 )

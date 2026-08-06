@@ -30,7 +30,7 @@ select = ["E4", "E7", "E9", "F", "PLE"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
-# Amendment 20260805-r4 restores the installed dashboard's no-Git boundary.
+# Amendment 20260805-r5 adds exclusive dashboard binding and capability health.
 # Ratchet only modules that pass independently. Add a module after its direct
 # check is clean; retain failures outside this list until they are corrected.
 include = [

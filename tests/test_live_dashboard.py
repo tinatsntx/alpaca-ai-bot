@@ -68,6 +68,7 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertIsNotNone(build.call_args.kwargs["approvals"])
         startup = emit.call_args.args[0]
         self.assertIn('"controls_enabled":false', startup)
+        self.assertIn('"health_protocol":"AAB4_DASHBOARD_HEALTH_V1"', startup)
         self.assertIn('"status":"SERVING_LIVE_DRAFT_QUEUE_READ_ONLY"', startup)
         fake_server.serve_forever.assert_called_once_with(poll_interval=0.25)
         fake_server.server_close.assert_called_once_with()

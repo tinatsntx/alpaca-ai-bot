@@ -853,6 +853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dumps(
             {
                 "status": "SERVING_LIVE_DRAFT_QUEUE_READ_ONLY",
+                "health_protocol": "AAB4_DASHBOARD_HEALTH_V1",
                 "url": f"http://{host}:{port}/",
                 "loopback_only": True,
                 "order_entry": False,

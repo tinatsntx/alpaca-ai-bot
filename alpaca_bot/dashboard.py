@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,6 +29,27 @@ from .draft_approvals import (
     DraftApprovalError,
     QueueEntry,
 )
+
+
+_DASHBOARD_HEALTH_PROTOCOL = "AAB4_DASHBOARD_HEALTH_V1"
+_WINDOWS_SOL_SOCKET = 0xFFFF
+_WINDOWS_SO_EXCLUSIVEADDRUSE = -5
+
+
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    """Prevent multiple dashboard processes from sharing one Windows port."""
+
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(
+                _WINDOWS_SOL_SOCKET,
+                _WINDOWS_SO_EXCLUSIVEADDRUSE,
+                1,
+            )
+        super().server_bind()
 
 
 _SENSITIVE_PARTS = ("secret", "token", "credential", "api_key", "account_id")
@@ -1840,7 +1862,7 @@ def build_server(
     csrf = csrf_token or secrets.token_urlsafe(32)
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "AAB4Dashboard/2"
+        server_version = "AAB4Dashboard/3"
 
         def log_message(self, format: str, *args: object) -> None:
             # Avoid request headers, tokens, and untrusted content in logs.
@@ -1863,6 +1885,18 @@ def build_server(
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
+            if path == "/api/health":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "approvals_route": approvals is not None,
+                        "controls_enabled": bool(allow_controls),
+                        "protocol": _DASHBOARD_HEALTH_PROTOCOL,
+                        "read_only": not allow_controls,
+                        "status": "ok",
+                    },
+                )
+                return
             if path == "/api/status":
                 self._send_json(HTTPStatus.OK, state.sanitized())
                 return
@@ -1983,4 +2017,4 @@ def build_server(
                 on_kill()
             self._send_json(HTTPStatus.OK, {"status": "kill_switch_engaged"})
 
-    return ThreadingHTTPServer((bind_host, port), Handler), auth, csrf
+    return _ExclusiveThreadingHTTPServer((bind_host, port), Handler), auth, csrf

@@ -853,7 +853,7 @@ class AutonomyServiceTests(unittest.TestCase):
             result["source_amendment_content_sha256"],
         )
         self.assertEqual(
-            "a17f29324e9b3adeea33f2a6c9a12d8b41d3107697f7ec5c91cc35b07b4e6fa0",
+            "d51f1696c5d9b4ecf557a15639d5f13a7c5460aa3a41a01983c3db2073ccbfe1",
             result["source_successor_content_sha256"],
         )
         self.assertFalse(result["credentials_read"])
