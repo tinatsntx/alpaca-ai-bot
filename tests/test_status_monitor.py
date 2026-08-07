@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import inspect
 import unittest
 
 from alpaca_bot.status_monitor import (
@@ -9,12 +10,45 @@ from alpaca_bot.status_monitor import (
     GREEN,
     RED,
     CompactStatus,
+    _StatusWindow,
+    _window_size,
     project_compact_status,
     refresh_failure_status,
 )
 
 
 NOW = datetime(2026, 7, 23, 17, 30, tzinfo=timezone.utc)
+
+
+def official_clock(
+    phase: str, *, session_date: str = "2026-07-23"
+) -> dict[str, object]:
+    if phase == "OFFICIAL_CLOSURE":
+        return {
+            "status": phase,
+            "official_calendar_loaded": True,
+            "session_date": session_date,
+            "session_open_utc": None,
+            "session_close_utc": None,
+        }
+    if phase == "PRE_MARKET":
+        opened = NOW + timedelta(hours=1)
+        closed = NOW + timedelta(hours=7, minutes=30)
+    elif phase == "OPEN":
+        opened = NOW - timedelta(hours=4)
+        closed = NOW + timedelta(hours=2, minutes=30)
+    elif phase == "AFTER_HOURS":
+        opened = NOW - timedelta(hours=8)
+        closed = NOW - timedelta(hours=1)
+    else:
+        raise ValueError("unsupported test clock phase")
+    return {
+        "status": phase,
+        "official_calendar_loaded": True,
+        "session_date": session_date,
+        "session_open_utc": opened.isoformat(),
+        "session_close_utc": closed.isoformat(),
+    }
 
 
 def payload(
@@ -35,9 +69,13 @@ def payload(
     session_reason_codes: tuple[str, ...] = (),
     session_display: str = "NOT_RUN",
     symbols_remaining: int | None = None,
+    market_clock: dict[str, object] | None = None,
+    session_phase_status: str | None = None,
+    session_phase_reason: str = "SESSION_ENGINE_FAILED_CLOSED",
+    session_phase_age_seconds: int = 5,
 ) -> dict[str, object]:
     observed = NOW - timedelta(seconds=age_seconds)
-    return {
+    document: dict[str, object] = {
         "dashboard_refresh": {
             "status": "LIVE_LOCAL_SNAPSHOT",
             "observed_at_utc": observed.isoformat(),
@@ -69,6 +107,21 @@ def payload(
                     "observed_at_utc": observed.isoformat(),
                     "durable_lifecycle_proven": durable_lifecycle_proven,
                 },
+                "latest_receipts_by_phase": (
+                    {}
+                    if session_phase_status is None
+                    else {
+                        "session": {
+                            "phase": "session",
+                            "status": session_phase_status,
+                            "reason_code": session_phase_reason,
+                            "observed_at_utc": (
+                                NOW
+                                - timedelta(seconds=session_phase_age_seconds)
+                            ).isoformat(),
+                        }
+                    }
+                ),
             },
             "task_installation": {
                 "status": "INSTALLED",
@@ -117,6 +170,9 @@ def payload(
             },
         },
     }
+    if market_clock is not None:
+        document["market_clock"] = market_clock
+    return document
 
 
 class StatusProjectionTests(unittest.TestCase):
@@ -246,7 +302,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual(RED, status.lamp)
         self.assertEqual("AUTONOMOUS_RUNTIME_NOT_READY", status.reason_code)
 
-    def test_read_only_preflight_with_fresh_watchdog_is_green_ready(self) -> None:
+    def test_read_only_preflight_without_official_phase_is_amber(self) -> None:
         status = project_compact_status(
             payload(
                 canary="NOT_ACTIVE",
@@ -260,12 +316,176 @@ class StatusProjectionTests(unittest.TestCase):
             now_utc=NOW,
         )
 
-        self.assertEqual(GREEN, status.lamp)
-        self.assertEqual("READY FOR PREMARKET", status.headline)
-        self.assertEqual("PRESESSION_PREFLIGHT_READY", status.reason_code)
+        self.assertEqual(AMBER, status.lamp)
+        self.assertEqual("SCHEDULER READY", status.headline)
+        self.assertEqual("OFFICIAL_SESSION_PHASE_UNVERIFIED", status.reason_code)
         self.assertEqual(
-            "No strategy order expected before the session", status.trade_status
+            "No strategy order expected until the session phase is proven",
+            status.trade_status,
         )
+
+    def test_read_only_preflight_with_official_premarket_is_green(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="DUE_WORK_NOT_READY",
+                market_clock=official_clock("PRE_MARKET"),
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("READY FOR MARKET OPEN", status.headline)
+        self.assertEqual("PRESESSION_PREFLIGHT_READY", status.reason_code)
+
+    def test_read_only_preflight_during_official_open_is_red(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="DUE_WORK_NOT_READY",
+                market_clock=official_clock("OPEN"),
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("SESSION WORKER INACTIVE", status.headline)
+        self.assertEqual("OPEN_SESSION_WORKER_INACTIVE", status.reason_code)
+
+    def test_current_day_session_failure_is_not_masked_by_watchdog(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="WINDOWS_RUNTIME_FAULT_CLEARED",
+                session_phase_status="BLOCKED_SAFE",
+                session_phase_reason=(
+                    "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_"
+                    "ACQUIRED_MARKETDATAADAPTERERROR"
+                ),
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual(
+            "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_"
+            "ACQUIRED_MARKETDATAADAPTERERROR",
+            status.reason_code,
+        )
+
+    def test_prior_day_session_failure_does_not_poison_premarket(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="DUE_WORK_NOT_READY",
+                market_clock=official_clock("PRE_MARKET"),
+                session_phase_status="BLOCKED_SAFE",
+                session_phase_age_seconds=86_400,
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("READY FOR MARKET OPEN", status.headline)
+
+    def test_stale_embedded_watchdog_fresh_flag_is_not_green(self) -> None:
+        status = project_compact_status(
+            payload(
+                age_seconds=901,
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="DUE_WORK_NOT_READY",
+                market_clock=official_clock("PRE_MARKET"),
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("AUTONOMOUS_RUNTIME_NOT_READY", status.reason_code)
+
+    def test_stale_official_clock_cannot_claim_premarket(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="DUE_WORK_NOT_READY",
+                market_clock=official_clock(
+                    "PRE_MARKET", session_date="2026-07-22"
+                ),
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(AMBER, status.lamp)
+        self.assertEqual("OFFICIAL_SESSION_PHASE_UNVERIFIED", status.reason_code)
+
+    def test_open_session_idle_reason_cannot_claim_market_closed(self) -> None:
+        for reason in ("NO_QUALIFYING_CANDIDATE", "WAITING_FOR_OPEN"):
+            with self.subTest(reason=reason):
+                status = project_compact_status(
+                    payload(
+                        canary="NOT_ACTIVE",
+                        full_autonomy="NOT_PROVEN",
+                        state="READ_ONLY_PREFLIGHT",
+                        worker_active=False,
+                        latest_phase="watchdog",
+                        latest_phase_status="DUE_WORK_PENDING",
+                        latest_reason=reason,
+                        market_clock=official_clock("OPEN"),
+                    ),
+                    now_utc=NOW,
+                )
+
+                self.assertEqual(RED, status.lamp)
+                self.assertEqual("OPEN_SESSION_WORKER_INACTIVE", status.reason_code)
+
+    def test_same_day_session_failure_remains_visible_after_close(self) -> None:
+        status = project_compact_status(
+            payload(
+                canary="NOT_ACTIVE",
+                full_autonomy="NOT_PROVEN",
+                state="READ_ONLY_PREFLIGHT",
+                worker_active=False,
+                latest_phase="watchdog",
+                latest_phase_status="DUE_WORK_PENDING",
+                latest_reason="OFFICIAL_SESSION_CLOSED",
+                session_phase_status="BLOCKED_SAFE",
+                market_clock=official_clock("AFTER_HOURS"),
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("SESSION_ENGINE_FAILED_CLOSED", status.reason_code)
 
     def test_no_new_entries_with_zero_orders_is_red(self) -> None:
         status = project_compact_status(
@@ -309,6 +529,7 @@ class StatusProjectionTests(unittest.TestCase):
                 latest_reason="OFFICIAL_SESSION_CLOSED",
                 latest_phase_status="BLOCKED_SAFE",
                 worker_active=False,
+                market_clock=official_clock("OFFICIAL_CLOSURE"),
             ),
             now_utc=NOW,
         )
@@ -616,6 +837,62 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertIn('[Environment]::GetFolderPath("Startup")', script)
         self.assertIn("--start-minimized", script)
         self.assertNotIn(".env", script)
+
+    def test_monitor_grows_to_keep_wrapped_controls_visible(self) -> None:
+        class FakeRoot:
+            def __init__(self) -> None:
+                self.minimum: tuple[int, int] | None = None
+                self.geometry_value: str | None = None
+
+            def update_idletasks(self) -> None:
+                return None
+
+            def winfo_reqwidth(self) -> int:
+                return 428
+
+            def winfo_reqheight(self) -> int:
+                return 486
+
+            def winfo_width(self) -> int:
+                return 430
+
+            def winfo_height(self) -> int:
+                return 390
+
+            def winfo_screenwidth(self) -> int:
+                return 1920
+
+            def winfo_screenheight(self) -> int:
+                return 1080
+
+            def minsize(self, width: int, height: int) -> None:
+                self.minimum = (width, height)
+
+            def geometry(self, value: str) -> None:
+                self.geometry_value = value
+
+        root = FakeRoot()
+        window = object.__new__(_StatusWindow)
+        window.root = root  # type: ignore[assignment]
+        window._fit_window_to_contents()
+
+        self.assertEqual((430, 390), root.minimum)
+        self.assertEqual("430x486", root.geometry_value)
+        self.assertEqual(
+            (430, 486), _window_size(428, 486, 430, 390, 1920, 1080)
+        )
+        self.assertEqual(
+            (1880, 1000), _window_size(3000, 3000, 430, 390, 1920, 1080)
+        )
+
+        constructor = inspect.getsource(_StatusWindow.__init__)
+        self.assertLess(
+            constructor.index("\n        buttons = tk.Frame"),
+            constructor.index("\n        top = tk.Frame"),
+        )
+        self.assertIn('buttons.pack(side="bottom"', constructor)
+        for label in ("Refresh now", "Detailed dashboard", "Exit monitor"):
+            self.assertIn(label, constructor)
 
 
 if __name__ == "__main__":

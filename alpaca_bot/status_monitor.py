@@ -47,6 +47,10 @@ _HEALTHY_IDLE_REASONS = {
     "NO_QUALIFYING_BREAKOUT",
     "NO_QUALIFYING_CANDIDATE",
 }
+_OFFICIAL_CLOSED_REASONS = {
+    "OFFICIAL_CLOSURE",
+    "OFFICIAL_SESSION_CLOSED",
+}
 _HEALTHY_COMPLETED_SESSION_REASONS = {
     "OWNER_SCOPED_LIFECYCLE_COMPLETE",
 }
@@ -77,6 +81,16 @@ _BLOCKED_PHASE_STATUSES = {
     "FAILED",
     "SAFE_DISABLED",
 }
+_WATCHDOG_FRESHNESS_SECONDS = 15 * 60
+_OFFICIAL_PREMARKET_STATES = frozenset({"PRE_MARKET", "PREMARKET"})
+_OFFICIAL_OPEN_STATES = frozenset({"OPEN"})
+_OFFICIAL_CLOSED_STATES = frozenset(
+    {"AFTER_HOURS", "CLOSED", "OFFICIAL_CLOSURE", "OFFICIAL_SESSION_CLOSED"}
+)
+_MINIMUM_WINDOW_WIDTH = 430
+_MINIMUM_WINDOW_HEIGHT = 390
+_SCREEN_WIDTH_MARGIN = 40
+_SCREEN_HEIGHT_MARGIN = 80
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -111,6 +125,69 @@ def _count(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def _same_new_york_date(value: object, now_utc: datetime) -> bool:
+    parsed = _parse_timestamp(value)
+    return bool(
+        parsed is not None
+        and parsed.astimezone(_NEW_YORK).date()
+        == now_utc.astimezone(_NEW_YORK).date()
+    )
+
+
+def _official_session_phase(
+    payload: Mapping[str, object], now_utc: datetime
+) -> str:
+    """Derive phase only from a current official-calendar clock artifact."""
+
+    clock = _mapping(payload.get("market_clock"))
+    expected_session = now_utc.astimezone(_NEW_YORK).date().isoformat()
+    if (
+        clock.get("official_calendar_loaded") is not True
+        or clock.get("session_date") != expected_session
+    ):
+        return "UNKNOWN"
+    status = _label(clock.get("status"), "UNKNOWN")
+    if status == "OFFICIAL_CLOSURE":
+        return "CLOSED"
+    opened = _parse_timestamp(clock.get("session_open_utc"))
+    closed = _parse_timestamp(clock.get("session_close_utc"))
+    if opened is None or closed is None or closed <= opened:
+        return "UNKNOWN"
+    if now_utc < opened:
+        return "PRE_MARKET"
+    if now_utc < closed:
+        return "OPEN"
+    return "CLOSED"
+
+
+def _window_size(
+    requested_width: int,
+    requested_height: int,
+    current_width: int,
+    current_height: int,
+    screen_width: int,
+    screen_height: int,
+) -> tuple[int, int]:
+    """Return a non-shrinking content size bounded to the visible screen."""
+
+    maximum_width = max(
+        _MINIMUM_WINDOW_WIDTH, screen_width - _SCREEN_WIDTH_MARGIN
+    )
+    maximum_height = max(
+        _MINIMUM_WINDOW_HEIGHT, screen_height - _SCREEN_HEIGHT_MARGIN
+    )
+    return (
+        min(
+            max(_MINIMUM_WINDOW_WIDTH, requested_width, current_width),
+            maximum_width,
+        ),
+        min(
+            max(_MINIMUM_WINDOW_HEIGHT, requested_height, current_height),
+            maximum_height,
+        ),
+    )
 
 
 def _task_contract_valid(raw_autonomy: Mapping[str, object]) -> bool:
@@ -201,6 +278,12 @@ def project_compact_status(
     executor_worker = _mapping(raw_autonomy.get("scheduler_executor_worker"))
     phase_work = _mapping(raw_autonomy.get("phase_work"))
     latest_receipt = _mapping(phase_work.get("latest_receipt"))
+    latest_receipts_by_phase = _mapping(
+        phase_work.get("latest_receipts_by_phase")
+    )
+    latest_session_receipt = _mapping(
+        latest_receipts_by_phase.get("session")
+    )
     market = _mapping(view.get("market"))
     reconciliation = _mapping(view.get("reconciliation"))
     session_resilience = _mapping(payload.get("session_resilience"))
@@ -229,7 +312,13 @@ def project_compact_status(
     freshness = _label(market.get("freshness_status"), "UNKNOWN")
     worker_active = executor_worker.get("active") is True
     scheduler_heartbeat = _mapping(raw_autonomy.get("scheduler_heartbeat"))
-    watchdog_fresh = scheduler_heartbeat.get("fresh") is True
+    scheduler_heartbeat_at = scheduler_heartbeat.get("observed_at_utc")
+    scheduler_heartbeat_age = _age_seconds(scheduler_heartbeat_at, now)
+    watchdog_fresh = bool(
+        scheduler_heartbeat.get("fresh") is True
+        and scheduler_heartbeat_age is not None
+        and scheduler_heartbeat_age <= _WATCHDOG_FRESHNESS_SECONDS
+    )
     latest_phase = _label(latest_receipt.get("phase"), "NOT RECORDED")
     latest_phase_status = _label(
         latest_receipt.get("status"), "NOT RECORDED"
@@ -240,6 +329,7 @@ def project_compact_status(
     reconciliation_status = _label(
         reconciliation.get("status"), "NOT VERIFIED"
     )
+    official_session_phase = _official_session_phase(payload, now)
 
     hard_failures: list[str] = []
     if refresh.get("status") != "LIVE_LOCAL_SNAPSHOT":
@@ -282,6 +372,33 @@ def project_compact_status(
         and full_autonomy in _ACTIVE_AUTONOMY_STATES
         and control_plane == "ACTIVE"
     )
+    session_receipt_status = _label(
+        latest_session_receipt.get("status"), "NOT RECORDED"
+    )
+    session_receipt_reason = _label(
+        latest_session_receipt.get("reason_code"), "SESSION_ATTEMPT_FAILED"
+    )
+    if (
+        not worker_active
+        and session_receipt_status in _BLOCKED_PHASE_STATUSES
+        and session_receipt_reason not in _HEALTHY_IDLE_REASONS
+        and _same_new_york_date(
+            latest_session_receipt.get("observed_at_utc"), now
+        )
+    ):
+        session_observed_at = latest_session_receipt.get("observed_at_utc")
+        return _status(
+            RED,
+            "STOPPED SAFELY",
+            "Today's trusted session attempt stopped and the worker is no longer active.",
+            activity="Autonomous session worker is inactive",
+            data=feed_status.replace("_", " ").title(),
+            broker=broker,
+            trade_status="No new strategy order expected",
+            last_verified=session_observed_at or observed_at,
+            age_seconds=_age_seconds(session_observed_at or observed_at, now),
+            reason_code=session_receipt_reason,
+        )
     if (
         not worker_active
         and latest_phase in _SESSION_PHASES
@@ -437,7 +554,11 @@ def project_compact_status(
             reason_code="DECISION_DATA_NOT_VERIFIED",
         )
 
-    if control_plane == "ACTIVE" and latest_reason in _HEALTHY_IDLE_REASONS:
+    if (
+        control_plane == "ACTIVE"
+        and latest_reason in _OFFICIAL_CLOSED_REASONS
+        and official_session_phase == "CLOSED"
+    ):
         return _status(
             GREEN,
             "READY",
@@ -457,24 +578,56 @@ def project_compact_status(
         and control_plane == "ACTIVE"
         and watchdog_fresh
     ):
+        if official_session_phase in _OFFICIAL_OPEN_STATES:
+            return _status(
+                RED,
+                "SESSION WORKER INACTIVE",
+                "The official market session is open, but the session worker is not active.",
+                activity="Watchdog is healthy; session worker is inactive",
+                data=feed_status.replace("_", " ").title(),
+                broker=broker,
+                trade_status="No new strategy order expected until recovery",
+                last_verified=scheduler_heartbeat_at,
+                age_seconds=scheduler_heartbeat_age,
+                reason_code="OPEN_SESSION_WORKER_INACTIVE",
+            )
+        if official_session_phase in _OFFICIAL_CLOSED_STATES:
+            return _status(
+                GREEN,
+                "MARKET CLOSED",
+                "The watchdog is healthy and the next official session is pending.",
+                activity="Windows scheduler and watchdog are active",
+                data="Live session data is not expected while the market is closed",
+                broker=broker,
+                trade_status="No trade expected outside the official session",
+                last_verified=scheduler_heartbeat_at,
+                age_seconds=scheduler_heartbeat_age,
+                reason_code="OFFICIAL_SESSION_CLOSED_READY",
+            )
+        if official_session_phase in _OFFICIAL_PREMARKET_STATES:
+            return _status(
+                GREEN,
+                "READY FOR MARKET OPEN",
+                "The watchdog is healthy and the official regular session is pending.",
+                activity="Scheduler ready; session worker starts on schedule",
+                data="Live regular-session data is not required before the open",
+                broker=broker,
+                trade_status="No strategy order expected before the regular session",
+                last_verified=scheduler_heartbeat_at,
+                age_seconds=scheduler_heartbeat_age,
+                reason_code="PRESESSION_PREFLIGHT_READY",
+            )
         return _status(
-            GREEN,
-            "READY FOR PREMARKET",
-            "The watchdog is healthy and the scheduled premarket check is pending.",
-            activity="Scheduler ready; session worker starts on schedule",
-            data="Live session data is not required before the session",
+            AMBER,
+            "SCHEDULER READY",
+            "The watchdog is healthy, but the official session phase is not currently proven.",
+            activity="Scheduler is ready; session worker is inactive",
+            data=feed_status.replace("_", " ").title(),
             broker=broker,
-            trade_status="No strategy order expected before the session",
-            last_verified=(
-                scheduler_heartbeat.get("observed_at_utc")
-                or refresh.get("observed_at_utc")
-            ),
-            age_seconds=_age_seconds(
-                scheduler_heartbeat.get("observed_at_utc")
-                or refresh.get("observed_at_utc"),
-                now,
-            ),
-            reason_code="PRESESSION_PREFLIGHT_READY",
+            trade_status="No strategy order expected until the session phase is proven",
+            last_verified=scheduler_heartbeat_at,
+            age_seconds=scheduler_heartbeat_age,
+            reason_code="OFFICIAL_SESSION_PHASE_UNVERIFIED",
         )
 
     expected_session = now.astimezone(_NEW_YORK).date().isoformat()
@@ -652,10 +805,37 @@ class _StatusWindow:
         root = tk.Tk()
         self.root = root
         root.title(WINDOW_TITLE)
-        root.geometry("430x390")
+        root.geometry(
+            f"{_MINIMUM_WINDOW_WIDTH}x{_MINIMUM_WINDOW_HEIGHT}"
+        )
         root.resizable(False, False)
         root.configure(bg="#101826")
         root.protocol("WM_DELETE_WINDOW", root.iconify)
+
+        buttons = tk.Frame(root, bg="#101826", pady=12)
+        buttons.pack(side="bottom", fill="x", padx=18)
+        self._button_frame = buttons
+        self._buttons: dict[str, object] = {}
+        for text, command in (
+            ("Refresh now", self.refresh),
+            ("Detailed dashboard", self.open_details),
+            ("Exit monitor", self.close),
+        ):
+            button = tk.Button(
+                buttons,
+                text=text,
+                command=command,
+                bg="#263753",
+                fg="#edf3ff",
+                activebackground="#345078",
+                activeforeground="#ffffff",
+                relief="flat",
+                font=("Segoe UI", 9),
+                padx=10,
+                pady=5,
+            )
+            button.pack(side="left", padx=(0, 8))
+            self._buttons[text] = button
 
         top = tk.Frame(root, bg="#101826", padx=18, pady=16)
         top.pack(fill="x")
@@ -736,26 +916,7 @@ class _StatusWindow:
             font=("Segoe UI", 8),
         ).pack()
 
-        buttons = tk.Frame(root, bg="#101826", pady=12)
-        buttons.pack(fill="x", padx=18)
-        for text, command in (
-            ("Refresh now", self.refresh),
-            ("Detailed dashboard", self.open_details),
-            ("Exit monitor", self.close),
-        ):
-            tk.Button(
-                buttons,
-                text=text,
-                command=command,
-                bg="#263753",
-                fg="#edf3ff",
-                activebackground="#345078",
-                activeforeground="#ffffff",
-                relief="flat",
-                font=("Segoe UI", 9),
-                padx=10,
-                pady=5,
-            ).pack(side="left", padx=(0, 8))
+        self._fit_window_to_contents()
 
         worker = threading.Thread(
             target=self._worker, name="alpaca-status-refresh", daemon=True
@@ -815,6 +976,22 @@ class _StatusWindow:
         icon.put(color, to=(0, 0, 32, 32))
         self.root.iconphoto(True, icon)
         self._icon = icon
+        self._fit_window_to_contents()
+
+    def _fit_window_to_contents(self) -> None:
+        """Grow the fixed monitor so wrapped text cannot hide its controls."""
+
+        self.root.update_idletasks()
+        width, height = _window_size(
+            self.root.winfo_reqwidth(),
+            self.root.winfo_reqheight(),
+            self.root.winfo_width(),
+            self.root.winfo_height(),
+            self.root.winfo_screenwidth(),
+            self.root.winfo_screenheight(),
+        )
+        self.root.minsize(_MINIMUM_WINDOW_WIDTH, _MINIMUM_WINDOW_HEIGHT)
+        self.root.geometry(f"{width}x{height}")
 
     def refresh(self) -> None:
         self._refresh_now.set()
