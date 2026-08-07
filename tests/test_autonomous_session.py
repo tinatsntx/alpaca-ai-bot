@@ -29,7 +29,7 @@ from alpaca_bot.autonomy import (
     AutonomyState,
 )
 from alpaca_bot.autonomy_runtime import ProductionCanaryStack
-from alpaca_bot.broker import FakeBroker
+from alpaca_bot.broker import BrokerError, FakeBroker
 from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
 from alpaca_bot.data import Feed, MarketBar, MarketQuote
 from alpaca_bot.domain import (
@@ -954,7 +954,10 @@ class AutonomousSessionTests(unittest.TestCase):
         self.risk_snapshots.fail_decision = True
         result = self.engine().run(max_iterations=1)
         self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
-        self.assertIn("PERCENTAGE_RISK_INPUTS_UNAVAILABLE", result.reason_codes)
+        self.assertIn(
+            "SESSION_ENGINE_EXCEPTION_RISK_SNAPSHOT_RuntimeError",
+            result.reason_codes,
+        )
         self.assertEqual(1, self.risk_snapshots.decision_calls)
         self.assertEqual(1, self.factory.count)
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
@@ -981,11 +984,109 @@ class AutonomousSessionTests(unittest.TestCase):
         result = self.engine().run(max_iterations=1)
 
         self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
-        self.assertIn("PERCENTAGE_RISK_INPUTS_UNAVAILABLE", result.reason_codes)
+        self.assertIn(
+            "SESSION_ENGINE_EXCEPTION_RISK_SNAPSHOT_RuntimeError",
+            result.reason_codes,
+        )
         self.assertEqual([False], competing_acquisitions)
         self.assertEqual(1, self.factory.count)
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
         self.assertEqual([], self.broker.submission_history)
+
+    def test_transient_stack_factory_failure_retries_same_candidate(self) -> None:
+        attempts = 0
+        delegate = self.factory
+
+        def transient_factory(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise BrokerError("paper broker read failed")
+            return delegate(**kwargs)
+
+        engine = self.engine()
+        engine.stack_factory = transient_factory
+
+        result = engine.run(max_iterations=12)
+
+        self.assertEqual(SessionStatus.COMPLETE, result.status)
+        self.assertEqual(3, attempts)
+        self.assertEqual("SPY", result.selected_symbol)
+        evidence_root = self.root / "autonomy" / "session_evidence"
+        retry_documents = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in evidence_root.joinpath(
+                "candidate_infrastructure_retry"
+            ).rglob("*.json")
+        ]
+        self.assertEqual(2, len(retry_documents))
+        for document in retry_documents:
+            payload = document["payload"]
+            self.assertEqual("STACK_FACTORY", payload["failing_step"])
+            self.assertEqual("BrokerError", payload["exception_class"])
+            self.assertFalse(payload["exception_message_recorded"])
+            self.assertNotIn("paper broker read failed", json.dumps(document))
+        retry_receipts = [
+            json.loads(path.read_text(encoding="utf-8"))["payload"]
+            for path in evidence_root.joinpath("session_receipt").rglob("*.json")
+            if "INFRASTRUCTURE_RETRY_IN_PROGRESS"
+            in json.loads(path.read_text(encoding="utf-8"))["payload"][
+                "reason_codes"
+            ]
+        ]
+        self.assertEqual(2, len(retry_receipts))
+        self.assertTrue(
+            all("STACK_FACTORY" in receipt["reason_codes"] for receipt in retry_receipts)
+        )
+        self.assertTrue(
+            all("BrokerError" in receipt["reason_codes"] for receipt in retry_receipts)
+        )
+
+    def test_persistent_stack_failure_releases_symbol_without_controller_trip(
+        self,
+    ) -> None:
+        attempts = 0
+
+        def persistent_factory(**_kwargs):
+            nonlocal attempts
+            attempts += 1
+            raise ConnectionError("account-payload-must-never-be-recorded")
+
+        engine = self.engine()
+        engine.stack_factory = persistent_factory
+
+        result = engine.run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.SCANNING, result.status)
+        self.assertEqual(3, attempts)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(("SPY",), record.exhausted_symbols)
+        self.assertIsNone(record.selected_symbol)
+        self.assertNotIn("NO_NEW_ENTRIES", self.controller.status().state.value)
+        self.assertEqual([], self.broker.submission_history)
+        evidence_root = self.root / "autonomy" / "session_evidence"
+        release_path = next(
+            evidence_root.joinpath(
+                "candidate_opportunity_expiry_release"
+            ).rglob("*.json")
+        )
+        release = json.loads(release_path.read_text(encoding="utf-8"))
+        self.assertEqual("STACK_FACTORY", release["payload"]["failing_step"])
+        self.assertEqual("ConnectionError", release["payload"]["exception_class"])
+        self.assertNotIn("account-payload", json.dumps(release))
+        continuation_receipt = next(
+            json.loads(path.read_text(encoding="utf-8"))["payload"]
+            for path in evidence_root.joinpath("session_receipt").rglob("*.json")
+            if "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES"
+            in json.loads(path.read_text(encoding="utf-8"))["payload"][
+                "reason_codes"
+            ]
+        )
+        self.assertIn("STACK_FACTORY", continuation_receipt["reason_codes"])
+        self.assertIn("ConnectionError", continuation_receipt["reason_codes"])
+        self.assertEqual(3, continuation_receipt["symbols_remaining"])
 
     def test_three_percent_drawdown_without_candidate_enters_flat_recovery(
         self,
@@ -1037,22 +1138,52 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(0, self.factory.count)
         self.assertEqual([], self.broker.submission_history)
 
-    def test_risk_capture_after_expiry_is_no_trade_with_snapshot_evidence(self) -> None:
+    def test_risk_capture_after_expiry_exhausts_symbol_with_snapshot_evidence(
+        self,
+    ) -> None:
         self.risk_snapshots.decision_delay = timedelta(minutes=5)
-        result = self.engine().run(max_iterations=1)
-        self.assertEqual(SessionStatus.NO_TRADE, result.status)
-        self.assertIn(
-            "PERCENTAGE_RISK_CAPTURE_MISSED_CAUSAL_WINDOW", result.reason_codes
-        )
+        engine = self.engine()
+        result = engine.run(max_iterations=1)
+        self.assertEqual(SessionStatus.SCANNING, result.status)
         self.assertEqual(1, self.factory.count)
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
         self.assertEqual([], self.broker.submission_history)
+        record = engine.sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(("SPY",), record.exhausted_symbols)
+        self.assertIsNone(record.selected_symbol)
         snapshots = tuple(
             (self.root / "autonomy" / "session_evidence" / "risk_budget_snapshot").glob(
                 "*/*.json"
             )
         )
         self.assertEqual(2, len(snapshots))
+        release_path = next(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "candidate_opportunity_expiry_release"
+            ).glob("*/*.json")
+        )
+        release = json.loads(release_path.read_text(encoding="utf-8"))["payload"]
+        self.assertEqual(
+            "PERCENTAGE_RISK_CAPTURE_MISSED_CAUSAL_WINDOW",
+            release["reason_code"],
+        )
+        self.assertEqual("NONE", release["price_or_gate_retry_authority"])
+        self.assertEqual(
+            [],
+            list(
+                (
+                    self.root
+                    / "autonomy"
+                    / "session_evidence"
+                    / "candidate_infrastructure_retry"
+                ).glob("*/*.json")
+            ),
+        )
 
     def test_partial_fill_is_canceled_and_only_owned_quantity_exits(self) -> None:
         self.trade_updates.fill_mode = "partial"
@@ -2099,20 +2230,54 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(SessionStatus.NO_TRADE, result.status)
         self.assertEqual([], self.broker.submission_history)
 
-    def test_stale_and_missing_decision_data_expire_to_no_trade(self) -> None:
+    def test_stale_decision_data_expires_symbol_and_keeps_scanning(self) -> None:
         with self.subTest("stale"):
+            self.data.breakouts["QQQ"] = 30
             self.data.stale_quote = True
             self.clock.value = datetime(2026, 7, 21, 14, 5, 59, tzinfo=UTC)
             result = self.engine().run(max_iterations=3)
-            self.assertEqual(SessionStatus.NO_TRADE, result.status)
+            self.assertEqual(SessionStatus.SCANNING, result.status)
+            record = self.engine().sessions.get(SESSION_DATE)
+            self.assertIsNotNone(record)
+            assert record is not None
+            self.assertEqual(("SPY", "QQQ"), record.exhausted_symbols)
+            self.assertEqual(("IWM", "DIA"), record.remaining_symbols)
             self.assertEqual([], self.broker.submission_history)
+            self.assertEqual(
+                [],
+                list(
+                    (
+                        self.root
+                        / "autonomy"
+                        / "session_evidence"
+                        / "candidate_infrastructure_retry"
+                    ).glob("*/*.json")
+                ),
+            )
 
-    def test_missing_decision_data_expires_to_no_trade(self) -> None:
+    def test_missing_decision_data_expires_symbol_and_keeps_scanning(self) -> None:
+        self.data.breakouts["QQQ"] = 30
         self.data.missing_quote = True
         self.clock.value = datetime(2026, 7, 21, 14, 5, 59, tzinfo=UTC)
         result = self.engine().run(max_iterations=3)
-        self.assertEqual(SessionStatus.NO_TRADE, result.status)
+        self.assertEqual(SessionStatus.SCANNING, result.status)
+        record = self.engine().sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(("SPY", "QQQ"), record.exhausted_symbols)
+        self.assertEqual(("IWM", "DIA"), record.remaining_symbols)
         self.assertEqual([], self.broker.submission_history)
+        self.assertEqual(
+            [],
+            list(
+                (
+                    self.root
+                    / "autonomy"
+                    / "session_evidence"
+                    / "candidate_infrastructure_retry"
+                ).glob("*/*.json")
+            ),
+        )
 
     def test_gap_blocks_before_broker_stack(self) -> None:
         self.data.gap = True

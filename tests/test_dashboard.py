@@ -5,8 +5,18 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from alpaca_bot.dashboard import DashboardState, build_server, redact, validate_bind
+from alpaca_bot.autonomous_session import ImmutableSessionEvidence
+from alpaca_bot.dashboard import (
+    DashboardState,
+    build_server,
+    load_session_resilience_status,
+    redact,
+    render_dashboard,
+    validate_bind,
+)
 
 
 class DashboardTests(unittest.TestCase):
@@ -22,6 +32,117 @@ class DashboardTests(unittest.TestCase):
         for host in ("0.0.0.0", "::", "192.168.1.10"):
             with self.subTest(host=host), self.assertRaises(ValueError):
                 validate_bind(host)
+
+    def test_session_resilience_states_are_truthful_and_read_only(self) -> None:
+        cases = (
+            (
+                (
+                    "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                    "EXPIRED_SYMBOL_IWM",
+                ),
+                3,
+                "SCANNING — IWM opportunity expired, 3 symbols remaining",
+            ),
+            (
+                ("INFRASTRUCTURE_RETRY_IN_PROGRESS", "STACK_FACTORY"),
+                3,
+                "BLOCKED — infrastructure retry in progress",
+            ),
+            (
+                ("ALL_SYMBOLS_EXHAUSTED_NO_TRADE",),
+                0,
+                "SESSION COMPLETE — all symbols exhausted",
+            ),
+            (
+                ("NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",),
+                4,
+                "SESSION COMPLETE — entry cutoff reached",
+            ),
+        )
+        for reasons, remaining, expected in cases:
+            with self.subTest(expected=expected):
+                payload = DashboardState(
+                    {
+                        "session_resilience": {
+                            "reason_codes": reasons,
+                            "symbols_remaining": remaining,
+                        }
+                    }
+                ).sanitized()
+                autonomy = payload["operator_view"]["autonomy"]
+                self.assertEqual(expected, autonomy["session_display"])
+                self.assertEqual(remaining, autonomy["session_symbols_remaining"])
+                rendered = render_dashboard(payload).decode("utf-8")
+                self.assertIn(expected, rendered)
+                self.assertNotIn("Submit order", rendered)
+
+    def test_session_resilience_loader_verifies_content_addressed_receipt(self) -> None:
+        with TemporaryDirectory() as temporary:
+            state_root = Path(temporary)
+            evidence = ImmutableSessionEvidence(
+                state_root / "autonomy" / "session_evidence"
+            )
+            receipt_sha256 = evidence.append_receipt(
+                {
+                    "status": "SCANNING",
+                    "reason_codes": (
+                        "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                        "EXPIRED_SYMBOL_IWM",
+                        "SYMBOLS_REMAINING_3",
+                    ),
+                    "recorded_at_utc": "2026-08-06T14:01:07+00:00",
+                    "selected_symbol": None,
+                    "symbols_remaining": 3,
+                }
+            )
+            retry_receipt_sha256 = evidence.append_receipt(
+                {
+                    "status": "SCANNING",
+                    "reason_codes": (
+                        "INFRASTRUCTURE_RETRY_IN_PROGRESS",
+                        "STACK_FACTORY",
+                        "ConnectionError",
+                    ),
+                    "recorded_at_utc": "2026-08-06T14:01:07+00:00",
+                    "selected_symbol": "IWM",
+                    "symbols_remaining": 3,
+                }
+            )
+
+            loaded = load_session_resilience_status(state_root)
+
+            self.assertEqual(
+                (
+                    "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                    "EXPIRED_SYMBOL_IWM",
+                    "SYMBOLS_REMAINING_3",
+                ),
+                loaded["reason_codes"],
+            )
+            self.assertEqual(3, loaded["symbols_remaining"])
+            receipt_path = (
+                state_root
+                / "autonomy"
+                / "session_evidence"
+                / "session_receipt"
+                / receipt_sha256[:2]
+                / f"{receipt_sha256}.json"
+            )
+            receipt_path.write_bytes(receipt_path.read_bytes() + b" ")
+            fallback = load_session_resilience_status(state_root)
+            self.assertIn(
+                "INFRASTRUCTURE_RETRY_IN_PROGRESS", fallback["reason_codes"]
+            )
+            retry_receipt_path = (
+                state_root
+                / "autonomy"
+                / "session_evidence"
+                / "session_receipt"
+                / retry_receipt_sha256[:2]
+                / f"{retry_receipt_sha256}.json"
+            )
+            retry_receipt_path.write_bytes(retry_receipt_path.read_bytes() + b" ")
+            self.assertEqual({}, load_session_resilience_status(state_root))
 
     def test_brain_page_is_read_only_and_escapes_generated_wiki(self) -> None:
         state = DashboardState(

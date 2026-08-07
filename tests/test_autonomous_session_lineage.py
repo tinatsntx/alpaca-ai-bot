@@ -40,20 +40,16 @@ class CandidateLineageCoverageTests(unittest.TestCase):
         invalid_variants = (
             {"locked_symbols": ("SPY", "SPY")},
             {"locked_symbols": ("NVDA",)},
-            {"locked_symbols": ("SPY", "QQQ", "IWM")},
-            {"candidate_relock_used": 1},
             {"selected_symbol": "SPY"},
-            {"locked_symbols": ("SPY", "QQQ")},
-            {"candidate_relock_used": True},
-            {"locked_symbols": ("SPY",), "candidate_relock_used": True},
-            {"locked_symbols": ("SPY",), "last_candidate_release_sha256": "d" * 64},
+            {"selected_symbol": "SPY", "locked_symbols": ("SPY", "QQQ")},
+            {"last_candidate_release_sha256": "d" * 64},
             {"locked_symbols": ("SPY",), "last_candidate_lock_sha256": "bad"},
         )
         for overrides in invalid_variants:
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 SessionRecord(**base, **overrides)
 
-    def test_candidate_release_and_single_relock_are_durable(self) -> None:
+    def test_symbol_exhaustion_is_durable_across_all_four_locks(self) -> None:
         engine = self.harness.engine()
         calendar = self.harness.data.calendar(
             SESSION_DATE,
@@ -92,12 +88,12 @@ class CandidateLineageCoverageTests(unittest.TestCase):
             candidate_lock_sha256="d" * 64,
         )
         with self.assertRaisesRegex(ValueError, "release evidence hash"):
-            engine.sessions.release_candidate_for_data_expiry(
+            engine.sessions.release_candidate_for_symbol_expiry(
                 locked,
                 now_utc=FIRST_DECISION,
                 release_evidence_sha256="bad",
             )
-        released = engine.sessions.release_candidate_for_data_expiry(
+        released = engine.sessions.release_candidate_for_symbol_expiry(
             locked,
             now_utc=FIRST_DECISION + timedelta(minutes=5),
             release_evidence_sha256="e" * 64,
@@ -106,10 +102,11 @@ class CandidateLineageCoverageTests(unittest.TestCase):
         assert released is not None
         self.assertEqual("SCANNING", released.state)
         self.assertEqual(("SPY",), released.locked_symbols)
-        self.assertTrue(released.candidate_relock_used)
+        self.assertEqual(("SPY",), released.exhausted_symbols)
+        self.assertEqual(("QQQ", "IWM", "DIA"), released.remaining_symbols)
         self.assertEqual("e" * 64, released.last_candidate_release_sha256)
         self.assertIsNone(
-            engine.sessions.release_candidate_for_data_expiry(
+            engine.sessions.release_candidate_for_symbol_expiry(
                 released,
                 now_utc=FIRST_DECISION + timedelta(minutes=5),
                 release_evidence_sha256="f" * 64,
@@ -137,7 +134,35 @@ class CandidateLineageCoverageTests(unittest.TestCase):
         )
         self.assertEqual(("SPY", "QQQ"), relocked.locked_symbols)
         self.assertEqual("QQQ", relocked.selected_symbol)
-        self.assertTrue(relocked.candidate_relock_used)
+        self.assertEqual(("SPY",), relocked.exhausted_symbols)
+
+        current = relocked
+        for ordinal, symbol in enumerate(("IWM", "DIA"), start=2):
+            released = engine.sessions.release_candidate_for_symbol_expiry(
+                current,
+                now_utc=FIRST_DECISION + timedelta(minutes=6 + ordinal),
+                release_evidence_sha256=str(ordinal + 2) * 64,
+            )
+            self.assertIsNotNone(released)
+            assert released is not None
+            current = engine.sessions.lock_candidate(
+                released,
+                symbol=symbol,
+                signal_event_id=f"signal-{symbol.lower()}",
+                signal_created_at_utc=FIRST_DECISION
+                + timedelta(minutes=7 + ordinal),
+                now_utc=FIRST_DECISION + timedelta(minutes=7 + ordinal),
+                candidate_lock_sha256=str(ordinal + 4) * 64,
+            )
+        final_release = engine.sessions.release_candidate_for_symbol_expiry(
+            current,
+            now_utc=FIRST_DECISION + timedelta(minutes=12),
+            release_evidence_sha256="9" * 64,
+        )
+        self.assertIsNotNone(final_release)
+        assert final_release is not None
+        self.assertEqual(("SPY", "QQQ", "IWM", "DIA"), final_release.exhausted_symbols)
+        self.assertEqual((), final_release.remaining_symbols)
 
 
 if __name__ == "__main__":

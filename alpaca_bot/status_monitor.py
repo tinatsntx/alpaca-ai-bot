@@ -203,6 +203,19 @@ def project_compact_status(
     latest_receipt = _mapping(phase_work.get("latest_receipt"))
     market = _mapping(view.get("market"))
     reconciliation = _mapping(view.get("reconciliation"))
+    session_resilience = _mapping(payload.get("session_resilience"))
+    session_reason_values = session_resilience.get("reason_codes")
+    session_reasons = (
+        tuple(item for item in session_reason_values if isinstance(item, str))
+        if isinstance(session_reason_values, (list, tuple))
+        else ()
+    )
+    session_display_value = autonomy.get("session_display")
+    session_display = (
+        session_display_value
+        if isinstance(session_display_value, str)
+        else "SESSION STATUS NOT RECORDED"
+    )
 
     observed_at = market.get("observed_at_utc") or refresh.get("observed_at_utc")
     age = _age_seconds(observed_at, now)
@@ -344,6 +357,36 @@ def project_compact_status(
                 age_seconds=age,
                 reason_code="SESSION_ACTIVITY_STALE",
             )
+        if "INFRASTRUCTURE_RETRY_IN_PROGRESS" in session_reasons:
+            return _status(
+                AMBER,
+                session_display,
+                "A bounded infrastructure retry is using the original causal candidate.",
+                activity="Infrastructure retry in progress",
+                data=feed_status.replace("_", " ").title(),
+                broker=broker,
+                trade_status="No new symbol is selected during this retry",
+                last_verified=session_resilience.get("recorded_at_utc") or observed_at,
+                age_seconds=_age_seconds(
+                    session_resilience.get("recorded_at_utc") or observed_at, now
+                ),
+                reason_code="INFRASTRUCTURE_RETRY_IN_PROGRESS",
+            )
+        if "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES" in session_reasons:
+            return _status(
+                GREEN,
+                session_display,
+                "The expired symbol is exhausted; remaining frozen symbols are scanning.",
+                activity="Autonomous session worker is scanning",
+                data=feed_status.replace("_", " ").title(),
+                broker=broker,
+                trade_status="Waiting for a qualifying setup on an untried symbol",
+                last_verified=session_resilience.get("recorded_at_utc") or observed_at,
+                age_seconds=_age_seconds(
+                    session_resilience.get("recorded_at_utc") or observed_at, now
+                ),
+                reason_code="SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+            )
         trade_status = (
             "No qualifying setup yet"
             if canary == "RUNNING_AWAITING_CANDIDATE"
@@ -456,9 +499,15 @@ def project_compact_status(
         and reconciliation_flat
     )
     if completed_session_flat:
+        completed_headline = (
+            session_display
+            if "ALL_SYMBOLS_EXHAUSTED_NO_TRADE" in session_reasons
+            or "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF" in session_reasons
+            else "SESSION COMPLETE"
+        )
         return _status(
             GREEN,
-            "SESSION COMPLETE",
+            completed_headline,
             "Today's owner-scoped paper lifecycle completed and reconciled flat.",
             activity="Autonomous session worker completed normally",
             data="Live session data is no longer required",
@@ -495,9 +544,15 @@ def project_compact_status(
     )
     if terminal_record_flat:
         completed_trade = latest_phase_status == "TRUSTED_SESSION_COMPLETE"
+        terminal_headline = (
+            session_display
+            if "ALL_SYMBOLS_EXHAUSTED_NO_TRADE" in session_reasons
+            or "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF" in session_reasons
+            else "SESSION COMPLETE"
+        )
         return _status(
             GREEN,
-            "SESSION COMPLETE",
+            terminal_headline,
             "Today's terminal session record is preserved and reconciled flat.",
             activity="Watchdog is active; no further session work is due",
             data="Live session data is no longer required",

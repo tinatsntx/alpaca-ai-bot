@@ -9,7 +9,7 @@ The Phase 8 brain is durable operational memory under `runtime/brain/`. Machine 
 - `lessons/<sha256>.json` records compact lessons linked to the supporting failure identities and source evidence.
 - `wiki/Brain.md`, `Failures.md`, `Performance.md`, and `Lessons.md` are deterministic generated summaries.
 
-The initial program-history seed contains 15 failure-ledger entries, 8 lessons, and 2 deterministic-strategy performance entries: 25 content-addressed records in total. The failures cover the three-event exit wedge, zero-headroom sizing, all three recovery deadlocks, measured IEX bar gaps, quote-completability starvation, capture/evidence failures, and the twice-recurring ignored-amendment-artifact trap. Source links and SHA-256 values bind the Phase 7 specification and report used for the seed. Synthetic, reconstructed, and no-trade records make no edge claim.
+The initial program-history seed contains 18 failure-ledger entries, 8 lessons, and 2 deterministic-strategy performance entries: 28 content-addressed records in total. The failures cover the three-event exit wedge, zero-headroom sizing, all three recovery deadlocks, measured IEX bar gaps, quote-completability starvation, capture/evidence failures, the twice-recurring ignored-amendment-artifact trap, and the 2026-08-06 signed-candidate loss plus its symbol-terminalization and silent-exception defects. Source links and SHA-256 values bind the Phase 7 through Phase 9 specifications and reports used for the seed. Synthetic, reconstructed, no-trade, and incident-mechanics records make no edge claim.
 
 ## Mechanical hooks
 

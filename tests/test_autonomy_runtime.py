@@ -45,6 +45,8 @@ from alpaca_bot.autonomy_runtime import (
     PINNED_R11_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R12_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R12_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    PINNED_R13_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R13_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
@@ -60,6 +62,7 @@ from alpaca_bot.autonomy_runtime import (
     R10_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R11_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R12_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R13_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1550,6 +1553,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(R10_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R11_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R12_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R13_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
@@ -1565,6 +1569,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for key in (
                 "phase8_framework_bindings",
                 "phase8_stage2_framework_bindings",
+                "phase8_framework_successor_bindings",
             )
             for row in json.loads(
                 (self.repo / amendment_path).read_text(encoding="utf-8")
@@ -2647,14 +2652,20 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             },
             {row["path"] for row in document["replacements"]},
         )
-        successor_document = json.loads(
-            (self.repo / R11_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
-                encoding="utf-8"
+        successor_replacements = {}
+        for successor_path in (
+            R11_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            R12_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            R13_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            SOURCE_BINDING_AMENDMENT_MANIFEST,
+        ):
+            successor_document = json.loads(
+                (self.repo / successor_path).read_text(encoding="utf-8")
             )
-        )
-        successor_replacements = {
-            row["path"]: row for row in successor_document["replacements"]
-        }
+            for successor_row in successor_document["replacements"]:
+                successor_replacements.setdefault(
+                    successor_row["path"], successor_row
+                )
         for row in document["replacements"]:
             with self.subTest(path=row["path"]):
                 successor = successor_replacements.get(row["path"])
@@ -2779,7 +2790,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         row = document["replacements"][0]
         successor = json.loads(
-            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R13_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -2807,6 +2818,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for item in successor["phase8_stage2_framework_bindings"]
             if item["prior_length_bytes"] is not None
         }
+        r14_successor = json.loads(
+            (self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        for item in r14_successor["phase8_framework_successor_bindings"]:
+            if item["prior_length_bytes"] is not None:
+                successor_bindings.setdefault(item["path"], item)
         for binding in document["phase8_framework_bindings"]:
             if binding["path"] in successor_bindings:
                 successor_binding = successor_bindings[binding["path"]]
@@ -2822,7 +2841,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r13_source_binding_seals_grammar_operator_and_lf_predecessor(self) -> None:
-        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        path = self.repo / R13_SOURCE_BINDING_AMENDMENT_MANIFEST
         raw = path.read_bytes()
         self.assertNotIn(b"\r\n", raw)
         document = json.loads(raw)
@@ -2870,7 +2889,68 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(body).hexdigest(), binding["sha256"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
-    def test_r13_source_binding_rejects_resealed_tamper_and_broken_lineage(
+    def test_r14_source_binding_seals_session_resilience_and_lf_predecessor(
+        self,
+    ) -> None:
+        path = self.repo / SOURCE_BINDING_AMENDMENT_MANIFEST
+        raw = path.read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        document = json.loads(raw)
+        material = {key: value for key, value in document.items() if key != "integrity"}
+        self.assertEqual(
+            hashlib.sha256(
+                json.dumps(
+                    material,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+            document["integrity"]["content_sha256"],
+        )
+        predecessor = document["immutable_predecessor"]
+        self.assertEqual(R13_SOURCE_BINDING_AMENDMENT_MANIFEST, predecessor["path"])
+        self.assertEqual(
+            PINNED_R13_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            predecessor["manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            PINNED_R13_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            predecessor["content_sha256"],
+        )
+        contract = document["phase9_session_resilience_contract"]
+        self.assertEqual(4, contract["maximum_symbol_locks"])
+        self.assertTrue(contract["one_lock_per_symbol"])
+        self.assertFalse(contract["expired_symbol_can_relock"])
+        self.assertEqual(3, contract["maximum_infrastructure_attempts"])
+        self.assertEqual([0.25, 0.5], contract["retry_backoff_seconds"])
+        self.assertEqual(
+            ["STACK_FACTORY", "DECISION_FENCE", "RISK_SNAPSHOT", "SIZING"],
+            contract["retry_steps"],
+        )
+        self.assertFalse(contract["candidate_or_quote_refresh_on_retry"])
+        self.assertFalse(contract["exception_messages_recorded"])
+        self.assertFalse(contract["controller_trip_on_classified_transient"])
+        replacements = {row["path"]: row for row in document["replacements"]}
+        for relative in (
+            "alpaca_bot/autonomous_session.py",
+            "tests/test_autonomous_session.py",
+            "alpaca_bot/autonomy_runtime.py",
+        ):
+            body = (self.repo / relative).read_bytes()
+            self.assertEqual(len(body), replacements[relative]["effective_length_bytes"])
+            self.assertEqual(
+                hashlib.sha256(body).hexdigest(),
+                replacements[relative]["effective_sha256"],
+            )
+        framework = document["phase8_framework_successor_bindings"][0]
+        brain_body = (self.repo / framework["path"]).read_bytes()
+        self.assertEqual(len(brain_body), framework["length_bytes"])
+        self.assertEqual(hashlib.sha256(brain_body).hexdigest(), framework["sha256"])
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r14_source_binding_rejects_resealed_tamper_and_broken_lineage(
         self,
     ) -> None:
         def reseal(document: dict[str, object]) -> None:
@@ -2901,8 +2981,11 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             "source_prior_hash": lambda document: document["replacements"][
                 0
             ].__setitem__("prior_sha256", "0" * 64),
+            "retry_attempt_expansion": lambda document: document[
+                "phase9_session_resilience_contract"
+            ].__setitem__("maximum_infrastructure_attempts", 4),
             "framework_hash": lambda document: document[
-                "phase8_stage2_framework_bindings"
+                "phase8_framework_successor_bindings"
             ][0].__setitem__("sha256", "0" * 64),
         }
         for name, mutate in mutators.items():

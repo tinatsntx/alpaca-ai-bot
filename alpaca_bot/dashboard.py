@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import RLock
 from typing import Callable, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, urlsplit
@@ -81,6 +82,129 @@ _RESEARCH_METRIC_ALIASES: Mapping[str, tuple[str, ...]] = {
     ),
     "sentiment_coverage": ("sentiment_coverage", "coverage", "coverage_rate"),
 }
+
+_SESSION_DISPLAY_REASONS = frozenset(
+    {
+        "INFRASTRUCTURE_RETRY_IN_PROGRESS",
+        "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+        "ALL_SYMBOLS_EXHAUSTED_NO_TRADE",
+        "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",
+    }
+)
+
+
+def load_session_resilience_status(state_root: Path) -> Mapping[str, object]:
+    """Load only sanitized display fields from the latest verified session receipt."""
+
+    root = Path(state_root) / "autonomy" / "session_evidence"
+    inbox = root / "nightly_inbox"
+    if not inbox.is_dir() or inbox.is_symlink():
+        return {}
+    latest: tuple[tuple[str, int], dict[str, object]] | None = None
+    pointers = tuple(inbox.glob("*.json"))
+    if len(pointers) > 4096:
+        return {"status": "EVIDENCE_INVALID"}
+    for pointer in pointers:
+        try:
+            if pointer.is_symlink() or not pointer.is_file():
+                continue
+            pointer_bytes = pointer.read_bytes()
+            if len(pointer_bytes) > 4096:
+                continue
+            pointer_payload = json.loads(pointer_bytes)
+            if not isinstance(pointer_payload, Mapping):
+                continue
+            digest = pointer_payload.get("session_receipt_sha256")
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)
+            ):
+                continue
+            receipt_path = root / "session_receipt" / digest[:2] / f"{digest}.json"
+            if receipt_path.is_symlink() or not receipt_path.is_file():
+                continue
+            encoded = receipt_path.read_bytes()
+            if len(encoded) > 131_072 or hashlib.sha256(encoded).hexdigest() != digest:
+                continue
+            document = json.loads(encoded)
+            if not isinstance(document, Mapping) or document.get("kind") != "session_receipt":
+                continue
+            payload = document.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            recorded_at = payload.get("recorded_at_utc")
+            reasons = payload.get("reason_codes")
+            if not isinstance(recorded_at, str) or not isinstance(reasons, list):
+                continue
+            safe_reasons = tuple(
+                reason
+                for reason in reasons[:16]
+                if isinstance(reason, str)
+                and len(reason) <= 160
+                and all(character.isalnum() or character == "_" for character in reason)
+            )
+            if not _SESSION_DISPLAY_REASONS.intersection(safe_reasons):
+                continue
+            remaining = payload.get("symbols_remaining")
+            selected_symbol = payload.get("selected_symbol")
+            safe = {
+                "status": payload.get("status"),
+                "reason_codes": safe_reasons,
+                "recorded_at_utc": recorded_at,
+                "selected_symbol": (
+                    selected_symbol
+                    if selected_symbol in {"SPY", "QQQ", "IWM", "DIA"}
+                    else None
+                ),
+                "symbols_remaining": (
+                    remaining
+                    if isinstance(remaining, int)
+                    and not isinstance(remaining, bool)
+                    and 0 <= remaining <= 4
+                    else None
+                ),
+            }
+            state_rank = (
+                3
+                if {
+                    "ALL_SYMBOLS_EXHAUSTED_NO_TRADE",
+                    "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",
+                }.intersection(safe_reasons)
+                else 2
+                if "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES" in safe_reasons
+                else 1
+            )
+            ordering_key = (recorded_at, state_rank)
+            if latest is None or ordering_key > latest[0]:
+                latest = (ordering_key, safe)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+    return {} if latest is None else latest[1]
+
+
+def _session_display(source: Mapping[str, object]) -> str:
+    reasons_value = source.get("reason_codes")
+    reasons = (
+        tuple(item for item in reasons_value if isinstance(item, str))
+        if isinstance(reasons_value, (list, tuple))
+        else ()
+    )
+    if "INFRASTRUCTURE_RETRY_IN_PROGRESS" in reasons:
+        return "BLOCKED — infrastructure retry in progress"
+    if "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES" in reasons:
+        expired = next(
+            (reason.removeprefix("EXPIRED_SYMBOL_") for reason in reasons if reason.startswith("EXPIRED_SYMBOL_")),
+            "Symbol",
+        )
+        remaining = source.get("symbols_remaining")
+        count = remaining if isinstance(remaining, int) else "?"
+        return f"SCANNING — {expired} opportunity expired, {count} symbols remaining"
+    if "ALL_SYMBOLS_EXHAUSTED_NO_TRADE" in reasons:
+        return "SESSION COMPLETE — all symbols exhausted"
+    if "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF" in reasons:
+        return "SESSION COMPLETE — entry cutoff reached"
+    return _NOT_RUN
 
 
 def redact(value: object, key: str = "") -> object:
@@ -633,6 +757,7 @@ def _normalize_scheduler(snapshot: Mapping[str, object]) -> dict[str, object]:
 
 def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
     source = _mapping(snapshot.get("autonomy"))
+    session_resilience = _mapping(snapshot.get("session_resilience"))
     control = _mapping(source.get("control_plane"))
     full = _mapping(source.get("full_autonomy"))
     work = _mapping(source.get("phase_work"))
@@ -669,6 +794,19 @@ def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
         "due_job_count": _count(work.get("due_job_count")),
         "latest_phase": _first(receipt.get("phase")),
         "latest_reason": _first(receipt.get("reason_code")),
+        "session_display": _session_display(session_resilience),
+        "session_symbols_remaining": _first(
+            session_resilience.get("symbols_remaining")
+        ),
+        "session_reason_codes": tuple(
+            value
+            for value in (
+                session_resilience.get("reason_codes")
+                if isinstance(session_resilience.get("reason_codes"), (list, tuple))
+                else ()
+            )
+            if isinstance(value, str)
+        ),
     }
 
 
@@ -1831,7 +1969,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
   <div class='third'>{_kv('Strategy specification', autonomy.get('strategy_specification'))}{_kv('Durable state', autonomy.get('state'))}{_kv('Paper execution path', autonomy.get('paper_execution_path'))}{_kv('Deterministic canary', autonomy.get('deterministic_canary'))}</div>
   <div class='third'>{_kv('Adaptive shadow', autonomy.get('adaptive_shadow'))}{_kv('Adaptive champion', autonomy.get('adaptive_champion'))}{_kv('Scheduler', autonomy.get('autonomous_scheduler'))}{_kv('Control plane', autonomy.get('control_plane'))}</div>
   <div class='third'>{_kv('Paper order authority', autonomy.get('paper_order_authority'))}{_kv('Live-money authority', autonomy.get('live_money_authority'))}{_kv('Edge claim', autonomy.get('edge_claim'))}{_kv('Full autonomy proof', autonomy.get('full_autonomy'))}</div></div>
-  {_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
+  {_kv('Current session', autonomy.get('session_display'))}{_kv('Symbols remaining', autonomy.get('session_symbols_remaining'))}{_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
   <section class='card'><h2>Advancement evidence</h2>
   {_kv('Ladder evaluation', ladder_evaluation.get('status'))}{_kv('Decision', ladder_evaluation.get('decision'))}{_kv('Receipt age (seconds)', ladder_evaluation.get('age_seconds'))}{_kv('Receipt hash prefix', ladder_evaluation.get('receipt_hash_prefix'))}
   {_kv('Clock-skew status', clock_skew.get('status'))}{_kv('Last observation age (seconds)', clock_skew.get('last_observation_age_seconds'))}{_kv('Last-ten breach count', clock_skew.get('breach_count'))}

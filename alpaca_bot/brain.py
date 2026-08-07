@@ -241,6 +241,33 @@ _FAILURE_SEEDS: tuple[dict[str, object], ...] = (
         "fix": "Every new artifacts file must be force-added and confirmed with git ls-files before handoff.",
         "fix_reference": "PHASE_7_REPORT ignored-artifact finding",
     },
+    {
+        "stable_id": "IWM_SIGNED_BUY_CANDIDATE_LOST_20260806",
+        "reason_code": "SIGNED_BUY_CANDIDATE_LOST_BEFORE_EXECUTOR_STACK",
+        "observed_period": "2026-08-06 paper session at 14:01:06Z",
+        "occurrence_count": 1,
+        "root_cause": "A complete signed IWM BUY candidate with a fresh admitting quote reached executor-stack construction, but the stack failed before submission and the failure boundary was not diagnosable from the receipt.",
+        "fix": "Phase 9 amendment r14 adds classified bounded infrastructure retries, sanitized step/class evidence, and symbol-scoped release after persistent failure. This incident is operational mechanics evidence only, not strategy-performance evidence.",
+        "fix_reference": "phase-9 r14 session-resilience repair",
+    },
+    {
+        "stable_id": "SYMBOL_EXPIRY_TERMINALIZED_SESSION_20260806",
+        "reason_code": "SIGNAL_EXPIRED_TERMINALIZED_WHOLE_SESSION",
+        "observed_period": "2026-08-06 paper session",
+        "occurrence_count": 1,
+        "root_cause": "The signal_expired path terminalized the entire session after IWM expired, leaving SPY, QQQ, and DIA untried despite hours remaining before the official entry cutoff.",
+        "fix": "Phase 9 r14 replaces the one-shot relock flag with a durable four-symbol exhaustion ledger; an expired opportunity excludes only its symbol and scanning continues until full exhaustion or cutoff.",
+        "fix_reference": "phase-9 r14 per-symbol exhaustion repair",
+    },
+    {
+        "stable_id": "SILENT_EXECUTOR_STACK_EXCEPTION_20260806",
+        "reason_code": "PERCENTAGE_RISK_INPUTS_UNAVAILABLE",
+        "observed_period": "2026-08-06 paper session",
+        "occurrence_count": 1,
+        "root_cause": "A broad exception boundary around stack construction, decision fencing, risk observation, and sizing discarded both the exception class and failing step.",
+        "fix": "Phase 9 r14 narrows transient handling, records only sanitized exception class and one of four fixed step markers, retries at most three times inside the unchanged causal window, and lets programming faults reach the fail-closed outer lifecycle boundary.",
+        "fix_reference": "phase-9 r14 classified-infrastructure repair",
+    },
 )
 
 _LESSON_SEEDS: tuple[dict[str, object], ...] = (
@@ -314,19 +341,34 @@ class BrainStore:
         return digest
 
     def seed_program_history(self) -> dict[str, int]:
-        evidence = (
+        phase7_evidence = (
             "docs/codex/PHASE_7_TRADING_RECOVERY_AND_SWING.md",
             "docs/codex/reports/PHASE_7_REPORT.md",
         )
-        evidence_hashes = {
-            evidence[0]: "1b98518c2452e6785d82fbcf4d64fa32aa8dcf4de7e8c826cf92194f5bd8ce23",
-            evidence[1]: "cf2c9e1d4eb67ee63b4c7c8aedc9817e6e50846a1ddde66a06e90e36e678670a",
+        phase7_evidence_hashes = {
+            phase7_evidence[0]: "1b98518c2452e6785d82fbcf4d64fa32aa8dcf4de7e8c826cf92194f5bd8ce23",
+            phase7_evidence[1]: "cf2c9e1d4eb67ee63b4c7c8aedc9817e6e50846a1ddde66a06e90e36e678670a",
         }
-        seeded_at = "2026-08-04T00:00:00Z"
+        phase9_evidence = ("docs/codex/PHASE_9_SESSION_RESILIENCE.md",)
+        phase9_evidence_hashes = {
+            phase9_evidence[0]: "9a912b7b112e2a64701c35d8ebd319f518e9ac762d6d17183242a73d4a4478c5"
+        }
+        phase9_failure_ids = frozenset(
+            {
+                "IWM_SIGNED_BUY_CANDIDATE_LOST_20260806",
+                "SYMBOL_EXPIRY_TERMINALIZED_SESSION_20260806",
+                "SILENT_EXECUTOR_STACK_EXCEPTION_20260806",
+            }
+        )
         for row in _FAILURE_SEEDS:
             payload = dict(row)
             stable_id = str(payload.pop("stable_id"))
             observed_period = str(payload.pop("observed_period"))
+            phase9_record = stable_id in phase9_failure_ids
+            evidence = phase9_evidence if phase9_record else phase7_evidence
+            evidence_hashes = (
+                phase9_evidence_hashes if phase9_record else phase7_evidence_hashes
+            )
             payload.update(
                 {
                     "first_seen": observed_period,
@@ -335,19 +377,48 @@ class BrainStore:
                     "source_document_sha256s": evidence_hashes,
                 }
             )
-            self.append("failure_ledger", stable_id=stable_id, payload=payload, source_evidence_links=evidence, recorded_at_utc=seeded_at, source_kind="PROGRAM_HISTORY_SEED")
+            self.append(
+                "failure_ledger",
+                stable_id=stable_id,
+                payload=payload,
+                source_evidence_links=evidence,
+                recorded_at_utc=(
+                    "2026-08-06T00:00:00Z"
+                    if phase9_record
+                    else "2026-08-04T00:00:00Z"
+                ),
+                source_kind="PROGRAM_HISTORY_SEED",
+            )
         for row in _LESSON_SEEDS:
             payload = dict(row)
             stable_id = str(payload.pop("stable_id"))
-            payload["source_document_sha256s"] = evidence_hashes
-            self.append("lessons", stable_id=stable_id, payload=payload, source_evidence_links=evidence, recorded_at_utc=seeded_at, source_kind="PROGRAM_HISTORY_SEED")
+            payload["source_document_sha256s"] = phase7_evidence_hashes
+            self.append(
+                "lessons",
+                stable_id=stable_id,
+                payload=payload,
+                source_evidence_links=phase7_evidence,
+                recorded_at_utc="2026-08-04T00:00:00Z",
+                source_kind="PROGRAM_HISTORY_SEED",
+            )
         for row in _PERFORMANCE_SEEDS:
             payload = dict(row)
             stable_id = str(payload.pop("stable_id"))
-            payload["source_document_sha256s"] = evidence_hashes
-            self.append("strategy_performance", stable_id=stable_id, payload=payload, source_evidence_links=evidence, recorded_at_utc=seeded_at, source_kind="PROGRAM_HISTORY_SEED")
+            payload["source_document_sha256s"] = phase7_evidence_hashes
+            self.append(
+                "strategy_performance",
+                stable_id=stable_id,
+                payload=payload,
+                source_evidence_links=phase7_evidence,
+                recorded_at_utc="2026-08-04T00:00:00Z",
+                source_kind="PROGRAM_HISTORY_SEED",
+            )
         self.regenerate_wiki()
-        return {"failure_ledger": len(_FAILURE_SEEDS), "lessons": len(_LESSON_SEEDS), "strategy_performance": len(_PERFORMANCE_SEEDS)}
+        return {
+            "failure_ledger": len(_FAILURE_SEEDS),
+            "lessons": len(_LESSON_SEEDS),
+            "strategy_performance": len(_PERFORMANCE_SEEDS),
+        }
 
     def _records(self, kind: str) -> tuple[dict[str, object], ...]:
         directory = self.root / kind

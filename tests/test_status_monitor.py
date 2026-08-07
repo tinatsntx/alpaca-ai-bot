@@ -32,6 +32,9 @@ def payload(
     worker_active: bool = True,
     reconciliation_status: str = "RECONCILED_FLAT",
     durable_lifecycle_proven: bool = True,
+    session_reason_codes: tuple[str, ...] = (),
+    session_display: str = "NOT_RUN",
+    symbols_remaining: int | None = None,
 ) -> dict[str, object]:
     observed = NOW - timedelta(seconds=age_seconds)
     return {
@@ -39,6 +42,12 @@ def payload(
             "status": "LIVE_LOCAL_SNAPSHOT",
             "observed_at_utc": observed.isoformat(),
             "error_type": None,
+        },
+        "session_resilience": {
+            "status": "SCANNING",
+            "reason_codes": session_reason_codes,
+            "recorded_at_utc": observed.isoformat(),
+            "symbols_remaining": symbols_remaining,
         },
         "autonomy": {
             "status": "READY",
@@ -89,6 +98,7 @@ def payload(
                 "live_money_authority": "STRUCTURALLY_FORBIDDEN",
                 "latest_phase": latest_phase,
                 "latest_reason": latest_reason,
+                "session_display": session_display,
             },
             "market": {
                 "session": "2026-07-23",
@@ -132,6 +142,54 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("WORKING WITH BACKUP DATA", status.headline)
         self.assertEqual("No qualifying setup yet", status.trade_status)
         self.assertEqual("ACTIVE_SESSION_REST_FALLBACK", status.reason_code)
+
+    def test_symbol_expiry_truthfully_shows_continued_scanning(self) -> None:
+        status = project_compact_status(
+            payload(
+                session_reason_codes=(
+                    "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                    "signal_expired",
+                    "EXPIRED_SYMBOL_IWM",
+                    "SYMBOLS_REMAINING_3",
+                ),
+                session_display=(
+                    "SCANNING — IWM opportunity expired, 3 symbols remaining"
+                ),
+                symbols_remaining=3,
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual(
+            "SCANNING — IWM opportunity expired, 3 symbols remaining",
+            status.headline,
+        )
+        self.assertEqual(
+            "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES", status.reason_code
+        )
+
+    def test_infrastructure_retry_is_blocked_but_does_not_show_stopped(self) -> None:
+        status = project_compact_status(
+            payload(
+                session_reason_codes=(
+                    "INFRASTRUCTURE_RETRY_IN_PROGRESS",
+                    "STACK_FACTORY",
+                    "BrokerError",
+                ),
+                session_display="BLOCKED — infrastructure retry in progress",
+                symbols_remaining=3,
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(AMBER, status.lamp)
+        self.assertEqual(
+            "BLOCKED — infrastructure retry in progress", status.headline
+        )
+        self.assertEqual(
+            "INFRASTRUCTURE_RETRY_IN_PROGRESS", status.reason_code
+        )
 
     def test_old_blocked_watchdog_reason_is_superseded_by_active_evidence(self) -> None:
         status = project_compact_status(
@@ -383,6 +441,37 @@ class StatusProjectionTests(unittest.TestCase):
             now_utc=NOW,
         )
         self.assertEqual(RED, not_flat.lamp)
+
+    def test_terminal_no_trade_display_names_exhaustion_or_cutoff(self) -> None:
+        cases = (
+            (
+                ("ALL_SYMBOLS_EXHAUSTED_NO_TRADE",),
+                "SESSION COMPLETE — all symbols exhausted",
+            ),
+            (
+                ("NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",),
+                "SESSION COMPLETE — entry cutoff reached",
+            ),
+        )
+        for reasons, display in cases:
+            with self.subTest(display=display):
+                status = project_compact_status(
+                    payload(
+                        canary="READY",
+                        full_autonomy="NOT_PROVEN",
+                        state="DETERMINISTIC_CANARY_READY",
+                        worker_active=False,
+                        latest_phase="watchdog",
+                        latest_phase_status="TRUSTED_SESSION_NO_TRADE",
+                        latest_reason="SESSION_TERMINAL_RECORD_REUSED",
+                        session_reason_codes=reasons,
+                        session_display=display,
+                        symbols_remaining=0,
+                    ),
+                    now_utc=NOW,
+                )
+                self.assertEqual(GREEN, status.lamp)
+                self.assertEqual(display, status.headline)
 
     def test_watchdog_reused_completed_lifecycle_requires_durable_proof(
         self,

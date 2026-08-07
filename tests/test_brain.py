@@ -28,12 +28,12 @@ class BrainTests(unittest.TestCase):
         repeated = self.store.seed_program_history()
 
         self.assertEqual(
-            {"failure_ledger": 15, "lessons": 8, "strategy_performance": 2},
+            {"failure_ledger": 18, "lessons": 8, "strategy_performance": 2},
             counts,
         )
         self.assertEqual(counts, repeated)
         self.assertEqual(
-            15, len(tuple((self.state_root / "brain" / "failure_ledger").glob("*.json")))
+            18, len(tuple((self.state_root / "brain" / "failure_ledger").glob("*.json")))
         )
         self.assertEqual(
             8, len(tuple((self.state_root / "brain" / "lessons").glob("*.json")))
@@ -52,6 +52,9 @@ class BrainTests(unittest.TestCase):
         self.assertEqual("VERIFIED", snapshot.status)
         self.assertIn("IGNORED_AMENDMENT_ARTIFACT_TRAP", snapshot.wiki_markdown)
         self.assertIn("DECISION_DATA_MISSING_AT_EXPIRY", snapshot.wiki_markdown)
+        self.assertIn("IWM_SIGNED_BUY_CANDIDATE_LOST_20260806", snapshot.wiki_markdown)
+        self.assertIn("SYMBOL_EXPIRY_TERMINALIZED_SESSION_20260806", snapshot.wiki_markdown)
+        self.assertIn("SILENT_EXECUTOR_STACK_EXCEPTION_20260806", snapshot.wiki_markdown)
         failure_records = [
             json.loads(path.read_text(encoding="utf-8"))
             for path in (self.state_root / "brain" / "failure_ledger").glob(
@@ -72,6 +75,26 @@ class BrainTests(unittest.TestCase):
                     "source_document_sha256s",
                 }
                 <= set(record["payload"])
+            )
+        phase9_ids = {
+            "IWM_SIGNED_BUY_CANDIDATE_LOST_20260806",
+            "SYMBOL_EXPIRY_TERMINALIZED_SESSION_20260806",
+            "SILENT_EXECUTOR_STACK_EXCEPTION_20260806",
+        }
+        phase9_records = {
+            record["stable_id"]: record
+            for record in failure_records
+            if record["stable_id"] in phase9_ids
+        }
+        self.assertEqual(phase9_ids, set(phase9_records))
+        for record in phase9_records.values():
+            self.assertEqual(
+                ["docs/codex/PHASE_9_SESSION_RESILIENCE.md"],
+                record["source_evidence_links"],
+            )
+            self.assertIn(
+                "docs/codex/PHASE_9_SESSION_RESILIENCE.md",
+                record["payload"]["source_document_sha256s"],
             )
         performance_records = [
             json.loads(path.read_text(encoding="utf-8"))
@@ -179,7 +202,7 @@ class BrainTests(unittest.TestCase):
             {
                 "brain": {
                     "status": "VERIFIED",
-                    "failure_count": 15,
+                    "failure_count": 18,
                     "performance_count": 2,
                     "lesson_count": 8,
                     "wiki_markdown": "# Brain\n<script>alert(1)</script>",

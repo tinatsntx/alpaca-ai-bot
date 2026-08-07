@@ -27,7 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Mapping, Protocol, Sequence
+from typing import Callable, Mapping, Protocol, Sequence, cast
 
 from .autonomous_canary import (
     AutonomousPaperCanary,
@@ -46,6 +46,7 @@ from .autonomy import (
     AutonomyState,
     active_production_paper_risk_profile,
 )
+from .broker import BrokerError
 from .data import (
     Feed,
     MarketBar,
@@ -89,6 +90,7 @@ from .percent_equity_risk import (
     paper_standard_policy,
     size_percent_equity_entry,
 )
+from .production_risk import ProductionRiskError
 from .safety import PaperArmToken, RiskContext
 from .strategy import (
     REGISTERED_V1R2_STRATEGY_VERSION,
@@ -104,6 +106,12 @@ UTC = timezone.utc
 SESSION_ENGINE_VERSION = "AUTONOMOUS_PAPER_SESSION_V1"
 SESSION_EVIDENCE_SCHEMA = "autonomous_paper_session_evidence_v1"
 FROZEN_UNIVERSE = ("SPY", "QQQ", "IWM", "DIA")
+MAX_SESSION_SYMBOL_LOCKS = len(FROZEN_UNIVERSE)
+INFRASTRUCTURE_RETRY_ATTEMPTS = 3
+INFRASTRUCTURE_RETRY_BACKOFF_SECONDS = (0.25, 0.5)
+INFRASTRUCTURE_RETRY_STEPS = frozenset(
+    {"STACK_FACTORY", "DECISION_FENCE", "RISK_SNAPSHOT", "SIZING"}
+)
 MODEL_ID = "CONTEXT_GATED_ORB_FROZEN_V1"
 DEFAULT_POLL_INTERVAL = timedelta(seconds=1)
 MAX_POLL_INTERVAL = timedelta(seconds=5)
@@ -531,7 +539,6 @@ class SessionRecord:
     selected_signal_event_id: str | None = None
     selected_signal_created_at_utc: datetime | None = None
     locked_symbols: tuple[str, ...] = ()
-    candidate_relock_used: bool = False
     last_candidate_lock_sha256: str | None = None
     last_candidate_release_sha256: str | None = None
     terminal_reason: str | None = None
@@ -567,29 +574,18 @@ class SessionRecord:
         if (
             len(locked_symbols) != len(set(locked_symbols))
             or not set(locked_symbols).issubset(FROZEN_UNIVERSE)
-            or len(locked_symbols) > 2
+            or len(locked_symbols) > MAX_SESSION_SYMBOL_LOCKS
         ):
             raise ValueError("session locked-symbol history is invalid")
-        if not isinstance(self.candidate_relock_used, bool):
-            raise ValueError("candidate_relock_used must be a bool")
         if self.selected_symbol is not None and (
             not locked_symbols or locked_symbols[-1] != self.selected_symbol
         ):
             raise ValueError("selected symbol differs from locked-symbol history")
-        if len(locked_symbols) > 1 and not self.candidate_relock_used:
-            raise ValueError("a second candidate requires the durable re-lock marker")
-        if self.candidate_relock_used and not locked_symbols:
-            raise ValueError("the durable re-lock marker requires a prior lock")
-        if (
-            self.candidate_relock_used
-            and self.last_candidate_release_sha256 is None
-        ):
-            raise ValueError("the durable re-lock marker requires release evidence")
         if (
             self.last_candidate_release_sha256 is not None
-            and not self.candidate_relock_used
+            and not locked_symbols
         ):
-            raise ValueError("candidate release evidence requires the re-lock marker")
+            raise ValueError("candidate release evidence requires a prior lock")
         if not _SHA256.fullmatch(self.calendar_sha256):
             raise ValueError("calendar hash is invalid")
         if self.strategy_version not in {
@@ -608,6 +604,7 @@ class SessionRecord:
             value = getattr(self, name)
             if value is not None and not _SHA256.fullmatch(value):
                 raise ValueError(f"{name} is invalid")
+
         registered_risk_policies = {
             item.stage.value: item.policy_sha256
             for item in (paper_canary_policy(), paper_standard_policy())
@@ -637,9 +634,24 @@ class SessionRecord:
         ):
             raise ValueError("approved_quantity must be a positive Decimal")
 
+    @property
+    def exhausted_symbols(self) -> tuple[str, ...]:
+        """Return durable, symbol-scoped opportunities that may never be re-locked."""
+
+        if self.selected_symbol is None:
+            return self.locked_symbols
+        return self.locked_symbols[:-1]
+
+    @property
+    def remaining_symbols(self) -> tuple[str, ...]:
+        """Return the frozen-universe symbols that have not been attempted."""
+
+        unavailable = frozenset(self.locked_symbols)
+        return tuple(symbol for symbol in FROZEN_UNIVERSE if symbol not in unavailable)
+
 
 class SessionStateStore:
-    """Durable schedule and immutable global candidate lock."""
+    """Durable schedule and bounded immutable per-symbol lock history."""
 
     def __init__(self, database: Path) -> None:
         self.database = Path(database)
@@ -664,7 +676,6 @@ class SessionStateStore:
                     selected_signal_event_id TEXT,
                     selected_signal_created_at_utc TEXT,
                     locked_symbols_json TEXT NOT NULL DEFAULT '[]',
-                    candidate_relock_used INTEGER NOT NULL DEFAULT 0,
                     last_candidate_lock_sha256 TEXT,
                     last_candidate_release_sha256 TEXT,
                     terminal_reason TEXT,
@@ -705,7 +716,6 @@ class SessionStateStore:
                 "risk_policy_sha256": "TEXT",
                 "active_risk_stage": "TEXT",
                 "locked_symbols_json": "TEXT NOT NULL DEFAULT '[]'",
-                "candidate_relock_used": "INTEGER NOT NULL DEFAULT 0",
                 "last_candidate_lock_sha256": "TEXT",
                 "last_candidate_release_sha256": "TEXT",
             }
@@ -785,7 +795,6 @@ class SessionStateStore:
             selected_signal_event_id=row["selected_signal_event_id"],
             selected_signal_created_at_utc=parsed("selected_signal_created_at_utc"),
             locked_symbols=locked_symbols,
-            candidate_relock_used=bool(int(row["candidate_relock_used"] or 0)),
             last_candidate_lock_sha256=row["last_candidate_lock_sha256"],
             last_candidate_release_sha256=row["last_candidate_release_sha256"],
             terminal_reason=row["terminal_reason"],
@@ -976,19 +985,18 @@ class SessionStateStore:
                     raise SessionEngineError(
                         "a previously locked symbol cannot be selected again"
                     )
-                if current.candidate_relock_used:
-                    if (
-                        len(current.locked_symbols) != 1
-                        or current.last_candidate_release_sha256 is None
-                    ):
-                        connection.execute("ROLLBACK")
-                        raise SessionEngineError(
-                            "candidate re-lock lineage is incomplete"
-                        )
-                elif current.locked_symbols:
+                if len(current.locked_symbols) >= MAX_SESSION_SYMBOL_LOCKS:
                     connection.execute("ROLLBACK")
                     raise SessionEngineError(
-                        "candidate lock history is inconsistent"
+                        "all frozen-universe symbols are durably exhausted"
+                    )
+                if (
+                    current.locked_symbols
+                    and current.last_candidate_release_sha256 is None
+                ):
+                    connection.execute("ROLLBACK")
+                    raise SessionEngineError(
+                        "candidate successor-lock lineage is incomplete"
                     )
                 locked_symbols = (*current.locked_symbols, selected_symbol)
                 connection.execute(
@@ -1024,14 +1032,14 @@ class SessionStateStore:
         assert locked is not None
         return locked
 
-    def release_candidate_for_data_expiry(
+    def release_candidate_for_symbol_expiry(
         self,
         record: SessionRecord,
         *,
         now_utc: datetime,
         release_evidence_sha256: str,
     ) -> SessionRecord | None:
-        """Release only the first quote-data-starved lock for one re-scan."""
+        """Exhaust the active symbol and release only that lock for continued scan."""
 
         now = require_utc(now_utc, "candidate release time")
         if not _SHA256.fullmatch(release_evidence_sha256):
@@ -1052,11 +1060,13 @@ class SessionStateStore:
                 and current.selected_symbol is not None
                 and current.selected_signal_event_id is not None
                 and current.selected_signal_created_at_utc is not None
-                and len(current.locked_symbols) == 1
                 and current.locked_symbols[-1] == current.selected_symbol
-                and not current.candidate_relock_used
                 and current.last_candidate_lock_sha256 is not None
+                and len(current.locked_symbols) <= MAX_SESSION_SYMBOL_LOCKS
                 and current.risk_decision_sha256 is None
+                and current.risk_request_sha256 is None
+                and current.risk_snapshot_sha256 is None
+                and current.source_candidate_sha256 is None
                 and current.candidate_proof_sha256 is None
                 and current.approved_quantity is None
             )
@@ -1068,13 +1078,13 @@ class SessionStateStore:
                 UPDATE autonomous_sessions_v1 SET
                     selected_symbol=NULL,selected_signal_event_id=NULL,
                     selected_signal_created_at_utc=NULL,state='SCANNING',
-                    next_run_at_utc=?,terminal_reason=?,candidate_relock_used=1,
+                    next_run_at_utc=?,terminal_reason=?,
                     last_candidate_release_sha256=?,revision=revision+1
                 WHERE session_date=? AND revision=?
                 """,
                 (
                     now.isoformat(),
-                    "DECISION_DATA_MISSING_AT_EXPIRY_RESCAN",
+                    "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
                     release_evidence_sha256,
                     current.session_date,
                     current.revision,
@@ -2445,8 +2455,13 @@ class ScheduledPaperSessionEngine:
             )
         stack: CanarySessionStack | None = None
         stack_factory_invocation_started = False
+        broker_recovery_boundary_entered = record.state in {
+            "ENTRY_ACTIVE",
+            "RECOVERY_DUE",
+        }
         candidate: TradeCandidate | None = None
         proof: FrozenCandidateProof | None = None
+        failing_step: str | None = None
         evidence_hashes: list[str] = [startup_evidence_sha256]
         broker_mutations = 0
         iterations = 0
@@ -2484,6 +2499,7 @@ class ScheduledPaperSessionEngine:
                         active_risk_stage=self.risk_policy.stage.value,
                     )
                 iterations += 1
+                failing_step = None
                 if now >= session.close_utc:
                     if stack is not None:
                         return self._recover_and_receipt(
@@ -2504,6 +2520,13 @@ class ScheduledPaperSessionEngine:
                     )
 
                 if record.selected_symbol is None:
+                    if len(record.exhausted_symbols) >= MAX_SESSION_SYMBOL_LOCKS:
+                        return self._terminal_no_trade(
+                            record,
+                            session,
+                            evidence_hashes,
+                            "ALL_SYMBOLS_EXHAUSTED_NO_TRADE",
+                        )
                     selections, batches = self._scan_universe(
                         session=session,
                         strategy=strategy,
@@ -2515,6 +2538,7 @@ class ScheduledPaperSessionEngine:
                         (symbol, selection)
                         for symbol, selection in selections.items()
                         if selection.signal is not None
+                        and symbol not in record.locked_symbols
                     )
                     if self._quote_completability_lock_in_scan:
                         refreshed = self.sessions.get(record.session_date)
@@ -2534,7 +2558,7 @@ class ScheduledPaperSessionEngine:
                                     record,
                                     session,
                                     evidence_hashes,
-                                    "NO_QUOTE_COMPLETABLE_BREAKOUT_BEFORE_CUTOFF",
+                                    "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",
                                 )
                             self._sleep(self.poll_interval.total_seconds())
                             continue
@@ -2547,26 +2571,26 @@ class ScheduledPaperSessionEngine:
                             ),
                         )
                         assert selected.signal is not None
+                        lock_sha256 = self.evidence.append(
+                            "candidate_lock",
+                            {
+                                "run_id": record.run_id,
+                                "session_date": record.session_date,
+                                "symbol": symbol,
+                                "signal_event_id": selected.signal.event_id,
+                                "signal_created_at_utc": selected.signal.end_at,
+                                "selection_reason": selected.reason_code,
+                                "deterministic_tie_break": list(FROZEN_UNIVERSE),
+                            },
+                        )
+                        evidence_hashes.append(lock_sha256)
                         record = self.sessions.lock_candidate(
                             record,
                             symbol=symbol,
                             signal_event_id=selected.signal.event_id,
                             signal_created_at_utc=selected.signal.end_at,
                             now_utc=max(now, selected.evaluated_at_utc),
-                        )
-                        evidence_hashes.append(
-                            self.evidence.append(
-                                "candidate_lock",
-                                {
-                                    "run_id": record.run_id,
-                                    "session_date": record.session_date,
-                                    "symbol": symbol,
-                                    "signal_event_id": selected.signal.event_id,
-                                    "signal_created_at_utc": selected.signal.end_at,
-                                    "selection_reason": selected.reason_code,
-                                    "deterministic_tie_break": list(FROZEN_UNIVERSE),
-                                },
-                            )
+                            candidate_lock_sha256=lock_sha256,
                         )
                     elif now >= session.close_utc - SESSION_EXIT_BUFFER:
                         return self._terminal_no_trade(
@@ -2629,22 +2653,24 @@ class ScheduledPaperSessionEngine:
                             if isinstance(error, StaleDataError)
                             else "DECISION_DATA_MISSING_AT_EXPIRY"
                         )
-                        released = self._release_data_starved_candidate(
-                            record=record,
-                            evidence_hashes=evidence_hashes,
-                            observed_at_utc=missing_observed_at,
-                            cause=cause,
-                        )
-                        if released is not None:
-                            record = released
-                            continue
-                        return self._terminal_candidate_expiry(
+                        released, terminal = self._expire_symbol_opportunity(
                             record=record,
                             session=session,
                             evidence_hashes=evidence_hashes,
                             observed_at_utc=missing_observed_at,
                             cause=cause,
-                            terminal_reason="DECISION_DATA_MISSING_AT_EXPIRY",
+                            broker_mutations=broker_mutations,
+                        )
+                        if terminal is not None:
+                            return terminal
+                        if released is not None:
+                            record = released
+                            continue
+                        return self._blocked_receipt(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            reason="CANDIDATE_RELEASE_LINEAGE_INVALID",
                         )
                     self._sleep(self.poll_interval.total_seconds())
                     continue
@@ -2672,6 +2698,7 @@ class ScheduledPaperSessionEngine:
                 # quote would change those fields despite the stable candidate
                 # ID, so restart and management always reload the stored entry.
                 if stack is None and record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"}:
+                    failing_step = "STACK_FACTORY"
                     stack_factory_invocation_started = True
                     stack = self.stack_factory(
                         run_id=record.run_id,
@@ -2754,29 +2781,28 @@ class ScheduledPaperSessionEngine:
                             expiry is not None and max(now, decision_at) >= expiry
                         ):
                             expiry_observed_at = max(now, decision_at, self._clock())
-                            if "stale_decision_quote" in evaluation.reason_codes:
-                                released = self._release_data_starved_candidate(
-                                    record=record,
-                                    evidence_hashes=evidence_hashes,
-                                    observed_at_utc=expiry_observed_at,
-                                    cause="DECISION_DATA_STALE_AT_EXPIRY",
-                                )
-                                if released is not None:
-                                    record = released
-                                    continue
                             cause = next(
                                 iter(evaluation.reason_codes),
                                 "LOCKED_CANDIDATE_EXPIRED",
                             )
-                            return self._terminal_candidate_expiry(
+                            released, terminal = self._expire_symbol_opportunity(
                                 record=record,
                                 session=session,
                                 evidence_hashes=evidence_hashes,
                                 observed_at_utc=expiry_observed_at,
                                 cause=cause,
-                                terminal_reason=(
-                                    "LOCKED_CANDIDATE_EXPIRED_NO_TRADE"
-                                ),
+                                broker_mutations=broker_mutations,
+                            )
+                            if terminal is not None:
+                                return terminal
+                            if released is not None:
+                                record = released
+                                continue
+                            return self._blocked_receipt(
+                                record,
+                                session,
+                                evidence_hashes,
+                                "CANDIDATE_RELEASE_LINEAGE_INVALID",
                             )
                         self._sleep(self.poll_interval.total_seconds())
                         continue
@@ -2794,92 +2820,264 @@ class ScheduledPaperSessionEngine:
                             "FROZEN_CANDIDATE_DIFFERS_FROM_LOCK",
                         )
 
-                    try:
-                        # Fence portfolio observation, sizing, durable intent
-                        # creation, and dispatch with the executor's existing
-                        # sole-writer lease. A second bot process therefore
-                        # cannot invalidate V8 heat between snapshot and submit.
-                        # Out-of-band broker changes remain covered by the
-                        # executor's fresh pre-submit broker-truth checks.
-                        stack_factory_invocation_started = True
-                        stack = self.stack_factory(
-                            run_id=record.run_id,
-                            symbol=symbol,
-                            candidate_authority=authority,
-                            recovery_required=False,
+                    # Fence portfolio observation, sizing, durable intent
+                    # creation, and dispatch with the executor's existing
+                    # sole-writer lease. A second bot process therefore cannot
+                    # invalidate V8 heat between snapshot and submit. Classified
+                    # infrastructure faults may retry only this exact candidate,
+                    # quote, and causal window; no strategy input is refreshed.
+                    failing_step = "STACK_FACTORY"
+                    stack_factory_invocation_started = True
+                    stack_value, record, infrastructure_failure = (
+                        self._run_bounded_infrastructure_step(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            step="STACK_FACTORY",
+                            operation=lambda: self.stack_factory(
+                                run_id=record.run_id,
+                                symbol=symbol,
+                                candidate_authority=authority,
+                                recovery_required=False,
+                            ),
+                            signal_expires_at_utc=proof.signal_expires_at_utc,
+                            quote=quote,
+                            max_quote_age=strategy.config.max_quote_age,
+                            broker_mutations=broker_mutations,
                         )
-                        self._require_decision_fence(stack)
-                        snapshot_not_before = max(now, quote.available_at)
-                        risk_snapshot = (
-                            self.risk_snapshot_source.capture_decision_snapshot(
-                                startup_risk_anchor,
-                                symbol,
-                                snapshot_not_before,
-                            )
+                    )
+                    if infrastructure_failure is not None:
+                        released, terminal = self._expire_symbol_opportunity(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=self._clock(),
+                            cause="INFRASTRUCTURE_RETRY_EXHAUSTED",
+                            broker_mutations=broker_mutations,
+                            failing_step="STACK_FACTORY",
+                            exception_class=infrastructure_failure,
                         )
-                        risk_decision_at = max(
-                            self._clock(),
-                            quote.available_at,
-                            risk_snapshot.observed_at_utc,
-                        )
-                        if (
-                            risk_snapshot.session_date != session.session_date
-                            or risk_snapshot.policy.policy_sha256
-                            != self.risk_policy.policy_sha256
-                            or risk_snapshot.start_of_day_equity
-                            != startup_risk_anchor.start_of_day_equity
-                            or risk_snapshot.account_identity_fingerprint
-                            != startup_risk_anchor.account_identity_fingerprint
-                        ):
-                            raise SessionEngineError(
-                                "decision risk snapshot differs from startup anchor"
-                            )
-                        # Persist the exact read-only account/risk observation even
-                        # when completing that GET consumes the remaining causal
-                        # window.  A missed deadline is itself decision evidence;
-                        # dropping the snapshot would make the NO_TRADE receipt
-                        # impossible to replay independently.
-                        evidence_hashes.append(
-                            self.evidence.append(
-                                "risk_budget_snapshot",
-                                {
-                                    "phase": "candidate_decision",
-                                    "run_id": record.run_id,
-                                    "session_date": record.session_date,
-                                    "symbol": symbol,
-                                    "risk_snapshot": risk_snapshot,
-                                    "risk_snapshot_sha256": (
-                                        risk_snapshot.snapshot_sha256
-                                    ),
-                                },
-                            )
-                        )
-                        if (
-                            risk_decision_at >= proof.signal_expires_at_utc
-                            or risk_decision_at - quote.event_at >= timedelta(seconds=5)
-                        ):
-                            return self._terminal_no_trade(
+                        if terminal is not None:
+                            return terminal
+                        if released is None:
+                            return self._blocked_receipt(
                                 record,
                                 session,
                                 evidence_hashes,
-                                "PERCENTAGE_RISK_CAPTURE_MISSED_CAUSAL_WINDOW",
+                                "CANDIDATE_RELEASE_LINEAGE_INVALID",
                             )
-                        size_request = self._build_percentage_size_request(
-                            candidate,
-                            quote,
-                            decision_at_utc=risk_decision_at,
+                        record = released
+                        candidate = None
+                        proof = None
+                        continue
+                    if stack_value is None:
+                        raise SessionEngineError("stack factory returned no stack")
+                    stack = cast(CanarySessionStack, stack_value)
+
+                    failing_step = "DECISION_FENCE"
+                    _fence_value, record, infrastructure_failure = (
+                        self._run_bounded_infrastructure_step(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            step="DECISION_FENCE",
+                            operation=lambda: self._require_decision_fence(stack),
+                            signal_expires_at_utc=proof.signal_expires_at_utc,
+                            quote=quote,
+                            max_quote_age=strategy.config.max_quote_age,
+                            broker_mutations=broker_mutations,
                         )
-                        preview_decision = size_percent_equity_entry(
-                            snapshot=risk_snapshot,
-                            request=size_request,
+                    )
+                    if infrastructure_failure is not None:
+                        stack.close()
+                        stack = None
+                        released, terminal = self._expire_symbol_opportunity(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=self._clock(),
+                            cause="INFRASTRUCTURE_RETRY_EXHAUSTED",
+                            broker_mutations=broker_mutations,
+                            failing_step="DECISION_FENCE",
+                            exception_class=infrastructure_failure,
                         )
-                    except Exception:
-                        return self._blocked_receipt(
-                            record,
-                            session,
-                            evidence_hashes,
-                            "PERCENTAGE_RISK_INPUTS_UNAVAILABLE",
+                        if terminal is not None:
+                            return terminal
+                        if released is None:
+                            return self._blocked_receipt(
+                                record,
+                                session,
+                                evidence_hashes,
+                                "CANDIDATE_RELEASE_LINEAGE_INVALID",
+                            )
+                        record = released
+                        candidate = None
+                        proof = None
+                        continue
+
+                    failing_step = "RISK_SNAPSHOT"
+                    snapshot_not_before = max(now, quote.available_at)
+                    risk_snapshot_value, record, infrastructure_failure = (
+                        self._run_bounded_infrastructure_step(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            step="RISK_SNAPSHOT",
+                            operation=lambda: (
+                                self.risk_snapshot_source.capture_decision_snapshot(
+                                    startup_risk_anchor,
+                                    symbol,
+                                    snapshot_not_before,
+                                )
+                            ),
+                            signal_expires_at_utc=proof.signal_expires_at_utc,
+                            quote=quote,
+                            max_quote_age=strategy.config.max_quote_age,
+                            broker_mutations=broker_mutations,
                         )
+                    )
+                    if infrastructure_failure is not None:
+                        stack.close()
+                        stack = None
+                        released, terminal = self._expire_symbol_opportunity(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=self._clock(),
+                            cause="INFRASTRUCTURE_RETRY_EXHAUSTED",
+                            broker_mutations=broker_mutations,
+                            failing_step="RISK_SNAPSHOT",
+                            exception_class=infrastructure_failure,
+                        )
+                        if terminal is not None:
+                            return terminal
+                        if released is None:
+                            return self._blocked_receipt(
+                                record,
+                                session,
+                                evidence_hashes,
+                                "CANDIDATE_RELEASE_LINEAGE_INVALID",
+                            )
+                        record = released
+                        candidate = None
+                        proof = None
+                        continue
+                    if risk_snapshot_value is None:
+                        raise SessionEngineError("risk snapshot source returned no snapshot")
+                    risk_snapshot = cast(RiskBudgetSnapshot, risk_snapshot_value)
+                    risk_decision_at = max(
+                        self._clock(),
+                        quote.available_at,
+                        risk_snapshot.observed_at_utc,
+                    )
+                    if (
+                        risk_snapshot.session_date != session.session_date
+                        or risk_snapshot.policy.policy_sha256
+                        != self.risk_policy.policy_sha256
+                        or risk_snapshot.start_of_day_equity
+                        != startup_risk_anchor.start_of_day_equity
+                        or risk_snapshot.account_identity_fingerprint
+                        != startup_risk_anchor.account_identity_fingerprint
+                    ):
+                        raise SessionEngineError(
+                            "decision risk snapshot differs from startup anchor"
+                        )
+                    # The successful read is evidence even when it consumes the
+                    # remaining causal window. The symbol, not the day, expires.
+                    evidence_hashes.append(
+                        self.evidence.append(
+                            "risk_budget_snapshot",
+                            {
+                                "phase": "candidate_decision",
+                                "run_id": record.run_id,
+                                "session_date": record.session_date,
+                                "symbol": symbol,
+                                "risk_snapshot": risk_snapshot,
+                                "risk_snapshot_sha256": risk_snapshot.snapshot_sha256,
+                            },
+                        )
+                    )
+                    if (
+                        risk_decision_at >= proof.signal_expires_at_utc
+                        or risk_decision_at - quote.event_at
+                        >= strategy.config.max_quote_age
+                    ):
+                        stack.close()
+                        stack = None
+                        released, terminal = self._expire_symbol_opportunity(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=risk_decision_at,
+                            cause="PERCENTAGE_RISK_CAPTURE_MISSED_CAUSAL_WINDOW",
+                            broker_mutations=broker_mutations,
+                        )
+                        if terminal is not None:
+                            return terminal
+                        if released is None:
+                            return self._blocked_receipt(
+                                record,
+                                session,
+                                evidence_hashes,
+                                "CANDIDATE_RELEASE_LINEAGE_INVALID",
+                            )
+                        record = released
+                        candidate = None
+                        proof = None
+                        continue
+
+                    failing_step = "SIZING"
+                    sizing_value, record, infrastructure_failure = (
+                        self._run_bounded_infrastructure_step(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            step="SIZING",
+                            operation=lambda: self._build_percentage_sizing_preview(
+                                candidate=candidate,
+                                quote=quote,
+                                snapshot=risk_snapshot,
+                                decision_at_utc=risk_decision_at,
+                            ),
+                            signal_expires_at_utc=proof.signal_expires_at_utc,
+                            quote=quote,
+                            max_quote_age=strategy.config.max_quote_age,
+                            broker_mutations=broker_mutations,
+                        )
+                    )
+                    if infrastructure_failure is not None:
+                        stack.close()
+                        stack = None
+                        released, terminal = self._expire_symbol_opportunity(
+                            record=record,
+                            session=session,
+                            evidence_hashes=evidence_hashes,
+                            observed_at_utc=self._clock(),
+                            cause="INFRASTRUCTURE_RETRY_EXHAUSTED",
+                            broker_mutations=broker_mutations,
+                            failing_step="SIZING",
+                            exception_class=infrastructure_failure,
+                        )
+                        if terminal is not None:
+                            return terminal
+                        if released is None:
+                            return self._blocked_receipt(
+                                record,
+                                session,
+                                evidence_hashes,
+                                "CANDIDATE_RELEASE_LINEAGE_INVALID",
+                            )
+                        record = released
+                        candidate = None
+                        proof = None
+                        continue
+                    if sizing_value is None:
+                        raise SessionEngineError("sizing step returned no decision")
+                    size_request, preview_decision = cast(
+                        tuple[PercentEquitySizeRequest, PercentEquityRiskDecision],
+                        sizing_value,
+                    )
+                    failing_step = None
                     evidence_hashes.extend(
                         (
                             self.evidence.append(
@@ -2963,6 +3161,11 @@ class ScheduledPaperSessionEngine:
                             "PERCENTAGE_RISK_NO_TRADE_" + preview_decision.action.value,
                         )
 
+                    # From this point forward the executor may persist an intent or
+                    # reach submission before an exception returns control here.
+                    # Earlier failures have only a fenced read stack and therefore
+                    # do not require owner-recovery authority.
+                    broker_recovery_boundary_entered = True
                     record, entry_result, percentage_outcome = self._prepare_or_resume(
                         stack=stack,
                         record=record,
@@ -3178,21 +3381,12 @@ class ScheduledPaperSessionEngine:
                     )
                 self._sleep(self.poll_interval.total_seconds())
         except Exception as error:
-            if stack is not None:
-                return self._recover_and_receipt(
-                    stack=stack,
-                    record=record,
-                    session=session,
-                    candidate=candidate,
-                    quote=None,
-                    evidence_hashes=evidence_hashes,
-                    broker_mutations=broker_mutations,
-                    reason="SESSION_ENGINE_EXCEPTION",
-                )
-            exception_class = type(error).__name__
-            exception_message = _trusted_runtime_session_stack_message(error)
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", exception_class):
-                exception_class = "Exception"
+            exception_class = self._sanitized_exception_class(error)
+            failure_step = failing_step or (
+                "SESSION_LOOP"
+                if stack is not None
+                else "BEFORE_STACK_REFERENCE_ACQUIRED"
+            )
             try:
                 evidence_hashes.append(
                     self.evidence.append(
@@ -3200,23 +3394,21 @@ class ScheduledPaperSessionEngine:
                         {
                             "run_id": record.run_id,
                             "session_date": record.session_date,
+                            "failing_step": failure_step,
                             "failure_boundary": (
                                 "STACK_FACTORY_INVOCATION_BEFORE_REFERENCE"
-                                if stack_factory_invocation_started
+                                if stack_factory_invocation_started and stack is None
+                                else "SESSION_ENGINE_WITH_STACK_REFERENCE"
+                                if stack is not None
                                 else "BEFORE_STACK_FACTORY_INVOCATION"
                             ),
                             "exception_class": exception_class,
-                            "exception_message_recorded": (
-                                exception_message is not None
-                            ),
-                            **(
-                                {"exception_message": exception_message}
-                                if exception_message is not None
-                                else {}
-                            ),
-                            "broker_stack_reference_acquired": False,
+                            "exception_message_recorded": False,
+                            "broker_stack_reference_acquired": stack is not None,
                             "broker_stack_construction_status": (
-                                "NOT_CONFIRMED"
+                                "ACQUIRED"
+                                if stack is not None
+                                else "NOT_CONFIRMED"
                                 if stack_factory_invocation_started
                                 else "NOT_STARTED"
                             ),
@@ -3228,11 +3420,25 @@ class ScheduledPaperSessionEngine:
                 # Evidence persistence must never turn a fail-closed result
                 # into an escaping exception or create broker authority.
                 pass
+            failure_reason = (
+                f"SESSION_ENGINE_EXCEPTION_{failure_step}_{exception_class}"
+            )
+            if stack is not None and broker_recovery_boundary_entered:
+                return self._recover_and_receipt(
+                    stack=stack,
+                    record=record,
+                    session=session,
+                    candidate=candidate,
+                    quote=None,
+                    evidence_hashes=evidence_hashes,
+                    broker_mutations=broker_mutations,
+                    reason=failure_reason,
+                )
             return self._blocked_receipt(
                 record,
                 session,
                 evidence_hashes,
-                "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED",
+                failure_reason,
             )
         finally:
             if stack is not None:
@@ -3268,10 +3474,10 @@ class ScheduledPaperSessionEngine:
             ),
         )
         hashes: list[str] = []
-        if record.candidate_relock_used:
+        if record.exhausted_symbols:
             hashes.append(
                 self.evidence.append(
-                    "candidate_relock_scan",
+                    "candidate_successor_scan",
                     {
                         "run_id": run_id,
                         "session_date": record.session_date,
@@ -3283,8 +3489,10 @@ class ScheduledPaperSessionEngine:
                         "eligible_successor_symbols": [
                             symbol for symbol, _selection in eligible
                         ],
-                        "maximum_relocks": 1,
-                        "relock_ordinal": 1,
+                        "maximum_symbol_locks": MAX_SESSION_SYMBOL_LOCKS,
+                        "next_lock_ordinal": len(record.locked_symbols) + 1,
+                        "exhausted_symbols": list(record.exhausted_symbols),
+                        "remaining_symbols": list(record.remaining_symbols),
                     },
                 )
             )
@@ -3438,31 +3646,186 @@ class ScheduledPaperSessionEngine:
             return tuple(hashes)
         return tuple(hashes)
 
-    def _release_data_starved_candidate(
+    @staticmethod
+    def _sanitized_exception_class(error: BaseException) -> str:
+        exception_class = type(error).__name__
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", exception_class):
+            return "Exception"
+        return exception_class
+
+    @staticmethod
+    def _retryable_infrastructure_error(step: str, error: BaseException) -> bool:
+        if isinstance(error, ProductionRiskError):
+            return (
+                step == "RISK_SNAPSHOT"
+                and error.__cause__ is not None
+                and ScheduledPaperSessionEngine._retryable_infrastructure_error(
+                    step, error.__cause__
+                )
+            )
+        if isinstance(error, BrokerError):
+            if step not in {"STACK_FACTORY", "RISK_SNAPSHOT"}:
+                return False
+            sanitized_message = str(error)
+            if sanitized_message == "paper broker read failed":
+                return True
+            match = re.fullmatch(
+                r"paper broker rejected request \(HTTP ([0-9]{3})\)",
+                sanitized_message,
+            )
+            if match is None:
+                return False
+            status = int(match.group(1))
+            return status in {408, 425, 429} or status >= 500
+        return isinstance(
+            error,
+            (ConnectionError, TimeoutError, OSError, sqlite3.OperationalError),
+        )
+
+    def _record_infrastructure_retry(
         self,
         *,
         record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: list[str],
+        step: str,
+        error: BaseException,
+        attempt: int,
+        retry_scheduled: bool,
+        observed_at_utc: datetime,
+        broker_mutations: int,
+    ) -> tuple[SessionRecord, str]:
+        if step not in INFRASTRUCTURE_RETRY_STEPS:
+            raise ValueError("infrastructure failure step is invalid")
+        exception_class = self._sanitized_exception_class(error)
+        retry_sha256 = self.evidence.append(
+            "candidate_infrastructure_retry",
+            {
+                "run_id": record.run_id,
+                "session_date": record.session_date,
+                "symbol": record.selected_symbol,
+                "failing_step": step,
+                "exception_class": exception_class,
+                "exception_message_recorded": False,
+                "attempt": attempt,
+                "maximum_attempts": INFRASTRUCTURE_RETRY_ATTEMPTS,
+                "retry_scheduled": retry_scheduled,
+                "observed_at_utc": observed_at_utc,
+                "causal_candidate_refreshed": False,
+                "controller_trip_authority": False,
+            },
+        )
+        evidence_hashes.append(retry_sha256)
+        self._receipt_result(
+            record,
+            session,
+            evidence_hashes,
+            SessionStatus.SCANNING,
+            (
+                "INFRASTRUCTURE_RETRY_IN_PROGRESS",
+                step,
+                exception_class,
+                f"INFRASTRUCTURE_ATTEMPT_{attempt}_OF_{INFRASTRUCTURE_RETRY_ATTEMPTS}",
+            ),
+            broker_mutations,
+        )
+        refreshed = self.sessions.get(record.session_date)
+        if refreshed is None or refreshed.run_id != record.run_id:
+            raise SessionEngineError("infrastructure retry session disappeared")
+        return refreshed, exception_class
+
+    def _run_bounded_infrastructure_step(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: list[str],
+        step: str,
+        operation: Callable[[], object],
+        signal_expires_at_utc: datetime,
+        quote: MarketQuote,
+        max_quote_age: timedelta,
+        broker_mutations: int,
+    ) -> tuple[object | None, SessionRecord, str | None]:
+        """Retry classified infrastructure failures inside one causal window."""
+
+        expiry = require_utc(signal_expires_at_utc, "candidate retry expiry")
+        for attempt in range(1, INFRASTRUCTURE_RETRY_ATTEMPTS + 1):
+            try:
+                return operation(), record, None
+            except (
+                BrokerError,
+                ProductionRiskError,
+                ConnectionError,
+                TimeoutError,
+                OSError,
+                sqlite3.OperationalError,
+            ) as error:
+                if not self._retryable_infrastructure_error(step, error):
+                    raise
+                observed_at = self._clock()
+                retry_scheduled = False
+                if attempt < INFRASTRUCTURE_RETRY_ATTEMPTS:
+                    backoff = INFRASTRUCTURE_RETRY_BACKOFF_SECONDS[attempt - 1]
+                    projected = observed_at + timedelta(seconds=backoff)
+                    retry_scheduled = (
+                        observed_at < expiry
+                        and observed_at - quote.event_at < max_quote_age
+                        and projected < expiry
+                        and projected - quote.event_at < max_quote_age
+                    )
+                record, exception_class = self._record_infrastructure_retry(
+                    record=record,
+                    session=session,
+                    evidence_hashes=evidence_hashes,
+                    step=step,
+                    error=error,
+                    attempt=attempt,
+                    retry_scheduled=retry_scheduled,
+                    observed_at_utc=observed_at,
+                    broker_mutations=broker_mutations,
+                )
+                if not retry_scheduled:
+                    return None, record, exception_class
+                self._sleep(INFRASTRUCTURE_RETRY_BACKOFF_SECONDS[attempt - 1])
+        raise AssertionError("bounded infrastructure retry loop did not terminate")
+
+    def _expire_symbol_opportunity(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
         evidence_hashes: list[str],
         observed_at_utc: datetime,
         cause: str,
-    ) -> SessionRecord | None:
-        """Persist the sole data-expiry release and its predecessor hash."""
+        broker_mutations: int = 0,
+        failing_step: str | None = None,
+        exception_class: str | None = None,
+    ) -> tuple[SessionRecord | None, ScheduledSessionResult | None]:
+        """Exhaust only the active symbol, then scan or terminalize full exhaustion."""
 
         observed_at = require_utc(observed_at_utc, "candidate expiry observation")
         if (
-            record.candidate_relock_used
-            or record.last_candidate_lock_sha256 is None
+            record.last_candidate_lock_sha256 is None
             or record.selected_symbol is None
             or record.selected_signal_event_id is None
             or record.selected_signal_created_at_utc is None
         ):
-            return None
+            return None, None
+        if failing_step is not None and failing_step not in INFRASTRUCTURE_RETRY_STEPS:
+            raise ValueError("infrastructure failure step is invalid")
+        released_symbol = record.selected_symbol
+        evidence_kind = (
+            "candidate_data_expiry_release"
+            if cause.startswith("DECISION_DATA_")
+            else "candidate_opportunity_expiry_release"
+        )
         release_sha256 = self.evidence.append(
-            "candidate_data_expiry_release",
+            evidence_kind,
             {
                 "run_id": record.run_id,
                 "session_date": record.session_date,
-                "released_symbol": record.selected_symbol,
+                "released_symbol": released_symbol,
                 "released_signal_event_id": record.selected_signal_event_id,
                 "released_signal_created_at_utc": (
                     record.selected_signal_created_at_utc
@@ -3472,54 +3835,51 @@ class ScheduledPaperSessionEngine:
                 "candidate_lock_sha256": record.last_candidate_lock_sha256,
                 "previously_locked_symbols": list(record.locked_symbols),
                 "excluded_symbols_after_release": list(record.locked_symbols),
-                "release_ordinal": 1,
-                "maximum_relocks": 1,
+                "release_ordinal": len(record.locked_symbols),
+                "maximum_symbol_locks": MAX_SESSION_SYMBOL_LOCKS,
                 "price_or_gate_retry_authority": "NONE",
+                "failing_step": failing_step,
+                "exception_class": exception_class,
+                "exception_message_recorded": False,
             },
         )
-        released = self.sessions.release_candidate_for_data_expiry(
+        released = self.sessions.release_candidate_for_symbol_expiry(
             record,
             now_utc=observed_at,
             release_evidence_sha256=release_sha256,
         )
         if released is None:
-            return None
+            return None, None
         evidence_hashes.append(release_sha256)
-        return released
-
-    def _terminal_candidate_expiry(
-        self,
-        *,
-        record: SessionRecord,
-        session: MarketSession,
-        evidence_hashes: list[str],
-        observed_at_utc: datetime,
-        cause: str,
-        terminal_reason: str,
-    ) -> ScheduledSessionResult:
-        evidence_hashes.append(
-            self.evidence.append(
-                "candidate_expiry",
-                {
-                    "run_id": record.run_id,
-                    "session_date": record.session_date,
-                    "symbol": record.selected_symbol,
-                    "signal_event_id": record.selected_signal_event_id,
-                    "observed_at_utc": observed_at_utc,
-                    "reason_code": cause,
-                    "candidate_lock_sha256": record.last_candidate_lock_sha256,
-                    "candidate_relock_used": record.candidate_relock_used,
-                    "second_expiry_terminal": record.candidate_relock_used,
-                    "retry_authority": "NONE",
-                },
+        if not released.remaining_symbols:
+            return released, self._terminal_no_trade(
+                released,
+                session,
+                evidence_hashes,
+                "ALL_SYMBOLS_EXHAUSTED_NO_TRADE",
             )
+        receipt_reasons = (
+            "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+            cause,
+            f"EXPIRED_SYMBOL_{released_symbol}",
+            f"SYMBOLS_REMAINING_{len(released.remaining_symbols)}",
+        ) + (
+            (failing_step,) if failing_step is not None else ()
+        ) + (
+            (exception_class,) if exception_class is not None else ()
         )
-        return self._terminal_no_trade(
-            record,
+        self._receipt_result(
+            released,
             session,
             evidence_hashes,
-            terminal_reason,
+            SessionStatus.SCANNING,
+            receipt_reasons,
+            broker_mutations,
         )
+        refreshed = self.sessions.get(released.session_date)
+        if refreshed is None or refreshed.run_id != released.run_id:
+            raise SessionEngineError("released candidate session disappeared")
+        return refreshed, None
 
     def _scan_universe(
         self,
@@ -3591,6 +3951,21 @@ class ScheduledPaperSessionEngine:
             minimum_tradable_quantity=FRACTIONAL_QUANTITY_STEP,
             strategy_stop_frozen=True,
         )
+
+    def _build_percentage_sizing_preview(
+        self,
+        *,
+        candidate: TradeCandidate,
+        quote: MarketQuote,
+        snapshot: RiskBudgetSnapshot,
+        decision_at_utc: datetime,
+    ) -> tuple[PercentEquitySizeRequest, PercentEquityRiskDecision]:
+        request = self._build_percentage_size_request(
+            candidate,
+            quote,
+            decision_at_utc=decision_at_utc,
+        )
+        return request, size_percent_equity_entry(snapshot=snapshot, request=request)
 
     def _prepare_or_resume(
         self,
@@ -4203,7 +4578,10 @@ class ScheduledPaperSessionEngine:
             "selected_signal_event_id": record.selected_signal_event_id,
             "locked_symbols": record.locked_symbols,
             "candidate_lock_count": len(record.locked_symbols),
-            "candidate_relock_used": record.candidate_relock_used,
+            "exhausted_symbols": record.exhausted_symbols,
+            "remaining_symbols": record.remaining_symbols,
+            "symbols_remaining": len(record.remaining_symbols),
+            "maximum_symbol_locks": MAX_SESSION_SYMBOL_LOCKS,
             "last_candidate_lock_sha256": record.last_candidate_lock_sha256,
             "last_candidate_release_sha256": (
                 record.last_candidate_release_sha256

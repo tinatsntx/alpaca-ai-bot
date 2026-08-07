@@ -1,0 +1,140 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v14",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260806-r14",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approval_origin": "HUMAN_AUTHORIZED_PHASE9_SESSION_RESILIENCE",
+  "reason": "Seal Phase 9 symbol-scoped exhaustion, classified bounded infrastructure retry, truthful operator states, and the incident failure-ledger successor without changing strategy, risk, paper-only, or source authority.",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260804_r13.json",
+    "manifest_byte_sha256": "c721c0bc45bff7073661279f49c5f48a60feb9c574827b339b414ea0fe80493a",
+    "content_sha256": "37156bd08dd341127402747fbdb547fa6f73c76024c800081ce6500475fcd542"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "paper_only": true,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "no_trade_fallback": "NO_TRADE",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "runtime_git_authority": "NONE"
+  },
+  "phase9_session_resilience_contract": {
+    "maximum_symbol_locks": 4,
+    "one_lock_per_symbol": true,
+    "expired_symbol_can_relock": false,
+    "terminal_on_full_exhaustion": true,
+    "terminal_on_entry_cutoff": true,
+    "maximum_infrastructure_attempts": 3,
+    "retry_backoff_seconds": [
+      0.25,
+      0.5
+    ],
+    "retry_steps": [
+      "STACK_FACTORY",
+      "DECISION_FENCE",
+      "RISK_SNAPSHOT",
+      "SIZING"
+    ],
+    "candidate_or_quote_refresh_on_retry": false,
+    "exception_messages_recorded": false,
+    "controller_trip_on_classified_transient": false,
+    "maximum_concurrent_positions": 1,
+    "preregistration_integrity_changed": false,
+    "risk_limits_changed": false,
+    "operator_display_states": [
+      "SCANNING — <symbol> opportunity expired, N symbols remaining",
+      "SESSION COMPLETE — all symbols exhausted",
+      "SESSION COMPLETE — entry cutoff reached",
+      "BLOCKED — infrastructure retry in progress"
+    ]
+  },
+  "phase8_framework_successor_bindings": [
+    {
+      "path": "alpaca_bot/brain.py",
+      "length_bytes": 32135,
+      "sha256": "b01727e75a3957ea121b5f1938e30d7eb6b671e48dcfe3a1213714a76fd4c5c3",
+      "prior_length_bytes": 28572,
+      "prior_sha256": "47b23c3e052fa74aa98c69523b41712ae4ac49fe7cf8384171df0913a6ac5c46",
+      "scope": "SEALED_PHASE9_BRAIN_FAILURE_LEDGER_SUCCESSOR"
+    }
+  ],
+  "replacements": [
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "source_bindings",
+      "path": "alpaca_bot/autonomous_session.py",
+      "prior_length_bytes": 182806,
+      "prior_sha256": "dae384b10878e44aeb14d794be51c7366e01bbb173a599332bcf450054857a28",
+      "effective_length_bytes": 199869,
+      "effective_sha256": "08481ed22fe91f00b4ebfc1845c5d9874e132ed8c12721bc0d889bd6248d3cd6",
+      "scope": "HUMAN_AUTHORIZED_PHASE9_SESSION_RESILIENCE_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "strategy_v1",
+      "binding_group": "test_and_fixture_bindings",
+      "path": "tests/test_autonomous_session.py",
+      "prior_length_bytes": 86571,
+      "prior_sha256": "ef5b222b0ba1043cbd05767313393b9defaeb94e141970331333920ece4c28d4",
+      "effective_length_bytes": 93009,
+      "effective_sha256": "dc1ca1d0f5ddeabad829ebdc66fba6406ad22b068c41338e3d15153b05b54e02",
+      "scope": "HUMAN_AUTHORIZED_PHASE9_SESSION_RESILIENCE_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 351316,
+      "prior_sha256": "c5047be99318ce36ff52b1a0e28cb27facbe7e3fbc8d93120907be3857fe965f",
+      "effective_length_bytes": 368890,
+      "effective_sha256": "1c4ddcae2f0fe0164559e84983e5987216c21d5c1ea57fa8bf93cf1d16d9189d",
+      "scope": "HUMAN_AUTHORIZED_PHASE9_SESSION_RESILIENCE_PAPER_ONLY"
+    }
+  ],
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION",
+    "implementation_tests_authored": true,
+    "orchestrator_verification_required": true,
+    "paper_execution_revalidated": false,
+    "offline_network_free": true
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "e7d4b0a9d181869b62eef1ec3462870eb8c0d55e1b6c8d6f3f2ea370993401aa",
+    "content_address": "sha256:e7d4b0a9d181869b62eef1ec3462870eb8c0d55e1b6c8d6f3f2ea370993401aa"
+  }
+}

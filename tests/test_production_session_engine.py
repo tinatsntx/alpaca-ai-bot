@@ -182,14 +182,27 @@ class CapturingEvidence:
         return f"evidence-{len(self.rows)}"
 
 
+class CapturingRecord(SimpleNamespace):
+    @property
+    def exhausted_symbols(self) -> tuple[str, ...]:
+        if self.selected_symbol is None:
+            return self.locked_symbols
+        return self.locked_symbols[:-1]
+
+    @property
+    def remaining_symbols(self) -> tuple[str, ...]:
+        return tuple(
+            symbol for symbol in FROZEN_UNIVERSE if symbol not in self.locked_symbols
+        )
+
+
 class CapturingSessions:
     def __init__(self, run_id: str) -> None:
-        self.record = SimpleNamespace(
+        self.record = CapturingRecord(
             run_id=run_id,
             session_date=SESSION_DATE.isoformat(),
             selected_symbol=None,
             locked_symbols=(),
-            candidate_relock_used=False,
             last_candidate_release_sha256=None,
         )
         self.lock_calls: list[dict[str, object]] = []
@@ -200,6 +213,7 @@ class CapturingSessions:
     def lock_candidate(self, _record: object, **kwargs: object) -> object:
         self.lock_calls.append(kwargs)
         self.record.selected_symbol = kwargs["symbol"]
+        self.record.locked_symbols = (*self.record.locked_symbols, kwargs["symbol"])
         return self.record
 
 
@@ -436,7 +450,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual("SPY", lock_row["symbol"])
         self.assertEqual("SPY-quote-2", lock_row["admitting_quote_event_id"])
 
-    def test_data_starved_expiry_relocks_once_and_completes_successor(self) -> None:
+    def test_expired_symbol_releases_and_successor_can_trade(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             clock = MutableClock(
@@ -483,7 +497,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 self.assertIsNotNone(record)
                 assert record is not None
                 self.assertEqual(("IWM", "SPY"), record.locked_symbols)
-                self.assertTrue(record.candidate_relock_used)
+                self.assertEqual(("IWM",), record.exhausted_symbols)
 
                 evidence_root = root / "autonomy" / "session_evidence"
                 lock_documents = [
@@ -530,7 +544,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     record.last_candidate_release_sha256,
                 )
                 relock_scan_path = next(
-                    evidence_root.joinpath("candidate_relock_scan").rglob(
+                    evidence_root.joinpath("candidate_successor_scan").rglob(
                         "*.json"
                     )
                 )
@@ -553,7 +567,8 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     ["IWM", "SPY"], receipt["payload"]["locked_symbols"]
                 )
                 self.assertEqual(2, receipt["payload"]["candidate_lock_count"])
-                self.assertTrue(receipt["payload"]["candidate_relock_used"])
+                self.assertEqual(["IWM"], receipt["payload"]["exhausted_symbols"])
+                self.assertEqual(2, receipt["payload"]["symbols_remaining"])
                 self.assertEqual(
                     second_lock_sha256,
                     receipt["payload"]["last_candidate_lock_sha256"],
@@ -565,7 +580,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             finally:
                 factory.close()
 
-    def test_price_timed_expiry_remains_terminal_without_relock(self) -> None:
+    def test_price_timed_expiry_exhausts_only_symbol_without_retry(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             clock = MutableClock(
@@ -605,13 +620,14 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
 
                 result = engine.run(max_iterations=3)
 
-                self.assertEqual(SessionStatus.NO_TRADE, result.status)
+                self.assertEqual(SessionStatus.SCANNING, result.status)
                 self.assertEqual([], broker.submission_history)
                 record = engine.sessions.get(SESSION_DATE)
                 self.assertIsNotNone(record)
                 assert record is not None
                 self.assertEqual(("IWM",), record.locked_symbols)
-                self.assertFalse(record.candidate_relock_used)
+                self.assertEqual(("IWM",), record.exhausted_symbols)
+                self.assertIsNone(record.selected_symbol)
                 evidence_root = root / "autonomy" / "session_evidence"
                 self.assertEqual(
                     [],
@@ -622,15 +638,27 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     ),
                 )
                 expiry_path = next(
-                    evidence_root.joinpath("candidate_expiry").rglob("*.json")
+                    evidence_root.joinpath(
+                        "candidate_opportunity_expiry_release"
+                    ).rglob("*.json")
                 )
                 expiry = json.loads(expiry_path.read_text(encoding="utf-8"))
                 self.assertEqual("signal_expired", expiry["payload"]["reason_code"])
-                self.assertEqual("NONE", expiry["payload"]["retry_authority"])
+                self.assertEqual(
+                    "NONE", expiry["payload"]["price_or_gate_retry_authority"]
+                )
+                self.assertEqual(
+                    [],
+                    list(
+                        evidence_root.joinpath(
+                            "candidate_infrastructure_retry"
+                        ).rglob("*.json")
+                    ),
+                )
             finally:
                 factory.close()
 
-    def test_second_data_expiry_is_terminal_and_never_scans_a_third_lock(self) -> None:
+    def test_two_expiries_continue_to_third_symbol_which_can_trade(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             clock = MutableClock(
@@ -670,16 +698,17 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
 
                 result = engine.run(max_iterations=75)
 
-                self.assertEqual(SessionStatus.NO_TRADE, result.status)
-                self.assertEqual([], broker.submission_history)
+                self.assertEqual(SessionStatus.COMPLETE, result.status)
+                self.assertEqual("QQQ", result.selected_symbol)
+                self.assertEqual(2, len(broker.submission_history))
                 record = engine.sessions.get(SESSION_DATE)
                 self.assertIsNotNone(record)
                 assert record is not None
-                self.assertEqual(("IWM", "SPY"), record.locked_symbols)
-                self.assertTrue(record.candidate_relock_used)
+                self.assertEqual(("IWM", "SPY", "QQQ"), record.locked_symbols)
+                self.assertEqual(("IWM", "SPY"), record.exhausted_symbols)
                 evidence_root = root / "autonomy" / "session_evidence"
                 self.assertEqual(
-                    2,
+                    3,
                     len(
                         list(
                             evidence_root.joinpath(
@@ -689,7 +718,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(
-                    1,
+                    2,
                     len(
                         list(
                             evidence_root.joinpath(
@@ -698,11 +727,73 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                         )
                     ),
                 )
-                expiry_path = next(
-                    evidence_root.joinpath("candidate_expiry").rglob("*.json")
+                self.assertEqual(
+                    [],
+                    list(
+                        evidence_root.joinpath(
+                            "candidate_opportunity_expiry_release"
+                        ).rglob("*.json")
+                    ),
                 )
-                expiry = json.loads(expiry_path.read_text(encoding="utf-8"))
-                self.assertTrue(expiry["payload"]["second_expiry_terminal"])
+            finally:
+                factory.close()
+
+    def test_session_terminalizes_only_after_all_four_symbols_exhaust(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = MutableClock(
+                SESSION.open_utc + timedelta(minutes=35, seconds=58)
+            )
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            data = ExpiringCandidateSessionData(clock)
+            data.broker = broker
+            data.breakouts = {"SPY": 31, "QQQ": 32, "IWM": 30, "DIA": 33}
+            data.missing_after_admission.update(FROZEN_UNIVERSE)
+            risk = FakeRiskSnapshotSource(clock, broker)
+            factory = PersistentFakeStackFactory(
+                clock=clock,
+                controller=controller,
+                root=root,
+                broker=broker,
+            )
+            try:
+                engine = ProductionCausalSessionEngine(
+                    state_root=root,
+                    controller=controller,
+                    data_source=data,
+                    risk_snapshot_source=risk,
+                    stack_factory=factory,
+                    trade_updates=FakeTradeUpdates(clock, broker),
+                    specification_sha256=SPECIFICATION_SHA256,
+                    manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                    now=clock,
+                    sleeper=clock.sleep,
+                )
+
+                result = engine.run(max_iterations=256)
+
+                self.assertEqual(SessionStatus.NO_TRADE, result.status)
+                self.assertIn("ALL_SYMBOLS_EXHAUSTED_NO_TRADE", result.reason_codes)
+                record = engine.sessions.get(SESSION_DATE)
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(
+                    ("IWM", "SPY", "QQQ", "DIA"), record.exhausted_symbols
+                )
+                self.assertEqual((), record.remaining_symbols)
+                self.assertEqual([], broker.submission_history)
+                evidence_root = root / "autonomy" / "session_evidence"
+                self.assertEqual(
+                    4,
+                    len(
+                        list(
+                            evidence_root.joinpath(
+                                "candidate_data_expiry_release"
+                            ).rglob("*.json")
+                        )
+                    ),
+                )
             finally:
                 factory.close()
 
@@ -744,6 +835,10 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     result = engine.run()
 
                     self.assertEqual(SessionStatus.NO_TRADE, result.status)
+                    self.assertIn(
+                        "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",
+                        result.reason_codes,
+                    )
                     self.assertEqual([], broker.submission_history)
                     record = engine.sessions.get(SESSION_DATE.isoformat())
                     self.assertIsNotNone(record)
@@ -1040,7 +1135,8 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
                 self.assertEqual(
                     (
-                        "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED",
+                        "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED_"
+                        "DataIntegrityError",
                     ),
                     result.reason_codes,
                 )
@@ -1060,6 +1156,10 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 self.assertEqual(
                     "DataIntegrityError",
                     failure["payload"]["exception_class"],
+                )
+                self.assertEqual(
+                    "BEFORE_STACK_REFERENCE_ACQUIRED",
+                    failure["payload"]["failing_step"],
                 )
                 self.assertIs(
                     False,

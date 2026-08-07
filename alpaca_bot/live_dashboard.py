@@ -18,7 +18,7 @@ from typing import Mapping, Sequence
 
 from .advancement_evidence import load_advancement_evidence
 from .cli import _status_payload
-from .dashboard import DashboardState, build_server
+from .dashboard import DashboardState, build_server, load_session_resilience_status
 from .draft_approvals import DraftApprovalBackend
 from .dynamic_cohort_capture import (
     DynamicCohortCaptureError,
@@ -817,6 +817,9 @@ def build_live_state(state_root: Path) -> DashboardState:
         watchlist = _premarket_watchlist_projection(root)
         if watchlist is not None:
             payload["premarket_watchlist"] = dict(watchlist)
+        session_resilience = load_session_resilience_status(root)
+        if session_resilience:
+            payload["session_resilience"] = dict(session_resilience)
         return payload
 
     return DashboardState(snapshot=load(), snapshot_loader=load)
