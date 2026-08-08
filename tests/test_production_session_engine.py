@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from alpaca_bot.autonomous_session import (
     FROZEN_UNIVERSE,
@@ -17,9 +18,17 @@ from alpaca_bot.autonomous_session import (
 )
 from alpaca_bot.broker import FakeBroker
 from alpaca_bot.autonomy_runtime import TrustedRuntimeError
-from alpaca_bot.data import DataIntegrityError, Feed, MarketBar, MarketQuote
+from alpaca_bot.data import (
+    DataIntegrityError,
+    Feed,
+    MarketBar,
+    MarketQuote,
+    TimestampIntegrityError,
+)
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.market_data_adapter import (
+    AlpacaMarketDataRest,
+    JsonReadResponse,
     MarketDataAdapterError,
     MarketDataBoundExceeded,
     MarketDataUnavailableError,
@@ -29,6 +38,11 @@ from alpaca_bot.live_bar_gap_normalization import (
     normalize_live_closed_bars,
 )
 from alpaca_bot.production_session_engine import ProductionCausalSessionEngine
+from alpaca_bot.session_market_stream import (
+    PersistentIexEventBuffer,
+    SessionMarketLineage,
+    StreamFirstSessionDataSource,
+)
 from alpaca_bot.strategy import OpeningRangeConfig, OpeningRangeMomentumStrategy
 from tests.test_autonomous_session import (
     ACCOUNT_ID,
@@ -169,6 +183,55 @@ class ReceiptStampedSource:
             bid_size=Decimal("100"),
             ask_size=Decimal("100"),
             feed=Feed.IEX,
+        )
+
+
+class InclusiveCurrentMinuteTransport:
+    """Offline Alpaca stand-in whose bars endpoint includes its end minute."""
+
+    def __init__(self, clock: MutableClock, session: Any) -> None:
+        self.clock = clock
+        self.session = session
+        self.requests: list[object] = []
+        self.requested_ends: list[datetime] = []
+
+    def get_json(self, request: object, *, timeout_seconds: float) -> JsonReadResponse:
+        del timeout_seconds
+        url = str(getattr(request, "url"))
+        path = urlsplit(url).path
+        if not path.endswith("/bars"):
+            raise AssertionError("the no-breakout scan must not request another endpoint")
+        query = parse_qs(urlsplit(url).query)
+        requested_start = datetime.fromisoformat(
+            query["start"][0].replace("Z", "+00:00")
+        )
+        requested_end = datetime.fromisoformat(
+            query["end"][0].replace("Z", "+00:00")
+        )
+        self.requests.append(request)
+        self.requested_ends.append(requested_end)
+        self.clock.advance(timedelta(milliseconds=1))
+        symbol = path.split("/")[3]
+        bars: list[dict[str, str]] = []
+        for index in range(33):
+            start = self.session.open_utc + timedelta(minutes=index)
+            # The provider endpoint treats ``end`` as inclusive.  The adapter
+            # must therefore keep this forming interval out of this response.
+            if requested_start <= start <= requested_end:
+                bars.append(
+                    {
+                        "t": start.isoformat().replace("+00:00", "Z"),
+                        "o": "100",
+                        "h": "100",
+                        "l": "99.90",
+                        "c": "100",
+                        "v": "1000",
+                    }
+                )
+        return JsonReadResponse(
+            {"symbol": symbol, "bars": bars, "next_page_token": None},
+            url,
+            f"inclusive-bars-{len(self.requests)}",
         )
 
 
@@ -410,6 +473,102 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual("SPY-quote-1", lock_rows[0]["admitting_quote_event_id"])
         self.assertTrue(lock_rows[0]["quote_fresh"])
         self.assertTrue(lock_rows[0]["spread_within_bound"])
+
+    def test_inclusive_current_minute_repair_scans_without_broker_stack(
+        self,
+    ) -> None:
+        """Real adapter + stream repair must not abort the production scan."""
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            calendar_source = FakeSessionData(
+                MutableClock(SESSION.open_utc)
+            )
+            official_calendar = calendar_source.calendar(
+                SESSION_DATE,
+                SESSION_DATE,
+                deadline_at_utc=SESSION.open_utc + timedelta(seconds=20),
+            )
+            official_session = official_calendar.require_session(SESSION_DATE)
+            requested_at = official_session.open_utc + timedelta(
+                minutes=32, seconds=2
+            )
+            clock = MutableClock(requested_at)
+            controller = ready_controller(root / "autonomy.sqlite3", clock)
+            broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
+            transport = InclusiveCurrentMinuteTransport(clock, official_session)
+            market = AlpacaMarketDataRest(transport=transport, clock=clock)
+            lineage = SessionMarketLineage(
+                session_date=SESSION_DATE,
+                session_checksum=official_session.checksum,
+                specification_sha256=SPECIFICATION_SHA256,
+                manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                risk_policy_sha256="d" * 64,
+                strategy_id="opening_range_momentum",
+                model_id="PRICE_ONLY_CONTROL_V1",
+            )
+            buffer = PersistentIexEventBuffer(
+                root / "stream.sqlite3",
+                symbols=FROZEN_UNIVERSE,
+                lineage=lineage,
+                clock=clock,
+            )
+            data = StreamFirstSessionDataSource(
+                buffer=buffer,
+                calendar_rest=SimpleNamespace(calendar=calendar_source.calendar),
+                market_data_rest=market,
+                specification_sha256=SPECIFICATION_SHA256,
+                manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                risk_policy_sha256="d" * 64,
+                strategy_id="opening_range_momentum",
+                model_id="PRICE_ONLY_CONTROL_V1",
+                clock=clock,
+            )
+            risk = FakeRiskSnapshotSource(clock, broker)
+            factory = PersistentFakeStackFactory(
+                clock=clock,
+                controller=controller,
+                root=root,
+                broker=broker,
+            )
+            try:
+                engine = ProductionCausalSessionEngine(
+                    state_root=root,
+                    controller=controller,
+                    data_source=data,
+                    risk_snapshot_source=risk,
+                    stack_factory=factory,
+                    trade_updates=FakeTradeUpdates(clock, broker),
+                    specification_sha256=SPECIFICATION_SHA256,
+                    manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                    now=clock,
+                    sleeper=clock.sleep,
+                )
+
+                result = engine.run(max_iterations=1)
+
+                self.assertEqual(SessionStatus.SCANNING, result.status)
+                self.assertEqual(0, result.broker_mutations)
+                self.assertEqual([], broker.submission_history)
+                self.assertEqual(0, factory.count)
+                self.assertEqual(len(FROZEN_UNIVERSE), len(transport.requests))
+                current_minute = requested_at.replace(second=0, microsecond=0)
+                self.assertTrue(
+                    all(
+                        requested_end < current_minute
+                        for requested_end in transport.requested_ends
+                    )
+                )
+                self.assertEqual(
+                    {symbol: 32 for symbol in FROZEN_UNIVERSE},
+                    {
+                        symbol: len(buffer.bars(symbol, as_of_utc=clock()))
+                        for symbol in FROZEN_UNIVERSE
+                    },
+                )
+            finally:
+                buffer.close()
+                factory.close()
 
     def test_thin_symbol_without_fresh_quote_loses_lock_race_to_spy(self) -> None:
         requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
@@ -1077,6 +1236,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             MarketDataAdapterError("Alpaca read response origin changed"),
             MarketDataAdapterError("Alpaca stock bars payload must be an object"),
             DataIntegrityError("duplicate bar events"),
+            TimestampIntegrityError("bar is not closed and available at as_of"),
         )
         for failure in hard_failures:
             with self.subTest(failure=str(failure)):

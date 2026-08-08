@@ -692,6 +692,24 @@ class AlpacaMarketDataRest(_AlpacaReadBase):
         ):
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
                 raise ValueError(f"{name} must be in [1, {maximum}]")
+        if kind == "bar":
+            # Alpaca's historical ``end`` bound is inclusive while one-minute
+            # bar timestamps identify the left edge of their event interval.
+            # A request ending inside the current minute can therefore include
+            # that still-forming bar.  Bound the request using the pre-read
+            # local clock so only intervals already closed can be returned.
+            request_started_at = require_utc(
+                self._clock(), "historical bar request time"
+            )
+            current_interval_start = request_started_at.replace(
+                second=0, microsecond=0
+            )
+            latest_closed_instant = current_interval_start - timedelta(
+                microseconds=1
+            )
+            end = min(end, latest_closed_instant)
+            if end <= start:
+                return EventBatch((), 0, True, None, "stock_bars")
         events: list[EventEnvelope] = []
         page_token: str | None = None
         seen_tokens: set[str] = set()

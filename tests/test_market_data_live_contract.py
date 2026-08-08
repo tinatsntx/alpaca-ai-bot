@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from alpaca_bot.market_data_adapter import (
@@ -34,6 +34,52 @@ class _FakeReadTransport:
             raise AssertionError("unexpected read")
         return JsonReadResponse(
             self.payloads.pop(0), request.url, f"req-{len(self.requests)}"
+        )
+
+
+class _InclusiveCurrentMinuteBarTransport:
+    """Model the provider's inclusive bar endpoint without using a network."""
+
+    def __init__(self, *, current_minute_start: datetime) -> None:
+        self.current_minute_start = current_minute_start
+        self.requests = []
+
+    def get_json(self, request, *, timeout_seconds):
+        del timeout_seconds
+        self.requests.append(request)
+        query = parse_qs(urlsplit(request.url).query)
+        requested_end = datetime.fromisoformat(query["end"][0].replace("Z", "+00:00"))
+        closed_start = self.current_minute_start - timedelta(minutes=1)
+        bars = [
+            {
+                "t": closed_start.isoformat().replace("+00:00", "Z"),
+                "o": "100",
+                "h": "101",
+                "l": "99",
+                "c": "100.5",
+                "v": "1000",
+            }
+        ]
+        # The Alpaca endpoint's end bound is inclusive.  A request through the
+        # current minute exposes its still-forming bar; a strictly earlier end
+        # returns closed history only.
+        if requested_end >= self.current_minute_start:
+            bars.append(
+                {
+                    "t": self.current_minute_start.isoformat().replace(
+                        "+00:00", "Z"
+                    ),
+                    "o": "100.5",
+                    "h": "101.5",
+                    "l": "100",
+                    "c": "101",
+                    "v": "500",
+                }
+            )
+        return JsonReadResponse(
+            {"symbol": "SPY", "bars": bars, "next_page_token": None},
+            request.url,
+            f"req-{len(self.requests)}",
         )
 
 
@@ -78,6 +124,116 @@ class AlpacaReadContractTests(unittest.TestCase):
         )
         self.assertEqual(
             "TRADING", parse_qs(urlsplit(requests[3].url).query)["date_type"][0]
+        )
+
+    def test_historical_bar_batch_excludes_the_inclusive_forming_minute(self) -> None:
+        """A current-time scan must request only intervals already closed."""
+
+        now = datetime(2026, 7, 20, 14, 0, 15, tzinfo=UTC)
+        transport = _InclusiveCurrentMinuteBarTransport(
+            current_minute_start=now.replace(second=0, microsecond=0)
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=now - timedelta(minutes=2),
+            end_at_utc=now,
+            context=_context(),
+            page_size=10,
+            max_pages=1,
+        )
+
+        self.assertTrue(batch.complete)
+        self.assertEqual(1, len(batch.events))
+        self.assertEqual(
+            now.replace(second=0, microsecond=0) - timedelta(minutes=1),
+            batch.events[0].exchange_timestamp,
+        )
+        self.assertEqual(1, len(transport.requests))
+        query = parse_qs(urlsplit(transport.requests[0].url).query)
+        self.assertEqual(
+            now.replace(second=0, microsecond=0) - timedelta(microseconds=1),
+            datetime.fromisoformat(query["end"][0].replace("Z", "+00:00")),
+        )
+
+    def test_historical_bar_batch_returns_empty_when_no_closed_interval_exists(
+        self,
+    ) -> None:
+        now = datetime(2026, 7, 20, 14, 0, 15, tzinfo=UTC)
+        transport = _InclusiveCurrentMinuteBarTransport(
+            current_minute_start=now.replace(second=0, microsecond=0)
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=now.replace(second=0, microsecond=0),
+            end_at_utc=now,
+            context=_context(),
+            page_size=10,
+            max_pages=1,
+        )
+
+        self.assertTrue(batch.complete)
+        self.assertEqual((), batch.events)
+        self.assertEqual([], transport.requests)
+
+    def test_historical_bar_batch_caps_exact_minute_boundary(self) -> None:
+        now = datetime(2026, 7, 20, 14, 5, tzinfo=UTC)
+        transport = _InclusiveCurrentMinuteBarTransport(
+            current_minute_start=now
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=now - timedelta(minutes=2),
+            end_at_utc=now,
+            context=_context(),
+            page_size=10,
+            max_pages=1,
+        )
+
+        self.assertEqual(1, len(batch.events))
+        query = parse_qs(urlsplit(transport.requests[0].url).query)
+        self.assertEqual(
+            now - timedelta(microseconds=1),
+            datetime.fromisoformat(query["end"][0].replace("Z", "+00:00")),
+        )
+
+    def test_historical_bar_batch_caps_exact_official_session_close(self) -> None:
+        official_regular_close = datetime(2026, 7, 20, 20, 0, tzinfo=UTC)
+        transport = _InclusiveCurrentMinuteBarTransport(
+            current_minute_start=official_regular_close
+        )
+        adapter = AlpacaMarketDataRest(
+            transport=transport,
+            clock=lambda: official_regular_close,
+        )
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=official_regular_close - timedelta(minutes=2),
+            end_at_utc=official_regular_close,
+            context=_context(),
+            page_size=10,
+            max_pages=1,
+        )
+
+        self.assertEqual(1, len(batch.events))
+        self.assertEqual(
+            official_regular_close - timedelta(minutes=1),
+            batch.events[0].exchange_timestamp,
+        )
+        query = parse_qs(urlsplit(transport.requests[0].url).query)
+        self.assertEqual(
+            official_regular_close - timedelta(microseconds=1),
+            datetime.fromisoformat(query["end"][0].replace("Z", "+00:00")),
         )
 
     def test_canonical_historical_pages_bind_symbol_feed_and_page_token(self) -> None:

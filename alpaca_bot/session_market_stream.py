@@ -1269,6 +1269,7 @@ class StreamFirstSessionDataSource:
             "duplicate_quotes": 0,
         }
         error: Exception | None = None
+        latest_event_available_at: datetime | None = None
         try:
             if through > session.open_utc:
                 context = self._context(run_id, session)
@@ -1305,8 +1306,17 @@ class StreamFirstSessionDataSource:
                             deadline_at_utc=deadline,
                         )
                         for event in batch.require_complete():
+                            bar = self._bar_from_event(event)
+                            if bar.available_at > deadline:
+                                raise SessionMarketStreamError(
+                                    "REST bar availability exceeds its bounded deadline"
+                                )
                             disposition = self.buffer.ingest_bar(
-                                self._bar_from_event(event), origin=origins[0]
+                                bar, origin=origins[0]
+                            )
+                            latest_event_available_at = max(
+                                bar.available_at,
+                                latest_event_available_at or bar.available_at,
                             )
                             key = (
                                 "inserted_bars"
@@ -1349,8 +1359,17 @@ class StreamFirstSessionDataSource:
                                 deadline_at_utc=deadline,
                             )
                             for event in quote_batch.require_complete():
+                                quote = self._quote_from_event(event)
+                                if quote.available_at > deadline:
+                                    raise SessionMarketStreamError(
+                                        "REST quote availability exceeds its bounded deadline"
+                                    )
                                 disposition = self.buffer.ingest_quote(
-                                    self._quote_from_event(event), origin=origins[1]
+                                    quote, origin=origins[1]
+                                )
+                                latest_event_available_at = max(
+                                    quote.available_at,
+                                    latest_event_available_at or quote.available_at,
                                 )
                                 key = (
                                     "inserted_quotes"
@@ -1360,7 +1379,22 @@ class StreamFirstSessionDataSource:
                                 counts[key] += 1
         except Exception as exc:  # evidence is persisted before the typed failure
             error = exc
-        completed = max(started, require_utc(self._clock(), "source clock"))
+        completed_sample = require_utc(self._clock(), "source clock")
+        required_completion_floor = max(
+            started,
+            through,
+            latest_event_available_at or started,
+        )
+        if completed_sample < required_completion_floor and error is None:
+            error = SessionMarketStreamError(
+                "REST batch completion clock regressed before accepted evidence"
+            )
+        # A provider event timestamp may prove when that event became
+        # available, but it cannot manufacture a trusted source-clock sample.
+        # ``max`` preserves the genuine batch-start observation solely so the
+        # FAILED evidence remains structurally valid when the later clock
+        # sample regresses.
+        completed = max(started, completed_sample)
         gaps_after = sum(
             len(self.buffer.open_gaps(symbol=symbol)) for symbol in selected
         )
@@ -1497,7 +1531,7 @@ class StreamFirstSessionDataSource:
         )
         if not cache_is_contiguous:
             now = require_utc(self._clock(), "source clock")
-            self._rest_batch(
+            repair = self._rest_batch(
                 kind="incremental_backfill",
                 session=session,
                 run_id=run_id,
@@ -1507,6 +1541,13 @@ class StreamFirstSessionDataSource:
                 include_quotes=False,
                 symbols=(selected,),
             )
+            # REST events are stamped when the response is received, after
+            # the caller's pre-fetch ``as_of``.  Re-reading with that stale
+            # timestamp would hide the exact bars this repair just admitted.
+            # The durable batch completion is the causal post-fetch boundary;
+            # ``expected_end`` remains anchored to the original request, so a
+            # later minute cannot enter this result.
+            as_of = max(as_of, repair.completed_at_utc)
         bars = tuple(
             bar
             for bar in self.buffer.bars(selected, as_of_utc=as_of)

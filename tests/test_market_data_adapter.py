@@ -4,11 +4,14 @@ import json
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from alpaca_bot.data import FeedIntegrityError
 from alpaca_bot.market_data_adapter import (
+    AlpacaEventContext,
     AlpacaMarketDataRest,
+    JsonReadResponse,
     MarketDataAdapterError,
     MarketDataUnavailableError,
 )
@@ -52,6 +55,28 @@ class _FailingOpener:
     def open(self, request, timeout):
         del request, timeout
         raise self.error
+
+
+class _HistoricalTransport:
+    def __init__(self, payload: object) -> None:
+        self.payload = payload
+        self.requests = []
+
+    def get_json(self, request, *, timeout_seconds):
+        self.requests.append((request, timeout_seconds))
+        return JsonReadResponse(self.payload, request.url, "req-historical")
+
+
+def _context() -> AlpacaEventContext:
+    return AlpacaEventContext(
+        run_id="run_market_data_adapter",
+        session_id="session_market_data_adapter",
+        code_version="test",
+        config_hash="a" * 64,
+        risk_policy_hash="b" * 64,
+        strategy_id="opening_range_momentum",
+        model_id="PRICE_ONLY_CONTROL_V1",
+    )
 
 
 class MarketDataAdapterTests(unittest.TestCase):
@@ -190,6 +215,122 @@ class MarketDataAdapterTests(unittest.TestCase):
             )
 
         self.assertEqual([], opener.requests)
+
+    def test_historical_bar_request_caps_end_before_current_interval(self) -> None:
+        now = datetime(2026, 7, 20, 14, 5, 1, tzinfo=UTC)
+        transport = _HistoricalTransport(
+            {
+                "symbol": "SPY",
+                "bars": [
+                    {
+                        "t": "2026-07-20T14:04:00Z",
+                        "o": "100",
+                        "h": "101",
+                        "l": "99",
+                        "c": "100.5",
+                        "v": "1000",
+                    }
+                ],
+                "next_page_token": None,
+            }
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=datetime(2026, 7, 20, 13, 30, tzinfo=UTC),
+            end_at_utc=now,
+            context=_context(),
+        )
+
+        self.assertEqual(1, len(batch.events))
+        query = parse_qs(urlsplit(transport.requests[0][0].url).query)
+        self.assertEqual("2026-07-20T14:04:59.999999Z", query["end"][0])
+
+    def test_historical_bar_request_before_first_close_uses_no_network(self) -> None:
+        now = datetime(2026, 7, 20, 13, 30, 30, tzinfo=UTC)
+        transport = _HistoricalTransport({})
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        batch = adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=datetime(2026, 7, 20, 13, 30, tzinfo=UTC),
+            end_at_utc=now,
+            context=_context(),
+        )
+
+        self.assertTrue(batch.complete)
+        self.assertEqual(0, batch.pages_read)
+        self.assertEqual((), batch.events)
+        self.assertEqual([], transport.requests)
+
+    def test_historical_bar_request_preserves_past_end(self) -> None:
+        now = datetime(2026, 7, 20, 14, 5, 1, tzinfo=UTC)
+        transport = _HistoricalTransport(
+            {"symbol": "SPY", "bars": [], "next_page_token": None}
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+        requested_end = datetime(2026, 7, 20, 14, 3, tzinfo=UTC)
+
+        adapter.historical_bar_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=datetime(2026, 7, 20, 13, 30, tzinfo=UTC),
+            end_at_utc=requested_end,
+            context=_context(),
+        )
+
+        query = parse_qs(urlsplit(transport.requests[0][0].url).query)
+        self.assertEqual("2026-07-20T14:03:00Z", query["end"][0])
+
+    def test_historical_quote_request_preserves_current_end(self) -> None:
+        now = datetime(2026, 7, 20, 14, 5, 1, tzinfo=UTC)
+        transport = _HistoricalTransport(
+            {"symbol": "SPY", "quotes": [], "next_page_token": None}
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        adapter.historical_quote_batch(
+            "SPY",
+            feed="iex",
+            start_at_utc=datetime(2026, 7, 20, 14, 5, tzinfo=UTC),
+            end_at_utc=now,
+            context=_context(),
+        )
+
+        query = parse_qs(urlsplit(transport.requests[0][0].url).query)
+        self.assertEqual("2026-07-20T14:05:01Z", query["end"][0])
+
+    def test_historical_bar_response_still_rejects_unclosed_bar(self) -> None:
+        now = datetime(2026, 7, 20, 14, 5, 1, tzinfo=UTC)
+        transport = _HistoricalTransport(
+            {
+                "symbol": "SPY",
+                "bars": [
+                    {
+                        "t": "2026-07-20T14:05:00Z",
+                        "o": "100",
+                        "h": "101",
+                        "l": "99",
+                        "c": "100.5",
+                        "v": "1000",
+                    }
+                ],
+                "next_page_token": None,
+            }
+        )
+        adapter = AlpacaMarketDataRest(transport=transport, clock=lambda: now)
+
+        with self.assertRaisesRegex(MarketDataAdapterError, "unclosed bar"):
+            adapter.historical_bar_batch(
+                "SPY",
+                feed="iex",
+                start_at_utc=datetime(2026, 7, 20, 13, 30, tzinfo=UTC),
+                end_at_utc=now,
+                context=_context(),
+            )
 
 
 if __name__ == "__main__":

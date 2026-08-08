@@ -241,3 +241,199 @@ bindings; immutable predecessor artifacts were not altered.
 
 No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen
 files are untouched.
+
+---
+
+# 2026-08-07 market-data incident repair follow-up
+
+## Status
+
+- Incident implementation: **COMPLETE**.
+- Regression coverage and source-binding amendment: **COMPLETE**.
+- Release verification: **PARTIAL — 12 of 13 gates passed; the sole failure exactly
+  matches an earlier receipt at the `origin/main` HEAD, but a clean-baseline coverage
+  run was not independently repeated in this task**.
+- Deployment/publication: **NOT PERFORMED IN THIS ISOLATED CLONE**.
+- Running Windows tasks, runtime state, broker state, `.env`, and credential files:
+  **UNTOUCHED**.
+
+This follow-up repairs the two causal market-data boundaries behind the 2026-08-07
+`MarketDataAdapterError` and `TimestampIntegrityError` session failures. It does not
+claim that the running desktop bot has received the repair; integration and activation
+remain orchestrator work.
+
+## Root causes and bounded corrections
+
+### Inclusive historical-bar end admitted the forming minute
+
+Both REST fallback and stream repair supplied the current observation time as the
+historical-bars `end`. The provider treats that boundary as inclusive and minute-bar
+timestamps identify the interval start, so a request during the `14:05` minute could
+include the still-forming `14:05` bar. The adapter correctly rejected that event as an
+unclosed bar, but the resulting hard `MarketDataAdapterError` stopped the session before
+stack construction.
+
+`alpaca_bot/market_data_adapter.py` now caps only historical **bar** requests to the
+last interval that was fully closed before the genuine pre-request clock sample:
+
+```text
+effective_end = min(caller_end, floor(pre_request_utc_to_minute) - 1 microsecond)
+```
+
+If no interval is closed, it returns a complete empty batch without making a transport
+call. Historical quote bounds and genuinely historical bar bounds are unchanged. The
+existing hard rejection for a provider response that violates the capped request is
+unchanged.
+
+### Stream repair reread used a stale pre-fetch observation time
+
+After an incremental REST repair completed, `StreamFirstSessionDataSource.closed_bars`
+reread the repaired buffer using the original pre-fetch `as_of`. A bar that became
+causally available during the fetch could therefore be correctly admitted by the
+repair and then incorrectly rejected during the reread as future data.
+
+`alpaca_bot/session_market_stream.py` now carries the genuine repair-completion
+observation time into the reread and evaluates the buffer at
+`max(original_as_of, repair.completed_at_utc)`. It does not fabricate time from event
+metadata: if the post-fetch clock regresses behind the batch start, requested boundary,
+or accepted event availability, the batch is persisted as `FAILED` and a typed
+`SessionMarketStreamError` is raised. Malformed ordering, future availability, and
+`TimestampIntegrityError` remain hard fail-closed conditions.
+
+## Source-binding amendment r15
+
+The shared adapter and binding loader are pinned runtime sources, so this repair adds
+the immutable successor:
+
+- manifest:
+  `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260807_r15.json`
+- approval origin: `HUMAN_AUTHORIZED_MARKET_DATA_INCIDENT_REPAIR`
+- approval timestamp: `2026-08-07T22:57:30Z`
+- content SHA-256:
+  `198b34e5fa57e7b29e368513ceb215e8e3970fa0581c8c9e5d6dafd8b3b98567`
+- byte SHA-256:
+  `3603b8bc901fb9529f59faeb00ef37e0c2d75cd346bafaeb49fd51b7f8bd5de9`
+- immutable r14 predecessor byte SHA-256:
+  `281a57670e40e365a3a43718f6f9689228c5a0276e33c2d2c102b67b52296c11`
+- immutable r14 predecessor content SHA-256:
+  `e7d4b0a9d181869b62eef1ec3462870eb8c0d55e1b6c8d6f3f2ea370993401aa`
+
+Effective source identities recorded by r15:
+
+- `alpaca_bot/market_data_adapter.py`: 46,474 bytes,
+  `4808eb92c397361bc590b51d28d0c68ee6a1f79c9c14c59876b849d791a9036d`
+- `alpaca_bot/autonomy_runtime.py`: 386,290 bytes,
+  `1ebdf7ff894281cb53c529d4979a693d059f1bfe83eb3c05c2c41983dfeba716`
+- companion `alpaca_bot/session_market_stream.py`: 66,037 bytes,
+  `aa9af2563f261d82d11f1e1f69fc238509eb270ea7566a09daab57fa9d4ff370`
+
+The r15 loader verifies the immutable r14 predecessor, exact replacement and companion
+rows, prior and effective identities, regular-file/no-symlink constraints, paper-only
+authority, private-material exclusions, and the full predecessor chain. Tests cover a
+valid load, missing/resealed/tampered manifests, broken ancestry, replacement drift,
+and companion drift. The committed r14 artifact was not edited.
+
+## Touched paths
+
+- `alpaca_bot/autonomy_runtime.py`
+- `alpaca_bot/market_data_adapter.py`
+- `alpaca_bot/session_market_stream.py`
+- `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260807_r15.json`
+- `tests/test_autonomy_runtime.py`
+- `tests/test_market_data_adapter.py`
+- `tests/test_market_data_live_contract.py`
+- `tests/test_production_session_engine.py`
+- `tests/test_repository_preflight.py`
+- `tests/test_session_market_stream.py`
+- `tools/repository_preflight.py`
+- `docs/codex/reports/PHASE_9_REPORT.md`
+
+No strategy, candidate-expiry, universe, sizing, risk, ownership, order-execution,
+broker-construction, dashboard, credential, or Windows-task source was changed.
+
+## Regression evidence
+
+The final focused offline suite passed **157 tests**. Coverage includes:
+
+- provider-inclusive current-minute responses never reaching strategy evaluation;
+- exact minute and official-close request boundaries;
+- no transport read when no interval is closed;
+- historical quote and past-range behavior remaining unchanged;
+- provider violation of the capped request remaining a hard adapter error;
+- post-fetch buffer reread using a genuine completion observation;
+- true clock regression, malformed availability ordering, and far-future availability
+  remaining fail-closed;
+- full network-free composition through
+  `AlpacaMarketDataRest -> StreamFirstSessionDataSource -> ProductionCausalSessionEngine`;
+- all four frozen symbols reaching `SCANNING` with 32 causally closed bars each;
+- zero stack construction, broker mutation, intent submission, or order submission in
+  the composition regression;
+- r15 predecessor, tamper, and source-drift enforcement.
+
+## Full verification output
+
+The final offline release receipt is:
+
+- path: `runtime/verification/verify-release-20260807T231302Z-88da7df3ee75.json`
+- content SHA-256:
+  `88da7df3ee75dae8cb0bd65e4d4ad2f91589fb3055ab038aa7134254e0be8def`
+- result: **12 PASSED / 1 FAILED**
+
+Passed gates:
+
+- unittest discovery: 1,495 tests, 7 skipped;
+- legacy connection/sentiment: 2 tests;
+- static guard;
+- deterministic replay;
+- compileall;
+- `pip check`;
+- repository preflight, with `secret_values_included=false`;
+- lock consistency;
+- Ruff;
+- Pyright: 0 errors, 0 warnings;
+- offline test runner: 1,497 tests, 7 skipped;
+- `git diff --check`.
+
+The only failure was the coverage gate after all 1,497 coverage-run tests passed:
+
+```text
+COV003 module regression: alpaca_bot/autonomous_session.py 76.92% -> 75.35%
+COV003 module regression: alpaca_bot/dashboard.py 93.80% -> 92.63%
+```
+
+The earlier receipt
+`runtime/verification/verify-release-20260807T161415Z-a215f90f747d.json`, recorded at
+the `origin/main` HEAD `8681461e480e4e31603964e3d776c8dbafd8c72b`, failed on the exact
+same two modules and exact same percentages. Its receipt records
+`worktree_clean=false`, so it is evidence of prior occurrence rather than conclusive
+proof from a clean baseline. Neither failing module is changed in this follow-up, and
+the prior handoff identified this coverage failure as expected, but this report does
+not overstate attribution. The release status remains PARTIAL rather than being
+represented as fully green.
+
+## Verification deviations
+
+- This clone does not contain `.venv/Scripts/python.exe`. Verification used the
+  available Python 3.12.10 runtime with the required Ruff 0.15.22 and Pyright 1.1.411.
+- The required `codex-baseline` tag is absent, so the named baseline-tag diff command
+  could not run. Exact touched paths and amendment identities were inspected directly.
+- Git hooks are not globally configured in this isolated clone. The commit must invoke
+  the repository hook explicitly with `git -c core.hooksPath=.githooks commit`; no
+  hook bypass is permitted.
+- No network-dependent test, live provider request, paper order, or Windows-task action
+  was used to validate the repair.
+
+## Safety attestation for this follow-up
+
+PAPER-ONLY SAFETY LOCK remains enabled. LIVE ORDER ROUTING remains forbidden. The
+literal paper-client requirement, long-only boundary, owned-intent-only mutation rules,
+`NO_TRADE` fallback, strategy specification, universe, signal expiry, sizing, exposure,
+and risk thresholds were not changed. No credential or private value was read, copied,
+logged, or modified. No broker client, order intent, client order ID, submission,
+cancellation, replacement, or position mutation was created by this work.
+
+The repair narrows provider requests to fully closed bar intervals and makes clock
+regression fail closed. It does not weaken timestamp integrity, admit partial bars,
+retry authentication/schema/integrity errors as transient, grant promotion authority,
+or alter strategy-edge evidence. No edge claim is made. The running bot remains
+unchanged until a separately controlled integration and restart occurs.

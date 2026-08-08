@@ -9,7 +9,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
-from alpaca_bot.data import EventEnvelope, Feed, MarketBar, MarketQuote, StaleDataError
+from alpaca_bot.data import (
+    EventEnvelope,
+    Feed,
+    MarketBar,
+    MarketQuote,
+    StaleDataError,
+    TimestampIntegrityError,
+)
 from alpaca_bot.market_calendar import (
     OfficialSessionCalendar,
     session_from_eastern,
@@ -54,6 +61,20 @@ class MutableClock:
 
     def __call__(self) -> datetime:
         return self.value
+
+
+class ScriptedClock(MutableClock):
+    def __init__(self, value: datetime) -> None:
+        super().__init__(value)
+        self._script: list[datetime] = []
+
+    def set_script(self, *values: datetime) -> None:
+        self._script = list(values)
+
+    def __call__(self) -> datetime:
+        if self._script:
+            return self._script.pop(0)
+        return super().__call__()
 
 
 def make_bar(
@@ -191,6 +212,39 @@ class FakeMarketDataRest:
         if self.latest is None:
             raise RuntimeError("latest quote unavailable")
         return self.latest
+
+
+class PostFetchAvailabilityMarketDataRest(FakeMarketDataRest):
+    """Stamp REST bars at the post-read observation time, as the real adapter does."""
+
+    def __init__(
+        self,
+        *,
+        clock: MutableClock,
+        bars: tuple[MarketBar, ...],
+    ) -> None:
+        super().__init__(bars=bars)
+        self._clock = clock
+
+    def historical_bar_batch(
+        self,
+        symbol: str,
+        *,
+        start_at_utc: datetime,
+        end_at_utc: datetime,
+        **_kwargs: Any,
+    ) -> EventBatch:
+        self.bar_calls.append((symbol, start_at_utc, end_at_utc))
+        self._clock.value += timedelta(milliseconds=1)
+        observed_at = self._clock()
+        events = tuple(
+            replace(bar, available_at=observed_at)
+            for bar in self.bars
+            if bar.symbol == symbol
+            and start_at_utc <= bar.start_at
+            and bar.end_at <= end_at_utc
+        )
+        return self._batch(events, "post-fetch-bars")
 
 
 def make_source(
@@ -393,6 +447,128 @@ class PersistentIexEventBufferTests(unittest.TestCase):
 
 
 class StreamFirstSessionDataSourceTests(unittest.TestCase):
+    def test_rest_bars_are_re_read_at_the_post_fetch_causal_observation_time(
+        self,
+    ) -> None:
+        """REST receipts arrive after the scan clock and must not be backdated."""
+
+        requested_at = OPEN + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        with TemporaryDirectory() as temporary:
+            buffer = PersistentIexEventBuffer(
+                Path(temporary) / "session.sqlite3",
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            market = PostFetchAvailabilityMarketDataRest(
+                clock=clock,
+                bars=tuple(make_bar(index) for index in range(32)),
+            )
+            source = make_source(buffer, clock, market)
+
+            bars = source.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=requested_at,
+                run_id="post_fetch_causality",
+            )
+
+            self.assertEqual(tuple(range(32)), tuple(bar.sequence for bar in bars))
+            self.assertGreater(clock(), requested_at)
+            self.assertEqual(1, len(market.bar_calls))
+            self.assertEqual(32, buffer.evidence(as_of_utc=clock()).retained_bar_count)
+            buffer.close()
+
+    def test_rest_batch_fails_closed_when_completion_clock_regresses(self) -> None:
+        requested_at = OPEN + timedelta(minutes=1, seconds=2)
+        post_fetch = requested_at + timedelta(milliseconds=3)
+        regressed = requested_at - timedelta(seconds=1)
+        clock = ScriptedClock(regressed)
+        with TemporaryDirectory() as temporary:
+            buffer = PersistentIexEventBuffer(
+                Path(temporary) / "session.sqlite3",
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            delayed = replace(make_bar(0), available_at=post_fetch)
+            source = make_source(
+                buffer,
+                clock,
+                FakeMarketDataRest(bars=(delayed,)),
+            )
+            clock.set_script(
+                requested_at,  # incremental-repair deadline anchor
+                requested_at,  # batch start
+                post_fetch,  # buffer ingestion
+                post_fetch,  # gap refresh
+                regressed,  # batch completion wall-clock sample
+            )
+
+            with self.assertRaisesRegex(
+                SessionMarketStreamError,
+                "incremental_backfill failed",
+            ):
+                source.closed_bars(
+                    "SPY",
+                    session=SESSION,
+                    as_of_utc=requested_at,
+                    run_id="regressing_clock_repair",
+                )
+
+            batch = buffer.last_batch()
+            self.assertIsNotNone(batch)
+            assert batch is not None
+            self.assertIs(RestBatchStatus.FAILED, batch.status)
+            self.assertEqual("SessionMarketStreamError", batch.error_code)
+            self.assertEqual(requested_at, batch.completed_at_utc)
+            self.assertEqual(regressed, clock())
+            self.assertFalse(hasattr(source, "submit_order"))
+            self.assertFalse(hasattr(source, "cancel_order"))
+            buffer.close()
+
+    def test_rest_repair_rejects_malformed_and_far_future_availability(self) -> None:
+        requested_at = OPEN + timedelta(minutes=1, seconds=2)
+        with self.assertRaises(TimestampIntegrityError):
+            replace(
+                make_bar(0),
+                available_at=OPEN + timedelta(seconds=59),
+            )
+
+        clock = MutableClock(requested_at)
+        with TemporaryDirectory() as temporary:
+            buffer = PersistentIexEventBuffer(
+                Path(temporary) / "session.sqlite3",
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            future = replace(
+                make_bar(0),
+                available_at=requested_at + timedelta(hours=1),
+            )
+            source = make_source(
+                buffer,
+                clock,
+                FakeMarketDataRest(bars=(future,)),
+            )
+
+            with self.assertRaises(SessionMarketStreamError):
+                source.closed_bars(
+                    "SPY",
+                    session=SESSION,
+                    as_of_utc=requested_at,
+                    run_id="future_availability_repair",
+                )
+            batch = buffer.last_batch()
+            self.assertIsNotNone(batch)
+            assert batch is not None
+            self.assertIs(RestBatchStatus.FAILED, batch.status)
+            self.assertFalse(hasattr(source, "submit_order"))
+            self.assertFalse(hasattr(source, "cancel_order"))
+            buffer.close()
+
     def test_fresh_stream_quote_wins_then_stale_cache_uses_rest_fallback(self) -> None:
         clock = MutableClock(OPEN + timedelta(seconds=20))
         with TemporaryDirectory() as temporary:

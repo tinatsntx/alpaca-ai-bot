@@ -1,0 +1,117 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v15",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260807-r15",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approval_origin": "HUMAN_AUTHORIZED_MARKET_DATA_INCIDENT_REPAIR",
+  "approval_timestamp_utc": "2026-08-07T22:57:30Z",
+  "reason": "Seal the narrow paper-only inclusive-end market-data request repair authorized by the human instruction to fix the 2026-08-07 failure, without changing strategy, risk, universe, or execution authority.",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260806_r14.json",
+    "manifest_byte_sha256": "281a57670e40e365a3a43718f6f9689228c5a0276e33c2d2c102b67b52296c11",
+    "content_sha256": "e7d4b0a9d181869b62eef1ec3462870eb8c0d55e1b6c8d6f3f2ea370993401aa"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "paper_only": true,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "no_trade_fallback": "NO_TRADE",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "runtime_git_authority": "NONE"
+  },
+  "market_data_incident_repair_contract": {
+    "incident_date": "2026-08-07",
+    "incident_scope": "PAPER_ONLY_MARKET_DATA_INCLUSIVE_END",
+    "provider_end_parameter_semantics": "INCLUSIVE",
+    "adapter_request_end_semantics": "LATEST_DEFINITELY_CLOSED_INTERVAL",
+    "inclusive_end_adjustment_microseconds": 1,
+    "unbound_companion_repair_path": "alpaca_bot/session_market_stream.py",
+    "post_fetch_buffer_read_uses_batch_completion": true,
+    "closed_bar_validation_preserved": true,
+    "timestamp_integrity_validation_preserved": true,
+    "provider_payload_logging_added": false,
+    "broker_construction_changed": false,
+    "order_submission_changed": false,
+    "strategy_logic_changed": false,
+    "risk_logic_changed": false
+  },
+  "companion_bindings": [
+    {
+      "path": "alpaca_bot/session_market_stream.py",
+      "prior_length_bytes": 63688,
+      "prior_sha256": "e7d671d968c58e92aaa0ce8b8cca29fae73cf514212ee3dd2ec0dab287e88de3",
+      "effective_length_bytes": 66037,
+      "effective_sha256": "aa9af2563f261d82d11f1e1f69fc238509eb270ea7566a09daab57fa9d4ff370",
+      "scope": "HUMAN_AUTHORIZED_MARKET_DATA_INCIDENT_REPAIR_UNBOUND_COMPANION"
+    }
+  ],
+  "replacements": [
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/market_data_adapter.py",
+      "prior_length_bytes": 45559,
+      "prior_sha256": "1195febc9fa7ef3a330806e5a8483dc33197afc2bbe6465883d833f9e3739421",
+      "effective_length_bytes": 46474,
+      "effective_sha256": "4808eb92c397361bc590b51d28d0c68ee6a1f79c9c14c59876b849d791a9036d",
+      "scope": "HUMAN_AUTHORIZED_MARKET_DATA_INCIDENT_REPAIR_PAPER_ONLY"
+    },
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 368890,
+      "prior_sha256": "1c4ddcae2f0fe0164559e84983e5987216c21d5c1ea57fa8bf93cf1d16d9189d",
+      "effective_length_bytes": 386290,
+      "effective_sha256": "1ebdf7ff894281cb53c529d4979a693d059f1bfe83eb3c05c2c41983dfeba716",
+      "scope": "HUMAN_AUTHORIZED_MARKET_DATA_INCIDENT_REPAIR_PAPER_ONLY"
+    }
+  ],
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION",
+    "implementation_tests_authored": true,
+    "orchestrator_verification_required": true,
+    "paper_execution_revalidated": false,
+    "offline_network_free": true
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "198b34e5fa57e7b29e368513ceb215e8e3970fa0581c8c9e5d6dafd8b3b98567",
+    "content_address": "sha256:198b34e5fa57e7b29e368513ceb215e8e3970fa0581c8c9e5d6dafd8b3b98567"
+  }
+}
