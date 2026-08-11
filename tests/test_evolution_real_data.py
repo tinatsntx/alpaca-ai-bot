@@ -429,6 +429,105 @@ class HistoricalEvolutionAdapterTests(unittest.TestCase):
                     as_of_utc=datetime(2026, 7, 20, tzinfo=UTC),
                 )
 
+    def test_catchup_target_is_oldest_one_hole_with_exact_newest_fingerprint(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            newest = date(2026, 7, 12)
+            for symbol in ("DIA", "IWM", "QQQ", "SPY"):
+                _capture_session(root, newest, symbol)
+            for symbol in ("DIA", "IWM", "QQQ"):
+                _capture_session(root, date(2026, 7, 2), symbol)
+            for symbol in ("IWM", "QQQ", "SPY"):
+                _capture_session(root, date(2026, 7, 5), symbol)
+            inventory = real_data.discover_completed_iex_fixtures(
+                root,
+                as_of_utc=datetime(2026, 8, 1, tzinfo=UTC),
+            )
+            adjusted = []
+            for item in inventory.fixtures:
+                if item.session_date != date(2026, 7, 2):
+                    adjusted.append(item)
+                    continue
+                document = json.loads(item.manifest_path.read_text(encoding="utf-8"))
+                document["calendar"]["calendar_version"] = (
+                    "old_query_range_contract"
+                )
+                raw = _canonical(document)
+                path = root / f"old-{item.symbol}.manifest.json"
+                path.write_bytes(raw)
+                adjusted.append(
+                    replace(
+                        item,
+                        manifest_path=path,
+                        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+                    )
+                )
+            inventory = FixtureInventory(
+                tuple(adjusted),
+                inventory.inventory_sha256,
+                inventory.strategy_contract_sha256,
+            )
+
+            target = real_data.select_oldest_compatible_three_of_four_gap(
+                inventory,
+                newest_session_date=newest,
+                lookback_calendar_days=30,
+            )
+
+            self.assertIsNotNone(target)
+            assert target is not None
+            self.assertEqual(date(2026, 7, 2), target.session_date)
+            self.assertEqual("SPY", target.missing_symbol)
+
+    def test_catchup_target_skips_mixed_provenance_and_out_of_window_dates(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            newest = date(2026, 7, 31)
+            for symbol in ("DIA", "IWM", "QQQ", "SPY"):
+                _capture_session(root, newest, symbol)
+            for symbol in ("DIA", "IWM", "QQQ"):
+                _capture_session(root, date(2026, 7, 15), symbol)
+            for symbol in ("DIA", "IWM", "QQQ"):
+                _capture_session(root, date(2026, 6, 1), symbol)
+            inventory = real_data.discover_completed_iex_fixtures(
+                root,
+                as_of_utc=datetime(2026, 9, 1, tzinfo=UTC),
+            )
+            changed = []
+            for item in inventory.fixtures:
+                if item.session_date != date(2026, 7, 15) or item.symbol != "DIA":
+                    changed.append(item)
+                    continue
+                document = json.loads(item.manifest_path.read_text(encoding="utf-8"))
+                document["calendar"]["calendar_version"] = "different_contract"
+                raw = _canonical(document)
+                path = root / "mixed-provenance.manifest.json"
+                path.write_bytes(raw)
+                changed.append(
+                    replace(
+                        item,
+                        manifest_path=path,
+                        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+                    )
+                )
+            mixed = FixtureInventory(
+                tuple(changed),
+                inventory.inventory_sha256,
+                inventory.strategy_contract_sha256,
+            )
+
+            self.assertIsNone(
+                real_data.select_oldest_compatible_three_of_four_gap(
+                    mixed,
+                    newest_session_date=newest,
+                    lookback_calendar_days=30,
+                )
+            )
+
     def test_adapter_source_has_no_external_or_mutating_authority(self) -> None:
         source = Path(
             "alpaca_bot/evolution/real_data.py"

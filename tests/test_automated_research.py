@@ -17,6 +17,7 @@ from alpaca_bot.automated_research import (
     AUTONOMY_RESEARCH_WORKER_AUTHORITY,
     AutomatedResearchCoordinator,
     AutomatedResearchError,
+    CATCHUP_CAPTURE_DEADLINE_SECONDS,
     FIXED_RESEARCH_UNIVERSE,
     FixtureInventory,
     MAX_CAPTURE_LOOKBACK_DAYS,
@@ -24,13 +25,17 @@ from alpaca_bot.automated_research import (
     ResearchInputsUnavailable,
     discover_completed_iex_fixtures,
 )
+from alpaca_bot.evolution.real_data import (
+    HistoricalEvolutionDataError,
+    HistoricalFixtureCatchupTarget,
+)
 from alpaca_bot.historical_capture import (
     HistoricalCaptureRequest,
     HistoricalFixtureCapture,
 )
 from alpaca_bot.market_data_adapter import EventBatch
 from alpaca_bot.meta_dataset import FEATURE_SCHEMA
-from alpaca_bot.autonomy_runtime import WorkflowInvocation
+from alpaca_bot.autonomy_runtime import TrustedRuntimeError, WorkflowInvocation
 from alpaca_bot.autonomy_service import AutonomyService
 from alpaca_bot import research_worker
 from tests.test_historical_capture import (
@@ -102,6 +107,40 @@ def _capture_fixture(root: Path, symbol: str):
 
 def _capture_all(root: Path) -> list[object]:
     return [_capture_fixture(root, symbol) for symbol in FIXED_RESEARCH_UNIVERSE]
+
+
+def _inventory_with_old_session(
+    inventory: FixtureInventory,
+    *,
+    symbols: tuple[str, ...],
+) -> FixtureInventory:
+    old_date = SESSION_DATE - timedelta(days=1)
+    by_symbol = {item.symbol: item for item in inventory.fixtures}
+    old = tuple(
+        replace(
+            by_symbol[symbol],
+            path=by_symbol[symbol].path.parent / f"old-{symbol}.replay.json",
+            fixture_sha256=f"{100 + index:064x}",
+            manifest_path=(
+                by_symbol[symbol].manifest_path.parent
+                / f"old-{symbol}.manifest.json"
+            ),
+            manifest_sha256=f"{200 + index:064x}",
+            session_date=old_date,
+            first_available_at_utc=(
+                by_symbol[symbol].first_available_at_utc - timedelta(days=1)
+            ),
+            last_available_at_utc=(
+                by_symbol[symbol].last_available_at_utc - timedelta(days=1)
+            ),
+        )
+        for index, symbol in enumerate(symbols)
+    )
+    return FixtureInventory(
+        inventory.fixtures + old,
+        inventory.inventory_sha256,
+        inventory.strategy_contract_sha256,
+    )
 
 
 def _clone_pair_with_new_correlation(result: object) -> tuple[Path, Path]:
@@ -269,6 +308,72 @@ class _CaptureInvoker:
             "--deadline-seconds",
         ):
             raise AssertionError("unexpected capture-history invocation")
+
+
+class _CatchupInvoker:
+    def __init__(
+        self,
+        fixture_root: Path,
+        *,
+        failure: BaseException | None = None,
+        safe_failure: bool = False,
+        unsafe_authority: bool = False,
+    ) -> None:
+        self.fixture_root = fixture_root
+        self.failure = failure
+        self.safe_failure = safe_failure
+        self.unsafe_authority = unsafe_authority
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def invoke(self, workflow: str, arguments: tuple[str, ...]) -> WorkflowInvocation:
+        values = tuple(arguments)
+        self.calls.append((workflow, values))
+        _CaptureInvoker.assert_capture_shape(workflow, values)
+        if values[-1] != str(CATCHUP_CAPTURE_DEADLINE_SECONDS):
+            raise AssertionError("catch-up did not use its fixed deadline")
+        if self.failure is not None:
+            raise self.failure
+        selected_date = date.fromisoformat(values[1])
+        symbol = values[3]
+        common = {
+            "schema_version": 1,
+            "requested_operation": "capture-history",
+            "classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+            "symbol": symbol,
+            "feed": "iex",
+            "fixed_alpaca_get_adapters_only": True,
+            "provider_writes": 1 if self.unsafe_authority else 0,
+            "orders_submitted": 0,
+            "active_order_authority": "NO_TRADE",
+            "secret_values_included": False,
+            "provider_response_payloads_included": False,
+        }
+        if self.safe_failure:
+            return WorkflowInvocation(
+                1,
+                {
+                    **common,
+                    "status": "FAILED_SAFE",
+                    "session_date": selected_date.isoformat(),
+                    "error_type": "TimeoutError",
+                    "reason_code": "CAPTURE_DEADLINE_EXHAUSTED",
+                },
+            )
+        return WorkflowInvocation(
+            0,
+            {
+                **common,
+                "status": "CAPTURED",
+                "reason_code": "GET_ONLY_CAPTURE_COMPLETE",
+                "scenario": "base",
+                "seed": 17,
+                "session": {"date": selected_date.isoformat()},
+                "fixture": {
+                    "path": str(self.fixture_root / "catchup.replay.json"),
+                    "sha256": "a" * 64,
+                },
+            },
+        )
 
 
 class _AllSessionsClosedInvoker:
@@ -637,6 +742,317 @@ class AutomatedResearchTests(unittest.TestCase):
             self.assertEqual(["QQQ"], receipt["payload"]["missing_symbols"])
             self.assertFalse(receipt["payload"]["target_complete"])
             self.assertNotIn("message", symbol_results[1])
+
+    def test_nightly_completes_at_most_one_compatible_historical_gap(self) -> None:
+        _capture_all(self.fixtures)
+        newest = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        partial = _inventory_with_old_session(
+            newest,
+            symbols=("SPY", "QQQ", "IWM"),
+        )
+        completed = _inventory_with_old_session(
+            newest,
+            symbols=FIXED_RESEARCH_UNIVERSE,
+        )
+        invoker = _CatchupInvoker(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invoker,
+            now=lambda: CUTOFF,
+        )
+        target = HistoricalFixtureCatchupTarget(
+            SESSION_DATE - timedelta(days=1),
+            "DIA",
+        )
+        scheduled_slot = datetime(2026, 7, 3, 20, tzinfo=UTC)
+
+        with (
+            patch(
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+                side_effect=(partial, partial, completed),
+            ),
+            patch(
+                "alpaca_bot.evolution.real_data."
+                "select_oldest_compatible_three_of_four_gap",
+                return_value=target,
+            ),
+        ):
+            inventory, receipt_sha256, _ = (
+                coordinator._acquire_latest_prior_session(
+                    scheduled_for_utc=scheduled_slot
+                )
+            )
+
+        self.assertEqual(8, len(inventory.fixtures))
+        self.assertEqual(1, len(invoker.calls))
+        self.assertEqual("DIA", invoker.calls[0][1][3])
+        self.assertEqual(
+            str(CATCHUP_CAPTURE_DEADLINE_SECONDS),
+            invoker.calls[0][1][-1],
+        )
+        assert receipt_sha256 is not None
+        receipt = json.loads(
+            (
+                self.state
+                / "research"
+                / "automated-capture"
+                / receipt_sha256[:2]
+                / f"{receipt_sha256}.json"
+            ).read_text(encoding="utf-8")
+        )
+        catchup = receipt["payload"]["historical_catchup"]
+        self.assertEqual(1, catchup["provider_calls"])
+        self.assertTrue(catchup["completed_date_verified"])
+        self.assertEqual(
+            "VERIFIED_CONTENT_PRESENT",
+            catchup["verification_reason_code"],
+        )
+
+    def test_catchup_invocation_failure_is_nonfatal_to_newest_session(self) -> None:
+        _capture_all(self.fixtures)
+        newest = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        partial = _inventory_with_old_session(
+            newest,
+            symbols=("SPY", "QQQ", "IWM"),
+        )
+        target = HistoricalFixtureCatchupTarget(
+            SESSION_DATE - timedelta(days=1),
+            "DIA",
+        )
+        scheduled_slot = datetime(2026, 7, 3, 20, tzinfo=UTC)
+        failures = (
+            (TimeoutError("provider detail must not escape"), False),
+            (
+                TrustedRuntimeError(
+                    "workflow returned no bounded machine output"
+                ),
+                False,
+            ),
+            (None, True),
+        )
+
+        for failure, safe_failure in failures:
+            with self.subTest(
+                failure=(
+                    "returned_FAILED_SAFE"
+                    if failure is None
+                    else type(failure).__name__
+                )
+            ):
+                invoker = _CatchupInvoker(
+                    self.fixtures,
+                    failure=failure,
+                    safe_failure=safe_failure,
+                )
+                coordinator = AutomatedResearchCoordinator(
+                    state_root=self.state,
+                    invoker=invoker,
+                    now=lambda: CUTOFF,
+                )
+                with (
+                    patch(
+                        "alpaca_bot.automated_research."
+                        "discover_completed_iex_fixtures",
+                        side_effect=(partial, partial, partial),
+                    ),
+                    patch(
+                        "alpaca_bot.evolution.real_data."
+                        "select_oldest_compatible_three_of_four_gap",
+                        return_value=target,
+                    ),
+                ):
+                    inventory, receipt_sha256, _ = (
+                        coordinator._acquire_latest_prior_session(
+                            scheduled_for_utc=scheduled_slot
+                        )
+                    )
+
+                self.assertEqual(4, len(inventory.fixtures))
+                self.assertEqual(1, len(invoker.calls))
+                assert receipt_sha256 is not None
+                receipt = json.loads(
+                    (
+                        self.state
+                        / "research"
+                        / "automated-capture"
+                        / receipt_sha256[:2]
+                        / f"{receipt_sha256}.json"
+                    ).read_text(encoding="utf-8")
+                )
+                catchup = receipt["payload"]["historical_catchup"]
+                self.assertEqual("FAILED_SAFE", catchup["status"])
+                self.assertEqual(
+                    (
+                        "CAPTURE_DEADLINE_EXHAUSTED"
+                        if safe_failure
+                        else "CATCHUP_PROVIDER_INVOCATION_FAILED"
+                    ),
+                    catchup["reason_code"],
+                )
+                self.assertNotIn("message", catchup)
+
+    def test_catchup_integrity_and_unrelated_runtime_failures_remain_fatal(
+        self,
+    ) -> None:
+        _capture_all(self.fixtures)
+        newest = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        partial = _inventory_with_old_session(
+            newest,
+            symbols=("SPY", "QQQ", "IWM"),
+        )
+        scheduled_slot = datetime(2026, 7, 3, 20, tzinfo=UTC)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_CatchupInvoker(self.fixtures),
+            now=lambda: CUTOFF,
+        )
+        with (
+            patch(
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+                side_effect=(partial, partial),
+            ),
+            patch(
+                "alpaca_bot.evolution.real_data."
+                "select_oldest_compatible_three_of_four_gap",
+                side_effect=HistoricalEvolutionDataError(
+                    "capture manifest changed after inventory verification"
+                ),
+            ),
+            self.assertRaisesRegex(
+                AutomatedResearchError,
+                "failed strict verification",
+            ),
+        ):
+            coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=scheduled_slot
+            )
+
+        target = HistoricalFixtureCatchupTarget(
+            SESSION_DATE - timedelta(days=1),
+            "DIA",
+        )
+        unsafe_invoker = _CatchupInvoker(
+            self.fixtures,
+            unsafe_authority=True,
+        )
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=unsafe_invoker,
+            now=lambda: CUTOFF,
+        )
+        with (
+            patch(
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+                side_effect=(partial, partial),
+            ),
+            patch(
+                "alpaca_bot.evolution.real_data."
+                "select_oldest_compatible_three_of_four_gap",
+                return_value=target,
+            ),
+            self.assertRaisesRegex(
+                AutomatedResearchError,
+                "lost its GET-only authority",
+            ),
+        ):
+            coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=scheduled_slot
+            )
+
+        invariant_invoker = _CatchupInvoker(
+            self.fixtures,
+            failure=TrustedRuntimeError("r16 sealed source integrity differs"),
+        )
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invariant_invoker,
+            now=lambda: CUTOFF,
+        )
+        with (
+            patch(
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+                side_effect=(partial, partial),
+            ),
+            patch(
+                "alpaca_bot.evolution.real_data."
+                "select_oldest_compatible_three_of_four_gap",
+                return_value=target,
+            ),
+            self.assertRaisesRegex(
+                TrustedRuntimeError,
+                "r16 sealed source integrity differs",
+            ),
+        ):
+            coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=scheduled_slot
+            )
+
+    def test_catchup_skips_before_brain_operator_reserve_is_consumed(self) -> None:
+        _capture_all(self.fixtures)
+        base = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        late = datetime(2026, 7, 5, 0, 1, tzinfo=UTC)
+        newest = FixtureInventory(
+            tuple(
+                replace(
+                    item,
+                    session_date=date(2026, 7, 4),
+                    first_available_at_utc=(
+                        item.first_available_at_utc + timedelta(days=1)
+                    ),
+                    last_available_at_utc=(
+                        item.last_available_at_utc + timedelta(days=1)
+                    ),
+                )
+                for item in base.fixtures
+            ),
+            base.inventory_sha256,
+            base.strategy_contract_sha256,
+        )
+        invoker = _CatchupInvoker(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invoker,
+            now=lambda: late,
+        )
+
+        with patch(
+            "alpaca_bot.automated_research.discover_completed_iex_fixtures",
+            side_effect=(newest, newest),
+        ):
+            inventory, receipt_sha256, _ = (
+                coordinator._acquire_latest_prior_session(
+                    scheduled_for_utc=late
+                )
+            )
+
+        self.assertEqual(4, len(inventory.fixtures))
+        self.assertEqual([], invoker.calls)
+        assert receipt_sha256 is not None
+        receipt = json.loads(
+            (
+                self.state
+                / "research"
+                / "automated-capture"
+                / receipt_sha256[:2]
+                / f"{receipt_sha256}.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            "CATCHUP_SKIPPED_BRAIN_RESERVE",
+            receipt["payload"]["historical_catchup"]["reason_code"],
+        )
 
     def test_partial_future_session_is_preserved_but_excluded_everywhere(
         self,

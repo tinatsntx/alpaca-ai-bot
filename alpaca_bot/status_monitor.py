@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from .clock_skew_monitor import analyze_clock_skew
 from .brain import load_brain_snapshot
-from .dashboard import DashboardState, build_server
+from .dashboard import DashboardState
 from .evolution.scheduled import load_scheduled_evolution_status
 from .live_dashboard import build_live_state
 
@@ -91,6 +91,10 @@ _MINIMUM_WINDOW_WIDTH = 430
 _MINIMUM_WINDOW_HEIGHT = 390
 _SCREEN_WIDTH_MARGIN = 40
 _SCREEN_HEIGHT_MARGIN = 80
+# The compact monitor's ephemeral detail server deliberately has no approvals
+# backend.  Open the watchdog-managed dashboard instead so its Dashboard and
+# Approvals links resolve to the canonical loopback service.
+_CANONICAL_DASHBOARD_URL = "http://127.0.0.1:8765/"
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -1120,31 +1124,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     mutex = _single_instance_mutex()
     if mutex is None:
         return 0
-    server, _, _ = build_server(
-        state, host="127.0.0.1", port=0, allow_controls=False
-    )
-    host, port = server.server_address[:2]
-    server_thread = threading.Thread(
-        target=server.serve_forever,
-        kwargs={"poll_interval": 0.25},
-        name="alpaca-status-details",
-        daemon=True,
-    )
-    server_thread.start()
     shutdown_started = threading.Event()
 
     def shutdown() -> None:
         if shutdown_started.is_set():
             return
         shutdown_started.set()
-        server.shutdown()
-        server.server_close()
         _release_mutex(mutex)
 
     try:
         window = _StatusWindow(
             state.sanitized,
-            details_url=f"http://{host}:{port}/",
+            details_url=_CANONICAL_DASHBOARD_URL,
             refresh_seconds=args.refresh_seconds,
             start_minimized=bool(args.start_minimized),
             on_exit=shutdown,

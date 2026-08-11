@@ -1,0 +1,196 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v16",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260811-r16",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approval_origin": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_REPAIR",
+  "reason": "Seal the additive paper-only overnight learning pipeline repair without changing strategy, risk, production universe, broker construction, or execution authority.",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260807_r15.json",
+    "manifest_byte_sha256": "3603b8bc901fb9529f59faeb00ef37e0c2d75cd346bafaeb49fd51b7f8bd5de9",
+    "content_sha256": "198b34e5fa57e7b29e368513ceb215e8e3970fa0581c8c9e5d6dafd8b3b98567"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "paper_only": true,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "no_trade_fallback": "NO_TRADE",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "runtime_git_authority": "NONE",
+    "runtime_source_authority": "NONE",
+    "source_auto_apply": false,
+    "framework_activation": "EXPLICIT_HUMAN_ACTION_ONLY"
+  },
+  "overnight_learning_pipeline_repair_contract": {
+    "repair_scope": "OVERNIGHT_LEARNING_PIPELINE_ONLY",
+    "brain_operator_repository_cwd_anchored": true,
+    "brain_operator_bounded_evidence_manifest": true,
+    "brain_operator_model_workspace": "VERIFIED_ISOLATED_SANDBOX_COPY_WITH_REVERIFIED_INPUTS",
+    "brain_operator_model_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Write"
+    ],
+    "brain_operator_model_bash_or_edit": false,
+    "brain_operator_repo_write_authority": "NONE",
+    "trusted_post_model_sync_required": true,
+    "draft_schema": "SEALED_FRAMEWORK_DRAFT_V1",
+    "legacy_unsealed_drafts_accepted": false,
+    "approval_visibility_endpoint": "http://127.0.0.1:8765/approvals",
+    "capture_history_deadlines_seconds": [
+      900,
+      300
+    ],
+    "capture_process_timeout_grace_seconds": 60,
+    "historical_catchup": {
+      "maximum_gap_symbols": 1,
+      "maximum_provider_calls_per_run": 1,
+      "selection": "OLDEST_COMPATIBLE_THREE_OF_FOUR_GAP",
+      "get_only": true,
+      "fixed_symbol_universe": [
+        "SPY",
+        "QQQ",
+        "IWM",
+        "DIA"
+      ]
+    },
+    "cross_date_calendar_normalization": {
+      "same_date_exact_calendar_identity_required": true,
+      "cross_date_excluded_identity": "DATE_RANGE_CALENDAR_IDENTITY_ONLY",
+      "capture_contract_exact": true,
+      "availability_contract_exact": true,
+      "feature_contract_exact": true,
+      "implementation_contract_exact": true
+    },
+    "minimum_complete_session_gate": 10,
+    "minimum_complete_session_gate_changed": false,
+    "synthetic_fixture_fallback": false,
+    "promotion_authority_changed": false,
+    "historical_catchup_promotion_authority": "NONE",
+    "broker_construction_changed": false,
+    "order_submission_changed": false,
+    "strategy_logic_changed": false,
+    "risk_logic_changed": false,
+    "production_universe_changed": false
+  },
+  "phase8_stage2_framework_successor_bindings": [
+    {
+      "path": "alpaca_bot/brain_operator.py",
+      "length_bytes": 35413,
+      "sha256": "f416737eb3f881091e32ba7b3336bf74bd6dded3a798c274368771f4844ba7e4",
+      "prior_length_bytes": 29300,
+      "prior_sha256": "54803e55750913f8116c318e008b846ad0ded32d9e279bd551dadd93c4e0b3ba",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_REPAIR_FRAMEWORK_SUCCESSOR"
+    }
+  ],
+  "companion_bindings": [
+    {
+      "path": "alpaca_bot/automated_research.py",
+      "prior_length_bytes": 110057,
+      "prior_sha256": "fe9e02babb7bf2cc72c12c450f13220d6a967a0ef5634fbfa8e4a1ca6865d2a8",
+      "effective_length_bytes": 118768,
+      "effective_sha256": "a9dc09a27a39812be27ce8106c8ae85058edbc78a192d316b7f4bc6a18361920",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/draft_approvals.py",
+      "prior_length_bytes": 18343,
+      "prior_sha256": "228d3759eaeaf67fb12759c75f82d095701effce6207f838cda7350f8261ddab",
+      "effective_length_bytes": 17041,
+      "effective_sha256": "3dd4ccdfffea5a8c57e731451b26798ddb8085e64c1032efe93861e25aa39516",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/evolution/real_data.py",
+      "prior_length_bytes": 46947,
+      "prior_sha256": "33ee58782504e0737489d9a6b3283195173eba069e8945fb567961db2c5c1dfa",
+      "effective_length_bytes": 51357,
+      "effective_sha256": "78eb791aec6c3753722e3f1efaefcb209f103973e7ebce2d3473cf77119b8613",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/status_monitor.py",
+      "prior_length_bytes": 42529,
+      "prior_sha256": "3de349049974682bf5dd64b7f9488db5e9a26876384669f8926d302afdac3252",
+      "effective_length_bytes": 42377,
+      "effective_sha256": "7c4509f0777b41dd274d42e88aa26070ac6e79ccfad85f14436f1a398d1a2a59",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+    },
+    {
+      "path": "ops/autonomy/run_brain_operator.ps1",
+      "prior_length_bytes": 3450,
+      "prior_sha256": "afe6f4456465f47bb5c30151dc403bb0e2001a863ab92c845509b78f77b4f361",
+      "effective_length_bytes": 20924,
+      "effective_sha256": "2834c9ac1d91e707af85ab353a541b4336d84b8cd580565d927ca74778ccdec7",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+    },
+    {
+      "path": "docs/BRAIN_OPERATOR_RUNBOOK.md",
+      "prior_length_bytes": 5304,
+      "prior_sha256": "befc167ad56c6ed9fe169a31c785fcf0726a9efaa5bba42e0b2b59ad35a224e6",
+      "effective_length_bytes": 6839,
+      "effective_sha256": "bf60c8cda7de9f5da0ea84c4f43883b0fcbc53a348db6bd041d64413caad4d4d",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+    }
+  ],
+  "replacements": [
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 386290,
+      "prior_sha256": "1ebdf7ff894281cb53c529d4979a693d059f1bfe83eb3c05c2c41983dfeba716",
+      "effective_length_bytes": 408581,
+      "effective_sha256": "616f16f8958c5aa40ab80f2babb1a3787bee936ae13c677b9ce5ebeb8a728972",
+      "scope": "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_REPAIR_PAPER_ONLY"
+    }
+  ],
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION",
+    "implementation_tests_authored": true,
+    "orchestrator_verification_required": true,
+    "paper_execution_revalidated": false,
+    "offline_network_free": true
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "c22f516070420d9b20714607e468cae58c025b8e40ffbed5e3103a49d6af323a",
+    "content_address": "sha256:c22f516070420d9b20714607e468cae58c025b8e40ffbed5e3103a49d6af323a"
+  }
+}

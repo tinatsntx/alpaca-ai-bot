@@ -127,8 +127,11 @@ R13_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R14_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260806_r14.json"
 )
-SOURCE_BINDING_AMENDMENT_MANIFEST = (
+R15_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260807_r15.json"
+)
+SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260811_r16.json"
 )
 PINNED_ROOT_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "c9ec038be08edf0fdc010cd04e8b35bc33a2ac6cefe4fd893b0122d9ee1f3a1a"
@@ -213,6 +216,12 @@ PINNED_R14_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R14_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "e7d4b0a9d181869b62eef1ec3462870eb8c0d55e1b6c8d6f3f2ea370993401aa"
+)
+PINNED_R15_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "3603b8bc901fb9529f59faeb00ef37e0c2d75cd346bafaeb49fd51b7f8bd5de9"
+)
+PINNED_R15_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "198b34e5fa57e7b29e368513ceb215e8e3970fa0581c8c9e5d6dafd8b3b98567"
 )
 ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST = (
     "artifacts/baselines/adaptive_machine_gate_policy_v1.json"
@@ -347,6 +356,9 @@ SOURCE_BINDING_AMENDMENT_R14_REPLACEMENTS = (
 )
 SOURCE_BINDING_AMENDMENT_R15_REPLACEMENTS = (
     ("runtime_v9", "file_bindings", "alpaca_bot/market_data_adapter.py"),
+    ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
+)
+SOURCE_BINDING_AMENDMENT_R16_REPLACEMENTS = (
     ("runtime_v9", "file_bindings", "alpaca_bot/autonomy_runtime.py"),
 )
 PHASE8_SEALED_FRAMEWORK_BINDINGS = (
@@ -3682,7 +3694,7 @@ def _load_r13_source_binding_amendment(
                 raise TrustedRuntimeError(
                     "r14 framework successor does not descend from r13"
                 )
-            current_length = int(downstream["length_bytes"])
+            current_length = cast(int, downstream["length_bytes"])
             current_sha256 = str(downstream["sha256"])
         try:
             resolved = candidate.resolve(strict=True)
@@ -3762,7 +3774,9 @@ def _load_r13_source_binding_amendment(
                 raise TrustedRuntimeError(
                     "r14 replacement does not descend from r13"
                 )
-            current_effective_length = int(downstream["effective_length_bytes"])
+            current_effective_length = cast(
+                int, downstream["effective_length_bytes"]
+            )
             current_effective_sha256 = str(downstream["effective_sha256"])
         candidate = root.joinpath(*PurePosixPath(key[2]).parts)
         try:
@@ -3836,6 +3850,7 @@ def _load_r14_source_binding_amendment(
     successor_replacements: Mapping[
         tuple[str, str, str], Mapping[str, object]
     ],
+    successor_framework_bindings: Mapping[str, Mapping[str, object]],
 ) -> SourceBindingAmendment:
     """Verify r1 -> ... -> r14 beneath the authorized r15 successor."""
 
@@ -4017,6 +4032,29 @@ def _load_r14_source_binding_amendment(
     ):
         raise TrustedRuntimeError("r14 framework successor differs")
     brain_path = root / "alpaca_bot" / "brain.py"
+    downstream_framework = successor_framework_bindings.get(
+        "alpaca_bot/brain.py"
+    )
+    current_brain_length = cast(int, framework_row["length_bytes"])
+    current_brain_sha256 = str(framework_row["sha256"])
+    if downstream_framework is not None:
+        if (
+            downstream_framework.get("prior_length_bytes")
+            != framework_row.get("length_bytes")
+            or downstream_framework.get("prior_sha256")
+            != framework_row.get("sha256")
+            or isinstance(downstream_framework.get("length_bytes"), bool)
+            or not isinstance(downstream_framework.get("length_bytes"), int)
+            or re.fullmatch(
+                r"[0-9a-f]{64}", str(downstream_framework.get("sha256"))
+            )
+            is None
+        ):
+            raise TrustedRuntimeError(
+                "framework successor does not descend from r14"
+            )
+        current_brain_length = cast(int, downstream_framework["length_bytes"])
+        current_brain_sha256 = str(downstream_framework["sha256"])
     try:
         brain_resolved = brain_path.resolve(strict=True)
         brain_resolved.relative_to(root)
@@ -4026,13 +4064,21 @@ def _load_r14_source_binding_amendment(
     if (
         brain_resolved != brain_path
         or brain_path.is_symlink()
-        or len(brain_body) != framework_row.get("length_bytes")
+        or len(brain_body) != current_brain_length
         or not secrets.compare_digest(
-            hashlib.sha256(brain_body).hexdigest(), str(framework_row.get("sha256"))
+            hashlib.sha256(brain_body).hexdigest(), current_brain_sha256
         )
     ):
         raise TrustedRuntimeError("r14 brain successor integrity differs")
-    successor_framework_bindings = {"alpaca_bot/brain.py": framework_row}
+    r13_successor_framework_bindings = dict(successor_framework_bindings)
+    if downstream_framework is None:
+        r13_successor_framework_bindings["alpaca_bot/brain.py"] = framework_row
+    else:
+        r13_successor_framework_bindings["alpaca_bot/brain.py"] = {
+            **downstream_framework,
+            "prior_length_bytes": framework_row["prior_length_bytes"],
+            "prior_sha256": framework_row["prior_sha256"],
+        }
 
     expected_priors = {
         ("strategy_v1", "source_bindings", "alpaca_bot/autonomous_session.py"): (
@@ -4095,7 +4141,9 @@ def _load_r14_source_binding_amendment(
                 raise TrustedRuntimeError(
                     "r15 replacement does not descend from r14"
                 )
-            current_effective_length = int(downstream["effective_length_bytes"])
+            current_effective_length = cast(
+                int, downstream["effective_length_bytes"]
+            )
             current_effective_sha256 = str(downstream["effective_sha256"])
         try:
             resolved = candidate.resolve(strict=True)
@@ -4130,7 +4178,7 @@ def _load_r14_source_binding_amendment(
     previous = _load_r13_source_binding_amendment(
         repository_root=root,
         successor_replacements=r13_successor_replacements,
-        successor_framework_bindings=successor_framework_bindings,
+        successor_framework_bindings=r13_successor_framework_bindings,
     )
     if (
         previous.path != predecessor_path
@@ -4163,14 +4211,18 @@ def _load_r14_source_binding_amendment(
     )
 
 
-def _load_source_binding_amendment(
+def _load_r15_source_binding_amendment(
     *,
     repository_root: Path,
+    successor_replacements: Mapping[
+        tuple[str, str, str], Mapping[str, object]
+    ],
+    successor_framework_bindings: Mapping[str, Mapping[str, object]],
 ) -> SourceBindingAmendment:
-    """Verify r1 -> ... -> r15 paper-only market-data incident lineage."""
+    """Verify r1 -> ... -> r15 beneath the authorized r16 successor."""
 
     root = Path(repository_root).resolve()
-    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    path = root.joinpath(*PurePosixPath(R15_SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
     if path.is_symlink() or not path.is_file():
         raise TrustedRuntimeError("source-binding amendment is unavailable")
     raw = path.read_bytes()
@@ -4456,6 +4508,27 @@ def _load_source_binding_amendment(
         ):
             raise TrustedRuntimeError("r15 replacement row is invalid")
         candidate = root.joinpath(*PurePosixPath(key[2]).parts)
+        downstream = successor_replacements.get(key)
+        current_effective_length = int(effective_length)
+        current_effective_sha256 = str(effective_sha256)
+        if downstream is not None:
+            if (
+                downstream.get("prior_length_bytes") != effective_length
+                or downstream.get("prior_sha256") != effective_sha256
+                or isinstance(downstream.get("effective_length_bytes"), bool)
+                or not isinstance(downstream.get("effective_length_bytes"), int)
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", str(downstream.get("effective_sha256"))
+                )
+                is None
+            ):
+                raise TrustedRuntimeError(
+                    "r16 replacement does not descend from r15"
+                )
+            current_effective_length = cast(
+                int, downstream["effective_length_bytes"]
+            )
+            current_effective_sha256 = str(downstream["effective_sha256"])
         try:
             resolved = candidate.resolve(strict=True)
             resolved.relative_to(root)
@@ -4466,9 +4539,9 @@ def _load_source_binding_amendment(
             resolved != candidate
             or candidate.is_symlink()
             or not candidate.is_file()
-            or len(body) != effective_length
+            or len(body) != current_effective_length
             or not secrets.compare_digest(
-                hashlib.sha256(body).hexdigest(), str(effective_sha256)
+                hashlib.sha256(body).hexdigest(), current_effective_sha256
             )
         ):
             raise TrustedRuntimeError("r15 replacement file integrity differs")
@@ -4476,9 +4549,21 @@ def _load_source_binding_amendment(
     if tuple(observed) != SOURCE_BINDING_AMENDMENT_R15_REPLACEMENTS:
         raise TrustedRuntimeError("r15 replacement order is invalid")
 
+    r14_successor_replacements = dict(successor_replacements)
+    for key, row in observed.items():
+        downstream = successor_replacements.get(key)
+        if downstream is None:
+            r14_successor_replacements[key] = row
+        else:
+            r14_successor_replacements[key] = {
+                **downstream,
+                "prior_length_bytes": row["prior_length_bytes"],
+                "prior_sha256": row["prior_sha256"],
+            }
     previous = _load_r14_source_binding_amendment(
         repository_root=root,
-        successor_replacements=observed,
+        successor_replacements=r14_successor_replacements,
+        successor_framework_bindings=successor_framework_bindings,
     )
     predecessor_path_expected = root.joinpath(
         *PurePosixPath(R14_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
@@ -4503,6 +4588,441 @@ def _load_source_binding_amendment(
             "prior_length_bytes": ancestor["prior_length_bytes"],
             "prior_sha256": ancestor["prior_sha256"],
         }
+    if tuple(merged) != SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
+        raise TrustedRuntimeError("source-binding amendment merged order is invalid")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=merged,
+        path=path,
+    )
+
+
+def _load_source_binding_amendment(
+    *,
+    repository_root: Path,
+) -> SourceBindingAmendment:
+    """Verify r1 -> ... -> r16 overnight-learning repair lineage."""
+
+    root = Path(repository_root).resolve()
+    path = root.joinpath(*PurePosixPath(SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+    if path.is_symlink() or not path.is_file():
+        raise TrustedRuntimeError("r16 source-binding amendment is unavailable")
+    raw = path.read_bytes()
+    if not 1 <= len(raw) <= MAX_STRATEGY_MANIFEST_BYTES:
+        raise TrustedRuntimeError("r16 source-binding amendment size is invalid")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError(
+            "r16 source-binding amendment is invalid JSON"
+        ) from exc
+    if not isinstance(document, Mapping) or set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "reason",
+        "immutable_predecessor",
+        "immutable_parents",
+        "authority",
+        "overnight_learning_pipeline_repair_contract",
+        "phase8_stage2_framework_successor_bindings",
+        "companion_bindings",
+        "replacements",
+        "validated_paper_execution",
+        "verification_scope",
+        "private_material",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r16 source-binding amendment schema is invalid")
+
+    integrity = document.get("integrity")
+    parents = document.get("immutable_parents")
+    predecessor = document.get("immutable_predecessor")
+    authority = document.get("authority")
+    contract = document.get("overnight_learning_pipeline_repair_contract")
+    framework_bindings = document.get("phase8_stage2_framework_successor_bindings")
+    companion_bindings = document.get("companion_bindings")
+    replacements = document.get("replacements")
+    validated_execution = document.get("validated_paper_execution")
+    verification_scope = document.get("verification_scope")
+    private = document.get("private_material")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(parents, Mapping)
+        or not isinstance(predecessor, Mapping)
+        or not isinstance(authority, Mapping)
+        or not isinstance(contract, Mapping)
+        or not isinstance(framework_bindings, list)
+        or not isinstance(companion_bindings, list)
+        or not isinstance(replacements, list)
+        or not isinstance(validated_execution, Mapping)
+        or not isinstance(verification_scope, Mapping)
+        or not isinstance(private, Mapping)
+    ):
+        raise TrustedRuntimeError("r16 source-binding amendment structure is invalid")
+
+    claimed = str(integrity.get("content_sha256", ""))
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    predecessor_path = root.joinpath(
+        *PurePosixPath(R15_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+    )
+    try:
+        predecessor_raw = predecessor_path.read_bytes()
+        predecessor_document = json.loads(predecessor_raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TrustedRuntimeError("r16 sealed predecessor is unavailable") from exc
+    predecessor_integrity = (
+        predecessor_document.get("integrity")
+        if isinstance(predecessor_document, Mapping)
+        else None
+    )
+    expected_authority = {
+        "paper_endpoint": PAPER_HOST,
+        "paper_only": True,
+        "live_money_execution": LIVE_MONEY_AUTHORITY,
+        "no_trade_fallback": "NO_TRADE",
+        "strategy_parameters_changed": False,
+        "risk_policy_changed": False,
+        "execution_authority_expanded": False,
+        "production_symbol_universe_changed": False,
+        "runtime_git_authority": "NONE",
+        "runtime_source_authority": "NONE",
+        "source_auto_apply": False,
+        "framework_activation": "EXPLICIT_HUMAN_ACTION_ONLY",
+    }
+    expected_contract = {
+        "repair_scope": "OVERNIGHT_LEARNING_PIPELINE_ONLY",
+        "brain_operator_repository_cwd_anchored": True,
+        "brain_operator_bounded_evidence_manifest": True,
+        "brain_operator_model_workspace": (
+            "VERIFIED_ISOLATED_SANDBOX_COPY_WITH_REVERIFIED_INPUTS"
+        ),
+        "brain_operator_model_tools": ["Read", "Glob", "Grep", "Write"],
+        "brain_operator_model_bash_or_edit": False,
+        "brain_operator_repo_write_authority": "NONE",
+        "trusted_post_model_sync_required": True,
+        "draft_schema": "SEALED_FRAMEWORK_DRAFT_V1",
+        "legacy_unsealed_drafts_accepted": False,
+        "approval_visibility_endpoint": "http://127.0.0.1:8765/approvals",
+        "capture_history_deadlines_seconds": [900, 300],
+        "capture_process_timeout_grace_seconds": 60,
+        "historical_catchup": {
+            "maximum_gap_symbols": 1,
+            "maximum_provider_calls_per_run": 1,
+            "selection": "OLDEST_COMPATIBLE_THREE_OF_FOUR_GAP",
+            "get_only": True,
+            "fixed_symbol_universe": ["SPY", "QQQ", "IWM", "DIA"],
+        },
+        "cross_date_calendar_normalization": {
+            "same_date_exact_calendar_identity_required": True,
+            "cross_date_excluded_identity": "DATE_RANGE_CALENDAR_IDENTITY_ONLY",
+            "capture_contract_exact": True,
+            "availability_contract_exact": True,
+            "feature_contract_exact": True,
+            "implementation_contract_exact": True,
+        },
+        "minimum_complete_session_gate": 10,
+        "minimum_complete_session_gate_changed": False,
+        "synthetic_fixture_fallback": False,
+        "promotion_authority_changed": False,
+        "historical_catchup_promotion_authority": "NONE",
+        "broker_construction_changed": False,
+        "order_submission_changed": False,
+        "strategy_logic_changed": False,
+        "risk_logic_changed": False,
+        "production_universe_changed": False,
+    }
+    strategy_parent = parents.get("strategy_v1")
+    runtime_parent = parents.get("runtime_v9")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+        or hashlib.sha256(canonical).hexdigest() != claimed
+        or dict(integrity)
+        != {
+            "algorithm": "sha256",
+            "scope": "canonical_json_excluding_top_level_integrity",
+            "content_sha256": claimed,
+            "content_address": f"sha256:{claimed}",
+        }
+        or document.get("schema_version")
+        != "strategy-v1-runtime-v9-source-amendment-v16"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260811-r16"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_REPAIR"
+        or document.get("reason")
+        != "Seal the additive paper-only overnight learning pipeline repair without changing strategy, risk, production universe, broker construction, or execution authority."
+        or dict(predecessor)
+        != {
+            "path": R15_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R15_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R15_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+        or predecessor_path.is_symlink()
+        or hashlib.sha256(predecessor_raw).hexdigest()
+        != PINNED_R15_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or not isinstance(predecessor_integrity, Mapping)
+        or predecessor_integrity.get("content_sha256")
+        != PINNED_R15_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or not isinstance(strategy_parent, Mapping)
+        or dict(strategy_parent)
+        != {
+            "path": "artifacts/research/strategy_specification_v1_manifest.json",
+            "manifest_byte_sha256": PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
+            "specification_sha256": PINNED_STRATEGY_V1_SPECIFICATION_SHA256,
+        }
+        or not isinstance(runtime_parent, Mapping)
+        or dict(runtime_parent)
+        != {
+            "path": PRODUCTION_RUNTIME_V9_MANIFEST,
+            "manifest_byte_sha256": PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256,
+            "content_sha256": PINNED_RUNTIME_V9_CONTENT_SHA256,
+        }
+        or dict(authority) != expected_authority
+        or dict(contract) != expected_contract
+        or dict(verification_scope)
+        != {
+            "scope": "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION",
+            "implementation_tests_authored": True,
+            "orchestrator_verification_required": True,
+            "paper_execution_revalidated": False,
+            "offline_network_free": True,
+        }
+        or dict(validated_execution)
+        != {
+            "run_id": PRESERVED_PAPER_VALIDATION_RUN_ID,
+            "status": "PAPER_EXECUTION_PATH_VALIDATED",
+            "artifact_bundle_sha256": PINNED_PRESERVED_VALIDATION_ARTIFACT_BUNDLE_SHA256,
+            "flat": True,
+            "broker_positions": 0,
+            "broker_open_orders": 0,
+            "unresolved_intents": 0,
+            "unowned_objects_modified": 0,
+            "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN",
+        }
+        or dict(private)
+        != {
+            "credential_values_included": False,
+            "private_files_read_or_hashed": False,
+            "excluded_paths": [".env", "x application.txt", "runtime/"],
+        }
+    ):
+        raise TrustedRuntimeError("r16 source-binding amendment integrity did not verify")
+
+    if len(framework_bindings) != 1:
+        raise TrustedRuntimeError("r16 framework successor count is invalid")
+    framework_row = framework_bindings[0]
+    if not isinstance(framework_row, Mapping) or set(framework_row) != {
+        "path",
+        "length_bytes",
+        "sha256",
+        "prior_length_bytes",
+        "prior_sha256",
+        "scope",
+    }:
+        raise TrustedRuntimeError("r16 framework successor is invalid")
+    if (
+        framework_row.get("path") != "alpaca_bot/brain_operator.py"
+        or framework_row.get("prior_length_bytes") != 29_300
+        or framework_row.get("prior_sha256")
+        != "54803e55750913f8116c318e008b846ad0ded32d9e279bd551dadd93c4e0b3ba"
+        or isinstance(framework_row.get("length_bytes"), bool)
+        or not isinstance(framework_row.get("length_bytes"), int)
+        or not 1
+        <= int(framework_row["length_bytes"])
+        <= MAX_STRATEGY_BOUND_FILE_BYTES
+        or re.fullmatch(r"[0-9a-f]{64}", str(framework_row.get("sha256"))) is None
+        or framework_row.get("scope")
+        != "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_REPAIR_FRAMEWORK_SUCCESSOR"
+    ):
+        raise TrustedRuntimeError("r16 framework successor differs")
+    framework_path = root / "alpaca_bot" / "brain_operator.py"
+    try:
+        framework_resolved = framework_path.resolve(strict=True)
+        framework_resolved.relative_to(root)
+        framework_body = framework_path.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise TrustedRuntimeError("r16 framework successor is unavailable") from exc
+    if (
+        framework_resolved != framework_path
+        or framework_path.is_symlink()
+        or not framework_path.is_file()
+        or len(framework_body) != framework_row.get("length_bytes")
+        or not secrets.compare_digest(
+            hashlib.sha256(framework_body).hexdigest(), str(framework_row.get("sha256"))
+        )
+    ):
+        raise TrustedRuntimeError("r16 framework successor integrity differs")
+
+    expected_companion_priors = (
+        (
+            "alpaca_bot/automated_research.py",
+            110_057,
+            "fe9e02babb7bf2cc72c12c450f13220d6a967a0ef5634fbfa8e4a1ca6865d2a8",
+        ),
+        (
+            "alpaca_bot/draft_approvals.py",
+            18_343,
+            "228d3759eaeaf67fb12759c75f82d095701effce6207f838cda7350f8261ddab",
+        ),
+        (
+            "alpaca_bot/evolution/real_data.py",
+            46_947,
+            "33ee58782504e0737489d9a6b3283195173eba069e8945fb567961db2c5c1dfa",
+        ),
+        (
+            "alpaca_bot/status_monitor.py",
+            42_529,
+            "3de349049974682bf5dd64b7f9488db5e9a26876384669f8926d302afdac3252",
+        ),
+        (
+            "ops/autonomy/run_brain_operator.ps1",
+            3_450,
+            "afe6f4456465f47bb5c30151dc403bb0e2001a863ab92c845509b78f77b4f361",
+        ),
+        (
+            "docs/BRAIN_OPERATOR_RUNBOOK.md",
+            5_304,
+            "befc167ad56c6ed9fe169a31c785fcf0726a9efaa5bba42e0b2b59ad35a224e6",
+        ),
+    )
+    if len(companion_bindings) != len(expected_companion_priors):
+        raise TrustedRuntimeError("r16 companion binding count is invalid")
+    for row, (expected_path, expected_prior_length, expected_prior_sha256) in zip(
+        companion_bindings,
+        expected_companion_priors,
+        strict=True,
+    ):
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "prior_length_bytes",
+            "prior_sha256",
+            "effective_length_bytes",
+            "effective_sha256",
+            "scope",
+        }:
+            raise TrustedRuntimeError("r16 companion binding is invalid")
+        effective_length = row.get("effective_length_bytes")
+        effective_sha256 = row.get("effective_sha256")
+        if (
+            row.get("path") != expected_path
+            or row.get("prior_length_bytes") != expected_prior_length
+            or row.get("prior_sha256") != expected_prior_sha256
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+            or re.fullmatch(r"[0-9a-f]{64}", str(effective_sha256)) is None
+            or row.get("scope")
+            != "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_COMPANION"
+        ):
+            raise TrustedRuntimeError("r16 companion binding differs")
+        candidate = root.joinpath(*PurePosixPath(expected_path).parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+            body = candidate.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError("r16 companion file is unavailable") from exc
+        if (
+            resolved != candidate
+            or candidate.is_symlink()
+            or not candidate.is_file()
+            or len(body) != effective_length
+            or not secrets.compare_digest(
+                hashlib.sha256(body).hexdigest(), str(effective_sha256)
+            )
+        ):
+            raise TrustedRuntimeError("r16 companion file integrity differs")
+
+    if len(replacements) != 1:
+        raise TrustedRuntimeError("r16 replacement count is invalid")
+    replacement = replacements[0]
+    if not isinstance(replacement, Mapping) or set(replacement) != {
+        "parent_manifest",
+        "binding_group",
+        "path",
+        "prior_length_bytes",
+        "prior_sha256",
+        "effective_length_bytes",
+        "effective_sha256",
+        "scope",
+    }:
+        raise TrustedRuntimeError("r16 replacement row is invalid")
+    key = (
+        str(replacement.get("parent_manifest")),
+        str(replacement.get("binding_group")),
+        str(replacement.get("path")),
+    )
+    effective_length = replacement.get("effective_length_bytes")
+    effective_sha256 = replacement.get("effective_sha256")
+    if (
+        key != SOURCE_BINDING_AMENDMENT_R16_REPLACEMENTS[0]
+        or replacement.get("prior_length_bytes") != 386_290
+        or replacement.get("prior_sha256")
+        != "1ebdf7ff894281cb53c529d4979a693d059f1bfe83eb3c05c2c41983dfeba716"
+        or isinstance(effective_length, bool)
+        or not isinstance(effective_length, int)
+        or not 1 <= effective_length <= MAX_STRATEGY_BOUND_FILE_BYTES
+        or re.fullmatch(r"[0-9a-f]{64}", str(effective_sha256)) is None
+        or replacement.get("scope")
+        != "HUMAN_AUTHORIZED_OVERNIGHT_LEARNING_PIPELINE_REPAIR_PAPER_ONLY"
+    ):
+        raise TrustedRuntimeError("r16 replacement row differs")
+    candidate = root.joinpath(*PurePosixPath(key[2]).parts)
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(root)
+        body = candidate.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise TrustedRuntimeError("r16 replacement file is unavailable") from exc
+    if (
+        resolved != candidate
+        or candidate.is_symlink()
+        or not candidate.is_file()
+        or len(body) != effective_length
+        or not secrets.compare_digest(
+            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        )
+    ):
+        raise TrustedRuntimeError("r16 replacement file integrity differs")
+
+    observed = {key: replacement}
+    previous = _load_r15_source_binding_amendment(
+        repository_root=root,
+        successor_replacements=observed,
+        successor_framework_bindings={
+            "alpaca_bot/brain_operator.py": framework_row,
+        },
+    )
+    if (
+        previous.path != predecessor_path
+        or previous.manifest_byte_sha256
+        != PINNED_R15_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or previous.content_sha256
+        != PINNED_R15_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+    ):
+        raise TrustedRuntimeError(
+            "source-binding amendment predecessor chain did not verify"
+        )
+    merged = dict(previous.replacements)
+    ancestor = previous.replacements.get(key)
+    if ancestor is None:
+        raise TrustedRuntimeError("r16 replacement ancestor is unavailable")
+    merged[key] = {
+        **replacement,
+        "prior_length_bytes": ancestor["prior_length_bytes"],
+        "prior_sha256": ancestor["prior_sha256"],
+    }
     if tuple(merged) != SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
         raise TrustedRuntimeError("source-binding amendment merged order is invalid")
     return SourceBindingAmendment(
@@ -5510,7 +6030,7 @@ class FixedCliWorkflowInvoker:
                 or normalized_arguments[5] != "iex"
                 or normalized_arguments[7] != "base"
                 or normalized_arguments[9] != "17"
-                or normalized_arguments[11] != "900"
+                or normalized_arguments[11] not in {"900", "300"}
             ):
                 raise TrustedRuntimeError(
                     "capture-history arguments differ from the fixed GET-only request"
@@ -5561,7 +6081,7 @@ class FixedCliWorkflowInvoker:
                 capture_output=True,
                 text=False,
                 timeout=(
-                    MAX_CAPTURE_WORKFLOW_SECONDS
+                    int(normalized_arguments[11]) + 60
                     if workflow == "capture-history"
                     else MAX_WORKFLOW_SECONDS
                 ),
@@ -8704,6 +9224,8 @@ __all__ = [
     "PINNED_R13_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R14_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R14_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_R15_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R15_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST",
     "PINNED_REGISTERED_V1R2_MANIFEST_BYTE_SHA256",
     "PINNED_REGISTERED_V1R2_SPECIFICATION_SHA256",
@@ -8726,6 +9248,7 @@ __all__ = [
     "R12_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R13_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R14_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R15_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",
@@ -8740,6 +9263,7 @@ __all__ = [
     "SOURCE_BINDING_AMENDMENT_R13_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_R14_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_R15_REPLACEMENTS",
+    "SOURCE_BINDING_AMENDMENT_R16_REPLACEMENTS",
     "SOURCE_BINDING_AMENDMENT_REPLACEMENTS",
     "PhaseWorkStore",
     "ProductionCanaryStack",

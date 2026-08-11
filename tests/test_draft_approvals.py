@@ -10,6 +10,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 
+from alpaca_bot.brain_operator import BrainOperatorSync, seal_operator_document
 from alpaca_bot.draft_approvals import (
     DraftApprovalBackend,
     DraftApprovalError,
@@ -36,19 +37,30 @@ index 1111111..2222222 100644
 
 
 def _payload(**overrides: object) -> dict[str, object]:
-    payload: dict[str, object] = {
+    material: dict[str, object] = {
         "schema_version": "framework-change-draft-v1",
         "draft_id": "draft-20260805-beta",
+        "created_at_utc": "2026-08-05T16:00:00Z",
         "summary": "Clarify the weekly review checklist",
         "diff": ROUTINE_DIFF,
         "tests_run_transcript": [
-            {"command": "python -m unittest discover -s tests -v", "exit_code": 0}
+            {
+                "command": "python -m unittest discover -s tests -v",
+                "exit_code": 0,
+                "output_sha256": hashlib.sha256(b"tests passed").hexdigest(),
+                "output_tail": "tests passed",
+            }
         ],
-        "amendment_prep": {"proposed_revision": "r14"},
+        "amendment_prep": {
+            "proposed_revision": "r14",
+            "predecessor_manifest_sha256": "1" * 64,
+            "candidate_manifest_sha256": "2" * 64,
+            "authority_changes_declared": True,
+        },
         "authority": dict(EXPECTED_AUTHORITY),
     }
-    payload.update(overrides)
-    return payload
+    material.update(overrides)
+    return seal_operator_document(material)
 
 
 def _stage(state_root: Path, payload: dict[str, object] | None = None) -> Path:
@@ -95,6 +107,47 @@ def _settled(backend: DraftApprovalBackend, job_id: str, timeout: float = 5.0) -
 
 
 class QueueTests(unittest.TestCase):
+    def test_brain_operator_synced_draft_enters_the_approval_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "runtime"
+            source = root / "draft.json"
+            source.write_text(json.dumps(_payload(), sort_keys=True), encoding="utf-8")
+
+            result = BrainOperatorSync(state).sync(drafts=(source,))
+
+            draft_paths = result["draft_paths"]
+            self.assertIsInstance(draft_paths, list)
+            assert isinstance(draft_paths, list)
+            draft = load_draft(Path(draft_paths[0]))
+            self.assertEqual("draft-20260805-beta", draft.draft_id)
+            entries = list_queue(state)
+            self.assertEqual(1, len(entries))
+            self.assertIsNone(entries[0].error)
+
+    def test_readdressed_semantic_tamper_fails_embedded_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            path = _stage(state)
+            tampered = json.loads(path.read_text(encoding="utf-8"))
+            tampered["summary"] = "Tampered after sealing"
+            path.unlink()
+            tampered_path = _stage(state, tampered)
+
+            with self.assertRaisesRegex(DraftValidationError, "integrity"):
+                load_draft(tampered_path)
+
+    def test_unsealed_legacy_draft_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            legacy = _payload()
+            legacy.pop("created_at_utc")
+            legacy.pop("integrity")
+            path = _stage(state, legacy)
+
+            with self.assertRaisesRegex(DraftValidationError, "schema"):
+                load_draft(path)
+
     def test_shared_validation_matches_the_applier_contract(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

@@ -17,7 +17,7 @@ import re
 import stat
 import tempfile
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from zoneinfo import ZoneInfo
@@ -82,12 +82,20 @@ from .scalable_historical_capture import (
 
 UTC = timezone.utc
 NEW_YORK = ZoneInfo("America/New_York")
+CHICAGO = ZoneInfo("America/Chicago")
 FIXED_RESEARCH_UNIVERSE = ("SPY", "QQQ", "IWM", "DIA")
 CAPTURE_FEED = "iex"
 CAPTURE_SCENARIO = "base"
 CAPTURE_SEED = 17
 CAPTURE_DEADLINE_SECONDS = 900
 MAX_CAPTURE_LOOKBACK_DAYS = 10
+MAX_CATCHUP_SESSION_ATTEMPTS = 1
+MAX_CATCHUP_SYMBOL_CAPTURES = 1
+CATCHUP_LOOKBACK_CALENDAR_DAYS = 30
+CATCHUP_CAPTURE_DEADLINE_SECONDS = 300
+CATCHUP_PROCESS_TIMEOUT_GRACE_SECONDS = 60
+CATCHUP_BRAIN_RESERVE_SECONDS = 30 * 60
+BRAIN_OPERATOR_START_LOCAL_TIME = time(19, 30)
 MAX_ARGV_RESEARCH_FIXTURES = 240
 MAX_RESEARCH_FIXTURES = 512
 MAX_AUTOMATED_WORKFLOW_ARGUMENTS = 500
@@ -2139,7 +2147,21 @@ class AutomatedResearchCoordinator:
         ):
             raise AutomatedResearchError("capture-history lost its GET-only authority")
 
-    def _capture(self, session_date: date, symbol: str) -> dict[str, object]:
+    def _capture(
+        self,
+        session_date: date,
+        symbol: str,
+        *,
+        deadline_seconds: int = CAPTURE_DEADLINE_SECONDS,
+    ) -> dict[str, object]:
+        if (
+            isinstance(deadline_seconds, bool)
+            or deadline_seconds
+            not in (CAPTURE_DEADLINE_SECONDS, CATCHUP_CAPTURE_DEADLINE_SECONDS)
+        ):
+            raise AutomatedResearchError(
+                "capture deadline is outside the sealed allowlist"
+            )
         arguments = (
             "--date",
             session_date.isoformat(),
@@ -2152,7 +2174,7 @@ class AutomatedResearchCoordinator:
             "--seed",
             str(CAPTURE_SEED),
             "--deadline-seconds",
-            str(CAPTURE_DEADLINE_SECONDS),
+            str(deadline_seconds),
         )
         invocation = self.invoker.invoke("capture-history", arguments)
         payload = invocation.payload
@@ -2206,6 +2228,16 @@ class AutomatedResearchCoordinator:
             "status": "FAILED_SAFE",
             "reason_code": reason_code,
         }
+
+    def _catchup_budget_available(self, now_utc: datetime) -> bool:
+        now = _require_utc(now_utc, "historical catch-up clock")
+        local_now = now.astimezone(CHICAGO)
+        operator_start = datetime.combine(
+            local_now.date(),
+            BRAIN_OPERATOR_START_LOCAL_TIME,
+            tzinfo=CHICAGO,
+        ).astimezone(UTC)
+        return now + timedelta(seconds=CATCHUP_BRAIN_RESERVE_SECONDS) <= operator_start
 
     def _acquire_latest_prior_session(
         self,
@@ -2278,12 +2310,168 @@ class AutomatedResearchCoordinator:
         verification_cutoff = self._now_utc()
         refreshed: FixtureInventory | None = None
         integrity_reason: str | None = None
+        catchup: dict[str, object] = {
+            "status": "NOT_ATTEMPTED",
+            "reason_code": "CATCHUP_REQUIRES_COMPLETE_NEWEST_SESSION",
+            "provider_calls": 0,
+            "lookback_calendar_days": CATCHUP_LOOKBACK_CALENDAR_DAYS,
+            "deadline_seconds": CATCHUP_CAPTURE_DEADLINE_SECONDS,
+            "process_timeout_grace_seconds": (
+                CATCHUP_PROCESS_TIMEOUT_GRACE_SECONDS
+            ),
+            "brain_reserve_seconds": CATCHUP_BRAIN_RESERVE_SECONDS,
+        }
         try:
             refreshed = discover_completed_iex_fixtures(
                 self.fixture_root, as_of_utc=verification_cutoff
             )
         except AutomatedResearchError as exc:
             integrity_reason = type(exc).__name__
+        target_complete_before_catchup = False
+        if target is not None and refreshed is not None:
+            target_complete_before_catchup = all(
+                (target, symbol) in refreshed.by_key()
+                for symbol in FIXED_RESEARCH_UNIVERSE
+            )
+        if (
+            target_complete_before_catchup
+            and target is not None
+            and refreshed is not None
+        ):
+            if not self._catchup_budget_available(verification_cutoff):
+                catchup.update(
+                    {
+                        "status": "SKIPPED_SAFE",
+                        "reason_code": "CATCHUP_SKIPPED_BRAIN_RESERVE",
+                    }
+                )
+            else:
+                try:
+                    from .evolution.real_data import (
+                        HistoricalEvolutionDataError,
+                        select_oldest_compatible_three_of_four_gap,
+                    )
+
+                    catchup_target = (
+                        select_oldest_compatible_three_of_four_gap(
+                            refreshed,
+                            newest_session_date=target,
+                            lookback_calendar_days=(
+                                CATCHUP_LOOKBACK_CALENDAR_DAYS
+                            ),
+                        )
+                    )
+                except HistoricalEvolutionDataError as exc:
+                    integrity_reason = type(exc).__name__
+                    catchup.update(
+                        {
+                            "status": "FAILED_SAFE",
+                            "reason_code": "CATCHUP_INVENTORY_INTEGRITY_FAILED",
+                        }
+                    )
+                else:
+                    if catchup_target is None:
+                        catchup.update(
+                            {
+                                "status": "SKIPPED_SAFE",
+                                "reason_code": "CATCHUP_COMPATIBLE_GAP_NOT_DUE",
+                            }
+                        )
+                    else:
+                        catchup["provider_calls"] = 1
+                        if int(catchup["provider_calls"]) > (
+                            MAX_CATCHUP_SESSION_ATTEMPTS
+                            * MAX_CATCHUP_SYMBOL_CAPTURES
+                        ):
+                            raise AutomatedResearchError(
+                                "historical catch-up call bound exceeded"
+                            )
+                        try:
+                            catchup_result = self._capture(
+                                catchup_target.session_date,
+                                catchup_target.missing_symbol,
+                                deadline_seconds=(
+                                    CATCHUP_CAPTURE_DEADLINE_SECONDS
+                                ),
+                            )
+                        except (
+                            OSError,
+                            TimeoutError,
+                        ):
+                            catchup.update(
+                                {
+                                    "session_date": (
+                                        catchup_target.session_date.isoformat()
+                                    ),
+                                    "symbol": catchup_target.missing_symbol,
+                                    "status": "FAILED_SAFE",
+                                    "reason_code": (
+                                        "CATCHUP_PROVIDER_INVOCATION_FAILED"
+                                    ),
+                                }
+                            )
+                        except RuntimeError as exc:
+                            invoker_output_failures = frozenset(
+                                {
+                                    "workflow returned no bounded machine output",
+                                    "workflow output is not one sanitized JSON object",
+                                    "workflow output root must be an object",
+                                }
+                            )
+                            if (
+                                type(exc).__module__
+                                != "alpaca_bot.autonomy_runtime"
+                                or type(exc).__name__ != "TrustedRuntimeError"
+                                or str(exc) not in invoker_output_failures
+                            ):
+                                raise
+                            catchup.update(
+                                {
+                                    "session_date": (
+                                        catchup_target.session_date.isoformat()
+                                    ),
+                                    "symbol": catchup_target.missing_symbol,
+                                    "status": "FAILED_SAFE",
+                                    "reason_code": (
+                                        "CATCHUP_PROVIDER_INVOCATION_FAILED"
+                                    ),
+                                }
+                            )
+                        else:
+                            catchup.update(catchup_result)
+                        verification_cutoff = self._now_utc()
+                        try:
+                            refreshed = discover_completed_iex_fixtures(
+                                self.fixture_root,
+                                as_of_utc=verification_cutoff,
+                            )
+                        except AutomatedResearchError as exc:
+                            integrity_reason = type(exc).__name__
+                            refreshed = None
+                        catchup_key = (
+                            catchup_target.session_date,
+                            catchup_target.missing_symbol,
+                        )
+                        verified_after_capture = bool(
+                            refreshed is not None
+                            and catchup_key in refreshed.by_key()
+                        )
+                        complete_after_capture = bool(
+                            refreshed is not None
+                            and all(
+                                (catchup_target.session_date, symbol)
+                                in refreshed.by_key()
+                                for symbol in FIXED_RESEARCH_UNIVERSE
+                            )
+                        )
+                        catchup["verification_reason_code"] = (
+                            "VERIFIED_CONTENT_PRESENT"
+                            if verified_after_capture
+                            else "VERIFIED_CONTENT_MISSING"
+                        )
+                        catchup["completed_date_verified"] = (
+                            complete_after_capture
+                        )
         complete = False
         eligible_inventory: FixtureInventory | None = None
         missing_symbols = tuple(FIXED_RESEARCH_UNIVERSE)
@@ -2329,6 +2517,7 @@ class AutomatedResearchCoordinator:
                 "lookback_days": MAX_CAPTURE_LOOKBACK_DAYS,
                 "calendar_probes": probes,
                 "symbol_results": attempts,
+                "historical_catchup": catchup,
                 "missing_symbols": list(missing_symbols),
                 "target_complete": complete,
                 "capture_failure": capture_failure,
@@ -2719,6 +2908,10 @@ __all__ = [
     "CAPTURE_FEED",
     "CAPTURE_SCENARIO",
     "CAPTURE_SEED",
+    "CATCHUP_BRAIN_RESERVE_SECONDS",
+    "CATCHUP_CAPTURE_DEADLINE_SECONDS",
+    "CATCHUP_LOOKBACK_CALENDAR_DAYS",
+    "CATCHUP_PROCESS_TIMEOUT_GRACE_SECONDS",
     "FIXED_RESEARCH_UNIVERSE",
     "FixtureInventory",
     "MAX_ARGV_RESEARCH_FIXTURES",

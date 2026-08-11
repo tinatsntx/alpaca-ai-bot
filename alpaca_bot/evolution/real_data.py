@@ -55,6 +55,20 @@ class HistoricalEvolutionDataError(EvolutionContractError):
 
 
 @dataclass(frozen=True, slots=True)
+class HistoricalFixtureCatchupTarget:
+    """One verified three-of-four gap eligible for bounded GET-only capture."""
+
+    session_date: date
+    missing_symbol: str
+
+    def __post_init__(self) -> None:
+        if self.missing_symbol not in REQUIRED_SYMBOLS:
+            raise HistoricalEvolutionDataError(
+                "historical catch-up symbol is outside the fixed universe"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class HistoricalContractFingerprints:
     capture_contract_sha256: str
     availability_contract_sha256: str
@@ -811,6 +825,102 @@ def _contract_fingerprints(
     )
 
 
+def historical_contract_fingerprint(
+    verified: VerifiedFixture,
+) -> HistoricalContractFingerprints:
+    """Return the exact authoritative contract identity for one fixture.
+
+    The public wrapper intentionally preserves every field used by the
+    homogeneous-cohort gate.  Catch-up targeting must never substitute a
+    relaxed calendar or implementation identity.
+    """
+
+    return _contract_fingerprints(verified)
+
+
+def select_oldest_compatible_three_of_four_gap(
+    inventory: FixtureInventory,
+    *,
+    newest_session_date: date,
+    lookback_calendar_days: int,
+) -> HistoricalFixtureCatchupTarget | None:
+    """Select one older one-hole date matching the newest capture contract.
+
+    Selection is deterministic and read-only.  The newest date must already
+    contain the exact fixed universe under one authoritative fingerprint.
+    Candidate dates must contain exactly three distinct fixed-universe
+    symbols under one exact same-date fingerprint and match the newest
+    capture, availability, feature, and implementation contracts.  The
+    calendar fingerprint is intentionally checked within each session date:
+    its provider version may encode that query's date range.  Partial or
+    mixed-provenance dates remain excluded from research.
+    """
+
+    if (
+        isinstance(lookback_calendar_days, bool)
+        or not isinstance(lookback_calendar_days, int)
+        or lookback_calendar_days < 1
+    ):
+        raise HistoricalEvolutionDataError(
+            "historical catch-up lookback must be a positive integer"
+        )
+    by_date: dict[date, list[VerifiedFixture]] = {}
+    for fixture in inventory.fixtures:
+        by_date.setdefault(fixture.session_date, []).append(fixture)
+
+    newest = by_date.get(newest_session_date, [])
+    newest_symbols = tuple(sorted(item.symbol for item in newest))
+    if newest_symbols != REQUIRED_SYMBOLS or len(newest) != len(REQUIRED_SYMBOLS):
+        return None
+    newest_fingerprints = {
+        historical_contract_fingerprint(item) for item in newest
+    }
+    if len(newest_fingerprints) != 1:
+        return None
+    required_fingerprint = next(iter(newest_fingerprints))
+    required_current_contract = (
+        required_fingerprint.capture_contract_sha256,
+        required_fingerprint.availability_contract_sha256,
+        required_fingerprint.feature_contract_sha256,
+        required_fingerprint.implementation_contract_sha256,
+    )
+    oldest_allowed = newest_session_date - timedelta(
+        days=lookback_calendar_days
+    )
+    for candidate_date in sorted(by_date):
+        if not (oldest_allowed <= candidate_date < newest_session_date):
+            continue
+        fixtures = by_date[candidate_date]
+        symbols = tuple(sorted(item.symbol for item in fixtures))
+        if (
+            len(fixtures) != len(REQUIRED_SYMBOLS) - 1
+            or len(set(symbols)) != len(symbols)
+            or any(symbol not in REQUIRED_SYMBOLS for symbol in symbols)
+        ):
+            continue
+        fingerprints = {
+            historical_contract_fingerprint(item) for item in fixtures
+        }
+        if len(fingerprints) != 1:
+            continue
+        candidate_fingerprint = next(iter(fingerprints))
+        candidate_current_contract = (
+            candidate_fingerprint.capture_contract_sha256,
+            candidate_fingerprint.availability_contract_sha256,
+            candidate_fingerprint.feature_contract_sha256,
+            candidate_fingerprint.implementation_contract_sha256,
+        )
+        if candidate_current_contract != required_current_contract:
+            continue
+        missing = tuple(
+            symbol for symbol in REQUIRED_SYMBOLS if symbol not in symbols
+        )
+        if len(missing) != 1:
+            continue
+        return HistoricalFixtureCatchupTarget(candidate_date, missing[0])
+    return None
+
+
 def _bar_record_hash_sequence_digest(verified: VerifiedFixture) -> str:
     raw = verified.manifest_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != verified.manifest_sha256:
@@ -1214,8 +1324,11 @@ __all__ = [
     "HistoricalEpisodeSet",
     "HistoricalEpisodeSource",
     "HistoricalEvolutionDataError",
+    "HistoricalFixtureCatchupTarget",
     "NUMERIC_CONVERSION_CONTRACT",
     "SealedHistoricalHoldout",
+    "historical_contract_fingerprint",
     "load_verified_historical_episodes",
     "select_compatible_complete_fixture_library",
+    "select_oldest_compatible_three_of_four_gap",
 ]

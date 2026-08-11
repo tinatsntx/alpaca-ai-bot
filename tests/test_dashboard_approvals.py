@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from alpaca_bot.brain_operator import seal_operator_document
 from alpaca_bot.dashboard import DashboardState, build_server, render_approvals_page
 from alpaca_bot.draft_approvals import (
     EXPECTED_AUTHORITY,
@@ -43,17 +44,30 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _stage(state_root: Path, summary: str = "Clarify the weekly review checklist") -> Path:
-    payload = {
-        "schema_version": "framework-change-draft-v1",
-        "draft_id": "draft-20260805-beta",
-        "summary": summary,
-        "diff": ROUTINE_DIFF,
-        "tests_run_transcript": [
-            {"command": "python -m unittest discover -s tests -v", "exit_code": 0}
-        ],
-        "amendment_prep": {"proposed_revision": "r14"},
-        "authority": dict(EXPECTED_AUTHORITY),
-    }
+    payload = seal_operator_document(
+        {
+            "schema_version": "framework-change-draft-v1",
+            "draft_id": "draft-20260805-beta",
+            "created_at_utc": "2026-08-05T16:00:00Z",
+            "summary": summary,
+            "diff": ROUTINE_DIFF,
+            "tests_run_transcript": [
+                {
+                    "command": "python -m unittest discover -s tests -v",
+                    "exit_code": 0,
+                    "output_sha256": hashlib.sha256(b"tests passed").hexdigest(),
+                    "output_tail": "tests passed",
+                }
+            ],
+            "amendment_prep": {
+                "proposed_revision": "r14",
+                "predecessor_manifest_sha256": "1" * 64,
+                "candidate_manifest_sha256": "2" * 64,
+                "authority_changes_declared": True,
+            },
+            "authority": dict(EXPECTED_AUTHORITY),
+        }
+    )
     raw = (json.dumps(payload, sort_keys=True) + "\n").encode()
     directory = state_root / "brain" / "drafts"
     directory.mkdir(parents=True, exist_ok=True)

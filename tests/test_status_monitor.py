@@ -4,6 +4,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import inspect
 import unittest
+from unittest import mock
+
+import alpaca_bot.status_monitor as status_monitor
 
 from alpaca_bot.status_monitor import (
     AMBER,
@@ -176,6 +179,41 @@ def payload(
 
 
 class StatusProjectionTests(unittest.TestCase):
+    def test_detailed_dashboard_uses_canonical_loopback_service(self) -> None:
+        """The compact server never substitutes for the approvals dashboard."""
+
+        class FakeState:
+            def sanitized(self) -> dict[str, object]:
+                return {}
+
+        class FakeWindow:
+            details_url: str | None = None
+
+            def __init__(
+                self,
+                source: object,
+                *,
+                details_url: str,
+                refresh_seconds: int,
+                start_minimized: bool,
+                on_exit: object,
+            ) -> None:
+                del source, refresh_seconds, start_minimized, on_exit
+                FakeWindow.details_url = details_url
+
+            def run(self) -> None:
+                return None
+
+        state = FakeState()
+        with (
+            mock.patch.object(status_monitor, "build_status_state", return_value=state),
+            mock.patch.object(status_monitor, "_StatusWindow", FakeWindow),
+            mock.patch.object(status_monitor, "_single_instance_mutex", return_value=object()),
+        ):
+            self.assertEqual(0, status_monitor.main(["--state-root", "runtime"]))
+
+        self.assertEqual("http://127.0.0.1:8765/", FakeWindow.details_url)
+
     def test_zero_order_active_stream_session_is_green(self) -> None:
         status = project_compact_status(payload(), now_utc=NOW)
 

@@ -12,10 +12,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import tempfile
 from typing import Mapping, Sequence, cast
 
@@ -44,6 +46,8 @@ MAX_PROPOSALS_PER_CAMPAIGN = 8
 MAX_PROPOSAL_RECEIPTS = 10_000
 MAX_EVIDENCE_FILES = 10_000
 MAX_EVIDENCE_FILE_BYTES = 5 * 1024 * 1024
+MAX_EVIDENCE_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_EVIDENCE_DIRECTORY_ENTRIES_PER_SOURCE = 20_000
 MAX_DRAFT_DIFF_CHARS = 300_000
 MAX_TRANSCRIPT_CHARS = 100_000
 
@@ -59,13 +63,24 @@ _ATTRIBUTION_FACTORS = frozenset(
 _ATTRIBUTION_DIRECTIONS = frozenset(
     {"INCREASE_EXPLORATION", "DECREASE_EXPLORATION", "NEUTRAL"}
 )
-_EVIDENCE_ROOTS = (
-    PurePosixPath("autonomy/session_evidence"),
-    PurePosixPath("evolution/archive"),
-    PurePosixPath("brain/failure_ledger"),
-    PurePosixPath("brain/strategy_performance"),
-    PurePosixPath("brain/lessons"),
-    PurePosixPath("research/fixtures"),
+_EVIDENCE_SOURCES = (
+    # Raw session events are deliberately absent.  The operator needs terminal
+    # summaries and recurring failure evidence, not tens of thousands of bars,
+    # quotes, trade updates, or per-symbol no-trade artifacts.
+    (PurePosixPath("autonomy/session_evidence/session_receipt"), 512, "json"),
+    (PurePosixPath("autonomy/session_evidence/session_engine_failure"), 256, "json"),
+    (
+        PurePosixPath("autonomy/session_evidence/terminal_classification_correction"),
+        128,
+        "json",
+    ),
+    (PurePosixPath("evolution/archive"), 2_048, "json"),
+    (PurePosixPath("brain/failure_ledger"), 512, "json"),
+    (PurePosixPath("brain/strategy_performance"), 512, "json"),
+    (PurePosixPath("brain/lessons"), 512, "json"),
+    # Replay payloads can be multi-megabyte provider-derived data.  The
+    # operator receives only their verified manifest/summary metadata.
+    (PurePosixPath("research/fixtures"), 512, "fixture_metadata"),
 )
 
 
@@ -573,27 +588,135 @@ class BrainOperatorSync:
     def brain_root(self) -> Path:
         return self.state_root / "brain"
 
+    @staticmethod
+    def _filename_is_allowed(path: Path, selection: str) -> bool:
+        name = path.name.lower()
+        if selection == "json":
+            return name.endswith(".json")
+        if selection == "fixture_metadata":
+            return name.endswith((".manifest.json", ".summary.json"))
+        raise BrainOperatorError("evidence selection policy is invalid")
+
+    def _select_evidence_source(
+        self,
+        *,
+        relative_root: PurePosixPath,
+        maximum_files: int,
+        selection: str,
+    ) -> tuple[list[Path], dict[str, object]]:
+        root = self.state_root.joinpath(*relative_root.parts)
+        source = relative_root.as_posix()
+        if not root.exists():
+            return [], {
+                "source": source,
+                "selection": selection,
+                "maximum_files": maximum_files,
+                "eligible_file_count": 0,
+                "included_file_count": 0,
+                "omitted_by_recent_limit": 0,
+                "excluded_nonmatching_file_count": 0,
+            }
+        if root.is_symlink() or not root.is_dir():
+            raise BrainOperatorError("evidence corpus root is unsafe")
+        try:
+            root.resolve(strict=True).relative_to(self.state_root)
+        except (OSError, ValueError) as exc:
+            raise BrainOperatorError("evidence corpus root is unsafe") from exc
+
+        # A min-heap keeps only the newest fixed number of eligible files.
+        # Walking is confined to an exact allowlisted source and itself has a
+        # fixed entry ceiling, so neither memory nor file reads scale with the
+        # much larger raw session-event corpus.
+        newest: list[tuple[int, str, Path]] = []
+        eligible_count = 0
+        excluded_count = 0
+        entry_count = 0
+        try:
+            walker = os.walk(root, topdown=True, followlinks=False)
+            for current, directory_names, file_names in walker:
+                current_path = Path(current)
+                directory_names.sort()
+                file_names.sort()
+                entry_count += len(directory_names) + len(file_names)
+                if entry_count > MAX_EVIDENCE_DIRECTORY_ENTRIES_PER_SOURCE:
+                    raise BrainOperatorError(
+                        "evidence source exceeds its fixed directory-entry bound"
+                    )
+                for directory_name in directory_names:
+                    directory = current_path / directory_name
+                    if directory.is_symlink():
+                        raise BrainOperatorError("evidence corpus links are forbidden")
+                    directory.resolve(strict=True).relative_to(root)
+                for file_name in file_names:
+                    path = current_path / file_name
+                    metadata = path.lstat()
+                    if stat.S_ISLNK(metadata.st_mode):
+                        raise BrainOperatorError("evidence corpus links are forbidden")
+                    if not stat.S_ISREG(metadata.st_mode):
+                        raise BrainOperatorError("evidence corpus entry is unsafe")
+                    resolved = path.resolve(strict=True)
+                    resolved.relative_to(root)
+                    if not self._filename_is_allowed(path, selection):
+                        excluded_count += 1
+                        continue
+                    eligible_count += 1
+                    relative_path = path.relative_to(self.state_root).as_posix()
+                    candidate = (metadata.st_mtime_ns, relative_path, path)
+                    if len(newest) < maximum_files:
+                        heapq.heappush(newest, candidate)
+                    elif candidate[:2] > newest[0][:2]:
+                        heapq.heapreplace(newest, candidate)
+        except BrainOperatorError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise BrainOperatorError("evidence corpus is unavailable or unsafe") from exc
+
+        selected = [item[2] for item in sorted(newest, key=lambda item: item[1])]
+        return selected, {
+            "source": source,
+            "selection": selection,
+            "maximum_files": maximum_files,
+            "eligible_file_count": eligible_count,
+            "included_file_count": len(selected),
+            "omitted_by_recent_limit": eligible_count - len(selected),
+            "excluded_nonmatching_file_count": excluded_count,
+        }
+
     def evidence_manifest(self) -> dict[str, object]:
         files: list[dict[str, object]] = []
-        for relative_root in _EVIDENCE_ROOTS:
-            root = self.state_root.joinpath(*relative_root.parts)
-            if not root.exists():
-                continue
-            if root.is_symlink() or not root.is_dir():
-                raise BrainOperatorError("evidence corpus root is unsafe")
-            for path in sorted(item for item in root.rglob("*") if item.is_file()):
-                if len(files) >= MAX_EVIDENCE_FILES:
-                    raise BrainOperatorError("evidence corpus exceeds its fixed file bound")
-                resolved = path.resolve()
+        source_selection: list[dict[str, object]] = []
+        evidence_total_bytes = 0
+        for relative_root, maximum_files, selection in _EVIDENCE_SOURCES:
+            selected, source_report = self._select_evidence_source(
+                relative_root=relative_root,
+                maximum_files=maximum_files,
+                selection=selection,
+            )
+            source_selection.append(source_report)
+            if len(files) + len(selected) > MAX_EVIDENCE_FILES:
+                raise BrainOperatorError("evidence corpus exceeds its fixed file bound")
+            for path in selected:
                 try:
-                    resolved.relative_to(root)
-                except ValueError as exc:
-                    raise BrainOperatorError("evidence path escaped its fixed root") from exc
-                if path.is_symlink():
-                    raise BrainOperatorError("evidence corpus links are forbidden")
-                raw = path.read_bytes()
+                    expected_length = path.stat().st_size
+                    if expected_length > MAX_EVIDENCE_FILE_BYTES:
+                        raise BrainOperatorError(
+                            "evidence file exceeds its fixed byte bound"
+                        )
+                    if (
+                        evidence_total_bytes + expected_length
+                        > MAX_EVIDENCE_TOTAL_BYTES
+                    ):
+                        raise BrainOperatorError(
+                            "evidence corpus exceeds its fixed total byte bound"
+                        )
+                    raw = path.read_bytes()
+                except OSError as exc:
+                    raise BrainOperatorError("evidence file is unreadable") from exc
                 if len(raw) > MAX_EVIDENCE_FILE_BYTES:
                     raise BrainOperatorError("evidence file exceeds its fixed byte bound")
+                if len(raw) != expected_length:
+                    raise BrainOperatorError("evidence file changed during inventory")
+                evidence_total_bytes += len(raw)
                 files.append(
                     {
                         "path": path.relative_to(self.state_root).as_posix(),
@@ -602,15 +725,19 @@ class BrainOperatorSync:
                     }
                 )
         return {
-            "schema_version": "brain-operator-evidence-manifest-v1",
+            "schema_version": "brain-operator-evidence-manifest-v2",
             "state_root_identity": "INJECTED_LOCAL_RUNTIME_ROOT",
             "files": files,
             "evidence_file_count": len(files),
-            "read_contract": "READ_ONLY_CONTENT_HASH_AND_PATH_INVENTORY",
+            "evidence_total_bytes": evidence_total_bytes,
+            "read_contract": "READ_ONLY_BOUNDED_RELEVANT_CONTENT_HASH_INVENTORY",
+            "source_selection": source_selection,
+            "selection_order": "NEWEST_MTIME_THEN_RELATIVE_PATH",
             "excluded": [
                 "credentials",
                 "environment",
                 "broker_state",
+                "high_volume_raw_session_events",
                 "raw_provider_payloads",
                 "raw_social_text",
                 "unrestricted_model_reasoning",

@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
+from alpaca_bot.brain_operator import seal_operator_document
 from tools.apply_draft import (
     APPLY_WORD,
     BatteryOutcome,
@@ -63,19 +64,30 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 def _draft_payload(**overrides: object) -> dict[str, object]:
-    payload: dict[str, object] = {
+    material: dict[str, object] = {
         "schema_version": "framework-change-draft-v1",
         "draft_id": "draft-20260805-alpha",
+        "created_at_utc": "2026-08-05T03:00:00Z",
         "summary": "Refresh the operations runbook wording",
         "diff": ROUTINE_DIFF,
         "tests_run_transcript": [
-            {"command": "python -m unittest discover -s tests -v", "exit_code": 0}
+            {
+                "command": "python -m unittest discover -s tests -v",
+                "exit_code": 0,
+                "output_sha256": hashlib.sha256(b"tests passed").hexdigest(),
+                "output_tail": "tests passed",
+            }
         ],
-        "amendment_prep": {"proposed_revision": "r14"},
+        "amendment_prep": {
+            "proposed_revision": "r14",
+            "predecessor_manifest_sha256": "1" * 64,
+            "candidate_manifest_sha256": "2" * 64,
+            "authority_changes_declared": True,
+        },
         "authority": VALID_AUTHORITY,
     }
-    payload.update(overrides)
-    return payload
+    material.update(overrides)
+    return seal_operator_document(material)
 
 
 def _stage_draft(state_root: Path, payload: dict[str, object] | None = None) -> Path:

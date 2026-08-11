@@ -3,10 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+import os
 from pathlib import Path
+from pathlib import PurePosixPath
 import tempfile
 import unittest
+from typing import cast
+from unittest.mock import patch
 
+import alpaca_bot.brain_operator as brain_operator
 from alpaca_bot.brain_operator import (
     ATTRIBUTION_REPORT_SCHEMA,
     FRAMEWORK_DRAFT_SCHEMA,
@@ -21,6 +26,9 @@ from alpaca_bot.evolution.demo_data import build_demo_episodes
 from alpaca_bot.evolution.domain import canonical_json
 from alpaca_bot.evolution.grammar import default_grammar_genome
 from alpaca_bot.evolution.worlds import WorldGenerationConfig
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _write_document(path: Path, document: dict[str, object]) -> None:
@@ -81,7 +89,8 @@ class BrainOperatorProposalTests(unittest.TestCase):
             source = root / "proposal.json"
             _write_document(source, default_grammar_genome().to_payload())
             synced = BrainOperatorSync(root / "runtime").sync(proposals=(source,))
-            inbox_path = Path(synced["proposal_paths"][0])
+            proposal_paths = cast(list[str], synced["proposal_paths"])
+            inbox_path = Path(proposal_paths[0])
             inbox_path.write_bytes(inbox_path.read_bytes() + b" ")
             intake = GrammarProposalInbox(root / "runtime" / "brain").ingest_for_campaign(
                 "nightly-2026-08-05"
@@ -191,8 +200,9 @@ class BrainOperatorArchiveTests(unittest.TestCase):
             self.assertEqual("SEALED = True\n", repository_file.read_text(encoding="utf-8"))
             self.assertEqual(0, result["source_files_modified"])
             self.assertEqual(0, result["git_writes"])
-            self.assertEqual(1, len(result["draft_paths"]))
-            stored = json.loads(Path(result["draft_paths"][0]).read_text(encoding="utf-8"))
+            draft_paths = cast(list[str], result["draft_paths"])
+            self.assertEqual(1, len(draft_paths))
+            stored = json.loads(Path(draft_paths[0]).read_text(encoding="utf-8"))
             self.assertFalse(stored["authority"]["auto_apply"])
             self.assertEqual("EXPLICIT_HUMAN_ACTION_ONLY", stored["authority"]["activation"])
 
@@ -204,11 +214,191 @@ class BrainOperatorArchiveTests(unittest.TestCase):
             evidence.write_text("{}\n", encoding="utf-8", newline="\n")
             before = evidence.read_bytes()
             manifest = BrainOperatorSync(state).evidence_manifest()
-            self.assertEqual("READ_ONLY_CONTENT_HASH_AND_PATH_INVENTORY", manifest["read_contract"])
+            self.assertEqual(
+                "READ_ONLY_BOUNDED_RELEVANT_CONTENT_HASH_INVENTORY",
+                manifest["read_contract"],
+            )
             self.assertEqual(1, manifest["evidence_file_count"])
             self.assertEqual(before, evidence.read_bytes())
             self.assertEqual(0, manifest["network_calls"])
             self.assertEqual(0, manifest["broker_clients_constructed"])
+
+    def test_evidence_manifest_ignores_high_volume_raw_session_events(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "runtime"
+            raw_root = state / "autonomy" / "session_evidence" / "bar_batch" / "00"
+            raw_root.mkdir(parents=True)
+            for index in range(3):
+                (raw_root / f"{index:064x}.json").write_text(
+                    "{}\n", encoding="utf-8", newline="\n"
+                )
+            summary = (
+                state
+                / "autonomy"
+                / "session_evidence"
+                / "session_receipt"
+                / "00"
+                / f"{'a' * 64}.json"
+            )
+            summary.parent.mkdir(parents=True)
+            summary.write_text("{}\n", encoding="utf-8", newline="\n")
+
+            with patch.object(brain_operator, "MAX_EVIDENCE_FILES", 1):
+                manifest = BrainOperatorSync(state).evidence_manifest()
+
+            self.assertEqual(1, manifest["evidence_file_count"])
+            files = cast(list[dict[str, object]], manifest["files"])
+            self.assertEqual(
+                summary.relative_to(state).as_posix(), files[0]["path"]
+            )
+            excluded = cast(list[str], manifest["excluded"])
+            self.assertIn(
+                "high_volume_raw_session_events", excluded
+            )
+
+    def test_evidence_source_cap_selects_newest_eligible_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "runtime"
+            archive = state / "evolution" / "archive"
+            archive.mkdir(parents=True)
+            paths = [archive / f"campaign-{index}.json" for index in range(3)]
+            for index, path in enumerate(paths):
+                path.write_text("{}\n", encoding="utf-8", newline="\n")
+                os.utime(path, ns=(index + 1, index + 1))
+            sources = ((PurePosixPath("evolution/archive"), 2, "json"),)
+
+            with patch.object(brain_operator, "_EVIDENCE_SOURCES", sources):
+                manifest = BrainOperatorSync(state).evidence_manifest()
+
+            files = cast(list[dict[str, object]], manifest["files"])
+            self.assertEqual(
+                ["campaign-1.json", "campaign-2.json"],
+                [Path(cast(str, item["path"])).name for item in files],
+            )
+            selections = cast(
+                list[dict[str, object]], manifest["source_selection"]
+            )
+            selection = selections[0]
+            self.assertEqual(3, selection["eligible_file_count"])
+            self.assertEqual(2, selection["included_file_count"])
+            self.assertEqual(1, selection["omitted_by_recent_limit"])
+
+    def test_fixture_inventory_excludes_replay_payloads(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "runtime"
+            fixtures = state / "research" / "fixtures"
+            fixtures.mkdir(parents=True)
+            for name in (
+                "capture.manifest.json",
+                "capture.summary.json",
+                "capture.replay.json",
+            ):
+                (fixtures / name).write_text("{}\n", encoding="utf-8", newline="\n")
+            sources = ((PurePosixPath("research/fixtures"), 8, "fixture_metadata"),)
+
+            with patch.object(brain_operator, "_EVIDENCE_SOURCES", sources):
+                manifest = BrainOperatorSync(state).evidence_manifest()
+
+            files = cast(list[dict[str, object]], manifest["files"])
+            self.assertEqual(
+                ["capture.manifest.json", "capture.summary.json"],
+                [Path(cast(str, item["path"])).name for item in files],
+            )
+            selections = cast(
+                list[dict[str, object]], manifest["source_selection"]
+            )
+            self.assertEqual(
+                1,
+                selections[0]["excluded_nonmatching_file_count"],
+            )
+
+    def test_evidence_manifest_enforces_total_byte_bound_before_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "runtime"
+            archive = state / "evolution" / "archive"
+            archive.mkdir(parents=True)
+            (archive / "one.json").write_text("{}\n", encoding="utf-8", newline="\n")
+            (archive / "two.json").write_text("{}\n", encoding="utf-8", newline="\n")
+            sources = ((PurePosixPath("evolution/archive"), 2, "json"),)
+
+            with (
+                patch.object(brain_operator, "_EVIDENCE_SOURCES", sources),
+                patch.object(brain_operator, "MAX_EVIDENCE_TOTAL_BYTES", 5),
+            ):
+                with self.assertRaisesRegex(
+                    brain_operator.BrainOperatorError, "fixed total byte bound"
+                ):
+                    BrainOperatorSync(state).evidence_manifest()
+
+
+class BrainOperatorWindowsWrapperTests(unittest.TestCase):
+    def test_wrapper_binds_repository_and_propagates_native_failures(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "ops" / "autonomy" / "run_brain_operator.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Set-Location -LiteralPath $repositoryRoot", text)
+        self.assertIn("$inventoryExit = $LASTEXITCODE", text)
+        self.assertIn("exit $inventoryExit", text)
+        self.assertIn("$operatorExit = $LASTEXITCODE", text)
+        self.assertIn("exit $operatorExit", text)
+
+    def test_wrapper_writes_only_fixed_sanitized_diagnostic_fields(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "ops" / "autonomy" / "run_brain_operator.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn('schema_version = "brain-operator-diagnostic-v1"', text)
+        self.assertIn('ReasonCode "INVENTORY_COMMAND_FAILED"', text)
+        self.assertIn('ReasonCode "OPERATOR_COMMAND_FAILED"', text)
+        self.assertIn("unrestricted_model_reasoning_logged = $false", text)
+        self.assertNotIn("$_.Exception.Message", text)
+        self.assertNotIn("$Error[", text)
+
+    def test_wrapper_selects_one_launcher_from_multiple_command_shims(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "ops" / "autonomy" / "run_brain_operator.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("function Resolve-ClaudeLauncher", text)
+        self.assertIn("$candidates = @(Get-Command", text)
+        self.assertIn("$ranked = @($candidates | Sort-Object", text)
+        self.assertIn('".cmd" { 1 }', text)
+        self.assertIn("$selected = [string]$ranked[0].Source", text)
+        self.assertIn("& $claudeLauncher -p $prompt", text)
+        self.assertNotIn("& $claude.Source", text)
+
+    def test_wrapper_confines_model_to_verified_sandbox_without_command_tools(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "ops" / "autonomy" / "run_brain_operator.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Copy-VerifiedBundleFile", text)
+        self.assertIn("Assert-BundleBindingsUnchanged", text)
+        self.assertIn("Set-Location -LiteralPath $runSandbox", text)
+        self.assertIn('--tools "Read,Glob,Grep,Write"', text)
+        self.assertIn('--allowedTools "Read,Glob,Grep,Write"', text)
+        self.assertIn("--safe-mode --no-session-persistence", text)
+        self.assertIn("--strict-mcp-config", text)
+        self.assertIn('--mcp-config \'{"mcpServers":{}}\'', text)
+        self.assertIn("& $python @syncArguments", text)
+        self.assertNotIn("--add-dir", text)
+        self.assertNotIn("--bare", text)
+        self.assertNotIn("acceptEdits", text)
+        self.assertNotIn('"Read Glob Grep Write Edit Bash"', text)
+
+    def test_wrapper_rejects_reparse_or_colliding_sandboxes_and_bounds_outputs(
+        self,
+    ) -> None:
+        text = (
+            REPOSITORY_ROOT / "ops" / "autonomy" / "run_brain_operator.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("function Assert-SafeExistingDirectory", text)
+        self.assertIn("function New-SafeFreshDirectoryChild", text)
+        self.assertIn("function New-SafeFreshLogFile", text)
+        self.assertIn("[IO.FileAttributes]::ReparsePoint", text)
+        self.assertIn("[Guid]::NewGuid().ToString('N')", text)
+        self.assertIn('throw "$Label already exists"', text)
+        self.assertIn("$maximumOutputFileBytes = 1MB", text)
+        self.assertIn("$maximumOutputTotalBytes = 5MB", text)
+        self.assertIn('ReasonCode "OUTPUT_FILE_BYTE_BOUND_EXCEEDED"', text)
+        self.assertIn('ReasonCode "OUTPUT_TOTAL_BYTE_BOUND_EXCEEDED"', text)
 
 
 if __name__ == "__main__":

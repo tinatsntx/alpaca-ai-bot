@@ -30,20 +30,23 @@ import subprocess
 import sys
 import threading
 
+from .brain_operator import (
+    BrainOperatorError,
+    FRAMEWORK_DRAFT_SCHEMA,
+    validate_framework_draft,
+)
 from .draft_radar import SAFETY_CRITICAL, radar_report
 
-DRAFT_SCHEMA = "framework-change-draft-v1"
+DRAFT_SCHEMA = FRAMEWORK_DRAFT_SCHEMA
 JOB_SCHEMA = "draft-approval-job-v1"
 RECEIPT_SCHEMA = "draft-approval-receipt-v1"
 MAX_DRAFT_BYTES = 512 * 1024
-MAX_SUMMARY_CHARS = 240
 MAX_JOB_DETAIL_CHARS = 400
 MAX_ACTIVE_JOBS = 1
 JOB_HISTORY_LIMIT = 25
 
 UTC = timezone.utc
 
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
@@ -56,7 +59,6 @@ EXPECTED_AUTHORITY: Mapping[str, object] = {
     "live_money_authority": "STRUCTURALLY_FORBIDDEN",
     "activation": "EXPLICIT_HUMAN_ACTION_ONLY",
 }
-
 
 class DraftValidationError(RuntimeError):
     pass
@@ -120,53 +122,20 @@ def _utc_text(value: datetime) -> str:
 def _validate_draft_document(payload: object, path: Path, file_sha256: str) -> Draft:
     if not isinstance(payload, dict):
         raise DraftValidationError("draft document is not an object")
-    expected_keys = {
-        "schema_version",
-        "draft_id",
-        "summary",
-        "diff",
-        "tests_run_transcript",
-        "amendment_prep",
-        "authority",
-    }
-    if set(payload) != expected_keys:
-        raise DraftValidationError("draft schema is not exact")
-    if payload["schema_version"] != DRAFT_SCHEMA:
-        raise DraftValidationError("draft schema_version is unsupported")
+    try:
+        validate_framework_draft(payload)
+    except BrainOperatorError as exc:
+        raise DraftValidationError(str(exc)) from exc
+
     draft_id = payload["draft_id"]
-    if not isinstance(draft_id, str) or _IDENTIFIER_RE.fullmatch(draft_id) is None:
-        raise DraftValidationError("draft_id is invalid")
     summary = payload["summary"]
-    if (
-        not isinstance(summary, str)
-        or not summary.strip()
-        or len(summary) > MAX_SUMMARY_CHARS
-        or "\n" in summary
-        or "\r" in summary
-        or "http://" in summary
-        or "https://" in summary
-    ):
-        raise DraftValidationError("draft summary is invalid")
     diff = payload["diff"]
-    if not isinstance(diff, str) or not diff.strip():
-        raise DraftValidationError("draft diff is invalid")
-    transcript = payload["tests_run_transcript"]
     if (
-        not isinstance(transcript, list)
-        or not transcript
-        or len(transcript) > 16
-        or any(
-            not isinstance(row, dict) or not isinstance(row.get("command"), str)
-            for row in transcript
-        )
+        not isinstance(draft_id, str)
+        or not isinstance(summary, str)
+        or not isinstance(diff, str)
     ):
-        raise DraftValidationError("draft tests-run transcript is invalid")
-    if not isinstance(payload["amendment_prep"], dict):
-        raise DraftValidationError("draft amendment preparation is invalid")
-    if payload["authority"] != EXPECTED_AUTHORITY:
-        raise DraftValidationError(
-            "draft authority block is not the exact human-gated contract"
-        )
+        raise DraftValidationError("verified draft fields disappeared")
     report = radar_report(diff)
     if report["parse_error"] is not None:
         raise DraftValidationError(f"draft diff is unusable: {report['parse_error']}")
