@@ -270,3 +270,62 @@ The pinned-file diff command must produce no output. Do not commit unless every 
 ### Safety attestation
 
 PAPER-ONLY SAFETY LOCK remains enabled. Live order routing remains forbidden. The fixed Alpaca paper endpoint and fixed `paper=True` invariant were not changed. No broker client is constructed by the grammar, interpreter, operator, campaign, archive, promotion, CLI, or test paths. `NO_TRADE` remains fail closed; long-only, ownership, costs, limits, and weekly-only ledgered holdout boundaries are unchanged. Operator prose is inert; proposals receive arena-entry-only authority; drafts require explicit human application. No secret, raw social text, provider payload, full account ID, unrestricted reasoning, credential value, or runtime GitHub authority was added. No source self-modification, pull, push, merge, auto-merge, framework auto-activation, or live-money path was introduced. No gate, cost, test, or limit was weakened. No edge claim is made. Pinned and frozen files outside the authorized additive r13 successor are untouched.
+
+## 2026-08-11 — Overnight-learning pipeline repair
+
+### Status
+
+**COMPLETE — LOCALLY COMMITTED, NOT DEPLOYED.** The bounded repair was committed as `47fa93778b920f51a4b1252ce36a233826a04ce3`; no live checkout, scheduled task, dashboard process, Claude session, broker, or credential action was invoked by this work.
+
+### Proven failure chain
+
+The empty Approvals screen was not evidence that the learning process had produced no useful work. The pipeline had several independent failures:
+
+1. The scheduled BrainOperator wrapper could start from the scheduler's default working directory rather than the repository. Its `python -m alpaca_bot.cli` invocation then failed import resolution before it could inventory evidence or sync a draft.
+2. The previous evidence inventory attempted to traverse a raw corpus of more than 101,000 files, exceeding its 10,000-file bound. It failed closed before producing a usable research bundle.
+3. BrainOperator's draft writer and the approvals reader enforced incompatible draft schemas. A valid-looking stored document therefore could not become a visible, integrity-checked approval item.
+4. The status monitor opened an ephemeral random-port detail view without the dashboard backend. That view could show `not found` or an unavailable approvals backend even when the canonical loopback dashboard was the correct surface.
+5. Scheduled evolution correctly found too few complete, provenance-compatible verified fixture date blocks for its existing minimum cohort. This is a research-data insufficiency, not proof of a trading edge or a reason to lower the gate.
+
+### Repair set
+
+The implemented repair set is deliberately operational and data-bound rather than an authority expansion:
+
+1. Anchor the scheduled wrapper at the repository root, propagate every process failure, and emit only sanitized diagnostics.
+2. Generate a bounded, hash-verified evidence manifest from allowlisted compact sources. Exclude raw high-volume market payloads and cap source selection, per-file size, total files, and total bytes before any model-facing sandbox copy.
+3. Run the external operator only against a fresh isolated evidence sandbox. It receives no repository directory, shell, Git, broker, runtime-write, or network-fetch authority; trusted code alone invokes the existing sync CLI after re-verifying outputs.
+4. Make the approval queue consume the same sealed `framework-change-draft-v1` contract that the trusted BrainOperator sync validates. Legacy or tampered drafts are rejected explicitly rather than silently disappearing.
+5. Open the canonical loopback dashboard from the monitor so `/approvals` is served by the actual dashboard process, not a temporary random-port server.
+6. Add bounded, GET-only verified-fixture recovery for missing historical symbol/session pairs where the existing evidence contract can be satisfied. It preserves per-symbol provenance and treats an incomplete or incompatible result as unavailable; it does not synthesize prices, rewrite prior fixtures, or alter campaign thresholds.
+
+### Unchanged research and execution boundaries
+
+- The minimum remains **10 complete, provenance-compatible session-date blocks**. Incomplete, mixed-contract, synthetic, or otherwise unverified fixture data does not count.
+- Nightly campaigns remain train/validation only. Weekly holdout access remains the sole holdout path, at most once per campaign, with every access append-only ledgered.
+- Evolution winners retain zero promotion and execution authority. Grammar proposals remain arena-entry-only; attribution prose remains inert; framework drafts require a separate explicit human application path.
+- `NO_TRADE` remains fail closed. The fixed paper endpoint, `paper=True`, long-only restriction, ownership rules, risk limits, and existing strategy specification remain unchanged.
+- `LIVE-MONEY EXECUTION: FORBIDDEN` remains true. This repair constructs no broker client, submits no order, and adds no account, credential, scheduler, Git, or runtime-source authority.
+
+### Source-binding lineage
+
+This repair is sealed by the additive **r16 source-binding amendment** at `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260811_r16.json`, whose immutable predecessor is verified r15. The r16 manifest is 8,337 bytes with byte SHA-256 `e9bc0e191a68e3e2557941f305a04244ffe7098ed698a84feb5feec4697f6680` and canonical-content SHA-256 `c22f516070420d9b20714607e468cae58c025b8e40ffbed5e3103a49d6af323a`. It binds the final runtime/companion source set, preserves predecessor identities, and passed lineage, binding, tamper, and drift coverage without replacing or broadening earlier authority declarations.
+
+### Verification completed
+
+The authoritative clean release receipt is `runtime/verification/verify-release-20260811T170950Z-476c4a92975d.json` with content SHA-256 `476c4a92975d5f8f93a4af0dc8e1af672d3e543effc8bbaa184f654b14f227a0`. It completed **13/13 checks passed** in 2,385.297 seconds:
+
+- `unittest discover`: passed — 1,528 tests, 7 skipped (519.516 seconds).
+- Legacy connection/sentiment safety tests, static guard, replay determinism, compileall, dependency check, repository preflight, lock consistency, Ruff, Pyright, and `git diff --check`: all passed.
+- Offline runner: passed — 1,530 tests, 7 skipped (581.641 seconds).
+- Coverage gate: passed — 1,530 tests, 7 skipped (1,276.047 seconds).
+- Targeted BrainOperator, approval queue, status-monitor, fixture-recovery, runtime-binding, amendment-chain, tamper/drift, and pipeline-regression coverage was included in the clean suites; the release receipt records zero broker clients, zero submitted orders, no network authority, no Git mutations, and refuse-on-different-content receipt semantics.
+
+The first release attempt reached 12/13 because a leftover ignored generated `.coverage` file contaminated the worktree. It is superseded: the generated file was moved outside the repository and the clean rerun above passed every gate. The repository-required `.venv` was absent, so the verification used the exact globally installed pinned tools: Python 3.12.10, Ruff 0.15.22, and Pyright 1.1.411. This is a documented environment deviation, not a dependency or tool-version substitution.
+
+### Operational caveat
+
+This work is confined to the isolated repository checkout. It does **not** deploy or invoke the live checkout, Windows scheduled tasks, dashboard process, broker, or any Alpaca account. After a validated r16 is integrated through the authorized release process, the operator must perform a separate local deployment/restart and verify the next scheduled BrainOperator and evolution receipts. A successful repair enables bounded evidence collection and visible, human-gated drafts; it does not itself establish a strategy edge or promise a trade.
+
+### Safety attestation
+
+The repair preserves the paper-only boundary and all existing fail-closed gates. It introduces neither autonomous source modification nor autonomous strategy promotion, and it does not weaken fixture provenance, the ten-session cohort, weekly holdout discipline, cost/risk controls, ownership controls, or live-money prohibition. No credentials, provider payloads, account identifiers, or secrets are recorded here.
