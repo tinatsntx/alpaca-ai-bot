@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from alpaca_bot.brain import BrainStore
 from alpaca_bot.live_dashboard import build_live_state
+from alpaca_bot.path_identity import paths_equivalent
 
 
 class LiveDashboardBrainTests(unittest.TestCase):
@@ -110,7 +111,7 @@ class LiveDashboardBrainTests(unittest.TestCase):
             expected_wiki = wiki.absolute()
 
             def linked(path: Path) -> bool:
-                return path.absolute() == expected_wiki
+                return paths_equivalent(path, expected_wiki)
 
             with (
                 patch(
@@ -159,7 +160,7 @@ class LiveDashboardBrainTests(unittest.TestCase):
             expected_brain_root = brain_root.absolute()
 
             def linked(path: Path) -> bool:
-                return path.absolute() == expected_brain_root
+                return paths_equivalent(path, expected_brain_root)
 
             with (
                 patch(
