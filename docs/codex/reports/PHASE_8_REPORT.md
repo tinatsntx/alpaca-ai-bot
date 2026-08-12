@@ -329,3 +329,41 @@ This work is confined to the isolated repository checkout. It does **not** deplo
 ### Safety attestation
 
 The repair preserves the paper-only boundary and all existing fail-closed gates. It introduces neither autonomous source modification nor autonomous strategy promotion, and it does not weaken fixture provenance, the ten-session cohort, weekly holdout discipline, cost/risk controls, ownership controls, or live-money prohibition. No credentials, provider payloads, account identifiers, or secrets are recorded here.
+
+## 2026-08-12 — Overnight-recovery follow-up
+
+### Status
+
+**COMPLETE IN THE ISOLATED CLONE; LOCALLY COMMITTED; NOT DEPLOYED.** The verified implementation was committed as `02b8730ad75114dde9dcda0852f16ee023d50601`. No live checkout, Windows scheduled task, dashboard process, Claude session, broker, account, or credential action was invoked.
+
+### Brain dashboard
+
+The canonical loopback detailed dashboard now projects the verified machine-memory snapshot: status, failure count, strategy-performance count, lesson count, and generated wiki Markdown. The route remains read-only and constructs no model, broker, executor, or source-writing authority.
+
+Before loading the snapshot, the projection verifies that the Brain root, its fixed record directories, their JSON descendants, the wiki directory, and the fixed wiki pages are the expected regular file-system types, contain no link component, and resolve within the Brain root. A missing Brain is reported truthfully as `NOT_INITIALIZED`; any malformed, linked, escaped, or unreadable structure becomes `INVALID_FAIL_CLOSED` with no record contents trusted.
+
+### Dedicated scheduled recovery after interruption
+
+Added an idempotent, dedicated installer and sanitized read-only status query for `\AlpacaBrainOperator\BrainOperator`. The exact task runs the research-only wrapper from the repository working directory at 7:30 PM local time under the current interactive user with limited privileges. `StartWhenAvailable` makes a missed run eligible after the next interactive logon, while `WakeToRun`, network availability, ignore-overlap, three one-minute restart attempts, and an eight-hour execution limit keep the behavior explicit and bounded.
+
+This is scheduled research recovery, not a trading or broker task. The installer re-queries and verifies its principal, action, working directory, trigger, and settings after registration. The task was **not installed or started** in this isolated-clone work.
+
+### Terminal historical-capture exclusions
+
+Historical catch-up now records bounded canonical append-only terminal exclusions keyed by exact session date, missing symbol, and capture-contract identity. Only deterministic normalization or data-quality failures are terminal: close-boundary, fixture-size, quote-completeness, and normalization-bound failures. Future catch-up runs skip that exact terminal target and may select the next compatible three-of-four date.
+
+Provider, deadline, and pagination failures remain transient and retryable. Each run remains limited to one provider call. A terminally excluded or otherwise partial date remains excluded from complete evidence; the exclusion record itself is not a fixture, score, opportunity, or edge observation.
+
+### Evolution gate remains unchanged
+
+Evolution still requires at least **10 complete, verified, provenance-compatible session dates**, each containing the exact four-symbol fixed universe. Partial dates, terminal exclusions, mixed contracts, incompatible fingerprints, and synthetic data do not count. Chronological train/validation separation, weekly-only ledgered holdout access, promotion gates, `NO_EDGE_CLAIM`, and zero execution authority for arena winners are unchanged.
+
+### Verification
+
+The authoritative clean release receipt is `runtime/verification/verify-release-20260812T161043Z-aca5c8e7e101.json`, content SHA-256 `aca5c8e7e1013cd3392c526dbbd194a8a91f807ffd9c4ea41a2a1625a35dfc5c`. All **13/13** release checks passed. Unit discovery ran 1,555 tests with 7 skipped; static guard, deterministic replay, compileall, dependency and lock checks, repository preflight, Ruff, Pyright, the offline runner, coverage gate, and `git diff --check` also passed.
+
+The required `.venv` was absent. Verification therefore used the exact globally installed pinned Python 3.12.10, Ruff 0.15.22, and Pyright 1.1.411; this environment deviation did not substitute different tool versions.
+
+### Safety attestation
+
+PAPER-ONLY SAFETY LOCK remains enabled. The fixed paper endpoint, literal `paper=True`, long-only rule, owned-intent-only mutations, risk limits, `NO_TRADE` fallback, weekly holdout boundary, and live-money prohibition are unchanged. The work created zero broker clients and submitted zero orders, and it adds no source auto-apply, Git, promotion, or live-money authority. Deployment and the first real scheduled-run observation remain separate operator actions.

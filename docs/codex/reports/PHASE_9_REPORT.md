@@ -437,3 +437,63 @@ regression fail closed. It does not weaken timestamp integrity, admit partial ba
 retry authentication/schema/integrity errors as transient, grant promotion authority,
 or alter strategy-edge evidence. No edge claim is made. The running bot remains
 unchanged until a separately controlled integration and restart occurs.
+
+---
+
+# 2026-08-12 runtime and operator-surface repair
+
+## Status
+
+**COMPLETE IN THE ISOLATED CLONE; LOCALLY COMMITTED; NOT DEPLOYED.** The verified source set was committed as `02b8730ad75114dde9dcda0852f16ee023d50601`. The running live checkout, Windows tasks, dashboard process, broker state, `.env`, and credentials remain untouched.
+
+## Decimal scale-only stream/REST conflict repair
+
+Alpaca stream and REST transports can represent the same exact decimal market value at different scales, such as `340`, `340.0`, and `340.00`. The persistent IEX buffer previously treated that representation-only difference as a semantic conflict when the stored semantic hash differed.
+
+The buffer now performs a second exact semantic comparison for a colliding bar identity. Decimal numeric equality is accepted only when symbol, interval timestamps, OHLCV values, and IEX feed are otherwise identical. The first-observed provider record, event ID, representation, and content hash remain unchanged; the later copy is counted only as a duplicate. Any actual timestamp, symbol, feed, or OHLCV-value difference remains a hard `SessionMarketConflict`, and non-IEX data remains rejected.
+
+## Private ACL verifier performance with preserved semantics
+
+The Windows private-state verifier now enumerates the recursive runtime tree with direct .NET `DirectoryInfo`/`FileInfo` objects, a stack, a case-insensitive path set, and a typed target list. It reads only Access and Owner ACL sections through direct `GetAccessControl` calls, avoiding the slower `Get-ChildItem`, `Get-Acl`, and `Test-Path` cmdlet pipeline.
+
+The security contract is unchanged: every descendant is examined; reparse points fail closed; all fixed base targets must retain protected ACLs; owners must be in the exact allowed SID set; every allowed SID must have FullControl; and denied, missing, insufficient, or unexpected identities invalidate the proof. Missing paths, traversal errors, malformed ACLs, or verifier/query failure remain fail closed. Windows regression coverage proves nested descendants are checked and that descendant ACL drift is rejected.
+
+## Dashboard containment
+
+The Brain dashboard projection is contained beneath the configured Brain root before any machine-memory record is loaded. Root, record-directory, JSON-record, wiki-directory, and fixed wiki-page paths are checked with `lstat`, link-component rejection, expected file type, and resolved common-path containment. Any symlink, junction, escape, unreadable object, or wrong type produces `INVALID_FAIL_CLOSED`; missing state produces `NOT_INITIALIZED`. The dashboard remains loopback-only and read-only, with no broker, order, Git, source-write, or draft-application route.
+
+## Source-binding lineage
+
+The additive Runtime V9 **r17** amendment is:
+
+- path: `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260812_r17.json`;
+- byte length/SHA-256: `6485` / `79617304d56c5beb5f8e9ce71d12126e2cb5f2030e94a8ce7d9d4a99567a8d5a`;
+- canonical content SHA-256: `2fbf7249750e8a69df966be7af0e96950d9ac1a548f55144fc88ada6fb8be982`;
+- immutable predecessor: r16, byte SHA-256 `e9bc0e191a68e3e2557941f305a04244ffe7098ed698a84feb5feec4697f6680`, canonical content SHA-256 `c22f516070420d9b20714607e468cae58c025b8e40ffbed5e3103a49d6af323a`.
+
+r17 seals only the terminal historical-catch-up and decimal-scale transport repairs plus their bound companions. It declares no strategy, risk, universe, broker-construction, order-submission, holdout, promotion, or authority change.
+
+The additive dynamic-capture **r6** successor is:
+
+- path: `artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c.json`;
+- byte length/SHA-256: `4026` / `769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c`;
+- canonical content SHA-256: `0794820647eb27f818ae3dd404336ced81917e03b90e3bf8913cb315ef7d0ea0`;
+- immutable predecessor: the sealed dynamic r5 successor with byte SHA-256 `7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2` and canonical content SHA-256 `a445731ea2fc0d0ff3f160e13e7fafff07c66182210d5cba08511534bcd65b97`.
+
+Dynamic r6 binds the safe Brain projection and ACL-verifier implementation only. The 30-stock IEX cohort stays shadow-only; capture parameters, cohort symbols, feed, percentage-risk policy, strategy parameters, and execution authority are unchanged.
+
+## Verification
+
+The authoritative clean release receipt is `runtime/verification/verify-release-20260812T161043Z-aca5c8e7e101.json`, content SHA-256 `aca5c8e7e1013cd3392c526dbbd194a8a91f807ffd9c4ea41a2a1625a35dfc5c`. Result: **13 PASSED / 0 FAILED** in 2,020.235 seconds.
+
+- Unit discovery: 1,555 tests ran, with 7 skipped; the suite passed.
+- Legacy connection/sentiment safety tests, static guard, deterministic replay, compileall, `pip check`, repository preflight, lock consistency, Ruff, Pyright, offline runner, coverage gate, and `git diff --check`: passed.
+- The receipt records zero broker clients, zero orders submitted, no network authority, and no Git mutations.
+
+The repository-required `.venv` was absent, so verification used the exact globally installed pinned Python 3.12.10, Ruff 0.15.22, and Pyright 1.1.411. This is a documented environment deviation, not a tool-version relaxation.
+
+## Safety attestation and deployment caveat
+
+PAPER-ONLY SAFETY LOCK remains enabled. LIVE-MONEY EXECUTION remains structurally forbidden. The literal paper-client requirement, long-only boundary, owned-intent-only mutation rules, `NO_TRADE` fallback, frozen strategy, risk limits, data-homogeneity rules, ten-session evidence minimum, weekly-only holdout access, and zero promotion authority for research outputs are unchanged.
+
+No live checkout synchronization, task installation/start, dashboard restart, Claude invocation, broker construction, provider call, credential access, order intent, client order ID, submission, cancellation, replacement, or position mutation occurred. The live runtime cannot be described as repaired until a separate controlled deployment and post-deployment observation are completed.
