@@ -249,6 +249,30 @@ def _bar_semantic_sha256(bar: MarketBar) -> str:
     )
 
 
+def _bars_semantically_equal(left: MarketBar, right: MarketBar) -> bool:
+    """Compare validated provider facts without making Decimal scale semantic.
+
+    The content hash intentionally preserves the provider's first-observed
+    representation.  Alpaca REST and stream transports can nevertheless spell
+    the same exact decimal value with different scale (for example ``340`` and
+    ``340.0``).  Decimal numeric equality identifies that transport-only
+    difference while timestamp, OHLCV, symbol, and feed changes remain
+    conflicts.
+    """
+
+    return (
+        left.symbol == right.symbol
+        and left.start_at == right.start_at
+        and left.end_at == right.end_at
+        and left.open == right.open
+        and left.high == right.high
+        and left.low == right.low
+        and left.close == right.close
+        and left.volume == right.volume
+        and left.feed is right.feed
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class GapEvidence:
     gap_id: str
@@ -597,12 +621,16 @@ class PersistentIexEventBuffer:
         now = require_utc(self._clock(), "buffer clock")
         with self._lock, self._connection:
             prior = self._connection.execute(
-                "SELECT record_sha256,semantic_sha256 FROM bars "
+                "SELECT * FROM bars "
                 "WHERE event_id=? OR (symbol=? AND start_at=?)",
                 (bar.event_id, symbol, _utc_text(bar.start_at)),
             ).fetchone()
             if prior is not None:
-                if prior[1] != semantic_digest:
+                persisted = self._bar_from_row(prior)
+                if (
+                    prior["semantic_sha256"] != semantic_digest
+                    and not _bars_semantically_equal(persisted, bar)
+                ):
                     raise SessionMarketConflict("conflicting semantic bar identity")
                 self._increment("duplicate_bar_count")
                 return IngestDisposition.DUPLICATE

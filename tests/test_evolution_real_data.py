@@ -528,6 +528,58 @@ class HistoricalEvolutionAdapterTests(unittest.TestCase):
                 )
             )
 
+    def test_catchup_terminal_exclusion_is_exact_and_selects_next_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            newest = date(2026, 7, 12)
+            for symbol in ("DIA", "IWM", "QQQ", "SPY"):
+                _capture_session(root, newest, symbol)
+            for symbol in ("DIA", "IWM", "QQQ"):
+                _capture_session(root, date(2026, 7, 2), symbol)
+            for symbol in ("IWM", "QQQ", "SPY"):
+                _capture_session(root, date(2026, 7, 5), symbol)
+            inventory = real_data.discover_completed_iex_fixtures(
+                root,
+                as_of_utc=datetime(2026, 8, 1, tzinfo=UTC),
+            )
+            first = real_data.select_oldest_compatible_three_of_four_gap(
+                inventory,
+                newest_session_date=newest,
+                lookback_calendar_days=30,
+            )
+            self.assertIsNotNone(first)
+            assert first is not None
+            self.assertEqual(date(2026, 7, 2), first.session_date)
+            self.assertEqual("SPY", first.missing_symbol)
+
+            wrong_contract = (
+                first.session_date,
+                first.missing_symbol,
+                "f" * 64,
+            )
+            still_first = real_data.select_oldest_compatible_three_of_four_gap(
+                inventory,
+                newest_session_date=newest,
+                lookback_calendar_days=30,
+                terminal_exclusions={wrong_contract},
+            )
+            self.assertEqual(first, still_first)
+
+            second = real_data.select_oldest_compatible_three_of_four_gap(
+                inventory,
+                newest_session_date=newest,
+                lookback_calendar_days=30,
+                terminal_exclusions={first.exclusion_key},
+            )
+            self.assertIsNotNone(second)
+            assert second is not None
+            self.assertEqual(date(2026, 7, 5), second.session_date)
+            self.assertEqual("DIA", second.missing_symbol)
+            self.assertEqual(
+                first.capture_contract_identity_sha256,
+                second.capture_contract_identity_sha256,
+            )
+
     def test_adapter_source_has_no_external_or_mutating_authority(self) -> None:
         source = Path(
             "alpaca_bot/evolution/real_data.py"

@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from alpaca_bot import automated_research
 from alpaca_bot.automated_research import (
     AUTONOMY_RESEARCH_WORKER_AUTHORITY,
     AutomatedResearchCoordinator,
@@ -317,11 +318,13 @@ class _CatchupInvoker:
         *,
         failure: BaseException | None = None,
         safe_failure: bool = False,
+        safe_failure_reason_code: str = "CAPTURE_DEADLINE_EXHAUSTED",
         unsafe_authority: bool = False,
     ) -> None:
         self.fixture_root = fixture_root
         self.failure = failure
         self.safe_failure = safe_failure
+        self.safe_failure_reason_code = safe_failure_reason_code
         self.unsafe_authority = unsafe_authority
         self.calls: list[tuple[str, tuple[str, ...]]] = []
 
@@ -356,7 +359,7 @@ class _CatchupInvoker:
                     "status": "FAILED_SAFE",
                     "session_date": selected_date.isoformat(),
                     "error_type": "TimeoutError",
-                    "reason_code": "CAPTURE_DEADLINE_EXHAUSTED",
+                    "reason_code": self.safe_failure_reason_code,
                 },
             )
         return WorkflowInvocation(
@@ -766,6 +769,7 @@ class AutomatedResearchTests(unittest.TestCase):
         target = HistoricalFixtureCatchupTarget(
             SESSION_DATE - timedelta(days=1),
             "DIA",
+            "c" * 64,
         )
         scheduled_slot = datetime(2026, 7, 3, 20, tzinfo=UTC)
 
@@ -824,6 +828,7 @@ class AutomatedResearchTests(unittest.TestCase):
         target = HistoricalFixtureCatchupTarget(
             SESSION_DATE - timedelta(days=1),
             "DIA",
+            "c" * 64,
         )
         scheduled_slot = datetime(2026, 7, 3, 20, tzinfo=UTC)
         failures = (
@@ -896,6 +901,199 @@ class AutomatedResearchTests(unittest.TestCase):
                     catchup["reason_code"],
                 )
                 self.assertNotIn("message", catchup)
+                exclusion_root = (
+                    self.state
+                    / "research"
+                    / "historical-catchup-terminal-exclusions"
+                )
+                self.assertFalse(exclusion_root.exists())
+
+    def test_deterministic_capture_failure_publishes_terminal_exclusion(self) -> None:
+        _capture_all(self.fixtures)
+        newest = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        partial = _inventory_with_old_session(
+            newest,
+            symbols=("SPY", "QQQ", "IWM"),
+        )
+        target = HistoricalFixtureCatchupTarget(
+            SESSION_DATE - timedelta(days=1),
+            "DIA",
+            "c" * 64,
+        )
+        invoker = _CatchupInvoker(
+            self.fixtures,
+            safe_failure=True,
+            safe_failure_reason_code=(
+                "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"
+            ),
+        )
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invoker,
+            now=lambda: CUTOFF,
+        )
+
+        with (
+            patch(
+                "alpaca_bot.automated_research."
+                "discover_completed_iex_fixtures",
+                side_effect=(partial, partial, partial),
+            ),
+            patch(
+                "alpaca_bot.evolution.real_data."
+                "select_oldest_compatible_three_of_four_gap",
+                return_value=target,
+            ),
+        ):
+            _, receipt_sha256, _ = coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=datetime(2026, 7, 3, 20, tzinfo=UTC)
+            )
+
+        exclusions, hashes = (
+            automated_research._load_terminal_catchup_exclusions(self.state)
+        )
+        self.assertEqual(frozenset({target.exclusion_key}), exclusions)
+        self.assertEqual(1, len(hashes))
+        exclusion_path = (
+            self.state
+            / "research"
+            / "historical-catchup-terminal-exclusions"
+            / f"{hashes[0]}.json"
+        )
+        exclusion = json.loads(exclusion_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED",
+            exclusion["failure_reason_code"],
+        )
+        self.assertEqual(
+            {
+                "provider_calls": 1,
+                "provider_writes": 0,
+                "broker_clients_constructed": 0,
+                "order_intents_created": 0,
+                "client_order_ids_created": 0,
+                "orders_submitted": 0,
+                "orders_canceled": 0,
+                "positions_mutated": 0,
+                "automatic_promotion": False,
+                "runtime_source_authority": "NONE",
+                "live_money_execution": "FORBIDDEN",
+            },
+            exclusion["authority"],
+        )
+        assert receipt_sha256 is not None
+        receipt = json.loads(
+            (
+                self.state
+                / "research"
+                / "automated-capture"
+                / receipt_sha256[:2]
+                / f"{receipt_sha256}.json"
+            ).read_text(encoding="utf-8")
+        )
+        catchup = receipt["payload"]["historical_catchup"]
+        self.assertTrue(catchup["terminal_exclusion_recorded"])
+        self.assertEqual(hashes[0], catchup["terminal_exclusion_sha256"])
+
+    def test_terminal_exclusion_root_is_link_checked_before_existence(self) -> None:
+        selected = self.state / "research" / "terminal-link"
+        with (
+            patch(
+                "alpaca_bot.automated_research."
+                "_terminal_catchup_exclusion_root",
+                return_value=selected,
+            ),
+            patch(
+                "alpaca_bot.automated_research._absolute_without_links",
+                side_effect=AutomatedResearchError(
+                    "filesystem links and reparse points are forbidden"
+                ),
+            ) as validate,
+            patch.object(
+                Path,
+                "exists",
+                side_effect=AssertionError(
+                    "existence was consulted before link validation"
+                ),
+            ) as exists,
+            self.assertRaisesRegex(
+                AutomatedResearchError,
+                "links and reparse points are forbidden",
+            ),
+        ):
+            automated_research._load_terminal_catchup_exclusions(self.state)
+        validate.assert_called_once_with(selected)
+        exists.assert_not_called()
+
+    def test_all_compatible_gaps_excluded_skips_without_provider_call(self) -> None:
+        _capture_all(self.fixtures)
+        newest = discover_completed_iex_fixtures(
+            self.fixtures,
+            as_of_utc=CUTOFF,
+        )
+        partial = _inventory_with_old_session(
+            newest,
+            symbols=("SPY", "QQQ", "IWM"),
+        )
+        target = HistoricalFixtureCatchupTarget(
+            SESSION_DATE - timedelta(days=1),
+            "DIA",
+            "c" * 64,
+        )
+        automated_research._publish_terminal_catchup_exclusion(
+            self.state,
+            session_date=target.session_date,
+            symbol=target.missing_symbol,
+            capture_contract_identity_sha256=(
+                target.capture_contract_identity_sha256
+            ),
+            failure_reason_code=(
+                "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"
+            ),
+            recorded_at_utc=CUTOFF,
+        )
+        invoker = _CatchupInvoker(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=invoker,
+            now=lambda: CUTOFF,
+        )
+        with (
+            patch(
+                "alpaca_bot.automated_research."
+                "discover_completed_iex_fixtures",
+                side_effect=(partial, partial),
+            ),
+            patch(
+                "alpaca_bot.evolution.real_data."
+                "select_oldest_compatible_three_of_four_gap",
+                side_effect=(target, None),
+            ),
+        ):
+            _, receipt_sha256, _ = coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=datetime(2026, 7, 3, 20, tzinfo=UTC)
+            )
+        self.assertEqual([], invoker.calls)
+        assert receipt_sha256 is not None
+        receipt = json.loads(
+            (
+                self.state
+                / "research"
+                / "automated-capture"
+                / receipt_sha256[:2]
+                / f"{receipt_sha256}.json"
+            ).read_text(encoding="utf-8")
+        )
+        catchup = receipt["payload"]["historical_catchup"]
+        self.assertEqual("SKIPPED_SAFE", catchup["status"])
+        self.assertEqual(
+            "CATCHUP_ALL_COMPATIBLE_GAPS_TERMINALLY_EXCLUDED",
+            catchup["reason_code"],
+        )
+        self.assertEqual(0, catchup["provider_calls"])
 
     def test_catchup_integrity_and_unrelated_runtime_failures_remain_fatal(
         self,
@@ -939,6 +1137,7 @@ class AutomatedResearchTests(unittest.TestCase):
         target = HistoricalFixtureCatchupTarget(
             SESSION_DATE - timedelta(days=1),
             "DIA",
+            "c" * 64,
         )
         unsafe_invoker = _CatchupInvoker(
             self.fixtures,

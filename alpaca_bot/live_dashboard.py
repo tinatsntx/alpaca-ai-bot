@@ -12,11 +12,13 @@ import argparse
 from collections import Counter
 import json
 import os
+import stat
 from datetime import date, datetime
 from pathlib import Path
 from typing import Mapping, Sequence
 
 from .advancement_evidence import load_advancement_evidence
+from .brain import load_brain_snapshot
 from .cli import _status_payload
 from .dashboard import DashboardState, build_server, load_session_resilience_status
 from .draft_approvals import DraftApprovalBackend
@@ -38,12 +40,135 @@ from .production_session_market_data import (
 )
 
 
+_BRAIN_RECORD_DIRECTORIES = (
+    "failure_ledger",
+    "strategy_performance",
+    "lessons",
+)
+_BRAIN_WIKI_PAGES = ("Brain.md", "Failures.md", "Performance.md", "Lessons.md")
+
+
 def _absolute_without_resolution(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
 def _path_has_link_component(path: Path) -> bool:
     return path_has_link_component(path)
+
+
+def _invalid_brain_projection() -> dict[str, object]:
+    return {
+        "status": "INVALID_FAIL_CLOSED",
+        "failure_count": 0,
+        "performance_count": 0,
+        "lesson_count": 0,
+        "wiki_markdown": "# Brain\n\nMachine memory failed integrity verification.\n",
+    }
+
+
+def _not_initialized_brain_projection() -> dict[str, object]:
+    return {
+        "status": "NOT_INITIALIZED",
+        "failure_count": 0,
+        "performance_count": 0,
+        "lesson_count": 0,
+        "wiki_markdown": "# Brain\n\nMachine memory has not been initialized.\n",
+    }
+
+
+def _resolves_within_brain(path: Path, brain_root: Path) -> bool:
+    try:
+        selected = os.path.normcase(os.fspath(path.resolve(strict=True)))
+        boundary = os.path.normcase(os.fspath(brain_root.resolve(strict=True)))
+        return os.path.commonpath((selected, boundary)) == boundary
+    except (FileNotFoundError, OSError, RuntimeError, ValueError):
+        return False
+
+
+def _safe_existing_brain_path(
+    path: Path,
+    brain_root: Path,
+    *,
+    directory: bool,
+) -> bool:
+    if _path_has_link_component(path):
+        return False
+    try:
+        metadata = path.lstat()
+    except (FileNotFoundError, OSError):
+        return False
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    return expected_type(metadata.st_mode) and _resolves_within_brain(path, brain_root)
+
+
+def _brain_projection(state_root: Path) -> dict[str, object]:
+    """Project machine memory only after fixed descendant containment checks."""
+
+    brain_root = state_root / "brain"
+    try:
+        brain_root.lstat()
+    except FileNotFoundError:
+        return _not_initialized_brain_projection()
+    except OSError:
+        return _invalid_brain_projection()
+    if not _safe_existing_brain_path(brain_root, brain_root, directory=True):
+        return _invalid_brain_projection()
+
+    for name in _BRAIN_RECORD_DIRECTORIES:
+        directory = brain_root / name
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return _invalid_brain_projection()
+        if not _safe_existing_brain_path(directory, brain_root, directory=True):
+            return _invalid_brain_projection()
+        try:
+            record_paths = tuple(directory.glob("*.json"))
+        except OSError:
+            return _invalid_brain_projection()
+        for record_path in record_paths:
+            if not _safe_existing_brain_path(
+                record_path,
+                brain_root,
+                directory=False,
+            ):
+                return _invalid_brain_projection()
+
+    wiki_root = brain_root / "wiki"
+    try:
+        wiki_root.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return _invalid_brain_projection()
+    else:
+        if not _safe_existing_brain_path(wiki_root, brain_root, directory=True):
+            return _invalid_brain_projection()
+        for name in _BRAIN_WIKI_PAGES:
+            wiki_path = wiki_root / name
+            try:
+                wiki_path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return _invalid_brain_projection()
+            if not _safe_existing_brain_path(
+                wiki_path,
+                brain_root,
+                directory=False,
+            ):
+                return _invalid_brain_projection()
+
+    brain = load_brain_snapshot(state_root)
+    return {
+        "status": brain.status,
+        "failure_count": brain.failure_count,
+        "performance_count": brain.performance_count,
+        "lesson_count": brain.lesson_count,
+        "wiki_markdown": brain.wiki_markdown,
+    }
 
 
 def _invalid_evaluation_projection() -> Mapping[str, object]:
@@ -799,6 +924,7 @@ def build_live_state(state_root: Path) -> DashboardState:
         invalid = {
             "status": "EVIDENCE_INVALID",
             "reason_code": "STATE_ROOT_LINK_FORBIDDEN",
+            "brain": _invalid_brain_projection(),
             "evaluation": dict(_invalid_evaluation_projection()),
             "premarket_watchlist": dict(_invalid_watchlist_projection()),
         }
@@ -808,6 +934,7 @@ def build_live_state(state_root: Path) -> DashboardState:
     def load() -> dict[str, object]:
         payload = _status_payload(root)
         payload["advancement_evidence"] = load_advancement_evidence(root)
+        payload["brain"] = _brain_projection(root)
         market = _hybrid_market_projection(root)
         if market is not None:
             payload["market"] = dict(market)

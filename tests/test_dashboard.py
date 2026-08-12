@@ -900,7 +900,10 @@ class DashboardTests(unittest.TestCase):
         )
         with self.assertRaises(urllib.error.HTTPError) as raised:
             urllib.request.urlopen(request, timeout=2)
-        self.assertEqual(403, raised.exception.code)
+        try:
+            self.assertEqual(403, raised.exception.code)
+        finally:
+            raised.exception.close()
         self.assertFalse(state.killed)
 
     def test_control_requires_both_tokens(self) -> None:
@@ -910,7 +913,10 @@ class DashboardTests(unittest.TestCase):
         missing = urllib.request.Request(url, method="POST")
         with self.assertRaises(urllib.error.HTTPError) as raised:
             urllib.request.urlopen(missing, timeout=2)
-        self.assertEqual(403, raised.exception.code)
+        try:
+            self.assertEqual(403, raised.exception.code)
+        finally:
+            raised.exception.close()
 
         authorized = urllib.request.Request(
             url,

@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+from contextlib import closing
 from http import HTTPStatus
 from pathlib import Path
 import tempfile
@@ -264,35 +265,53 @@ class ApprovalsRouteTests(unittest.TestCase):
     def test_post_is_forbidden_in_read_only_mode(self) -> None:
         server = _Server(self._backend(), allow_controls=False)
         try:
-            result = server.post(
-                {"csrf": server.csrf, "draft_id": "draft-20260805-beta", "confirm": "apply"}
-            )
+            with closing(
+                server.post(
+                    {
+                        "csrf": server.csrf,
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "apply",
+                    }
+                )
+            ) as result:
+                self.assertEqual(403, result.code)
+                self.assertIn("read_only", result.read().decode("utf-8"))
         finally:
             server.close()
-        self.assertEqual(403, result.code)
-        self.assertIn("read_only", result.read().decode("utf-8"))
 
     def test_post_rejects_a_bad_csrf_token(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
         try:
-            result = server.post(
-                {"csrf": "forged", "draft_id": "draft-20260805-beta", "confirm": "apply"}
-            )
+            with closing(
+                server.post(
+                    {
+                        "csrf": "forged",
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "apply",
+                    }
+                )
+            ) as result:
+                self.assertEqual(303, result.code)
+                self.assertEqual("/approvals?error=forbidden", result.headers["Location"])
         finally:
             server.close()
-        self.assertEqual(303, result.code)
-        self.assertEqual("/approvals?error=forbidden", result.headers["Location"])
 
     def test_post_requires_the_exact_confirmation_word(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
         try:
-            result = server.post(
-                {"csrf": server.csrf, "draft_id": "draft-20260805-beta", "confirm": "sure"}
-            )
+            with closing(
+                server.post(
+                    {
+                        "csrf": server.csrf,
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "sure",
+                    }
+                )
+            ) as result:
+                self.assertEqual(303, result.code)
+                self.assertEqual("/approvals?error=confirm", result.headers["Location"])
         finally:
             server.close()
-        self.assertEqual(303, result.code)
-        self.assertEqual("/approvals?error=confirm", result.headers["Location"])
 
     def test_post_rejects_a_foreign_host_header(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
@@ -312,6 +331,7 @@ class ApprovalsRouteTests(unittest.TestCase):
 
     def test_post_rejects_non_form_bodies(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
+        result: urllib.error.HTTPError | urllib.response.addinfourl | None = None
         try:
             request = urllib.request.Request(
                 server.base + "/api/draft-approvals",
@@ -320,12 +340,16 @@ class ApprovalsRouteTests(unittest.TestCase):
                 method="POST",
             )
             try:
-                result: urllib.error.HTTPError | object = _OPENER.open(request, timeout=2)
+                result = _OPENER.open(request, timeout=2)
             except urllib.error.HTTPError as exc:
                 result = exc
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertEqual(415, result.code)
         finally:
+            if result is not None:
+                result.close()
             server.close()
-        self.assertEqual(415, result.code)
 
     def test_post_rejects_a_noninteger_content_length(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
@@ -349,12 +373,18 @@ class ApprovalsRouteTests(unittest.TestCase):
     def test_valid_post_starts_a_tracked_job_and_the_job_page_settles(self) -> None:
         server = _Server(self._backend(exit_code=0), allow_controls=True)
         try:
-            result = server.post(
-                {"csrf": server.csrf, "draft_id": "draft-20260805-beta", "confirm": "apply"}
-            )
-            self.assertEqual(303, result.code)
-            location = result.headers["Location"]
-            self.assertTrue(location.startswith("/approvals/job?id="))
+            with closing(
+                server.post(
+                    {
+                        "csrf": server.csrf,
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "apply",
+                    }
+                )
+            ) as result:
+                self.assertEqual(303, result.code)
+                location = result.headers["Location"]
+                self.assertTrue(location.startswith("/approvals/job?id="))
             deadline = time.monotonic() + 5
             body = ""
             while time.monotonic() < deadline:

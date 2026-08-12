@@ -258,6 +258,7 @@ class AutonomyServiceTests(unittest.TestCase):
         manifest_destination.write_bytes(raw_manifest)
         for pattern in (
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB,
         ):
             source_amendments = tuple(
@@ -638,6 +639,12 @@ class AutonomyServiceTests(unittest.TestCase):
             self.assertFalse(self.service._verify_private_acl_contract())
         self.assertEqual(3, len(scripts))
         self.assertIn("$baseTargets[0]", scripts[2])
+        self.assertIn("[Collections.Generic.HashSet[string]]", scripts[2])
+        self.assertIn("[Collections.Generic.Stack[IO.DirectoryInfo]]", scripts[2])
+        self.assertIn("$directory.EnumerateFileSystemInfos()", scripts[2])
+        self.assertIn("$seenPaths.Add($child.FullName)", scripts[2])
+        self.assertIn("AccessControlSections]::Access", scripts[2])
+        self.assertIn("AccessControlSections]::Owner", scripts[2])
         self.assertIn("AreAccessRulesProtected", scripts[2])
         self.assertIn("$ownerSid", scripts[2])
         self.assertIn("$protectedTargets", scripts[2])
@@ -649,6 +656,8 @@ class AutonomyServiceTests(unittest.TestCase):
             scripts[2],
         )
         self.assertNotIn("Get-Acl", scripts[2])
+        self.assertNotIn("Get-ChildItem", scripts[2])
+        self.assertNotIn("Test-Path", scripts[2])
         self.assertNotIn("Security.Principal.NTAccount", scripts[2])
         parser = (
             "$source=[Console]::In.ReadToEnd();$tokens=$null;$errors=$null;"
@@ -677,6 +686,165 @@ class AutonomyServiceTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(0, completed.returncode, completed.stdout)
+
+    def test_private_acl_verifier_keeps_bounded_recursive_security_contract(
+        self,
+    ) -> None:
+        scripts: list[str] = []
+        with patch.object(
+            AutonomyService,
+            "_run_windows_json_query",
+            side_effect=lambda script: scripts.append(script),
+        ):
+            self.assertFalse(self.service._verify_private_acl_contract())
+
+        self.assertEqual(1, len(scripts))
+        script = scripts[0]
+        self.assertIn("[Collections.Generic.HashSet[string]]", script)
+        self.assertIn("[Collections.Generic.Stack[IO.DirectoryInfo]]", script)
+        self.assertIn("$directory.EnumerateFileSystemInfos()", script)
+        self.assertIn("$seenPaths.Add($child.FullName)", script)
+        self.assertIn("[IO.Directory]::Exists($path)", script)
+        self.assertIn("[IO.File]::Exists($path)", script)
+        self.assertGreaterEqual(script.count("FileAttributes]::ReparsePoint"), 3)
+        self.assertIn("$protectedTargets.Add($item.FullName)", script)
+        self.assertIn("$protectedTargets.Contains($target.FullName)", script)
+        self.assertIn("AreAccessRulesProtected", script)
+        self.assertIn("$allowed -notcontains $ownerSid", script)
+        self.assertIn("AccessControlType]::Allow", script)
+        self.assertIn("FileSystemRights]::FullControl", script)
+        self.assertIn("if(-not $seen.ContainsKey($sid))", script)
+        self.assertIn("AccessControlSections]::Access", script)
+        self.assertIn("AccessControlSections]::Owner", script)
+        self.assertNotIn("Get-ChildItem", script)
+        self.assertNotIn("Get-Acl", script)
+        self.assertNotIn("Test-Path", script)
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACL behavior is required")
+    def test_private_acl_verifier_traverses_prelisted_nested_base_directory(
+        self,
+    ) -> None:
+        state_root = Path(self.temporary.name) / "acl-runtime"
+        repository_root = Path(self.temporary.name) / "acl-repository"
+        repository_root.mkdir()
+        dotenv_path = repository_root / ".env"
+        dotenv_path.write_text("test-only-placeholder=true\n", encoding="utf-8")
+        service = AutonomyService(
+            state_root,
+            now=lambda: self.now,
+            phase_runner=self.runner,
+            task_verifier=lambda _watchdog_start: True,
+            task_absence_verifier=lambda: True,
+            private_acl_verifier=lambda: True,
+            dynamic_capture_integrity_verifier=lambda _repository_root: {},
+        )
+        nested_directory = service.paths.autonomy_root / "nested"
+        nested_directory.mkdir()
+        nested_file = nested_directory / "evidence.json"
+        nested_file.write_text("{}\n", encoding="utf-8")
+
+        scripts: list[str] = []
+        with (
+            patch.object(autonomy_service_module, "REPOSITORY_ROOT", repository_root),
+            patch.object(
+                AutonomyService,
+                "_run_windows_json_query",
+                side_effect=lambda script: scripts.append(script),
+            ),
+        ):
+            self.assertFalse(service._verify_private_acl_contract())
+        self.assertEqual(1, len(scripts))
+        verifier_script = scripts[0]
+
+        target_paths = [
+            state_root,
+            *sorted(state_root.rglob("*"), key=lambda path: str(path).lower()),
+            dotenv_path,
+        ]
+        paths_json = json.dumps(
+            [str(path) for path in target_paths], separators=(",", ":")
+        )
+        prepare_acl_script = (
+            "$ErrorActionPreference='Stop';"
+            f"$paths=ConvertFrom-Json '{paths_json}';"
+            "$owner=[Security.Principal.WindowsIdentity]::GetCurrent().User;"
+            "$allowed=@($owner.Value,'S-1-5-18','S-1-5-32-544');"
+            "foreach($path in $paths){"
+            "$item=Get-Item -LiteralPath $path -Force;"
+            "$acl=if($item.PSIsContainer){"
+            "[Security.AccessControl.DirectorySecurity]::new()}else{"
+            "[Security.AccessControl.FileSecurity]::new()};"
+            "$acl.SetOwner($owner);$acl.SetAccessRuleProtection($true,$false);"
+            "foreach($sidText in $allowed){"
+            "$sid=[Security.Principal.SecurityIdentifier]::new($sidText);"
+            "$rule=if($item.PSIsContainer){"
+            "[Security.AccessControl.FileSystemAccessRule]::new("
+            "$sid,[Security.AccessControl.FileSystemRights]::FullControl,"
+            "([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor "
+            "[Security.AccessControl.InheritanceFlags]::ObjectInherit),"
+            "[Security.AccessControl.PropagationFlags]::None,"
+            "[Security.AccessControl.AccessControlType]::Allow)}else{"
+            "[Security.AccessControl.FileSystemAccessRule]::new("
+            "$sid,[Security.AccessControl.FileSystemRights]::FullControl,"
+            "[Security.AccessControl.AccessControlType]::Allow)};"
+            "[void]$acl.AddAccessRule($rule)};"
+            "if($item.PSIsContainer){"
+            "[IO.Directory]::SetAccessControl($item.FullName,$acl)}else{"
+            "[IO.File]::SetAccessControl($item.FullName,$acl)}}"
+        )
+        powershell = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+        prepared = subprocess.run(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                prepare_acl_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(0, prepared.returncode, prepared.stderr)
+        self.assertEqual(
+            {"Valid": True},
+            AutonomyService._run_windows_json_query(verifier_script),
+        )
+
+        bad_sid = "S-1-5-32-545"
+        invalidate_script = (
+            "$ErrorActionPreference='Stop';"
+            f"$path='{nested_file}';"
+            "$acl=[IO.File]::GetAccessControl($path);"
+            f"$sid=[Security.Principal.SecurityIdentifier]::new('{bad_sid}');"
+            "$rule=[Security.AccessControl.FileSystemAccessRule]::new("
+            "$sid,[Security.AccessControl.FileSystemRights]::Read,"
+            "[Security.AccessControl.AccessControlType]::Allow);"
+            "[void]$acl.AddAccessRule($rule);"
+            "[IO.File]::SetAccessControl($path,$acl)"
+        )
+        invalidated = subprocess.run(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                invalidate_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(0, invalidated.returncode, invalidated.stderr)
+        self.assertEqual(
+            {"Valid": False},
+            AutonomyService._run_windows_json_query(verifier_script),
+        )
 
     def test_fresh_status_is_honestly_not_installed_and_content_addressed(self) -> None:
         status = self.service.status()
@@ -853,8 +1021,12 @@ class AutonomyServiceTests(unittest.TestCase):
             result["source_amendment_content_sha256"],
         )
         self.assertEqual(
-            "a445731ea2fc0d0ff3f160e13e7fafff07c66182210d5cba08511534bcd65b97",
+            "0794820647eb27f818ae3dd404336ced81917e03b90e3bf8913cb315ef7d0ea0",
             result["source_successor_content_sha256"],
+        )
+        self.assertEqual(
+            "a445731ea2fc0d0ff3f160e13e7fafff07c66182210d5cba08511534bcd65b97",
+            result["source_successor_predecessor_content_sha256"],
         )
         self.assertFalse(result["credentials_read"])
         self.assertEqual(0, result["broker_clients_created"])
@@ -1029,6 +1201,67 @@ class AutonomyServiceTests(unittest.TestCase):
         )
         duplicate.write_bytes(original.read_bytes())
         with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_requires_exactly_one_r5_predecessor(
+        self,
+    ) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-r5-ambiguous"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        original = next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB
+            )
+        )
+        duplicate = original.with_name(
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}"
+            f"{'0' * 64}.json"
+        )
+        duplicate.write_bytes(original.read_bytes())
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_requires_r5_predecessor(self) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-r5-missing"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB
+            )
+        ).unlink()
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_r5_predecessor_byte_tamper(
+        self,
+    ) -> None:
+        repository_root = (
+            Path(self.temporary.name) / "capture-integrity-r5-byte-tamper"
+        )
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        predecessor = next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB
+            )
+        )
+        predecessor.write_bytes(predecessor.read_bytes() + b"\n")
+        with self.assertRaisesRegex(AutonomyServiceError, "bound file integrity"):
             _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
 
     def test_dynamic_capture_integrity_requires_source_successor(self) -> None:

@@ -108,8 +108,14 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX = (
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX}*.json"
 )
-DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX = (
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX = (
     "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}*.json"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-"
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}*.json"
@@ -123,6 +129,16 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREDECESSOR_BYTE_SHA256 = (
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREDECESSOR_CONTENT_SHA256 = (
     "92a290ffb582efe41e3319e829a1267ffd37c8163b9b2d3e0008af4464d48f4c"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREDECESSOR = (
+    "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
+    "20260805_r5-7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2.json"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BYTE_SHA256 = (
+    "7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_CONTENT_SHA256 = (
+    "a445731ea2fc0d0ff3f160e13e7fafff07c66182210d5cba08511534bcd65b97"
 )
 DYNAMIC_COHORT_PARENT_MANIFEST = (
     "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-"
@@ -151,7 +167,7 @@ DYNAMIC_COHORT_REQUIRED_IMPLEMENTATION_PATHS = frozenset(
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PATHS = frozenset(
     {"alpaca_bot/autonomy_service.py"}
 )
-DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS = {
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BINDINGS = {
     "alpaca_bot/dashboard.py": (
         "source_binding_amendment.replacements_for_parent_source_bindings"
     ),
@@ -162,6 +178,15 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS = {
     "pyproject.toml": "source_binding_amendment.implementation_bindings",
     "requirements-ci.lock": "source_binding_amendment.implementation_bindings",
 }
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS = {
+    "alpaca_bot/live_dashboard.py": (
+        "source_binding_amendment.replacements_for_parent_source_bindings"
+    ),
+    "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
+}
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PATHS = frozenset(
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BINDINGS
+)
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS = frozenset(
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS
 )
@@ -177,6 +202,10 @@ _DYNAMIC_COHORT_CAPTURE_MANIFEST_NAME = re.compile(
 )
 _DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_NAME = re.compile(
     rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+_DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX)}"
     r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
 )
 _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_NAME = re.compile(
@@ -425,6 +454,51 @@ def _discover_dynamic_cohort_capture_source_successor(
     return relative_path, byte_sha256, raw
 
 
+def _discover_dynamic_cohort_capture_source_successor_r5(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r5 source successor directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r5 source successor discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "r5 source successor"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_NAME.fullmatch(
+        candidate.name
+    )
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r5 source successor filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture r5 source successor",
+    )
+    return relative_path, byte_sha256, raw
+
+
 def _verify_dynamic_cohort_capture_source_amendment(
     repository_root: Path,
     *,
@@ -581,16 +655,17 @@ def _verify_dynamic_cohort_capture_source_amendment(
     }
 
 
-def _verify_dynamic_cohort_capture_source_successor(
+def _verify_dynamic_cohort_capture_source_successor_r5(
     repository_root: Path,
     *,
     predecessor: Mapping[str, object],
     effective_bindings: Mapping[str, tuple[str, object]],
+    downstream_replacement_paths: frozenset[str],
 ) -> Mapping[str, object]:
     """Verify the exact operator-reviewed successor over the sealed r1 head."""
 
     successor_path, successor_byte_sha256, raw = (
-        _discover_dynamic_cohort_capture_source_successor(repository_root)
+        _discover_dynamic_cohort_capture_source_successor_r5(repository_root)
     )
     document = _strict_manifest_document(raw)
     integrity = document.get("integrity")
@@ -626,7 +701,11 @@ def _verify_dynamic_cohort_capture_source_successor(
         ) from exc
     claimed = str(integrity.get("content_sha256", ""))
     if (
-        document.get("schema_version")
+        successor_path != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREDECESSOR
+        or successor_byte_sha256
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BYTE_SHA256
+        or claimed != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_CONTENT_SHA256
+        or document.get("schema_version")
         != "basic-iex-cohort-cutoff-capture-source-amendment-v5"
         or document.get("manifest_id")
         != (
@@ -715,6 +794,196 @@ def _verify_dynamic_cohort_capture_source_successor(
             else None
         )
         expected_group = (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BINDINGS.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        if (
+            not isinstance(relative_path, str)
+            or relative_path in observed
+            or relative_path not in DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PATHS
+            or row.get("binding_group") != expected_group
+            or predecessor_binding is None
+            or predecessor_binding[0] != expected_group
+            or predecessor_binding[1] != prior_sha256
+            or _HEX_64.fullmatch(str(prior_sha256)) is None
+            or _HEX_64.fullmatch(str(effective_sha256)) is None
+            or secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES
+            or row.get("scope")
+            != (
+                "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_"
+                "OR_AUTHORITY_CHANGE"
+            )
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture source successor row is invalid"
+            )
+        if relative_path not in downstream_replacement_paths:
+            body = _verified_repository_file(
+                repository_root,
+                relative_path,
+                effective_sha256,
+                name="dynamic cohort capture successor implementation",
+            )
+            if len(body) != effective_length:
+                raise AutonomyServiceError(
+                    "dynamic cohort capture successor implementation length is invalid"
+                )
+        observed[relative_path] = row
+    if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PATHS:
+        raise AutonomyServiceError(
+            "dynamic cohort capture source successor replacement set is invalid"
+        )
+    return {
+        "path": successor_path,
+        "manifest_byte_sha256": successor_byte_sha256,
+        "content_sha256": claimed,
+        "replacements": observed,
+    }
+
+
+def _verify_dynamic_cohort_capture_source_successor(
+    repository_root: Path,
+    *,
+    predecessor: Mapping[str, object],
+    effective_bindings: Mapping[str, tuple[str, object]],
+) -> Mapping[str, object]:
+    """Verify the additive r6 binding over the immutable r5 successor."""
+
+    successor_path, successor_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_source_successor(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    immutable_predecessor = document.get("immutable_predecessor")
+    authority = document.get("authority")
+    private = document.get("private_material")
+    audit_mapping = document.get("percentage_risk_audit_mapping")
+    replacements = document.get("replacements")
+    if (
+        not isinstance(integrity, Mapping)
+        or not isinstance(immutable_predecessor, Mapping)
+        or not isinstance(authority, Mapping)
+        or not isinstance(private, Mapping)
+        or not isinstance(audit_mapping, Mapping)
+        or not isinstance(replacements, list)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r6 source successor structure is invalid"
+        )
+    excluded_paths = private.get("excluded_paths")
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r6 source successor is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("content_sha256", ""))
+    if (
+        document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v6"
+        or document.get("manifest_id")
+        != (
+            "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
+            "amendment-20260812-r6"
+        )
+        or document.get("status")
+        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("approved_at_utc") != "2026-08-12T14:16:31Z"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_FIX"
+        or document.get("reason")
+        != (
+            "BIND_SAFE_BRAIN_PROJECTION_AND_PRIVATE_ACL_VERIFIER_"
+            "PERFORMANCE_WITH_ALL_EXISTING_CHECKS_PRESERVED"
+        )
+        or integrity.get("algorithm") != "sha256"
+        or integrity.get("scope")
+        != "canonical_json_excluding_top_level_integrity"
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(
+            hashlib.sha256(canonical).hexdigest(), claimed
+        )
+        or integrity.get("content_address") != f"sha256:{claimed}"
+        or immutable_predecessor.get("path")
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREDECESSOR
+        or immutable_predecessor.get("manifest_byte_sha256")
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BYTE_SHA256
+        or immutable_predecessor.get("content_sha256")
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_CONTENT_SHA256
+        or predecessor.get("path")
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREDECESSOR
+        or predecessor.get("manifest_byte_sha256")
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BYTE_SHA256
+        or predecessor.get("content_sha256")
+        != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_CONTENT_SHA256
+        or authority.get("strategy_parameters_changed") is not False
+        or authority.get("risk_policy_changed") is not False
+        or authority.get("capture_parameters_changed") is not False
+        or authority.get("execution_authority_expanded") is not False
+        or authority.get("cohort_symbols_changed") is not False
+        or authority.get("data_feed_changed") is not False
+        or authority.get("adaptive_champion") != "NO_TRADE"
+        or authority.get("strategy_edge") != "NO_EDGE_CLAIM"
+        or authority.get("individual_stock_paper_orders") != "DISABLED"
+        or authority.get("broker_clients") != 0
+        or authority.get("order_intents") != 0
+        or authority.get("client_order_ids") != 0
+        or authority.get("submissions") != 0
+        or authority.get("cancellations") != 0
+        or authority.get("replacements") != 0
+        or authority.get("position_mutations") != 0
+        or authority.get("automatic_promotion") is not False
+        or authority.get("live_money") != "STRUCTURALLY_FORBIDDEN"
+        or private.get("credential_values_included") is not False
+        or private.get("private_files_read_or_hashed") is not False
+        or not isinstance(excluded_paths, list)
+        or any(not isinstance(path, str) for path in excluded_paths)
+        or set(excluded_paths) != {".env", "x application.txt"}
+        or audit_mapping.get("retained_audit_path")
+        != "artifacts/audits/percentage_equity_risk_audit.json"
+        or audit_mapping.get("retained_snapshot_sha256")
+        != "6eb3611cdbf1de70f126484e00a20a3358bc2de20f2f8c80c5d1ea359470084e"
+        or audit_mapping.get("current_source_sha256_at_review")
+        != "05cf5c02b81ad9fcdbc612e3ae0f2997f0f958a04f1fdef9b74a99d80b3c22e4"
+        or audit_mapping.get("hash_matches_retained_snapshot") is not False
+        or audit_mapping.get(
+            "separate_successor_required_for_current_source_attestation"
+        )
+        is not True
+        or audit_mapping.get("retained_audit_rewritten") is not False
+        or audit_mapping.get("current_source_attestation")
+        != "NOT_CLAIMED_BY_THIS_AMENDMENT"
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r6 source successor integrity did not verify"
+        )
+
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r6 source successor row is invalid"
+            )
+        relative_path = row.get("path")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        predecessor_binding = (
+            effective_bindings.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        expected_group = (
             DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS.get(relative_path)
             if isinstance(relative_path, str)
             else None
@@ -740,22 +1009,22 @@ def _verify_dynamic_cohort_capture_source_successor(
             )
         ):
             raise AutonomyServiceError(
-                "dynamic cohort capture source successor row is invalid"
+                "dynamic cohort capture r6 source successor row is invalid"
             )
         body = _verified_repository_file(
             repository_root,
             relative_path,
             effective_sha256,
-            name="dynamic cohort capture successor implementation",
+            name="dynamic cohort capture r6 successor implementation",
         )
         if len(body) != effective_length:
             raise AutonomyServiceError(
-                "dynamic cohort capture successor implementation length is invalid"
+                "dynamic cohort capture r6 successor implementation length is invalid"
             )
         observed[relative_path] = row
     if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS:
         raise AutonomyServiceError(
-            "dynamic cohort capture source successor replacement set is invalid"
+            "dynamic cohort capture r6 source successor replacement set is invalid"
         )
     return {
         "path": successor_path,
@@ -933,9 +1202,25 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             row.get("effective_sha256"),
         )
 
-    source_successor = _verify_dynamic_cohort_capture_source_successor(
+    source_successor_r5 = _verify_dynamic_cohort_capture_source_successor_r5(
         repository_root,
         predecessor=source_amendment,
+        effective_bindings=effective_bindings,
+        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS,
+    )
+    source_successor_r5_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_successor_r5["replacements"],
+    )
+    for relative_path, row in source_successor_r5_replacements.items():
+        effective_bindings[relative_path] = (
+            cast(str, row["binding_group"]),
+            row.get("effective_sha256"),
+        )
+
+    source_successor = _verify_dynamic_cohort_capture_source_successor(
+        repository_root,
+        predecessor=source_successor_r5,
         effective_bindings=effective_bindings,
     )
     source_successor_replacements = cast(
@@ -970,6 +1255,13 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             "manifest_byte_sha256"
         ],
         "source_successor_content_sha256": source_successor["content_sha256"],
+        "source_successor_predecessor_path": source_successor_r5["path"],
+        "source_successor_predecessor_manifest_byte_sha256": source_successor_r5[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_predecessor_content_sha256": source_successor_r5[
+            "content_sha256"
+        ],
         "authority": "SHADOW_ONLY",
         "credentials_read": False,
         "broker_clients_created": 0,
@@ -1411,28 +1703,52 @@ class AutonomyService:
         script = (
             "$ErrorActionPreference='Stop';"
             f"$baseTargets=ConvertFrom-Json '{targets_json}';"
+            "$recursiveRootPath=$baseTargets[0];"
             "$currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
             "$allowed=@($currentSid,'S-1-5-18','S-1-5-32-544');"
-            "$targets=@();$protectedTargets=@{};"
+            "$comparer=[StringComparer]::OrdinalIgnoreCase;"
+            "$seenPaths=[Collections.Generic.HashSet[string]]::new($comparer);"
+            "$protectedTargets="
+            "[Collections.Generic.HashSet[string]]::new($comparer);"
+            "$targets=[Collections.Generic.List[IO.FileSystemInfo]]::new();"
             "foreach($path in $baseTargets){"
-            "if(-not (Test-Path -LiteralPath $path)){"
+            "if([IO.Directory]::Exists($path)){"
+            "$item=[IO.DirectoryInfo]::new($path)}"
+            "elseif([IO.File]::Exists($path)){"
+            "$item=[IO.FileInfo]::new($path)}else{"
             "[pscustomobject]@{Valid=$false}|ConvertTo-Json -Compress;exit 0};"
-            "$item=Get-Item -LiteralPath $path -Force;"
-            "$targets += $item;"
-            "$protectedTargets[$item.FullName.ToLowerInvariant()]=$true};"
-            "$targets += @(Get-ChildItem -LiteralPath $baseTargets[0] -Force -Recurse);"
+            "if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
+            "[pscustomobject]@{Valid=$false}|ConvertTo-Json -Compress;exit 0};"
+            "[void]$seenPaths.Add($item.FullName);"
+            "$targets.Add($item);"
+            "[void]$protectedTargets.Add($item.FullName)};"
             "$valid=$true;"
+            "if(-not ($targets[0] -is [IO.DirectoryInfo])){$valid=$false};"
+            "$pending=[Collections.Generic.Stack[IO.DirectoryInfo]]::new();"
+            "if($valid){$pending.Push([IO.DirectoryInfo]$targets[0])};"
+            "while($valid -and $pending.Count -gt 0){"
+            "$directory=$pending.Pop();"
+            "foreach($child in $directory.EnumerateFileSystemInfos()) {"
+            "if(($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
+            "$valid=$false;break};"
+            "$alreadySeen=-not $seenPaths.Add($child.FullName);"
+            "if(-not $alreadySeen){$targets.Add($child)};"
+            "if($child -is [IO.DirectoryInfo]){"
+            "$pending.Push([IO.DirectoryInfo]$child)}}};"
+            "$accessSections="
+            "[Security.AccessControl.AccessControlSections]::Access -bor "
+            "[Security.AccessControl.AccessControlSections]::Owner;"
             "foreach($target in $targets){"
+            "if(-not $valid){break};"
             "if(($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
             "$valid=$false;break};"
-            "$acl=if($target.PSIsContainer){"
-            "[IO.Directory]::GetAccessControl($target.FullName)}else{"
-            "[IO.File]::GetAccessControl($target.FullName)};"
+            "$acl=if($target -is [IO.DirectoryInfo]){"
+            "[IO.Directory]::GetAccessControl($target.FullName,$accessSections)}else{"
+            "[IO.File]::GetAccessControl($target.FullName,$accessSections)};"
             "try{$ownerSid=$acl.GetOwner("
             "[Security.Principal.SecurityIdentifier]).Value}"
             "catch{$ownerSid=''};"
-            "$requiresProtection=$protectedTargets.ContainsKey("
-            "$target.FullName.ToLowerInvariant());"
+            "$requiresProtection=$protectedTargets.Contains($target.FullName);"
             "if(($requiresProtection -and -not $acl.AreAccessRulesProtected) "
             "-or $allowed -notcontains $ownerSid){$valid=$false;break};"
             "$rules=@($acl.GetAccessRules($true,$true,"

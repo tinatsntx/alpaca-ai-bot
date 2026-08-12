@@ -105,9 +105,22 @@ MAX_MANIFEST_BYTES = MAX_FIXTURE_BYTES
 MAX_DATASET_POINTER_BYTES = 512 * 1024
 MAX_DATASET_BYTES = 64 * 1024 * 1024
 MAX_EVALUATION_ARTIFACT_BYTES = 256 * 1024 * 1024
+MAX_TERMINAL_CATCHUP_EXCLUSION_RECORDS = 1_024
+MAX_TERMINAL_CATCHUP_EXCLUSION_BYTES = 16 * 1024
 AUTOMATED_RESEARCH_SCHEMA = 1
 RUNTIME_EDGE_CLAIM = "NO_EDGE_CLAIM"
 AUTONOMY_RESEARCH_WORKER_AUTHORITY = "OUTER_AUTONOMY_RESEARCH_LEASE_ONLY"
+TERMINAL_CATCHUP_FAILURE_REASON_CODES = frozenset(
+    {
+        "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID",
+        "CAPTURE_FIXTURE_SIZE_BOUND_EXCEEDED",
+        "CAPTURE_FULL_SESSION_QUOTES_INCOMPLETE",
+        "CAPTURE_NORMALIZATION_CONSECUTIVE_BOUND_EXCEEDED",
+        "CAPTURE_NORMALIZATION_FRACTION_BOUND_EXCEEDED",
+        "CAPTURE_NORMALIZATION_OPEN_BAR_ABSENT",
+        "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED",
+    }
+)
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _FIXTURE_NAME = re.compile(
@@ -1986,6 +1999,213 @@ def _publish_capture_evidence(
     return target, digest
 
 
+def _terminal_catchup_exclusion_root(state_root: Path) -> Path:
+    return (
+        _absolute_without_links(state_root)
+        / "research"
+        / "historical-catchup-terminal-exclusions"
+    )
+
+
+def _load_terminal_catchup_exclusions(
+    state_root: Path,
+) -> tuple[frozenset[tuple[date, str, str]], tuple[str, ...]]:
+    root = _absolute_without_links(
+        _terminal_catchup_exclusion_root(state_root)
+    )
+    if not root.exists():
+        return frozenset(), ()
+    if not root.is_dir():
+        raise AutomatedResearchError(
+            "historical catch-up terminal-exclusion root is not a directory"
+        )
+    entries = tuple(sorted(root.iterdir(), key=lambda path: path.name))
+    if len(entries) > MAX_TERMINAL_CATCHUP_EXCLUSION_RECORDS:
+        raise AutomatedResearchError(
+            "historical catch-up terminal-exclusion record bound exceeded"
+        )
+    keys: set[tuple[date, str, str]] = set()
+    digests: list[str] = []
+    authority = {
+        "provider_calls": 1,
+        "provider_writes": 0,
+        "broker_clients_constructed": 0,
+        "order_intents_created": 0,
+        "client_order_ids_created": 0,
+        "orders_submitted": 0,
+        "orders_canceled": 0,
+        "positions_mutated": 0,
+        "automatic_promotion": False,
+        "runtime_source_authority": "NONE",
+        "live_money_execution": "FORBIDDEN",
+    }
+    for entry in entries:
+        match = re.fullmatch(r"([0-9a-f]{64})\.json", entry.name)
+        if match is None:
+            raise AutomatedResearchError(
+                "unexpected historical catch-up terminal-exclusion entry"
+            )
+        digest = match.group(1)
+        raw = _read_direct_file(
+            entry,
+            parent=root,
+            maximum_bytes=MAX_TERMINAL_CATCHUP_EXCLUSION_BYTES,
+            label="historical catch-up terminal exclusion",
+        )
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise AutomatedResearchError(
+                "historical catch-up terminal-exclusion content address differs"
+            )
+        document = _strict_json(raw, "historical catch-up terminal exclusion")
+        if raw != _canonical_bytes(document):
+            raise AutomatedResearchError(
+                "historical catch-up terminal exclusion is not canonical"
+            )
+        target = _mapping(
+            document.get("target"),
+            "historical catch-up terminal-exclusion target",
+        )
+        if (
+            set(document)
+            != {
+                "schema_version",
+                "artifact_type",
+                "recorded_at_utc",
+                "target",
+                "failure_reason_code",
+                "authority",
+            }
+            or document.get("schema_version") != 1
+            or document.get("artifact_type")
+            != "historical_catchup_terminal_exclusion_v1"
+            or set(target)
+            != {
+                "session_date",
+                "symbol",
+                "capture_contract_identity_sha256",
+            }
+            or document.get("failure_reason_code")
+            not in TERMINAL_CATCHUP_FAILURE_REASON_CODES
+            or document.get("authority") != authority
+        ):
+            raise AutomatedResearchError(
+                "historical catch-up terminal-exclusion contract is invalid"
+            )
+        recorded_at = _parse_utc(
+            document.get("recorded_at_utc"),
+            "historical catch-up terminal-exclusion timestamp",
+        )
+        if _utc_text(recorded_at) != document.get("recorded_at_utc"):
+            raise AutomatedResearchError(
+                "historical catch-up terminal-exclusion timestamp is not canonical"
+            )
+        try:
+            session_date = date.fromisoformat(str(target.get("session_date")))
+        except ValueError as exc:
+            raise AutomatedResearchError(
+                "historical catch-up terminal-exclusion date is invalid"
+            ) from exc
+        symbol = target.get("symbol")
+        contract_identity = target.get("capture_contract_identity_sha256")
+        if (
+            session_date.isoformat() != target.get("session_date")
+            or symbol not in FIXED_RESEARCH_UNIVERSE
+            or not isinstance(contract_identity, str)
+            or _SHA256.fullmatch(contract_identity) is None
+        ):
+            raise AutomatedResearchError(
+                "historical catch-up terminal-exclusion target is invalid"
+            )
+        keys.add((session_date, str(symbol), contract_identity))
+        digests.append(digest)
+    return frozenset(keys), tuple(digests)
+
+
+def _publish_terminal_catchup_exclusion(
+    state_root: Path,
+    *,
+    session_date: date,
+    symbol: str,
+    capture_contract_identity_sha256: str,
+    failure_reason_code: str,
+    recorded_at_utc: datetime,
+) -> tuple[Path, str]:
+    if (
+        symbol not in FIXED_RESEARCH_UNIVERSE
+        or _SHA256.fullmatch(capture_contract_identity_sha256) is None
+        or failure_reason_code not in TERMINAL_CATCHUP_FAILURE_REASON_CODES
+    ):
+        raise AutomatedResearchError(
+            "historical catch-up terminal exclusion is outside its contract"
+        )
+    envelope = {
+        "schema_version": 1,
+        "artifact_type": "historical_catchup_terminal_exclusion_v1",
+        "recorded_at_utc": _utc_text(recorded_at_utc),
+        "target": {
+            "session_date": session_date.isoformat(),
+            "symbol": symbol,
+            "capture_contract_identity_sha256": (
+                capture_contract_identity_sha256
+            ),
+        },
+        "failure_reason_code": failure_reason_code,
+        "authority": {
+            "provider_calls": 1,
+            "provider_writes": 0,
+            "broker_clients_constructed": 0,
+            "order_intents_created": 0,
+            "client_order_ids_created": 0,
+            "orders_submitted": 0,
+            "orders_canceled": 0,
+            "positions_mutated": 0,
+            "automatic_promotion": False,
+            "runtime_source_authority": "NONE",
+            "live_money_execution": "FORBIDDEN",
+        },
+    }
+    encoded = _canonical_bytes(envelope)
+    if len(encoded) > MAX_TERMINAL_CATCHUP_EXCLUSION_BYTES:
+        raise AutomatedResearchError(
+            "historical catch-up terminal exclusion exceeds its byte bound"
+        )
+    digest = hashlib.sha256(encoded).hexdigest()
+    directory = _terminal_catchup_exclusion_root(state_root)
+    directory.mkdir(parents=True, exist_ok=True)
+    directory = _absolute_without_links(directory)
+    target = directory / f"{digest}.json"
+    if target.exists():
+        if target.is_symlink() or target.read_bytes() != encoded:
+            raise AutomatedResearchError(
+                "historical catch-up terminal-exclusion content address is inconsistent"
+            )
+        return target, digest
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=directory,
+        prefix=f".{digest}.",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            if target.is_symlink() or target.read_bytes() != encoded:
+                raise AutomatedResearchError(
+                    "historical catch-up terminal-exclusion publication raced"
+                ) from None
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    return target, digest
+
+
 def _run_verified_weekly_evaluation(
     *,
     state_root: Path,
@@ -2314,6 +2534,8 @@ class AutomatedResearchCoordinator:
             "status": "NOT_ATTEMPTED",
             "reason_code": "CATCHUP_REQUIRES_COMPLETE_NEWEST_SESSION",
             "provider_calls": 0,
+            "terminal_exclusion_records_loaded": 0,
+            "terminal_exclusion_sha256s": [],
             "lookback_calendar_days": CATCHUP_LOOKBACK_CALENDAR_DAYS,
             "deadline_seconds": CATCHUP_CAPTURE_DEADLINE_SECONDS,
             "process_timeout_grace_seconds": (
@@ -2352,6 +2574,24 @@ class AutomatedResearchCoordinator:
                         select_oldest_compatible_three_of_four_gap,
                     )
 
+                    terminal_exclusions, terminal_exclusion_sha256s = (
+                        _load_terminal_catchup_exclusions(self.state_root)
+                    )
+                    catchup["terminal_exclusion_records_loaded"] = len(
+                        terminal_exclusion_sha256s
+                    )
+                    catchup["terminal_exclusion_sha256s"] = list(
+                        terminal_exclusion_sha256s
+                    )
+                    unfiltered_catchup_target = (
+                        select_oldest_compatible_three_of_four_gap(
+                            refreshed,
+                            newest_session_date=target,
+                            lookback_calendar_days=(
+                                CATCHUP_LOOKBACK_CALENDAR_DAYS
+                            ),
+                        )
+                    )
                     catchup_target = (
                         select_oldest_compatible_three_of_four_gap(
                             refreshed,
@@ -2359,6 +2599,7 @@ class AutomatedResearchCoordinator:
                             lookback_calendar_days=(
                                 CATCHUP_LOOKBACK_CALENDAR_DAYS
                             ),
+                            terminal_exclusions=terminal_exclusions,
                         )
                     )
                 except HistoricalEvolutionDataError as exc:
@@ -2374,10 +2615,17 @@ class AutomatedResearchCoordinator:
                         catchup.update(
                             {
                                 "status": "SKIPPED_SAFE",
-                                "reason_code": "CATCHUP_COMPATIBLE_GAP_NOT_DUE",
+                                "reason_code": (
+                                    "CATCHUP_ALL_COMPATIBLE_GAPS_TERMINALLY_EXCLUDED"
+                                    if unfiltered_catchup_target is not None
+                                    else "CATCHUP_COMPATIBLE_GAP_NOT_DUE"
+                                ),
                             }
                         )
                     else:
+                        catchup["capture_contract_identity_sha256"] = (
+                            catchup_target.capture_contract_identity_sha256
+                        )
                         catchup["provider_calls"] = 1
                         if int(catchup["provider_calls"]) > (
                             MAX_CATCHUP_SESSION_ATTEMPTS
@@ -2440,6 +2688,29 @@ class AutomatedResearchCoordinator:
                         else:
                             catchup.update(catchup_result)
                         verification_cutoff = self._now_utc()
+                        failure_reason_code = catchup.get("reason_code")
+                        if (
+                            catchup.get("status") == "FAILED_SAFE"
+                            and isinstance(failure_reason_code, str)
+                            and failure_reason_code
+                            in TERMINAL_CATCHUP_FAILURE_REASON_CODES
+                        ):
+                            _, exclusion_sha256 = (
+                                _publish_terminal_catchup_exclusion(
+                                    self.state_root,
+                                    session_date=catchup_target.session_date,
+                                    symbol=catchup_target.missing_symbol,
+                                    capture_contract_identity_sha256=(
+                                        catchup_target.capture_contract_identity_sha256
+                                    ),
+                                    failure_reason_code=failure_reason_code,
+                                    recorded_at_utc=verification_cutoff,
+                                )
+                            )
+                            catchup["terminal_exclusion_recorded"] = True
+                            catchup["terminal_exclusion_sha256"] = (
+                                exclusion_sha256
+                            )
                         try:
                             refreshed = discover_completed_iex_fixtures(
                                 self.fixture_root,

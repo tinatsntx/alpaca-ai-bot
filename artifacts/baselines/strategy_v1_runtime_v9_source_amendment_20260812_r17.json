@@ -1,0 +1,149 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v17",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260812-r17",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approval_origin": "HUMAN_AUTHORIZED_FIX",
+  "approval_timestamp_utc": "2026-08-12T14:16:31Z",
+  "reason": "Seal the narrow paper-only historical catch-up terminal-exclusion and Decimal-scale market-transport duplicate repairs authorized by the human instruction to fix the failed overnight learning path.",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260811_r16.json",
+    "manifest_byte_sha256": "e9bc0e191a68e3e2557941f305a04244ffe7098ed698a84feb5feec4697f6680",
+    "content_sha256": "c22f516070420d9b20714607e468cae58c025b8e40ffbed5e3103a49d6af323a"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "paper_only": true,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "no_trade_fallback": "NO_TRADE",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "runtime_git_authority": "NONE",
+    "runtime_source_authority": "NONE",
+    "source_auto_apply": false
+  },
+  "historical_catchup_and_market_transport_repair_contract": {
+    "repair_scope": "HISTORICAL_CATCHUP_AND_MARKET_TRANSPORT_ONLY",
+    "terminal_exclusion_identity": "EXACT_SESSION_DATE_SYMBOL_CAPTURE_CONTRACT",
+    "terminal_exclusion_storage": "CANONICAL_APPEND_ONLY",
+    "deterministic_normalization_or_data_quality_failure_terminal": true,
+    "terminal_data_quality_reasons": [
+      "CLOSE_BOUNDARY",
+      "FIXTURE_SIZE",
+      "QUOTES_INCOMPLETE",
+      "NORMALIZATION_BOUNDS"
+    ],
+    "transient_reasons": [
+      "PROVIDER",
+      "DEADLINE",
+      "PAGINATION"
+    ],
+    "partial_date_excluded_from_complete_evidence": true,
+    "terminal_exclusions_skipped_by_future_catchup": true,
+    "next_compatible_one_hole_date_may_be_selected": true,
+    "transient_provider_timeout_or_failed_safe_retryable": true,
+    "maximum_provider_calls_per_run": 1,
+    "decimal_scale_only_duplicate_is_semantically_equal": true,
+    "first_observed_provider_record_preserved": true,
+    "timestamp_symbol_feed_or_ohlcv_difference_remains_conflict": true,
+    "status_monitor_inherits_canonical_fail_closed_brain_projection": true,
+    "data_quality_homogeneity_holdout_promotion_gates_changed": false,
+    "broker_construction_changed": false,
+    "order_submission_changed": false,
+    "strategy_logic_changed": false,
+    "risk_logic_changed": false,
+    "production_universe_changed": false
+  },
+  "companion_bindings": [
+    {
+      "path": "alpaca_bot/automated_research.py",
+      "prior_length_bytes": 118768,
+      "prior_sha256": "a9dc09a27a39812be27ce8106c8ae85058edbc78a192d316b7f4bc6a18361920",
+      "effective_length_bytes": 129709,
+      "effective_sha256": "8485e2487b7ad33d64caf943835bc2b2c90d354017521bc64213371dda973167",
+      "scope": "HUMAN_AUTHORIZED_FIX_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/evolution/real_data.py",
+      "prior_length_bytes": 51357,
+      "prior_sha256": "78eb791aec6c3753722e3f1efaefcb209f103973e7ebce2d3473cf77119b8613",
+      "effective_length_bytes": 53153,
+      "effective_sha256": "fcd617978940aa51b9ee754ce9b13e013cf8f15d18a9f76027937a70489b3c35",
+      "scope": "HUMAN_AUTHORIZED_FIX_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/session_market_stream.py",
+      "prior_length_bytes": 66037,
+      "prior_sha256": "aa9af2563f261d82d11f1e1f69fc238509eb270ea7566a09daab57fa9d4ff370",
+      "effective_length_bytes": 67102,
+      "effective_sha256": "3918ff7c14cd97692b7ff2ee1a129b4a265a1c4c182dfada0e668fa03dd64803",
+      "scope": "HUMAN_AUTHORIZED_FIX_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/status_monitor.py",
+      "prior_length_bytes": 42377,
+      "prior_sha256": "7c4509f0777b41dd274d42e88aa26070ac6e79ccfad85f14436f1a398d1a2a59",
+      "effective_length_bytes": 42012,
+      "effective_sha256": "71dc11c306a44a1631e65fed650a604d69c7c05c47897fc6281e5f34c5710239",
+      "scope": "HUMAN_AUTHORIZED_FIX_COMPANION"
+    }
+  ],
+  "replacements": [
+    {
+      "parent_manifest": "runtime_v9",
+      "binding_group": "file_bindings",
+      "path": "alpaca_bot/autonomy_runtime.py",
+      "prior_length_bytes": 408581,
+      "prior_sha256": "616f16f8958c5aa40ab80f2babb1a3787bee936ae13c677b9ce5ebeb8a728972",
+      "effective_length_bytes": 428839,
+      "effective_sha256": "6ee4208898d9e6f16052aa593fd44b0760f1918f34a8d8cdf4dac8bf92119361",
+      "scope": "HUMAN_AUTHORIZED_FIX_PAPER_ONLY"
+    }
+  ],
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_REQUIRED_ORCHESTRATOR_REGRESSION",
+    "implementation_tests_authored": true,
+    "orchestrator_verification_required": true,
+    "paper_execution_revalidated": false,
+    "offline_network_free": true
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "excluded_paths": [
+      ".env",
+      "x application.txt",
+      "runtime/"
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "2fbf7249750e8a69df966be7af0e96950d9ac1a548f55144fc88ada6fb8be982",
+    "content_address": "sha256:2fbf7249750e8a69df966be7af0e96950d9ac1a548f55144fc88ada6fb8be982"
+  }
+}

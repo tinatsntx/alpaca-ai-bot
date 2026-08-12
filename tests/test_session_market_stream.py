@@ -420,6 +420,128 @@ class PersistentIexEventBufferTests(unittest.TestCase):
                 )
             buffer.close()
 
+    def test_cross_transport_decimal_scale_preserves_first_observation(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "session.sqlite3"
+            buffer = PersistentIexEventBuffer(
+                path,
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            first = replace(
+                make_bar(0),
+                open=Decimal("340.0"),
+                high=Decimal("341.0"),
+                low=Decimal("339.0"),
+                close=Decimal("340.5"),
+                volume=Decimal("1000.0"),
+            )
+            scale_only_copy = replace(
+                first,
+                event_id="rest-scale-only-copy",
+                available_at=first.available_at + timedelta(seconds=10),
+                open=Decimal("340"),
+                high=Decimal("341"),
+                low=Decimal("339"),
+                close=Decimal("340.50"),
+                volume=Decimal("1000"),
+                sequence=None,
+            )
+
+            self.assertIs(IngestDisposition.INSERTED, buffer.ingest_bar(first))
+            stored_before = buffer._connection.execute(  # noqa: SLF001
+                "SELECT event_id,record_sha256,semantic_sha256 FROM bars"
+            ).fetchone()
+            assert stored_before is not None
+
+            self.assertIs(
+                IngestDisposition.DUPLICATE,
+                buffer.ingest_bar(scale_only_copy, origin="rest_backfill"),
+            )
+            stored_after = buffer._connection.execute(  # noqa: SLF001
+                "SELECT event_id,record_sha256,semantic_sha256 FROM bars"
+            ).fetchone()
+            assert stored_after is not None
+            self.assertEqual(tuple(stored_before), tuple(stored_after))
+            self.assertEqual(first.event_id, stored_after["event_id"])
+            self.assertEqual(first.checksum, stored_after["record_sha256"])
+
+            with self.assertRaisesRegex(SessionMarketConflict, "semantic"):
+                buffer.ingest_bar(
+                    replace(scale_only_copy, high=Decimal("341.01")),
+                    origin="rest_backfill",
+                )
+            with self.assertRaisesRegex(SessionMarketConflict, "semantic"):
+                buffer.ingest_bar(
+                    replace(
+                        scale_only_copy,
+                        event_id=first.event_id,
+                        start_at=scale_only_copy.start_at + timedelta(seconds=1),
+                    ),
+                    origin="rest_backfill",
+                )
+            with self.assertRaisesRegex(ValueError, "IEX only"):
+                buffer.ingest_bar(replace(scale_only_copy, feed=Feed.SIP))
+            buffer.close()
+
+    def test_bootstrap_accepts_stream_rest_decimal_scale_duplicate(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2))
+        with TemporaryDirectory() as temporary:
+            buffer = PersistentIexEventBuffer(
+                Path(temporary) / "session.sqlite3",
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            streamed = replace(
+                make_bar(0),
+                open=Decimal("340.0"),
+                high=Decimal("341.0"),
+                low=Decimal("339.0"),
+                close=Decimal("340.5"),
+            )
+            rest_copy = replace(
+                streamed,
+                event_id="rest-bootstrap-scale-copy",
+                available_at=streamed.available_at + timedelta(seconds=10),
+                open=Decimal("340"),
+                sequence=None,
+            )
+            class ConcurrentStreamMarketDataRest(FakeMarketDataRest):
+                def historical_bar_batch(
+                    self,
+                    symbol: str,
+                    *,
+                    start_at_utc: datetime,
+                    end_at_utc: datetime,
+                    **_kwargs: Any,
+                ) -> EventBatch:
+                    self.bar_calls.append((symbol, start_at_utc, end_at_utc))
+                    buffer.ingest_bar(streamed)
+                    return self._batch((rest_copy,), "concurrent-stream-rest-bars")
+
+            source = make_source(
+                buffer,
+                clock,
+                ConcurrentStreamMarketDataRest(),
+            )
+
+            batch = source.bootstrap(
+                session=SESSION,
+                run_id="scale_duplicate_bootstrap",
+                deadline_at_utc=clock() + timedelta(seconds=10),
+            )
+
+            self.assertIs(RestBatchStatus.COMPLETED, batch.status)
+            self.assertEqual(0, batch.inserted_bars)
+            self.assertEqual(1, batch.duplicate_bars)
+            retained = buffer.bars("SPY", as_of_utc=clock())
+            self.assertEqual((streamed.event_id,), tuple(bar.event_id for bar in retained))
+            self.assertEqual(streamed.checksum, retained[0].checksum)
+            buffer.close()
+
     def test_bar_arrival_grace_is_half_open_at_minute_boundary(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:

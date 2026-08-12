@@ -21,7 +21,6 @@ import webbrowser
 from zoneinfo import ZoneInfo
 
 from .clock_skew_monitor import analyze_clock_skew
-from .brain import load_brain_snapshot
 from .dashboard import DashboardState
 from .evolution.scheduled import load_scheduled_evolution_status
 from .live_dashboard import build_live_state
@@ -1091,14 +1090,6 @@ def build_status_state(state_root: Path) -> DashboardState:
         base["scheduled_evolution"] = load_scheduled_evolution_status(
             state_root
         )
-        brain = load_brain_snapshot(state_root)
-        base["brain"] = {
-            "status": brain.status,
-            "failure_count": brain.failure_count,
-            "performance_count": brain.performance_count,
-            "lesson_count": brain.lesson_count,
-            "wiki_markdown": brain.wiki_markdown,
-        }
         return base
 
     state.snapshot = load()

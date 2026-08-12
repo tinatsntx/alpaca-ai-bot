@@ -8,15 +8,13 @@ import unittest
 
 from alpaca_bot.autonomy_service import (
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS,
-    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX,
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX,
 )
 from tools.build_cohort_successor import (
     SuccessorBuildError,
     build_successor,
     discover_current_successor,
-    loader_constant_updates,
     main,
-    update_loader_constants,
     write_successor,
 )
 
@@ -76,16 +74,21 @@ CURRENT_SUCCESSOR = {
 def _tree(root: Path, *, changed: bool = True) -> Path:
     research = root / "artifacts" / "research"
     research.mkdir(parents=True)
-    raw = _file_bytes(CURRENT_SUCCESSOR)
+    successor = json.loads(json.dumps(CURRENT_SUCCESSOR))
+    material = {key: value for key, value in successor.items() if key != "integrity"}
+    content_sha256 = hashlib.sha256(_canonical(material)).hexdigest()
+    successor["integrity"]["content_sha256"] = content_sha256
+    successor["integrity"]["content_address"] = f"sha256:{content_sha256}"
+    raw = _file_bytes(successor)
     successor_name = (
-        f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}"
+        f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}"
         f"{hashlib.sha256(raw).hexdigest()}.json"
     )
     (research / successor_name).write_bytes(raw)
     for path in BOUND_PATHS:
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        content = f"changed-{path}" if changed else f"original-{path}"
+        content = f"changed-{path}" if changed else f"prior-{path}"
         target.write_bytes(content.encode("utf-8"))
     return root
 
@@ -97,11 +100,13 @@ ARGS = {
     "reason": "SEAL_NEXT_REVIEWED_SUCCESSOR",
     "approved_at_utc": "2026-08-06T00:00:00Z",
     "schema_version": "basic-iex-cohort-cutoff-capture-source-amendment-v4",
-}
-
-LOADER_ARGS = {
-    key: ARGS[key]
-    for key in ("date", "revision", "approval_origin", "schema_version")
+    "source_revision": {
+        "baseline_commit": "1" * 40,
+        "baseline_tree": "2" * 40,
+        "branch": "main",
+        "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_SUCCESSOR_HASH_SET",
+        "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+    },
 }
 
 NEW_PREFIX = (
@@ -111,6 +116,18 @@ NEW_PREFIX = (
 
 
 class BuildTests(unittest.TestCase):
+    def test_discovery_rejects_tampered_predecessor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = _tree(Path(directory))
+            predecessor = next(
+                (root / "artifacts" / "research").glob(
+                    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}*.json"
+                )
+            )
+            predecessor.write_bytes(predecessor.read_bytes() + b"\n")
+            with self.assertRaises(SuccessorBuildError):
+                discover_current_successor(root)
+
     def test_build_copies_lineage_and_rebinds_current_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = _tree(Path(directory))
@@ -123,7 +140,12 @@ class BuildTests(unittest.TestCase):
                 successor["manifest_id"],
             )
             self.assertEqual(
-                current["immutable_predecessor"], successor["immutable_predecessor"]
+                next(
+                    (root / "artifacts" / "research").glob(
+                        f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}*.json"
+                    )
+                ).relative_to(root).as_posix(),
+                successor["immutable_predecessor"]["path"],  # type: ignore[index]
             )
             self.assertEqual(current["authority"], successor["authority"])
             self.assertEqual(
@@ -133,7 +155,7 @@ class BuildTests(unittest.TestCase):
             rows = {row["path"]: row for row in successor["replacements"]}  # type: ignore[index]
             self.assertEqual(set(BOUND_PATHS), set(rows))
             for path, row in rows.items():
-                original = hashlib.sha256(f"original-{path}".encode()).hexdigest()
+                original = hashlib.sha256(f"prior-{path}".encode()).hexdigest()
                 self.assertEqual(original, row["prior_sha256"])
                 current_raw = (root / path).read_bytes()
                 self.assertEqual(
@@ -167,54 +189,10 @@ class BuildTests(unittest.TestCase):
                 write_successor(root, successor)
 
 
-class LoaderUpdateTests(unittest.TestCase):
-    def test_updates_are_exact_match_once(self) -> None:
-        source = (
-            'SCHEMA = "basic-iex-cohort-cutoff-capture-source-amendment-v2"\n'
-            'ID = ("alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"\n'
-            '      "amendment-20260727-r2")\n'
-            f'PREFIX = "{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}"\n'
-            'ORIGIN = "HUMAN_AUTHORIZED_SOURCE_BINDING_MINI_PHASE"\n'
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            loader = root / "alpaca_bot"
-            loader.mkdir()
-            (loader / "autonomy_service.py").write_text(source, encoding="utf-8")
-            updates = loader_constant_updates(CURRENT_SUCCESSOR, **LOADER_ARGS)
-            update_loader_constants(root, updates)
-            updated = (loader / "autonomy_service.py").read_text(encoding="utf-8")
-            self.assertIn("source-amendment-v4", updated)
-            self.assertIn("amendment-20260806-r4", updated)
-            self.assertIn(NEW_PREFIX, updated)
-            self.assertIn("HUMAN_AUTHORIZED_NEXT_AMENDMENT", updated)
-            self.assertNotIn(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX, updated)
-
-    def test_missing_constant_text_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            loader = root / "alpaca_bot"
-            loader.mkdir()
-            (loader / "autonomy_service.py").write_text("# empty\n", encoding="utf-8")
-            with self.assertRaises(SuccessorBuildError):
-                update_loader_constants(
-                    root, loader_constant_updates(CURRENT_SUCCESSOR, **LOADER_ARGS)
-                )
-
-
 class MainTests(unittest.TestCase):
-    def test_main_emits_successor_and_updates_loader(self) -> None:
+    def test_main_emits_additive_successor_without_replacing_predecessor(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = _tree(Path(directory))
-            loader = root / "alpaca_bot"
-            loader.mkdir(exist_ok=True)
-            source = (
-                'x = "basic-iex-cohort-cutoff-capture-source-amendment-v2"\n'
-                'y = "amendment-20260727-r2"\n'
-                f'z = "{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}"\n'
-                'w = "HUMAN_AUTHORIZED_SOURCE_BINDING_MINI_PHASE"\n'
-            )
-            (loader / "autonomy_service.py").write_text(source, encoding="utf-8")
             code = main(
                 [
                     "--root",
@@ -231,7 +209,10 @@ class MainTests(unittest.TestCase):
                     "2026-08-06T00:00:00Z",
                     "--schema-version",
                     "basic-iex-cohort-cutoff-capture-source-amendment-v6",
-                    "--update-loader",
+                    "--baseline-commit",
+                    "1" * 40,
+                    "--baseline-tree",
+                    "2" * 40,
                 ]
             )
             self.assertEqual(0, code)
@@ -240,8 +221,12 @@ class MainTests(unittest.TestCase):
                 for path in (root / "artifacts" / "research").glob("*_r6-*.json")
             ]
             self.assertEqual(1, len(emitted))
-            updated = (loader / "autonomy_service.py").read_text(encoding="utf-8")
-            self.assertIn("source-amendment-v6", updated)
+            predecessors = list(
+                (root / "artifacts" / "research").glob(
+                    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}*.json"
+                )
+            )
+            self.assertEqual(1, len(predecessors))
 
 
 if __name__ == "__main__":

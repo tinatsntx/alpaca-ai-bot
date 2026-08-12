@@ -14,7 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Literal, Mapping, Sequence
+from typing import Collection, Literal, Mapping, Sequence
 
 from ..automated_research import (
     AutomatedResearchError,
@@ -60,12 +60,25 @@ class HistoricalFixtureCatchupTarget:
 
     session_date: date
     missing_symbol: str
+    capture_contract_identity_sha256: str
 
     def __post_init__(self) -> None:
         if self.missing_symbol not in REQUIRED_SYMBOLS:
             raise HistoricalEvolutionDataError(
                 "historical catch-up symbol is outside the fixed universe"
             )
+        if _SHA256.fullmatch(self.capture_contract_identity_sha256) is None:
+            raise HistoricalEvolutionDataError(
+                "historical catch-up capture-contract identity is invalid"
+            )
+
+    @property
+    def exclusion_key(self) -> tuple[date, str, str]:
+        return (
+            self.session_date,
+            self.missing_symbol,
+            self.capture_contract_identity_sha256,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -838,11 +851,25 @@ def historical_contract_fingerprint(
     return _contract_fingerprints(verified)
 
 
+def historical_catchup_contract_identity(
+    fingerprints: HistoricalContractFingerprints,
+) -> str:
+    """Bind a catch-up decision to every exact capture-contract component."""
+
+    return content_sha256(
+        {
+            "schema_version": "historical_catchup_capture_contract_v1",
+            "contract_fingerprints": fingerprints.to_payload(),
+        }
+    )
+
+
 def select_oldest_compatible_three_of_four_gap(
     inventory: FixtureInventory,
     *,
     newest_session_date: date,
     lookback_calendar_days: int,
+    terminal_exclusions: Collection[tuple[date, str, str]] = (),
 ) -> HistoricalFixtureCatchupTarget | None:
     """Select one older one-hole date matching the newest capture contract.
 
@@ -864,6 +891,20 @@ def select_oldest_compatible_three_of_four_gap(
         raise HistoricalEvolutionDataError(
             "historical catch-up lookback must be a positive integer"
         )
+    normalized_exclusions: set[tuple[date, str, str]] = set()
+    for value in terminal_exclusions:
+        if (
+            not isinstance(value, tuple)
+            or len(value) != 3
+            or not isinstance(value[0], date)
+            or value[1] not in REQUIRED_SYMBOLS
+            or not isinstance(value[2], str)
+            or _SHA256.fullmatch(value[2]) is None
+        ):
+            raise HistoricalEvolutionDataError(
+                "historical catch-up terminal exclusion is invalid"
+            )
+        normalized_exclusions.add(value)
     by_date: dict[date, list[VerifiedFixture]] = {}
     for fixture in inventory.fixtures:
         by_date.setdefault(fixture.session_date, []).append(fixture)
@@ -917,7 +958,17 @@ def select_oldest_compatible_three_of_four_gap(
         )
         if len(missing) != 1:
             continue
-        return HistoricalFixtureCatchupTarget(candidate_date, missing[0])
+        contract_identity = historical_catchup_contract_identity(
+            candidate_fingerprint
+        )
+        target = HistoricalFixtureCatchupTarget(
+            candidate_date,
+            missing[0],
+            contract_identity,
+        )
+        if target.exclusion_key in normalized_exclusions:
+            continue
+        return target
     return None
 
 
@@ -1328,6 +1379,7 @@ __all__ = [
     "NUMERIC_CONVERSION_CONTRACT",
     "SealedHistoricalHoldout",
     "historical_contract_fingerprint",
+    "historical_catchup_contract_identity",
     "load_verified_historical_episodes",
     "select_compatible_complete_fixture_library",
     "select_oldest_compatible_three_of_four_gap",
