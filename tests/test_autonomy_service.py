@@ -682,7 +682,11 @@ class AutonomyServiceTests(unittest.TestCase):
                     input=script,
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    # Hosted Windows runners can take well over ten seconds to
+                    # cold-start Windows PowerShell while the full suite is
+                    # under load. Parsing remains bounded, but the timeout must
+                    # cover process startup as well as ParseInput.
+                    timeout=60,
                     check=False,
                 )
                 self.assertEqual(0, completed.returncode, completed.stdout)
