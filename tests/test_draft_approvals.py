@@ -100,7 +100,14 @@ def _settled(backend: DraftApprovalBackend, job_id: str, timeout: float = 5.0) -
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         job = backend.get(job_id)
-        if job is not None and job.state != "RUNNING":
+        # The terminal job record is written immediately before its immutable
+        # receipt.  Wait for the watcher to clear the active marker so a
+        # TemporaryDirectory cannot race the final receipt write on Windows.
+        if (
+            job is not None
+            and job.state != "RUNNING"
+            and getattr(backend, "_active_job_id", None) is None
+        ):
             return job
         time.sleep(0.02)
     raise AssertionError("approval job did not settle")
