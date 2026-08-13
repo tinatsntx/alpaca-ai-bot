@@ -30,6 +30,23 @@ $principal = New-ScheduledTaskPrincipal `
     -LogonType Interactive `
     -RunLevel Limited
 
+function Resolve-PrincipalSid([string]$UserId) {
+    if ([string]::IsNullOrWhiteSpace($UserId)) {
+        return ""
+    }
+    try {
+        if ($UserId -match '^S-\d-') {
+            return ([System.Security.Principal.SecurityIdentifier]$UserId).Value
+        }
+        return ([System.Security.Principal.NTAccount]$UserId).Translate(
+            [System.Security.Principal.SecurityIdentifier]
+        ).Value
+    }
+    catch {
+        return ""
+    }
+}
+
 Register-ScheduledTask `
     -TaskPath $taskPath `
     -TaskName $taskName `
@@ -40,12 +57,13 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 $installed = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction Stop
+$installedSid = Resolve-PrincipalSid -UserId ([string]$installed.Principal.UserId)
 if (-not $installed.Settings.Enabled -or
     -not $installed.Settings.StartWhenAvailable -or
     -not $installed.Settings.WakeToRun -or
     -not $installed.Settings.RunOnlyIfNetworkAvailable -or
     [string]$installed.Settings.MultipleInstances -ne "IgnoreNew" -or
-    $installed.Principal.UserId -ne $user.User.Value -or
+    $installedSid -ne $user.User.Value -or
     [string]$installed.Principal.LogonType -ne "Interactive" -or
     [string]$installed.Principal.RunLevel -ne "Limited" -or
     $installed.Actions.Count -ne 1 -or
