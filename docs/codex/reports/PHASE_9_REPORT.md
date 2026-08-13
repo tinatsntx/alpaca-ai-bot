@@ -544,8 +544,22 @@ The additive Runtime V9 **r18** amendment is
 `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18.json`.
 It preserves immutable r17 and seals the exact timestamp, ledger, statistics,
 EOD evaluator, advancement, task, and frozen-hypothesis bytes authorized by the
-human evidence-first roadmap. Final byte/content identities and the commit and
-release receipt are recorded after the full battery completes.
+human evidence-first roadmap.
+
+- byte length: `9328`;
+- byte SHA-256: `42afeb3f65fc0af505e147403d84a5564c88901575fc6978ebaa14a4e9a2cdf7`;
+- canonical content SHA-256:
+  `0654331ada6097837a5b3e0335c895534de23a2283cf01a646393f5822ed1c86`;
+- immutable predecessor: r17, byte SHA-256
+  `79617304d56c5beb5f8e9ce71d12126e2cb5f2030e94a8ce7d9d4a99567a8d5a`
+  and canonical content SHA-256
+  `2fbf7249750e8a69df966be7af0e96950d9ac1a548f55144fc88ada6fb8be982`.
+
+The frozen hypothesis canonical SHA-256 is
+`99ee491250f580273875448a665273b4d17b820c57b9c80820770e75356cd572`.
+Implementation and coverage evidence are the four direct-main commits
+`df9905e`, `0bbf54d`, `8f11c32`, and `695dec2`; the final report is committed
+separately without changing implementation or sealed artifact bytes.
 
 ## Authority and cost boundaries
 
@@ -560,10 +574,29 @@ graduation exam remains a manual owner purchase after paper-canary eligibility.
 
 ## Verification and deployment
 
-Focused implementation, r18 ancestry/tamper/source-drift, Ruff, Pyright,
-PowerShell parser, and whitespace checks passed during development. The final
-full release receipt, commit SHA, remote SHA, and CI result are appended only
-after those operations complete.
+The authoritative clean release receipt is
+`runtime/verification/verify-release-20260813T191241Z-590fa88e97e9.json`,
+content SHA-256
+`590fa88e97e96a568ec885fc735f874a4f3f74ef43752b8a3758800c911dff84`.
+It is bound to implementation HEAD
+`695dec2754fc91cde1915ffdf17c3672c4153a0b` and records **13 PASSED / 0
+FAILED** in 2,415.235 seconds:
+
+- unit discovery: 1,612 tests passed, 7 skipped;
+- offline runner: 1,614 tests passed, 7 skipped;
+- coverage runner: 1,614 tests passed, 7 skipped;
+- legacy safety, static guard, deterministic replay, compileall, dependency,
+  repository preflight, lock consistency, Ruff, Pyright, and whitespace gates
+  all passed;
+- authority receipt: zero broker clients, zero orders, no network authority,
+  and no Git mutations.
+
+Earlier coverage-only receipts failed the existing module ratchet after their
+entire test suites passed. No threshold or source gate was changed. Narrow
+regressions exercised the newly uncovered fail-closed and registered recovery
+branches, after which the coverage-only receipt
+`verify-release-20260813T185226Z-8f4136b2ef4b.json` and the final combined
+receipt both passed.
 
 The repository-required `.venv` is absent in this isolated clone. Until it is
 provisioned, checks use the installed pinned Python 3.12.10, Ruff 0.15.22, and
@@ -572,3 +605,12 @@ Pyright 1.1.411 and this is reported as an environment deviation.
 No live checkout sync, runtime write, task registration/start, provider request,
 credential access, broker construction, order mutation, or subscription action
 occurred during implementation.
+
+## Final safety attestation
+
+No gate, cost, test, or limit was weakened. No edge claim is made. Existing
+frozen strategy, risk, universe, paper endpoint, and live-money prohibition are
+unchanged. The additive r18 successor truthfully seals every authorized bound
+source change and preserves immutable r17 ancestry. The research task remains
+uninstalled because the five real ETF sessions, controlled restart drill, and
+governed provider input producer are not yet proven.
