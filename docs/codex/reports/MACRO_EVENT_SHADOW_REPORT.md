@@ -1,6 +1,6 @@
 # Macro-event shadow research report — 2026-08-12
 
-Status: **IMPLEMENTED IN THE ISOLATED CLONE; VERIFICATION AND DEPLOYMENT PENDING.**
+Status: **COMPLETE IN THE ISOLATED CLONE; COMMITTED; NOT YET DEPLOYED.**
 
 ## Scope and result
 
@@ -61,14 +61,26 @@ performed only by the dedicated PowerShell research wrapper.
 
 ## Verification
 
-Pending final commit and the clean 13-gate release receipt. Focused checks
-already passed for parser behavior, exact official-source normalization,
-causal snapshot selection, content-addressed publishing, tamper/link failures,
-zero order authority, Task Scheduler contract, static guard, Ruff, Pyright,
-compileall, repository preflight, lock consistency, and protected source-binding
-suites. A one-time isolated compatibility smoke retrieved the three usable
-official sources and normalized 33 events with all sources verified; BLS was
-not needed because the hash-pinned OMB fallback verified.
+Implementation commit: `53a164886365bcebe52813875c668dbe1129eea9`.
+
+The clean authoritative release receipt is
+`runtime/verification/verify-release-20260813T002201Z-83212f637c6d.json`,
+content SHA-256
+`83212f637c6d5fdd0c51a488ed326ba9d5c380ba1d8938d4cde0f1611c60463c`.
+Result: **13 PASSED / 0 FAILED**. Unit discovery ran 1,580 tests in
+420.178 seconds with 7 skipped; the offline runner and coverage gate also
+passed. Legacy connection/sentiment safety tests, static guard, deterministic
+replay, compileall, `pip check`, repository preflight, lock consistency, Ruff,
+Pyright, and `git diff --check` passed. The receipt records a clean worktree at
+the exact implementation commit.
+
+Focused checks also passed for parser behavior, exact official-source
+normalization, causal snapshot selection, content-addressed publishing,
+tamper/link failures, zero order authority, Task Scheduler contract, and the
+protected source-binding suites. A one-time isolated compatibility smoke
+retrieved the three usable official sources and normalized 33 events with all
+sources verified; BLS was not needed because the hash-pinned OMB fallback
+verified. Temporary public-source smoke files were removed afterward.
 
 Environment deviation: this isolated clone has no `.venv`; verification uses
 the globally installed Python 3.12.10 and the repository-pinned Ruff 0.15.22
