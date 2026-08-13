@@ -3,7 +3,10 @@ from __future__ import annotations
 from datetime import datetime
 import unittest
 
-from alpaca_bot.autonomous_session import TradeUpdateObservation
+from alpaca_bot.autonomous_session import (
+    BoundedPaperTradeUpdatePoller,
+    TradeUpdateObservation,
+)
 from alpaca_bot.production_session_engine import SanitizedTimestampFailure
 from tests.test_production_session_engine import (
     CapturingEvidence,
@@ -43,6 +46,12 @@ class EvidenceFirstCoverageTests(unittest.TestCase):
         )
         self.assertEqual([], source.calls)
         self.assertFalse(captured.exception.to_evidence()["exception_message_recorded"])
+
+    def test_trade_update_poller_rejects_invalid_ttl_and_observer(self) -> None:
+        with self.assertRaisesRegex(ValueError, "TTL"):
+            BoundedPaperTradeUpdatePoller(object(), ttl_seconds=True)
+        with self.assertRaisesRegex(TypeError, "observer"):
+            BoundedPaperTradeUpdatePoller(object())
 
 
 if __name__ == "__main__":
