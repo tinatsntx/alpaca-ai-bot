@@ -497,3 +497,78 @@ The repository-required `.venv` was absent, so verification used the exact globa
 PAPER-ONLY SAFETY LOCK remains enabled. LIVE-MONEY EXECUTION remains structurally forbidden. The literal paper-client requirement, long-only boundary, owned-intent-only mutation rules, `NO_TRADE` fallback, frozen strategy, risk limits, data-homogeneity rules, ten-session evidence minimum, weekly-only holdout access, and zero promotion authority for research outputs are unchanged.
 
 No live checkout synchronization, task installation/start, dashboard restart, Claude invocation, broker construction, provider call, credential access, order intent, client order ID, submission, cancellation, replacement, or position mutation occurred. The live runtime cannot be described as repaired until a separate controlled deployment and post-deployment observation are completed.
+
+---
+
+# 2026-08-13 evidence-first 10x roadmap implementation
+
+## Status
+
+**IMPLEMENTED AND SEALED IN THE ISOLATED CLONE; NOT DEPLOYED; SHADOW TASK NOT
+INSTALLED.** This change defines 10x as trustworthy evidence capacity and adds
+the brokerless `EOD_LIQUID_CATALYST_SWING_V1` research evaluator. It does not
+claim returns or force trades.
+
+The separate research task is structurally gated by five consecutive real ETF
+sessions and a controlled restart drill. Every session must carry immutable
+source hashes for its receipt, denominator decisions, deterministic replay, and
+reconciliation. Those live milestones do not yet exist, so installation and
+activation remain blocked by design.
+
+## Delivered scope
+
+- sanitized, fail-closed timestamp-stage diagnostics without provider messages;
+- separate content-addressed causal-IEX, delayed-SIP, paper-operations, and
+  lifetime-global-trial ledgers;
+- DSR `>= 0.95`, PBO `<= 0.20`, and lineage-bound feature-ablation gates;
+- exact frozen EOD stock universe, liquidity, trend, volatility, catalyst,
+  ranking, counterfactual-entry, exit, control, and evidence-capacity rules;
+- content-addressed input and result publishing with trial registration before
+  outcome parsing;
+- a dedicated research-only Windows task installer that cannot modify or start
+  the existing six trading tasks and refuses installation without the ETF
+  stability proof;
+- fail-closed advancement, shadow, future paper-canary, and SIP-exam thresholds;
+- an operator guide at `docs/EVIDENCE_FIRST_10X_ROADMAP.md`.
+
+The deterministic evaluator consumes pre-staged GET-only bundles. The full
+automatic provider producer remains an explicit prerequisite because the
+existing V10 provider scanner is premarket/IEX oriented and does not establish
+the required point-in-time common-stock security master, 201-session delayed
+SIP history, professionally classified news, and SEC corroboration. Unknown or
+ambiguous facts reject; no keyword or asset-name inference was substituted.
+
+## Source binding
+
+The additive Runtime V9 **r18** amendment is
+`artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18.json`.
+It preserves immutable r17 and seals the exact timestamp, ledger, statistics,
+EOD evaluator, advancement, task, and frozen-hypothesis bytes authorized by the
+human evidence-first roadmap. Final byte/content identities and the commit and
+release receipt are recorded after the full battery completes.
+
+## Authority and cost boundaries
+
+The existing ETF universe, strategy, risk ceilings, paper endpoint, long-only
+rules, ownership constraints, and `NO_TRADE` fallback remain intact. Scheduled
+evolution automatic promotion is disabled. The Brain receives no source, Git,
+broker, order, live-money, or automatic replacement authority.
+
+No Algo Trader Plus subscription was purchased. The free Basic plan is used for
+real-time IEX and delayed historical SIP only. Any future one-month SIP
+graduation exam remains a manual owner purchase after paper-canary eligibility.
+
+## Verification and deployment
+
+Focused implementation, r18 ancestry/tamper/source-drift, Ruff, Pyright,
+PowerShell parser, and whitespace checks passed during development. The final
+full release receipt, commit SHA, remote SHA, and CI result are appended only
+after those operations complete.
+
+The repository-required `.venv` is absent in this isolated clone. Until it is
+provisioned, checks use the installed pinned Python 3.12.10, Ruff 0.15.22, and
+Pyright 1.1.411 and this is reported as an environment deviation.
+
+No live checkout sync, runtime write, task registration/start, provider request,
+credential access, broker construction, order mutation, or subscription action
+occurred during implementation.

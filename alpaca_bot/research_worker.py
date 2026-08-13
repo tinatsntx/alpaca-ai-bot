@@ -190,7 +190,7 @@ def _run_scheduled_evolution_sidecar(
             or _parse_utc(str(material.get("scheduled_for_utc", ""))) != as_of
             or material.get("adaptive_authority")
             != "SEALED_MACHINE_EVIDENCE_CONFIGURED"
-            or material.get("automatic_promotion") is not True
+            or material.get("automatic_promotion") is not False
             or material.get("paper_order_authority")
             != "NONE_CONTROL_PLANE_ONLY"
             or material.get("live_money_authority")

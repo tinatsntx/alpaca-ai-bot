@@ -29,6 +29,7 @@ from .replay import (
     ReplayClock,
     ReplayEngine,
 )
+from .research_statistics import advancement_statistics
 from .strategy import (
     OpeningRangeConfig,
     OpeningRangeMomentumStrategy,
@@ -2680,6 +2681,9 @@ def _evaluate_gate(
     parameter_variant_ledger_evidence: Sequence[ParameterVariantLedgerEvidence],
     qualification: QualificationEvidence | None,
     parity_verified: bool,
+    lifetime_trial_count: int | None,
+    pbo_strategy_returns: Sequence[Sequence[float]] | None,
+    feature_ablation_results: Mapping[str, object] | None,
 ) -> HistoricalGateEvaluation:
     evaluations = _evaluation_map(arm_evaluations)
     random_by_scenario = {item.scenario_id: item for item in random_distributions}
@@ -3001,6 +3005,20 @@ def _evaluate_gate(
         and qualification is not None
         and not qualification.post_hoc_changes
     )
+    candidate_daily_returns = _daily_net_values(stressed_rows)
+    statistical_evidence = advancement_statistics(
+        returns=(
+            None
+            if candidate_daily_returns is None
+            else [
+                float(candidate_daily_returns[session])
+                for session in sorted(candidate_daily_returns)
+            ]
+        ),
+        lifetime_trials=lifetime_trial_count,
+        strategy_returns=pbo_strategy_returns,
+        ablation_results=feature_ablation_results,
+    )
 
     gate_1 = (
         _clause("G1.1_oos_sessions_folds", qualification_bound and len(oos_sessions) >= 60 and len(folds) >= 3, observed=f"sessions={len(oos_sessions)},folds={len(folds)}", required=">=60 sessions and >=3 folds", pass_reason="oos_quantity_passed", fail_reason="oos_quantity_insufficient"),
@@ -3053,6 +3071,32 @@ def _evaluate_gate(
             reason_codes=("parameter_preregistration_not_bundle_verified",),
         ),
         _clause("G1.20_no_post_hoc_change", post_hoc_clean, observed=("unbound" if qualification is None else len(qualification.post_hoc_changes)), required="zero post-hoc changes", pass_reason="no_post_hoc_change", fail_reason="post_hoc_evidence_missing_or_changed"),
+        _clause(
+            "G1.21_deflated_sharpe",
+            statistical_evidence.dsr is not None
+            and statistical_evidence.dsr.passes,
+            observed=statistical_evidence.dsr,
+            required="Deflated Sharpe confidence >=0.95 using lifetime-global trials",
+            pass_reason="deflated_sharpe_confidence_passed",
+            fail_reason="deflated_sharpe_unavailable_or_below_0_95",
+        ),
+        _clause(
+            "G1.22_probability_backtest_overfit",
+            statistical_evidence.pbo is not None
+            and statistical_evidence.pbo.passes,
+            observed=statistical_evidence.pbo,
+            required="campaign PBO <=0.20",
+            pass_reason="probability_backtest_overfit_passed",
+            fail_reason="pbo_unavailable_or_above_0_20",
+        ),
+        _clause(
+            "G1.23_feature_ablation",
+            statistical_evidence.ablation_complete,
+            observed=feature_ablation_results,
+            required="content-addressed feature-ablation results for every feature family",
+            pass_reason="feature_ablation_complete",
+            fail_reason="feature_ablation_unavailable",
+        ),
     )
     gate_0_passed = all(item.status is ClauseStatus.PASS for item in gate_0)
     gate_1_passed = all(item.status is ClauseStatus.PASS for item in gate_1)
@@ -3079,6 +3123,9 @@ def build_evaluation_bundle(
         ParameterVariantLedgerEvidence
     ] = (),
     qualification_evidence: QualificationEvidence | None = None,
+    lifetime_trial_count: int | None = None,
+    pbo_strategy_returns: Sequence[Sequence[float]] | None = None,
+    feature_ablation_results: Mapping[str, object] | None = None,
     protocol_path: Path = DEFAULT_PROTOCOL_PATH,
     criteria_path: Path = DEFAULT_CRITERIA_PATH,
 ) -> EvaluationBundle:
@@ -3416,6 +3463,9 @@ def build_evaluation_bundle(
         parameter_variant_ledger_evidence=ledger_evidence,
         qualification=qualification_evidence,
         parity_verified=parity_verified,
+        lifetime_trial_count=lifetime_trial_count,
+        pbo_strategy_returns=pbo_strategy_returns,
+        feature_ablation_results=feature_ablation_results,
     )
     limitations = [
         "historical_availability_may_be_reconstructed_not_observed",
@@ -3428,6 +3478,7 @@ def build_evaluation_bundle(
         "cross_path_parity_executor_isolation_and_shadow_safety_evidence_not_supplied",
         "baseline_implementation_status_artifact_not_supplied",
         "gate_result_has_no_promotion_or_execution_authority",
+        "DSR_PBO_AND_ABLATION_BLOCK_ADVANCEMENT_WHEN_UNAVAILABLE_OR_FAILED",
     ]
     if any(
         _is_imputed_bar_event(event)

@@ -94,7 +94,7 @@ class ScheduledEvolutionTests(unittest.TestCase):
             "SEALED_MACHINE_EVIDENCE_CONFIGURED",
             result["adaptive_authority"],
         )
-        self.assertTrue(result["automatic_promotion"])
+        self.assertFalse(result["automatic_promotion"])
         self.assertEqual(0, result["broker_clients_constructed"])
         self.assertEqual(0, result["orders_submitted"])
         self.assertEqual(0, result["network_calls"])
@@ -192,8 +192,11 @@ class ScheduledEvolutionTests(unittest.TestCase):
 
         self.assertEqual("COMPLETED", first["holdout_access_state"])
         self.assertTrue(first["holdout_access"])
-        self.assertEqual("LIVE_SHADOW", first["winner_shadow_registration"])
-        self.assertEqual(64, len(str(first["winner_strategy_artifact_sha256"])))
+        self.assertEqual(
+            "BLOCKED_MISSING_DSR_PBO_ABLATION",
+            first["winner_shadow_registration"],
+        )
+        self.assertIsNone(first["winner_strategy_artifact_sha256"])
         self.assertEqual("NONE_STAGE_1", first["winner_interpreter_authority"])
         self.assertEqual(
             "ALREADY_ACCESSED_THIS_WEEK",
@@ -515,7 +518,7 @@ class ScheduledEvolutionTests(unittest.TestCase):
             "SEALED_MACHINE_EVIDENCE_CONFIGURED",
             observed["adaptive_authority"],
         )
-        self.assertTrue(observed["automatic_promotion"])
+        self.assertFalse(observed["automatic_promotion"])
 
     def test_scheduled_cli_persists_missing_fixture_skip(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -567,7 +570,7 @@ class ScheduledEvolutionTests(unittest.TestCase):
             "SEALED_MACHINE_EVIDENCE_CONFIGURED",
             status["adaptive_authority"],
         )
-        self.assertTrue(status["automatic_promotion"])
+        self.assertFalse(status["automatic_promotion"])
 
     def test_scheduled_module_has_no_trading_network_or_promotion_authority(
         self,

@@ -81,6 +81,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260807_r15.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260811_r16.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260812_r17.json",
+            "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18.json",
             "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
             "artifacts/coverage_baseline.json",
             "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json",
@@ -96,6 +97,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_manifest.json",
             "artifacts/research/dynamic_watchlist_entitlement_preflight_v10.json",
+            "artifacts/research/eod_liquid_catalyst_swing_v1_hypothesis_20260813.json",
             "artifacts/research/strategy_specification_v1r2_manifest-a82b8d531e110188306bc12e21ba3268cf9ff1af6ff0888799634ffa830348ef.json",
         ):
             with self.subTest(path=path):
@@ -110,7 +112,17 @@ class RepositoryPreflightTests(unittest.TestCase):
         )
         self.assertTrue(
             is_private_path(
+                "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18_copy.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path(
                 "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c-copy.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path(
+                "artifacts/research/eod_liquid_catalyst_swing_v1_hypothesis_20260813-copy.json"
             )
         )
         self.assertTrue(

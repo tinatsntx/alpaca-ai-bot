@@ -210,7 +210,7 @@ class ScheduledEvolutionRegressionTests(unittest.TestCase):
                 "SEALED_MACHINE_EVIDENCE_CONFIGURED",
                 skipped["adaptive_authority"],
             )
-            self.assertTrue(skipped["automatic_promotion"])
+            self.assertFalse(skipped["automatic_promotion"])
             self.assertEqual(0, skipped["orders_submitted"])
             self.assertEqual(0, skipped["network_calls"])
 

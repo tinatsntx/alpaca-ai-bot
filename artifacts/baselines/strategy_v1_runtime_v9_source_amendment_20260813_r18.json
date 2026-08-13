@@ -1,0 +1,152 @@
+{
+  "schema_version": "strategy-v1-runtime-v9-source-amendment-v18",
+  "manifest_id": "strategy-v1-runtime-v9-source-amendment-20260813-r18",
+  "status": "SEALED_ADDITIVE_PAPER_ONLY",
+  "approval_origin": "HUMAN_AUTHORIZED_EVIDENCE_FIRST_10X_ROADMAP",
+  "approval_timestamp_utc": "2026-08-13T16:02:34Z",
+  "reason": "Seal the evidence-first paper-only timestamp diagnostics, separate immutable ledgers, statistical advancement gates, and EOD liquid catalyst swing shadow research lane explicitly authorized by the user.",
+  "immutable_predecessor": {
+    "path": "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260812_r17.json",
+    "manifest_byte_sha256": "79617304d56c5beb5f8e9ce71d12126e2cb5f2030e94a8ce7d9d4a99567a8d5a",
+    "content_sha256": "2fbf7249750e8a69df966be7af0e96950d9ac1a548f55144fc88ada6fb8be982"
+  },
+  "immutable_parents": {
+    "strategy_v1": {
+      "path": "artifacts/research/strategy_specification_v1_manifest.json",
+      "manifest_byte_sha256": "0b88ceb355b187ac6d547e33a5627a349eef5510145bd5f6097014caae5f12e7",
+      "specification_sha256": "385f7ce2ef582da3496b69014cd0e2c193170921cf64bf3ba8befac3ab9eebac"
+    },
+    "runtime_v9": {
+      "path": "artifacts/baselines/production_paper_runtime_v9_manifest.json",
+      "manifest_byte_sha256": "8011857d891ad1c2cafef41a2dc9d5e87089bb2083db244e6c235cb2c47fb261",
+      "content_sha256": "67a9e196113da74f7cf9ad701b0d820655eb6d1918c2619855ab06d21204c9dd"
+    }
+  },
+  "authority": {
+    "paper_endpoint": "https://paper-api.alpaca.markets",
+    "paper_only": true,
+    "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+    "no_trade_fallback": "NO_TRADE",
+    "strategy_parameters_changed": false,
+    "risk_policy_changed": false,
+    "execution_authority_expanded": false,
+    "production_symbol_universe_changed": false,
+    "runtime_git_authority": "NONE",
+    "runtime_source_authority": "NONE",
+    "source_auto_apply": false,
+    "shadow_task_activation": "AFTER_FIVE_SESSION_ETF_PROOF_ONLY"
+  },
+  "evidence_first_roadmap_contract": {
+    "target": "TEN_X_TRUSTWORTHY_EVIDENCE_CAPACITY",
+    "etf_runtime_repair": "SANITIZED_FAIL_CLOSED_TIMESTAMP_BOUNDARY",
+    "separate_ledgers": [
+      "CAUSAL_IEX",
+      "DELAYED_SIP",
+      "PAPER_OPERATIONS",
+      "LIFETIME_GLOBAL_RESEARCH_TRIALS"
+    ],
+    "new_strategy_id": "EOD_LIQUID_CATALYST_SWING_V1",
+    "new_strategy_authority": "SHADOW_ONLY",
+    "minimum_denominator_rows_per_planned_session": 40,
+    "dsr_confidence_minimum": "0.95",
+    "pbo_maximum": "0.20",
+    "feature_ablation_required": true,
+    "five_etf_sessions_required_before_task_activation": true,
+    "research_due": "OFFICIAL_CLOSE_PLUS_20_MINUTES",
+    "delayed_sip_minimum_age_minutes": 15,
+    "paper_fills_are_alpha_labels": false,
+    "broker_construction_changed": false,
+    "order_submission_changed": false,
+    "live_or_risk_authority_added": false
+  },
+  "phase8_stage2_framework_successor_bindings": [
+    {
+      "path": "alpaca_bot/evolution/scheduled.py",
+      "length_bytes": 42430,
+      "sha256": "469324e792d540858f2c50fdc2937ed000524d84669cb6ef2054a18f36e589d2",
+      "prior_length_bytes": 41712,
+      "prior_sha256": "f3c0fd00e25844b82db2981b3050b60e6aa7b106d960335e2841971676e74f6d",
+      "scope": "HUMAN_AUTHORIZED_EVIDENCE_FIRST_FRAMEWORK_SUCCESSOR"
+    }
+  ],
+  "companion_bindings": [
+    {
+      "path": "alpaca_bot/evaluation_bundle.py",
+      "prior_length_bytes": 138919,
+      "prior_sha256": "d089bca034538d9babd9c283c49930236c3df794f293617e2e5d24b440bb8c21",
+      "effective_length_bytes": 141237,
+      "effective_sha256": "e024ae5558855293b8fcd89dcca7cfc346245a36f588e44e73b03c19c8962c27",
+      "scope": "HUMAN_AUTHORIZED_EVIDENCE_FIRST_COMPANION"
+    },
+    {
+      "path": "alpaca_bot/research_worker.py",
+      "prior_length_bytes": 18304,
+      "prior_sha256": "bb26cd437f08978c0f8a2edb266c187615d04c168772a8d72201a5fbe8d2f7db",
+      "effective_length_bytes": 18305,
+      "effective_sha256": "66401673befc1ca1f65d3072c51256645a9b05baf04772750298dc7101623499",
+      "scope": "HUMAN_AUTHORIZED_EVIDENCE_FIRST_COMPANION"
+    }
+  ],
+  "new_source_bindings": [
+    {"path":"alpaca_bot/eod_catalyst_shadow_runner.py","length_bytes":19972,"sha256":"4979eea2fd77dc8f84a95ae7de69c9fb2ddd1c1b8e167553cc2bc9f5042f2fb5","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"alpaca_bot/eod_catalyst_swing.py","length_bytes":29329,"sha256":"618b5b039924a34c339184d3f5e20bc20c19b5ac9934da4be70c2f7451032bc0","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"alpaca_bot/evidence_advancement.py","length_bytes":11747,"sha256":"883e401ba0a74811778faaf654f59a73e7f053d077c2bd1d266471e6302a9112","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"alpaca_bot/evidence_ledgers.py","length_bytes":11224,"sha256":"70e383e30ccef4e33b6d7593a12e49a7546ad631760cde433047b12904dd35e1","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"alpaca_bot/research_statistics.py","length_bytes":9862,"sha256":"d583541b51282b4f0a2634154d41c2ed6301008e5e695c3d40b0af2d6be25cdd","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"alpaca_bot/sec_edgar_evidence.py","length_bytes":2503,"sha256":"748e648c1a2862bed186ca46176e6cee8ef0107fccd546d82938e4cdf1d7eb57","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"alpaca_bot/timestamp_diagnostics.py","length_bytes":3697,"sha256":"1f076d89370d47c53edad6861dccef3f18ed68fa00519798e40dbe0ea1580c89","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"ops/research/eod_catalyst_shadow_task_status.ps1","length_bytes":1544,"sha256":"17d5a26f6fa7570f0495ed2067accdee9a11af85592c075799677636ae81b028","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"ops/research/install_eod_catalyst_shadow_task.ps1","length_bytes":6266,"sha256":"53a881eba40c9405dbc55f3682621265e02ceffc3191c97f8ba03259be406dc0","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"},
+    {"path":"ops/research/run_eod_catalyst_shadow.ps1","length_bytes":2237,"sha256":"7d5dabfdd098999aa9d071297731fc2215eb15123c98a7eae329126ea77b95a0","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_NEW_SOURCE"}
+  ],
+  "frozen_hypothesis": {
+    "path": "artifacts/research/eod_liquid_catalyst_swing_v1_hypothesis_20260813.json",
+    "length_bytes": 2438,
+    "sha256": "99ee491250f580273875448a665273b4d17b820c57b9c80820770e75356cd572",
+    "authority": "FROZEN_SHADOW_HYPOTHESIS_ONLY"
+  },
+  "replacements": [
+    {
+      "parent_manifest":"strategy_v1","binding_group":"source_bindings","path":"alpaca_bot/autonomous_session.py","prior_length_bytes":199869,"prior_sha256":"08481ed22fe91f00b4ebfc1845c5d9874e132ed8c12721bc0d889bd6248d3cd6","effective_length_bytes":201732,"effective_sha256":"c853fec1b900457f95ff774da0ff27b6a6f6a77ebabac5b5477820f8a589a111","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_PAPER_ONLY"
+    },
+    {
+      "parent_manifest":"strategy_v1","binding_group":"test_and_fixture_bindings","path":"tests/test_autonomous_session.py","prior_length_bytes":93009,"prior_sha256":"dc1ca1d0f5ddeabad829ebdc66fba6406ad22b068c41338e3d15153b05b54e02","effective_length_bytes":93442,"effective_sha256":"df9a2817b9c81f50176133590aef0e836e5156b743ccd97114a98d59884c89b0","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_PAPER_ONLY"
+    },
+    {
+      "parent_manifest":"runtime_v9","binding_group":"file_bindings","path":"alpaca_bot/autonomy_runtime.py","prior_length_bytes":428839,"prior_sha256":"6ee4208898d9e6f16052aa593fd44b0760f1918f34a8d8cdf4dac8bf92119361","effective_length_bytes":451638,"effective_sha256":"ec1f77e783df3290cefbedcf9da1f55e0d7ce74ace350e55dc91d0e8aa37edb8","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_PAPER_ONLY"
+    },
+    {
+      "parent_manifest":"runtime_v9","binding_group":"file_bindings","path":"alpaca_bot/production_session_engine.py","prior_length_bytes":12012,"prior_sha256":"a59a4f590467b142977a418e3ddb6155a563e0e6a55ae3212a167ba2d408e3ed","effective_length_bytes":16266,"effective_sha256":"4d3ded40c021e16278d416a312af000a985da5dba11cc9cd07ba850010aabc50","scope":"HUMAN_AUTHORIZED_EVIDENCE_FIRST_PAPER_ONLY"
+    }
+  ],
+  "validated_paper_execution": {
+    "run_id": "pval_20260723T142728Z_60efb81ca65e",
+    "status": "PAPER_EXECUTION_PATH_VALIDATED",
+    "artifact_bundle_sha256": "01b9181ecb5454a4a3d46cd2ba604745bdf25ccb3867446359cd8e702ee2f2ed",
+    "flat": true,
+    "broker_positions": 0,
+    "broker_open_orders": 0,
+    "unresolved_intents": 0,
+    "unowned_objects_modified": 0,
+    "evidence_origin": "INHERITED_FROM_IMMUTABLE_PREDECESSOR_CHAIN"
+  },
+  "verification_scope": {
+    "scope": "SOURCE_BINDING_AND_FULL_OFFLINE_RELEASE_BATTERY",
+    "implementation_tests_authored": true,
+    "orchestrator_verification_required": true,
+    "paper_execution_revalidated": false,
+    "offline_network_free": true
+  },
+  "private_material": {
+    "credential_values_included": false,
+    "private_files_read_or_hashed": false,
+    "raw_provider_payloads_included": false,
+    "excluded_paths": [".env", "x application.txt", "runtime/"]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "scope": "canonical_json_excluding_top_level_integrity",
+    "content_sha256": "0654331ada6097837a5b3e0335c895534de23a2283cf01a646393f5822ed1c86",
+    "content_address": "sha256:0654331ada6097837a5b3e0335c895534de23a2283cf01a646393f5822ed1c86"
+  }
+}

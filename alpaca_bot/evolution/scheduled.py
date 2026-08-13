@@ -48,6 +48,7 @@ from ..adaptive_promotion import (
 )
 from ..brain import BrainStore
 from ..brain_operator import GrammarProposalInbox, load_campaign_search_prior
+from ..research_statistics import advancement_statistics
 
 
 SCHEDULED_EVOLUTION_SCHEMA = "SCHEDULED_OFF_HOURS_EVOLUTION_V1"
@@ -494,7 +495,7 @@ def _receipt(
         and details.get("holdout_access_state")
         in {"COMPLETED", "FAILED_SAFE_RETRY_FORBIDDEN"},
         "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
-        "automatic_promotion": True,
+        "automatic_promotion": False,
         "paper_order_authority": "NONE_CONTROL_PLANE_ONLY",
         "live_money_authority": "STRUCTURALLY_FORBIDDEN",
         "broker_clients_constructed": 0,
@@ -665,7 +666,7 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         return {
             "status": "NOT_OBSERVED",
             "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
-            "automatic_promotion": True,
+            "automatic_promotion": False,
         }
     try:
         unsafe = (
@@ -679,7 +680,7 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         return {
             "status": "INVALID",
             "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
-            "automatic_promotion": True,
+            "automatic_promotion": False,
         }
     try:
         document = json.loads(path.read_text(encoding="ascii"))
@@ -714,7 +715,7 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         and material.get("phase") in _PHASES
         and material.get("adaptive_authority")
         == "SEALED_MACHINE_EVIDENCE_CONFIGURED"
-        and material.get("automatic_promotion") is True
+        and material.get("automatic_promotion") is False
         and material.get("paper_order_authority") == "NONE_CONTROL_PLANE_ONLY"
         and material.get("live_money_authority") == "STRUCTURALLY_FORBIDDEN"
         and material.get("broker_clients_constructed") == 0
@@ -750,7 +751,7 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         return {
             "status": "INVALID",
             "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
-            "automatic_promotion": True,
+            "automatic_promotion": False,
         }
     return {
         "status": material.get("status"),
@@ -769,7 +770,7 @@ def load_scheduled_evolution_status(state_root: Path) -> dict[str, object]:
         "top_candidate_genome_ids": top_candidates,
         "receipt_sha256": claimed,
         "adaptive_authority": "SEALED_MACHINE_EVIDENCE_CONFIGURED",
-        "automatic_promotion": True,
+        "automatic_promotion": False,
     }
 
 
@@ -898,6 +899,12 @@ def run_scheduled_evolution(
             if isinstance(champion, GrammarGenome)
             else "NONE_STAGE_1"
         ),
+        "statistical_advancement_status": "BLOCKED_MISSING_DSR_PBO_ABLATION",
+        "statistical_advancement_reason_codes": [
+            "DSR_UNAVAILABLE",
+            "PBO_UNAVAILABLE",
+            "FEATURE_ABLATION_UNAVAILABLE",
+        ],
     }
     if phase == "weekly":
         week = _week_id(scheduled)
@@ -960,11 +967,18 @@ def run_scheduled_evolution(
                         evidence_sha256=holdout_evaluation_sha256,
                     )
 
+    statistical_advancement = advancement_statistics(
+        returns=None,
+        lifetime_trials=None,
+        strategy_returns=None,
+        ablation_results=None,
+    )
     if (
         phase == "weekly"
         and holdout_state == "COMPLETED"
         and holdout_evaluation_sha256 is not None
         and holdout_ledger_event_sha256 is not None
+        and not statistical_advancement.promotion_blocked
     ):
         try:
             winner_governance = _register_weekly_winner_in_shadow(
@@ -979,6 +993,10 @@ def run_scheduled_evolution(
             winner_governance["winner_shadow_registration"] = (
                 "FAILED_SAFE_NO_PAPER_AUTHORITY"
             )
+    elif phase == "weekly" and holdout_state == "COMPLETED":
+        winner_governance["winner_shadow_registration"] = (
+            "BLOCKED_MISSING_DSR_PBO_ABLATION"
+        )
 
     top_candidate_ids = [
         item.genome_id

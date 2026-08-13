@@ -98,6 +98,7 @@ artifacts/**
 !artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260727_r4.json
 !artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260728_r5.json
 !artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260729_r6.json
+!artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18.json
 !artifacts/coverage_baseline.json
 !artifacts/experiments/
 !artifacts/experiments/initial_registry.json
@@ -119,6 +120,7 @@ artifacts/**
 !artifacts/research/dynamic_watchlist_entitlement_preflight_v10.json
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.json
 !artifacts/research/dynamic_catalyst_watchlist_v10_completion.md
+!artifacts/research/eod_liquid_catalyst_swing_v1_hypothesis_20260813.json
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_manifest-*.json
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-*.json
 !artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260727_r2-1efb8db7c60dd7a921a05748995bf8567a694d4c23b3cf022ea5ad907f43d66d.json

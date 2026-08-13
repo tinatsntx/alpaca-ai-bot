@@ -13,7 +13,6 @@ from urllib.parse import parse_qs, urlsplit
 
 from alpaca_bot.autonomous_session import (
     FROZEN_UNIVERSE,
-    SessionEngineError,
     SessionStatus,
 )
 from alpaca_bot.broker import FakeBroker
@@ -37,7 +36,10 @@ from alpaca_bot.live_bar_gap_normalization import (
     LiveBarGapError,
     normalize_live_closed_bars,
 )
-from alpaca_bot.production_session_engine import ProductionCausalSessionEngine
+from alpaca_bot.production_session_engine import (
+    ProductionCausalSessionEngine,
+    SanitizedTimestampFailure,
+)
 from alpaca_bot.session_market_stream import (
     PersistentIexEventBuffer,
     SessionMarketLineage,
@@ -168,11 +170,7 @@ class ReceiptStampedSource:
             if symbol in self.stale_quote_symbols
             else timedelta(seconds=1)
         )
-        ask = (
-            Decimal("101")
-            if symbol in self.wide_quote_symbols
-            else Decimal("100.01")
-        )
+        ask = Decimal("101") if symbol in self.wide_quote_symbols else Decimal("100.01")
         return MarketQuote(
             event_id=f"{symbol}-quote-{len(self.quote_calls)}",
             symbol=symbol,
@@ -200,14 +198,14 @@ class InclusiveCurrentMinuteTransport:
         url = str(getattr(request, "url"))
         path = urlsplit(url).path
         if not path.endswith("/bars"):
-            raise AssertionError("the no-breakout scan must not request another endpoint")
+            raise AssertionError(
+                "the no-breakout scan must not request another endpoint"
+            )
         query = parse_qs(urlsplit(url).query)
         requested_start = datetime.fromisoformat(
             query["start"][0].replace("Z", "+00:00")
         )
-        requested_end = datetime.fromisoformat(
-            query["end"][0].replace("Z", "+00:00")
-        )
+        requested_end = datetime.fromisoformat(query["end"][0].replace("Z", "+00:00"))
         self.requests.append(request)
         self.requested_ends.append(requested_end)
         self.clock.advance(timedelta(milliseconds=1))
@@ -242,7 +240,16 @@ class CapturingEvidence:
     def append(self, kind: str, payload: object) -> str:
         assert isinstance(payload, dict)
         self.rows.append((kind, payload))
-        return f"evidence-{len(self.rows)}"
+        return f"{len(self.rows):064x}"
+
+
+class CapturingCausalLedger:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, object]] = []
+
+    def append(self, **kwargs: object) -> SimpleNamespace:
+        self.rows.append(dict(kwargs))
+        return SimpleNamespace(record_sha256=f"{10_000 + len(self.rows):064x}")
 
 
 class CapturingRecord(SimpleNamespace):
@@ -314,9 +321,7 @@ class ExpiringCandidateSessionData(FakeSessionData):
         if count > 1 and symbol in self.expire_after_admission:
             anchor = self.breakouts[symbol]
             assert anchor is not None
-            self.clock.value = SESSION.open_utc + timedelta(
-                minutes=anchor + 1 + 5
-            )
+            self.clock.value = SESSION.open_utc + timedelta(minutes=anchor + 1 + 5)
         return super().latest_quote(symbol, deadline_at_utc=deadline_at_utc)
 
 
@@ -331,6 +336,7 @@ def make_engine(
     evidence: CapturingEvidence,
 ) -> ProductionCausalSessionEngine:
     engine = object.__new__(ProductionCausalSessionEngine)
+    engine._causal_evidence_ledger = CapturingCausalLedger()
     engine._now = clock
     engine.data_source = source
     engine.evidence = evidence
@@ -427,7 +433,9 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual(312, rows[0]["observed_imputed_fraction_bps"])
         self.assertEqual(1, len(rows[0]["imputed_event_ids"]))
 
-    def test_rest_receipt_time_is_used_for_immediate_candidate_lock_handoff(self) -> None:
+    def test_rest_receipt_time_is_used_for_immediate_candidate_lock_handoff(
+        self,
+    ) -> None:
         requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
         clock = MutableClock(requested_at)
         source = ReceiptStampedSource(clock)
@@ -452,10 +460,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             )
         )
         self.assertTrue(
-            all(
-                row[1]["observed_at_utc"] == decision_at
-                for row in evidence.rows[:4]
-            )
+            all(row[1]["observed_at_utc"] == decision_at for row in evidence.rows[:4])
         )
 
         self.assertEqual(4, len(source.calls))
@@ -481,18 +486,14 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
 
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            calendar_source = FakeSessionData(
-                MutableClock(SESSION.open_utc)
-            )
+            calendar_source = FakeSessionData(MutableClock(SESSION.open_utc))
             official_calendar = calendar_source.calendar(
                 SESSION_DATE,
                 SESSION_DATE,
                 deadline_at_utc=SESSION.open_utc + timedelta(seconds=20),
             )
             official_session = official_calendar.require_session(SESSION_DATE)
-            requested_at = official_session.open_utc + timedelta(
-                minutes=32, seconds=2
-            )
+            requested_at = official_session.open_utc + timedelta(minutes=32, seconds=2)
             clock = MutableClock(requested_at)
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
@@ -612,9 +613,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     def test_expired_symbol_releases_and_successor_can_trade(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=35, seconds=58)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=35, seconds=58))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = ExpiringCandidateSessionData(clock)
@@ -661,13 +660,11 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 evidence_root = root / "autonomy" / "session_evidence"
                 lock_documents = [
                     (path.stem, json.loads(path.read_text(encoding="utf-8")))
-                    for path in evidence_root.joinpath(
-                        "candidate_causal_lock"
-                    ).rglob("*.json")
+                    for path in evidence_root.joinpath("candidate_causal_lock").rglob(
+                        "*.json"
+                    )
                 ]
-                lock_documents.sort(
-                    key=lambda item: item[1]["payload"]["lock_ordinal"]
-                )
+                lock_documents.sort(key=lambda item: item[1]["payload"]["lock_ordinal"])
                 self.assertEqual(2, len(lock_documents))
                 first_lock_sha256, first_lock = lock_documents[0]
                 second_lock_sha256, second_lock = lock_documents[1]
@@ -677,9 +674,9 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 self.assertTrue(second_lock["payload"]["admitting_quote_event_id"])
 
                 release_path = next(
-                    evidence_root.joinpath(
-                        "candidate_data_expiry_release"
-                    ).rglob("*.json")
+                    evidence_root.joinpath("candidate_data_expiry_release").rglob(
+                        "*.json"
+                    )
                 )
                 release = json.loads(release_path.read_text(encoding="utf-8"))
                 self.assertEqual(
@@ -703,28 +700,23 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     record.last_candidate_release_sha256,
                 )
                 relock_scan_path = next(
-                    evidence_root.joinpath("candidate_successor_scan").rglob(
-                        "*.json"
-                    )
+                    evidence_root.joinpath("candidate_successor_scan").rglob("*.json")
                 )
-                relock_scan = json.loads(
-                    relock_scan_path.read_text(encoding="utf-8")
-                )
+                relock_scan = json.loads(relock_scan_path.read_text(encoding="utf-8"))
                 self.assertEqual(
                     release_path.stem,
                     relock_scan["payload"]["release_evidence_sha256"],
                 )
-                self.assertEqual(
-                    ["IWM"], relock_scan["payload"]["excluded_symbols"]
-                )
+                self.assertEqual(["IWM"], relock_scan["payload"]["excluded_symbols"])
                 assert result.receipt_sha256 is not None
-                receipt_path = evidence_root / "session_receipt" / (
-                    result.receipt_sha256[:2]
-                ) / f"{result.receipt_sha256}.json"
-                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                self.assertEqual(
-                    ["IWM", "SPY"], receipt["payload"]["locked_symbols"]
+                receipt_path = (
+                    evidence_root
+                    / "session_receipt"
+                    / (result.receipt_sha256[:2])
+                    / f"{result.receipt_sha256}.json"
                 )
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                self.assertEqual(["IWM", "SPY"], receipt["payload"]["locked_symbols"])
                 self.assertEqual(2, receipt["payload"]["candidate_lock_count"])
                 self.assertEqual(["IWM"], receipt["payload"]["exhausted_symbols"])
                 self.assertEqual(2, receipt["payload"]["symbols_remaining"])
@@ -742,9 +734,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     def test_price_timed_expiry_exhausts_only_symbol_without_retry(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=35, seconds=58)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=35, seconds=58))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = ExpiringCandidateSessionData(clock)
@@ -791,9 +781,9 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 self.assertEqual(
                     [],
                     list(
-                        evidence_root.joinpath(
-                            "candidate_data_expiry_release"
-                        ).rglob("*.json")
+                        evidence_root.joinpath("candidate_data_expiry_release").rglob(
+                            "*.json"
+                        )
                     ),
                 )
                 expiry_path = next(
@@ -809,9 +799,9 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 self.assertEqual(
                     [],
                     list(
-                        evidence_root.joinpath(
-                            "candidate_infrastructure_retry"
-                        ).rglob("*.json")
+                        evidence_root.joinpath("candidate_infrastructure_retry").rglob(
+                            "*.json"
+                        )
                     ),
                 )
             finally:
@@ -820,9 +810,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     def test_two_expiries_continue_to_third_symbol_which_can_trade(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=35, seconds=58)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=35, seconds=58))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = ExpiringCandidateSessionData(clock)
@@ -870,9 +858,9 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                     3,
                     len(
                         list(
-                            evidence_root.joinpath(
-                                "candidate_causal_lock"
-                            ).rglob("*.json")
+                            evidence_root.joinpath("candidate_causal_lock").rglob(
+                                "*.json"
+                            )
                         )
                     ),
                 )
@@ -900,9 +888,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     def test_session_terminalizes_only_after_all_four_symbols_exhaust(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=35, seconds=58)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=35, seconds=58))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = ExpiringCandidateSessionData(clock)
@@ -937,9 +923,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 record = engine.sessions.get(SESSION_DATE)
                 self.assertIsNotNone(record)
                 assert record is not None
-                self.assertEqual(
-                    ("IWM", "SPY", "QQQ", "DIA"), record.exhausted_symbols
-                )
+                self.assertEqual(("IWM", "SPY", "QQQ", "DIA"), record.exhausted_symbols)
                 self.assertEqual((), record.remaining_symbols)
                 self.assertEqual([], broker.submission_history)
                 evidence_root = root / "autonomy" / "session_evidence"
@@ -1012,13 +996,19 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         source.regress_on_last_read = True
         engine = make_engine(clock, source, CapturingEvidence())
 
-        with self.assertRaisesRegex(SessionEngineError, "clock regressed"):
+        with self.assertRaises(SanitizedTimestampFailure) as captured:
             engine._scan_universe(
                 session=SESSION,
                 strategy=make_strategy(),
                 run_id="regressing-clock-run",
                 now=requested_at,
             )
+        self.assertEqual("DECISION_CLOCK", captured.exception.stage_code.value)
+        self.assertEqual(
+            "CLOCK_REGRESSED_DURING_READ",
+            captured.exception.relation_code.value,
+        )
+        self.assertFalse(captured.exception.to_evidence()["exception_message_recorded"])
 
     def test_bar_unavailable_at_post_read_clock_fails_closed(self) -> None:
         requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
@@ -1027,13 +1017,18 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         source.future_availability = True
         engine = make_engine(clock, source, CapturingEvidence())
 
-        with self.assertRaisesRegex(SessionEngineError, "data unavailable"):
+        with self.assertRaises(SanitizedTimestampFailure) as captured:
             engine._scan_universe(
                 session=SESSION,
                 strategy=make_strategy(),
                 run_id="future-availability-run",
                 now=requested_at,
             )
+        self.assertEqual("BAR_AVAILABILITY", captured.exception.stage_code.value)
+        self.assertEqual(
+            "BAR_AVAILABLE_AFTER_DECISION",
+            captured.exception.relation_code.value,
+        )
 
     def test_one_symbol_bar_gap_is_explicit_no_trade_not_universe_failure(
         self,
@@ -1057,11 +1052,19 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual("bar_gap_no_trade", selections["DIA"].reason_code)
         self.assertEqual("SPY", engine.sessions.lock_calls[0]["symbol"])
         self.assertEqual(6, len(hashes))
+        causal = engine._causal_evidence_ledger.rows
+        self.assertEqual(4, len(causal))
+        self.assertTrue(
+            all(row["material"]["feed"] == "iex" for row in causal)
+        )
+        self.assertTrue(
+            all(row["material"]["causal_at_decision"] is True for row in causal)
+        )
         gap_rows = [row for row in evidence.rows if row[0] == "symbol_data_no_trade"]
         self.assertEqual(1, len(gap_rows))
         self.assertEqual("DIA", gap_rows[0][1]["symbol"])
         self.assertEqual("bar_gap_no_trade", gap_rows[0][1]["reason_code"])
-        self.assertEqual("evidence-4", gap_rows[0][1]["bar_batch_sha256"])
+        self.assertEqual(f"{4:064x}", gap_rows[0][1]["bar_batch_sha256"])
 
     def test_gapped_tie_break_winner_cannot_hide_clean_candidate(self) -> None:
         requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
@@ -1146,9 +1149,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual("QQQ", engine.sessions.lock_calls[0]["symbol"])
         self.assertEqual(5, len(hashes))
         retry_rows = [
-            payload
-            for kind, payload in evidence.rows
-            if kind == "symbol_data_no_trade"
+            payload for kind, payload in evidence.rows if kind == "symbol_data_no_trade"
         ]
         self.assertEqual(1, len(retry_rows))
         self.assertEqual("SPY", retry_rows[0]["symbol"])
@@ -1167,12 +1168,8 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     ) -> None:
         failures = (
             MarketDataUnavailableError("Alpaca read deadline already expired"),
-            MarketDataUnavailableError(
-                "Alpaca read failed at stock_bars (HTTP 429)"
-            ),
-            MarketDataUnavailableError(
-                "Alpaca read failed at stock_bars (HTTP 503)"
-            ),
+            MarketDataUnavailableError("Alpaca read failed at stock_bars (HTTP 429)"),
+            MarketDataUnavailableError("Alpaca read failed at stock_bars (HTTP 503)"),
             TimeoutError("socket detail"),
             ConnectionError("network detail"),
         )
@@ -1205,8 +1202,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         clock = MutableClock(requested_at)
         source = ReceiptStampedSource(clock)
         source.failures = {
-            symbol: MarketDataUnavailableError("deadline")
-            for symbol in FROZEN_UNIVERSE
+            symbol: MarketDataUnavailableError("deadline") for symbol in FROZEN_UNIVERSE
         }
         evidence = CapturingEvidence()
         engine = make_engine(clock, source, evidence)
@@ -1246,12 +1242,26 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 source.failures["SPY"] = failure
                 engine = make_engine(clock, source, CapturingEvidence())
 
-                with self.assertRaises(type(failure)):
+                expected = (
+                    SanitizedTimestampFailure
+                    if isinstance(failure, TimestampIntegrityError)
+                    else type(failure)
+                )
+                with self.assertRaises(expected) as captured:
                     engine._scan_universe(
                         session=SESSION,
                         strategy=make_strategy(),
                         run_id="causal-production-run",
                         now=requested_at,
+                    )
+
+                if isinstance(failure, TimestampIntegrityError):
+                    self.assertEqual(
+                        "PROVIDER_BINDING", captured.exception.stage_code.value
+                    )
+                    self.assertEqual(
+                        "INVALID_OR_UNORDERED_PROVIDER_TIMESTAMP",
+                        captured.exception.relation_code.value,
                     )
 
                 self.assertEqual(["SPY"], [symbol for symbol, _at in source.calls])
@@ -1262,9 +1272,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     ) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=32, seconds=2)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=32, seconds=2))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = AdvancingSessionData(clock)
@@ -1353,9 +1361,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     ) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=32, seconds=2)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=32, seconds=2))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = AdvancingSessionData(clock)
@@ -1363,9 +1369,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             risk = FakeRiskSnapshotSource(clock, broker)
 
             def failing_factory(**_kwargs: object) -> object:
-                raise RuntimeError(
-                    "private-construction-detail-must-not-be-recorded"
-                )
+                raise RuntimeError("private-construction-detail-must-not-be-recorded")
 
             engine = ProductionCausalSessionEngine(
                 state_root=root,
@@ -1418,10 +1422,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             )
             failure_paths = list(
                 (
-                    root
-                    / "autonomy"
-                    / "session_evidence"
-                    / "session_engine_failure"
+                    root / "autonomy" / "session_evidence" / "session_engine_failure"
                 ).rglob("*.json")
             )
             self.assertEqual(1, len(failure_paths))
@@ -1448,9 +1449,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
     ) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            clock = MutableClock(
-                SESSION.open_utc + timedelta(minutes=32, seconds=2)
-            )
+            clock = MutableClock(SESSION.open_utc + timedelta(minutes=32, seconds=2))
             controller = ready_controller(root / "autonomy.sqlite3", clock)
             broker = FakeBroker(account_id=ACCOUNT_ID, clock=clock)
             data = AdvancingSessionData(clock)
@@ -1500,10 +1499,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
             self.assertEqual(SessionStatus.RECOVERY_DUE, result.status)
             failure_path = next(
                 (
-                    root
-                    / "autonomy"
-                    / "session_evidence"
-                    / "session_engine_failure"
+                    root / "autonomy" / "session_evidence" / "session_engine_failure"
                 ).rglob("*.json")
             )
             failure_text = failure_path.read_text(encoding="utf-8")

@@ -18,9 +18,9 @@ from .bar_gap_policy import BAR_GAP_FILL_CONTRACT
 from .autonomous_session import (
     FROZEN_UNIVERSE,
     ScheduledPaperSessionEngine,
-    SessionEngineError,
 )
-from .data import DataGapError, require_feed, require_utc
+from .data import DataGapError, TimestampIntegrityError, require_feed, require_utc
+from .evidence_ledgers import EvidenceLedgerKind, ImmutableEvidenceLedger
 from .live_bar_gap_normalization import (
     LiveBarGapError,
     summarize_live_bar_batch,
@@ -28,6 +28,11 @@ from .live_bar_gap_normalization import (
 from .market_calendar import MarketSession
 from .market_data_adapter import MarketDataUnavailableError
 from .strategy import OpeningRangeMomentumStrategy, QualifyingSignalSelection
+from .timestamp_diagnostics import (
+    SanitizedTimestampFailure,
+    TimestampFailureStage,
+    TimestampRelation,
+)
 
 
 _SAFE_EXCEPTION_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -54,6 +59,45 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
 
     _quote_completability_lock_in_scan = True
 
+    def _append_causal_decision_ledger(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        symbol: str,
+        decision_at: datetime,
+        latest_available_at: datetime,
+        selection: QualifyingSignalSelection,
+        source_evidence_sha256: str,
+    ) -> str:
+        ledger = getattr(self, "_causal_evidence_ledger", None)
+        if ledger is None:
+            ledger = ImmutableEvidenceLedger(
+                self.state_root, EvidenceLedgerKind.CAUSAL_IEX
+            )
+            self._causal_evidence_ledger = ledger
+        return ledger.append(
+            record_type="etf_symbol_decision",
+            recorded_at_utc=decision_at,
+            material={
+                "feed": "iex",
+                "decision_at_utc": decision_at.isoformat().replace("+00:00", "Z"),
+                "latest_available_at_utc": latest_available_at.isoformat().replace(
+                    "+00:00", "Z"
+                ),
+                "causal_at_decision": True,
+                "run_id": run_id,
+                "session_date": session.session_date.isoformat(),
+                "symbol": symbol,
+                "selection_reason_code": selection.reason_code,
+                "signal_event_id": (
+                    None if selection.signal is None else selection.signal.event_id
+                ),
+                "source_evidence_sha256": source_evidence_sha256,
+            },
+            lineage_sha256s=(source_evidence_sha256,),
+        ).record_sha256
+
     def _scan_universe(
         self,
         *,
@@ -62,7 +106,16 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         run_id: str,
         now: datetime,
     ) -> tuple[dict[str, QualifyingSignalSelection], tuple[str, ...]]:
-        requested_at = require_utc(now, "universe scan request clock")
+        try:
+            requested_at = require_utc(now, "universe scan request clock")
+        except (TypeError, ValueError) as error:
+            raise SanitizedTimestampFailure(
+                TimestampFailureStage.REQUEST_CLOCK,
+                TimestampRelation.REQUEST_CLOCK_INVALID,
+                None,
+                None,
+                None,
+            ) from error
         batches = {}
         availability_failures: dict[str, BaseException] = {}
         gap_failures: dict[str, DataGapError] = {}
@@ -76,13 +129,27 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                 )
             except DataGapError as error:
                 gap_failures[symbol] = error
+            except TimestampIntegrityError as error:
+                raise SanitizedTimestampFailure(
+                    TimestampFailureStage.PROVIDER_BINDING,
+                    TimestampRelation.INVALID_OR_UNORDERED_PROVIDER_TIMESTAMP,
+                    symbol,
+                    requested_at,
+                    None,
+                ) from error
             except Exception as error:
                 if not _is_retryable_market_data_availability_failure(error):
                     raise
                 availability_failures[symbol] = error
         decision_at = self._clock()
         if decision_at < requested_at:
-            raise SessionEngineError("session engine clock regressed during market read")
+            raise SanitizedTimestampFailure(
+                TimestampFailureStage.DECISION_CLOCK,
+                TimestampRelation.CLOCK_REGRESSED_DURING_READ,
+                None,
+                requested_at,
+                decision_at,
+            )
 
         selections: dict[str, QualifyingSignalSelection] = {}
         hashes: list[str] = []
@@ -91,13 +158,10 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
             gap_failure = gap_failures.get(symbol)
             if gap_failure is not None:
                 live_gap = (
-                    gap_failure
-                    if isinstance(gap_failure, LiveBarGapError)
-                    else None
+                    gap_failure if isinstance(gap_failure, LiveBarGapError) else None
                 )
                 reason_code = "bar_gap_no_trade"
-                hashes.append(
-                    self.evidence.append(
+                source_evidence_sha256 = self.evidence.append(
                         "symbol_data_no_trade",
                         {
                             "run_id": run_id,
@@ -110,23 +174,17 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                             "bar_gap_fill_contract": BAR_GAP_FILL_CONTRACT,
                             "counts_available": live_gap is not None,
                             "observed_bar_count": (
-                                0
-                                if live_gap is None
-                                else live_gap.observed_bar_count
+                                0 if live_gap is None else live_gap.observed_bar_count
                             ),
                             "imputed_bar_count": 0,
                             "missing_bar_count": (
                                 0 if live_gap is None else live_gap.missing_bar_count
                             ),
                             "normalized_bar_count": (
-                                0
-                                if live_gap is None
-                                else live_gap.observed_bar_count
+                                0 if live_gap is None else live_gap.observed_bar_count
                             ),
                             "expected_bar_count": (
-                                0
-                                if live_gap is None
-                                else live_gap.expected_bar_count
+                                0 if live_gap is None else live_gap.expected_bar_count
                             ),
                             "maximum_consecutive_missing_bars": (
                                 0
@@ -134,17 +192,13 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                                 else live_gap.maximum_consecutive_missing_bars
                             ),
                             "missing_fraction_bps": (
-                                0
-                                if live_gap is None
-                                else live_gap.missing_fraction_bps
+                                0 if live_gap is None else live_gap.missing_fraction_bps
                             ),
-                            "exception_class": _sanitized_exception_class(
-                                gap_failure
-                            ),
+                            "exception_class": _sanitized_exception_class(gap_failure),
                             "exception_message_recorded": False,
                         },
                     )
-                )
+                hashes.append(source_evidence_sha256)
                 selections[symbol] = QualifyingSignalSelection(
                     signal=None,
                     frozen_features=(),
@@ -155,12 +209,20 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     session=session,
                     evaluated_at_utc=decision_at,
                 )
+                self._append_causal_decision_ledger(
+                    run_id=run_id,
+                    session=session,
+                    symbol=symbol,
+                    decision_at=decision_at,
+                    latest_available_at=requested_at,
+                    selection=selections[symbol],
+                    source_evidence_sha256=source_evidence_sha256,
+                )
                 continue
             availability_failure = availability_failures.get(symbol)
             if availability_failure is not None:
                 reason_code = "market_data_availability_retry_no_trade"
-                hashes.append(
-                    self.evidence.append(
+                source_evidence_sha256 = self.evidence.append(
                         "symbol_data_no_trade",
                         {
                             "run_id": run_id,
@@ -177,7 +239,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                             "exception_message_recorded": False,
                         },
                     )
-                )
+                hashes.append(source_evidence_sha256)
                 selections[symbol] = QualifyingSignalSelection(
                     signal=None,
                     frozen_features=(),
@@ -188,12 +250,27 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     session=session,
                     evaluated_at_utc=decision_at,
                 )
+                self._append_causal_decision_ledger(
+                    run_id=run_id,
+                    session=session,
+                    symbol=symbol,
+                    decision_at=decision_at,
+                    latest_available_at=requested_at,
+                    selection=selections[symbol],
+                    source_evidence_sha256=source_evidence_sha256,
+                )
                 continue
             bars = batches[symbol]
             bar_evidence = summarize_live_bar_batch(bars)
             if any(bar.available_at > decision_at for bar in bars):
-                raise SessionEngineError(
-                    "universe scan contains data unavailable at the decision clock"
+                raise SanitizedTimestampFailure(
+                    TimestampFailureStage.BAR_AVAILABILITY,
+                    TimestampRelation.BAR_AVAILABLE_AFTER_DECISION,
+                    symbol,
+                    requested_at,
+                    decision_at,
+                    max(bar.end_at for bar in bars),
+                    max(bar.available_at for bar in bars),
                 )
             bar_batch_sha256 = self.evidence.append(
                 "bar_batch",
@@ -225,6 +302,16 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     bars=bars,
                     as_of_utc=decision_at,
                 )
+            except TimestampIntegrityError as error:
+                raise SanitizedTimestampFailure(
+                    TimestampFailureStage.STRATEGY_EVALUATION,
+                    TimestampRelation.EVALUATION_CLOCK_REJECTED_CLOSED_BAR,
+                    symbol,
+                    requested_at,
+                    decision_at,
+                    max((bar.end_at for bar in bars), default=None),
+                    max((bar.available_at for bar in bars), default=None),
+                ) from error
             except DataGapError:
                 opening_end = session.open_utc + strategy.config.opening_range
                 opening_bars = tuple(
@@ -269,6 +356,17 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     session=session,
                     evaluated_at_utc=decision_at,
                 )
+            self._append_causal_decision_ledger(
+                run_id=run_id,
+                session=session,
+                symbol=symbol,
+                decision_at=decision_at,
+                latest_available_at=max(
+                    (bar.available_at for bar in bars), default=requested_at
+                ),
+                selection=selections[symbol],
+                source_evidence_sha256=bar_batch_sha256,
+            )
 
         hashes.extend(
             self._lock_quote_completable_candidate(
@@ -281,4 +379,4 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         return selections, tuple(hashes)
 
 
-__all__ = ["ProductionCausalSessionEngine"]
+__all__ = ["ProductionCausalSessionEngine", "SanitizedTimestampFailure"]

@@ -66,6 +66,7 @@ from .domain import (
     TradeCandidate,
     require_utc,
 )
+from .evidence_ledgers import EvidenceLedgerKind, ImmutableEvidenceLedger
 from .market_calendar import (
     NEW_YORK,
     CalendarError,
@@ -581,10 +582,7 @@ class SessionRecord:
             not locked_symbols or locked_symbols[-1] != self.selected_symbol
         ):
             raise ValueError("selected symbol differs from locked-symbol history")
-        if (
-            self.last_candidate_release_sha256 is not None
-            and not locked_symbols
-        ):
+        if self.last_candidate_release_sha256 is not None and not locked_symbols:
             raise ValueError("candidate release evidence requires a prior lock")
         if not _SHA256.fullmatch(self.calendar_sha256):
             raise ValueError("calendar hash is invalid")
@@ -2963,7 +2961,9 @@ class ScheduledPaperSessionEngine:
                         proof = None
                         continue
                     if risk_snapshot_value is None:
-                        raise SessionEngineError("risk snapshot source returned no snapshot")
+                        raise SessionEngineError(
+                            "risk snapshot source returned no snapshot"
+                        )
                     risk_snapshot = cast(RiskBudgetSnapshot, risk_snapshot_value)
                     risk_decision_at = max(
                         self._clock(),
@@ -3382,6 +3382,19 @@ class ScheduledPaperSessionEngine:
                 self._sleep(self.poll_interval.total_seconds())
         except Exception as error:
             exception_class = self._sanitized_exception_class(error)
+            sanitized_timestamp_evidence: dict[str, object] = {}
+            to_evidence = getattr(error, "to_evidence", None)
+            if callable(to_evidence):
+                try:
+                    candidate_evidence = to_evidence()
+                except Exception:
+                    candidate_evidence = None
+                if (
+                    isinstance(candidate_evidence, dict)
+                    and candidate_evidence.get("exception_message_recorded") is False
+                    and candidate_evidence.get("raw_provider_payload_recorded") is False
+                ):
+                    sanitized_timestamp_evidence = candidate_evidence
             failure_step = failing_step or (
                 "SESSION_LOOP"
                 if stack is not None
@@ -3413,6 +3426,10 @@ class ScheduledPaperSessionEngine:
                                 else "NOT_STARTED"
                             ),
                             "broker_mutations": broker_mutations,
+                            "timestamp_diagnostics_available": bool(
+                                sanitized_timestamp_evidence
+                            ),
+                            "timestamp_diagnostics": sanitized_timestamp_evidence,
                         },
                     )
                 )
@@ -3859,14 +3876,14 @@ class ScheduledPaperSessionEngine:
                 "ALL_SYMBOLS_EXHAUSTED_NO_TRADE",
             )
         receipt_reasons = (
-            "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
-            cause,
-            f"EXPIRED_SYMBOL_{released_symbol}",
-            f"SYMBOLS_REMAINING_{len(released.remaining_symbols)}",
-        ) + (
-            (failing_step,) if failing_step is not None else ()
-        ) + (
-            (exception_class,) if exception_class is not None else ()
+            (
+                "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                cause,
+                f"EXPIRED_SYMBOL_{released_symbol}",
+                f"SYMBOLS_REMAINING_{len(released.remaining_symbols)}",
+            )
+            + ((failing_step,) if failing_step is not None else ())
+            + ((exception_class,) if exception_class is not None else ())
         )
         self._receipt_result(
             released,
@@ -4583,9 +4600,7 @@ class ScheduledPaperSessionEngine:
             "symbols_remaining": len(record.remaining_symbols),
             "maximum_symbol_locks": MAX_SESSION_SYMBOL_LOCKS,
             "last_candidate_lock_sha256": record.last_candidate_lock_sha256,
-            "last_candidate_release_sha256": (
-                record.last_candidate_release_sha256
-            ),
+            "last_candidate_release_sha256": (record.last_candidate_release_sha256),
             "status": status.value,
             "reason_codes": reasons,
             "broker_mutations": broker_mutations,
@@ -4628,6 +4643,26 @@ class ScheduledPaperSessionEngine:
             "recorded_at_utc": now,
         }
         receipt_hash = self.evidence.append_receipt(receipt)
+        ImmutableEvidenceLedger(
+            self.state_root, EvidenceLedgerKind.PAPER_OPERATIONS
+        ).append(
+            record_type="paper_session_receipt",
+            recorded_at_utc=now,
+            material={
+                "paper_only": True,
+                "alpha_label": False,
+                "operation_class": "SESSION_TERMINAL_OR_PROGRESS_RECEIPT",
+                "run_id": record.run_id,
+                "session_date": record.session_date,
+                "status": status.value,
+                "reason_codes": list(dict.fromkeys(reasons)),
+                "broker_mutations": broker_mutations,
+                "reconciliation_and_owner_scoped_exit_only": True,
+                "paper_fills_are_alpha_evidence": False,
+                "session_receipt_sha256": receipt_hash,
+            },
+            lineage_sha256s=(receipt_hash,),
+        )
         record = self.sessions.update(
             record,
             state=record.state,
