@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import unittest
 
+import alpaca_bot.autonomous_session as autonomous_session
 from alpaca_bot.autonomous_session import (
     BoundedPaperTradeUpdatePoller,
     TradeUpdateObservation,
@@ -52,6 +53,21 @@ class EvidenceFirstCoverageTests(unittest.TestCase):
             BoundedPaperTradeUpdatePoller(object(), ttl_seconds=True)
         with self.assertRaisesRegex(TypeError, "observer"):
             BoundedPaperTradeUpdatePoller(object())
+
+    def test_prior_session_recovery_reconstructs_only_registered_versions(self) -> None:
+        config = autonomous_session._prior_session_recovery_strategy_config(
+            autonomous_session.REGISTERED_V1R2_STRATEGY_VERSION
+        )
+        self.assertEqual(
+            autonomous_session.REGISTERED_V1R2_STRATEGY_VERSION,
+            config.strategy_version,
+        )
+        with self.assertRaisesRegex(
+            autonomous_session.SessionEngineError, "not registered"
+        ):
+            autonomous_session._prior_session_recovery_strategy_config(
+                "UNREGISTERED_VERSION"
+            )
 
 
 if __name__ == "__main__":
