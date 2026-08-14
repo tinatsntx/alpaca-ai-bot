@@ -20,6 +20,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -56,6 +58,11 @@ EXIT_BLOCKED = 3
 MAX_ENV_BYTES = 64 * 1024
 _ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SCHEDULER_SNAPSHOT_DATABASE_MAX_BYTES = 64 * 1024 * 1024
+_SCHEDULER_SNAPSHOT_WAL_MAX_BYTES = 64 * 1024 * 1024
+_SCHEDULER_SNAPSHOT_TOTAL_MAX_BYTES = 128 * 1024 * 1024
+_SCHEDULER_SNAPSHOT_MAX_ATTEMPTS = 3
+_SCHEDULER_SNAPSHOT_COPY_CHUNK_BYTES = 1024 * 1024
 OWNER_RECOVERY_CONFIRMATION = "PAPER_EXECUTION_OWNER_RECOVERY_ONLY"
 PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260723T142728Z_60efb81ca65e"
 PRESERVED_PAPER_VALIDATION_BASELINE_ID = (
@@ -633,6 +640,246 @@ def _require_rotated_credentials(env_path: Path) -> tuple[str, str]:
     return api_key, secret_key
 
 
+def _scheduler_source_is_regular(path: Path, metadata: os.stat_result) -> bool:
+    attributes = int(getattr(metadata, "st_file_attributes", 0))
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    return bool(
+        stat.S_ISREG(metadata.st_mode)
+        and not path.is_symlink()
+        and not attributes & reparse_flag
+    )
+
+
+def _bounded_scheduler_fingerprint(
+    path: Path, *, maximum_bytes: int
+) -> tuple[int, int, int, int, str]:
+    metadata = path.lstat()
+    if (
+        not _scheduler_source_is_regular(path, metadata)
+        or metadata.st_size < 0
+        or metadata.st_size > maximum_bytes
+    ):
+        raise OSError("scheduler snapshot source is invalid or exceeds its bound")
+    digest = hashlib.sha256()
+    observed = 0
+    with path.open("rb") as source:
+        opened = os.fstat(source.fileno())
+        if (
+            opened.st_dev != metadata.st_dev
+            or opened.st_ino != metadata.st_ino
+            or opened.st_size != metadata.st_size
+        ):
+            raise OSError("scheduler snapshot source identity changed")
+        while True:
+            chunk = source.read(_SCHEDULER_SNAPSHOT_COPY_CHUNK_BYTES)
+            if not chunk:
+                break
+            observed += len(chunk)
+            if observed > maximum_bytes:
+                raise OSError("scheduler snapshot source exceeded its bound")
+            digest.update(chunk)
+    after = path.lstat()
+    identity = (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+    )
+    if (
+        observed != metadata.st_size
+        or not _scheduler_source_is_regular(path, after)
+        or identity
+        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    ):
+        raise OSError("scheduler snapshot source changed while hashing")
+    return (*identity, digest.hexdigest())
+
+
+def _copy_bounded_scheduler_source(
+    source_path: Path,
+    target_path: Path,
+    *,
+    maximum_bytes: int,
+) -> str:
+    metadata = source_path.lstat()
+    if (
+        not _scheduler_source_is_regular(source_path, metadata)
+        or metadata.st_size < 0
+        or metadata.st_size > maximum_bytes
+    ):
+        raise OSError("scheduler snapshot source is invalid or exceeds its bound")
+    digest = hashlib.sha256()
+    observed = 0
+    with source_path.open("rb") as source, target_path.open("xb") as target:
+        opened = os.fstat(source.fileno())
+        if (
+            opened.st_dev != metadata.st_dev
+            or opened.st_ino != metadata.st_ino
+            or opened.st_size != metadata.st_size
+        ):
+            raise OSError("scheduler snapshot source identity changed")
+        while True:
+            chunk = source.read(_SCHEDULER_SNAPSHOT_COPY_CHUNK_BYTES)
+            if not chunk:
+                break
+            observed += len(chunk)
+            if observed > maximum_bytes:
+                raise OSError("scheduler snapshot source exceeded its bound")
+            target.write(chunk)
+            digest.update(chunk)
+    if observed != metadata.st_size:
+        raise OSError("scheduler snapshot copy is incomplete")
+    return digest.hexdigest()
+
+
+def _scheduler_source_set(
+    database: Path,
+) -> tuple[tuple[Path, int], ...]:
+    sources: list[tuple[Path, int]] = [
+        (database, _SCHEDULER_SNAPSHOT_DATABASE_MAX_BYTES)
+    ]
+    wal = Path(f"{database}-wal")
+    try:
+        wal.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        sources.append((wal, _SCHEDULER_SNAPSHOT_WAL_MAX_BYTES))
+    return tuple(sources)
+
+
+def _query_scheduler_snapshot(database: Path) -> Mapping[str, object]:
+    connection = sqlite3.connect(
+        f"{database.as_uri()}?mode=ro",
+        uri=True,
+        timeout=1.0,
+        isolation_level=None,
+    )
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        journal_mode = connection.execute("PRAGMA journal_mode").fetchone()
+        if journal_mode is None or str(journal_mode[0]).lower() != "wal":
+            raise sqlite3.DatabaseError("scheduler snapshot is not WAL-backed")
+        integrity = connection.execute("PRAGMA quick_check").fetchone()
+        if integrity is None or str(integrity[0]).lower() != "ok":
+            raise sqlite3.DatabaseError("scheduler integrity check failed")
+        rows = connection.execute(
+            "SELECT job_id, job_name, lane, scheduled_for_utc, status, "
+            "started_at_utc, finished_at_utc, result_json "
+            "FROM scheduler_jobs ORDER BY scheduled_for_utc, job_id"
+        ).fetchall()
+        lease = connection.execute(
+            "SELECT expires_at_utc,heartbeat_at_utc "
+            "FROM scheduler_leases WHERE lane='research'"
+        ).fetchone()
+        research_job = connection.execute(
+            "SELECT job_id,job_name,started_at_utc FROM scheduler_jobs "
+            "WHERE lane='research' AND status='running' "
+            "ORDER BY started_at_utc DESC,job_id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        connection.close()
+    jobs: list[Mapping[str, object]] = []
+    for row in rows:
+        result = json.loads(str(row["result_json"]))
+        if not isinstance(result, dict):
+            raise ValueError("scheduler result is not an object")
+        jobs.append({**dict(row), "result": result})
+    return {
+        "status": "AVAILABLE",
+        "jobs": tuple(jobs),
+        "research_lease": None if lease is None else dict(lease),
+        "research_running_job": (
+            None if research_job is None else dict(research_job)
+        ),
+    }
+
+
+def _read_only_scheduler_projection(database: Path) -> Mapping[str, object]:
+    """Read a bounded, stable scheduler snapshot without touching live SQLite.
+
+    SQLite read-only connections can still modify WAL shared-memory lock/index
+    bytes.  Copying a stable DB+WAL pair to a bounded temporary directory lets
+    SQLite rebuild any required ``-shm`` state outside the runtime tree.  The
+    volatile source ``-shm`` file is deliberately neither opened nor copied.
+    """
+
+    selected = Path(database)
+    try:
+        metadata = selected.lstat()
+        if not _scheduler_source_is_regular(selected, metadata):
+            raise OSError("scheduler database is not a regular file")
+        path = selected.resolve(strict=True)
+        source_parent = path.parent.resolve(strict=True)
+        try:
+            Path(f"{path}-journal").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise OSError("scheduler rollback journal is not snapshot-safe")
+    except OSError:
+        return {
+            "status": "INVALID",
+            "jobs": (),
+            "reason_code": "SCHEDULER_READ_ONLY_EVIDENCE_INVALID",
+        }
+    for _ in range(_SCHEDULER_SNAPSHOT_MAX_ATTEMPTS):
+        try:
+            sources = _scheduler_source_set(path)
+            before = {
+                source.name: _bounded_scheduler_fingerprint(
+                    source, maximum_bytes=maximum
+                )
+                for source, maximum in sources
+            }
+            if (
+                sum(fingerprint[2] for fingerprint in before.values())
+                > _SCHEDULER_SNAPSHOT_TOTAL_MAX_BYTES
+            ):
+                raise OSError("scheduler snapshot exceeds its total bound")
+            with tempfile.TemporaryDirectory(
+                prefix="aab4-status-scheduler-"
+            ) as temporary:
+                snapshot_root = Path(temporary).resolve(strict=True)
+                if snapshot_root == source_parent or snapshot_root.is_relative_to(
+                    source_parent
+                ):
+                    raise OSError("scheduler snapshot directory is inside runtime")
+                copied = {
+                    source.name: _copy_bounded_scheduler_source(
+                        source,
+                        snapshot_root / source.name,
+                        maximum_bytes=maximum,
+                    )
+                    for source, maximum in sources
+                }
+                after_sources = _scheduler_source_set(path)
+                if tuple(item[0].name for item in after_sources) != tuple(
+                    item[0].name for item in sources
+                ):
+                    raise OSError("scheduler source set changed during snapshot")
+                after = {
+                    source.name: _bounded_scheduler_fingerprint(
+                        source, maximum_bytes=maximum
+                    )
+                    for source, maximum in after_sources
+                }
+                if before != after or any(
+                    copied[name] != fingerprint[4]
+                    for name, fingerprint in before.items()
+                ):
+                    raise OSError("scheduler sources changed during snapshot")
+                return _query_scheduler_snapshot(snapshot_root / path.name)
+        except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error):
+            continue
+    return {
+        "status": "INVALID",
+        "jobs": (),
+        "reason_code": "SCHEDULER_READ_ONLY_EVIDENCE_INVALID",
+    }
+
+
 def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
     state_root = state_root.resolve()
     runtime_registry_root = state_root / "model-registry"
@@ -680,10 +927,7 @@ def _status_payload(state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, object]:
     scheduler_database = state_root / "scheduler.sqlite3"
     scheduler: Mapping[str, object]
     if scheduler_database.is_file() and not scheduler_database.is_symlink():
-        scheduler = {
-            "status": "AVAILABLE",
-            "jobs": LocalScheduler(scheduler_database).jobs(),
-        }
+        scheduler = _read_only_scheduler_projection(scheduler_database)
     else:
         scheduler = {"status": "NOT_RUN", "jobs": ()}
     paper_completion_label = paper.get("completion_label")

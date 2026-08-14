@@ -53,6 +53,12 @@ from alpaca_bot.autonomy_runtime import (
     PINNED_R15_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
     PINNED_R16_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R16_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    PINNED_R19_COMPANION_BINDINGS,
+    PINNED_R19_REPLACEMENT_BINDING,
+    PINNED_R19_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+    PINNED_R19_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    PINNED_R20_EXTERNAL_REPLACEMENT_EFFECTIVE_BINDINGS,
+    PINNED_R20_REPLACEMENT_PRIORS,
     ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
     PINNED_R3_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
@@ -75,6 +81,7 @@ from alpaca_bot.autonomy_runtime import (
     R17_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R18_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R19_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R20_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1613,6 +1620,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R18_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R19_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R20_SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
             Path(str(row["path"]))
@@ -2991,6 +2999,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             row["path"]: row
             for row in r18_document["phase8_stage2_framework_successor_bindings"]
         }
+        r20_document = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r20_replacements = {
+            row["path"]: row for row in r20_document["replacements"]
+        }
         for binding in document["phase8_stage2_framework_bindings"]:
             effective = r16_successors.get(binding["path"], binding)
             if effective is not binding:
@@ -3006,8 +3022,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.assertEqual(effective["sha256"], downstream["prior_sha256"])
                 effective = downstream
             body = (self.repo / binding["path"]).read_bytes()
-            self.assertEqual(len(body), effective["length_bytes"])
-            self.assertEqual(hashlib.sha256(body).hexdigest(), effective["sha256"])
+            head = r20_replacements.get(binding["path"])
+            if head is not None:
+                self.assertEqual(effective["length_bytes"], head["prior_length_bytes"])
+                self.assertEqual(effective["sha256"], head["prior_sha256"])
+                self.assertEqual(len(body), head["effective_length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(), head["effective_sha256"]
+                )
+            else:
+                self.assertEqual(len(body), effective["length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(), effective["sha256"]
+                )
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r14_source_binding_seals_session_resilience_and_lf_predecessor(
@@ -3094,6 +3121,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r19_replacements = {
             row["path"]: row for row in r19_document["replacements"]
         }
+        r20_document = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r20_replacements = {
+            row["path"]: row for row in r20_document["replacements"]
+        }
         for relative in (
             "alpaca_bot/autonomous_session.py",
             "tests/test_autonomous_session.py",
@@ -3142,6 +3177,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 )
                 effective = successor
             successor = r19_replacements.get(relative)
+            if successor is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    successor["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], successor["prior_sha256"]
+                )
+                effective = successor
+            successor = r20_replacements.get(relative)
             if successor is not None:
                 self.assertEqual(
                     effective["effective_length_bytes"],
@@ -3342,6 +3387,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r19_replacements = {
             row["path"]: row for row in r19_document["replacements"]
         }
+        r20_document = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r20_replacements = {
+            row["path"]: row for row in r20_document["replacements"]
+        }
         for row in document["replacements"]:
             effective = r16_replacements.get(row["path"], row)
             if effective is not row:
@@ -3372,6 +3425,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 )
                 effective = downstream
             downstream = r19_replacements.get(row["path"])
+            if downstream is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    downstream["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], downstream["prior_sha256"]
+                )
+                effective = downstream
+            downstream = r20_replacements.get(row["path"])
             if downstream is not None:
                 self.assertEqual(
                     effective["effective_length_bytes"],
@@ -3576,9 +3639,27 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r19_companions = {
             row["path"]: row for row in r19_document["companion_bindings"]
         }
+        r20_document = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r20_companions = {
+            row["path"]: row for row in r20_document["companion_bindings"]
+        }
         for row in [*framework, *document["companion_bindings"]]:
             effective = r17_companions.get(row["path"], row)
             downstream = r19_companions.get(row["path"])
+            if downstream is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    downstream["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], downstream["prior_sha256"]
+                )
+                effective = downstream
+            downstream = r20_companions.get(row["path"])
             if downstream is not None:
                 self.assertEqual(
                     effective["effective_length_bytes"],
@@ -3622,6 +3703,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runtime_row["effective_sha256"], r19_runtime_row["prior_sha256"]
         )
         runtime_row = r19_runtime_row
+        r20_runtime_row = next(
+            row
+            for row in r20_document["replacements"]
+            if row["path"] == "alpaca_bot/autonomy_runtime.py"
+        )
+        self.assertEqual(
+            runtime_row["effective_length_bytes"],
+            r20_runtime_row["prior_length_bytes"],
+        )
+        self.assertEqual(
+            runtime_row["effective_sha256"], r20_runtime_row["prior_sha256"]
+        )
+        runtime_row = r20_runtime_row
         runtime_body = (self.repo / runtime_row["path"]).read_bytes()
         self.assertEqual(len(runtime_body), runtime_row["effective_length_bytes"])
         self.assertEqual(
@@ -3799,6 +3893,14 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r19_companions = {
             row["path"]: row for row in r19_document["companion_bindings"]
         }
+        r20_document = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r20_companions = {
+            row["path"]: row for row in r20_document["companion_bindings"]
+        }
         for row in document["companion_bindings"]:
             effective = r19_companions.get(row["path"], row)
             if effective is not row:
@@ -3809,6 +3911,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.assertEqual(
                     row["effective_sha256"], effective["prior_sha256"]
                 )
+            successor = r20_companions.get(row["path"])
+            if successor is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    successor["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], successor["prior_sha256"]
+                )
+                effective = successor
             body = (self.repo / row["path"]).read_bytes()
             self.assertEqual(len(body), effective["effective_length_bytes"])
             self.assertEqual(
@@ -3846,6 +3958,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runtime_row["effective_sha256"], r19_runtime_row["prior_sha256"]
         )
         runtime_row = r19_runtime_row
+        r20_runtime_row = next(
+            row
+            for row in r20_document["replacements"]
+            if row["path"] == "alpaca_bot/autonomy_runtime.py"
+        )
+        self.assertEqual(
+            runtime_row["effective_length_bytes"],
+            r20_runtime_row["prior_length_bytes"],
+        )
+        self.assertEqual(
+            runtime_row["effective_sha256"], r20_runtime_row["prior_sha256"]
+        )
+        runtime_row = r20_runtime_row
         runtime_body = (self.repo / runtime_row["path"]).read_bytes()
         self.assertEqual(len(runtime_body), runtime_row["effective_length_bytes"])
         self.assertEqual(
@@ -4089,7 +4214,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         amendment.write_text(
             json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
-        with self.assertRaisesRegex(TrustedRuntimeError, "integrity"):
+        with self.assertRaisesRegex(
+            TrustedRuntimeError, "integrity|bytes changed|content changed"
+        ):
             load_frozen_strategy_manifest_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r19-companion-drift")
@@ -4097,6 +4224,368 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         companion.write_bytes(companion.read_bytes() + b"\n")
         with self.assertRaisesRegex(TrustedRuntimeError, "integrity"):
             load_frozen_strategy_manifest_binding(repository_root=copied_root)
+
+    def test_r20_pins_final_r19_manifest_and_effective_rows(self) -> None:
+        r19_path = self.repo / R19_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r19_raw = r19_path.read_bytes()
+        r19 = json.loads(r19_raw)
+        r19_material = {key: value for key, value in r19.items() if key != "integrity"}
+        self.assertEqual(
+            PINNED_R19_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            hashlib.sha256(r19_raw).hexdigest(),
+        )
+        self.assertEqual(
+            PINNED_R19_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            hashlib.sha256(
+                json.dumps(
+                    r19_material,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest(),
+        )
+        self.assertEqual(
+            PINNED_R19_COMPANION_BINDINGS,
+            tuple(
+                (
+                    row["path"],
+                    row["prior_length_bytes"],
+                    row["prior_sha256"],
+                    row["effective_length_bytes"],
+                    row["effective_sha256"],
+                    row["scope"],
+                )
+                for row in r19["companion_bindings"]
+            ),
+        )
+        row = r19["replacements"][0]
+        self.assertEqual(
+            PINNED_R19_REPLACEMENT_BINDING,
+            (
+                row["parent_manifest"],
+                row["binding_group"],
+                row["path"],
+                row["prior_length_bytes"],
+                row["prior_sha256"],
+                row["effective_length_bytes"],
+                row["effective_sha256"],
+                row["scope"],
+            ),
+        )
+        r20 = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            {
+                "path": R19_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                "manifest_byte_sha256": (
+                    PINNED_R19_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+                ),
+                "content_sha256": PINNED_R19_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            },
+            r20["immutable_predecessor"],
+        )
+        self.assertEqual(
+            PINNED_R20_REPLACEMENT_PRIORS,
+            tuple(
+                (
+                    row["parent_manifest"],
+                    row["binding_group"],
+                    row["path"],
+                    row["prior_length_bytes"],
+                    row["prior_sha256"],
+                    row["scope"],
+                )
+                for row in r20["replacements"]
+            ),
+        )
+        self.assertEqual(
+            PINNED_R20_EXTERNAL_REPLACEMENT_EFFECTIVE_BINDINGS,
+            tuple(
+                (
+                    row["parent_manifest"],
+                    row["binding_group"],
+                    row["path"],
+                    row["effective_length_bytes"],
+                    row["effective_sha256"],
+                )
+                for row in r20["replacements"]
+                if row["path"] == "alpaca_bot/cli.py"
+            ),
+        )
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r20_composes_autonomy_across_r19_and_cli_to_r13(self) -> None:
+        r20 = json.loads(
+            (self.repo / R20_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            ["alpaca_bot/cli.py", "alpaca_bot/autonomy_runtime.py"],
+            [row["path"] for row in r20["replacements"]],
+        )
+        for row in r20["replacements"]:
+            source_raw = (self.repo / row["path"]).read_bytes()
+            self.assertEqual(len(source_raw), row["effective_length_bytes"])
+            self.assertEqual(
+                hashlib.sha256(source_raw).hexdigest(), row["effective_sha256"]
+            )
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r20_rejects_each_broken_replacement_prior(self) -> None:
+        for relative in ("alpaca_bot/cli.py", "alpaca_bot/autonomy_runtime.py"):
+            with self.subTest(path=relative):
+                copied_root = self.copy_source_binding_repository(
+                    "r20-broken-prior-" + Path(relative).stem
+                )
+                r20_path = copied_root / R20_SOURCE_BINDING_AMENDMENT_MANIFEST
+                r20 = json.loads(r20_path.read_text(encoding="utf-8"))
+                row = next(
+                    replacement
+                    for replacement in r20["replacements"]
+                    if replacement["path"] == relative
+                )
+                row["prior_sha256"] = "0" * 64
+                material = {
+                    key: value for key, value in r20.items() if key != "integrity"
+                }
+                digest = hashlib.sha256(
+                    json.dumps(
+                        material,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+                r20["integrity"]["content_sha256"] = digest
+                r20["integrity"]["content_address"] = f"sha256:{digest}"
+                r20_path.write_text(
+                    json.dumps(r20, indent=2) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                with self.assertRaisesRegex(
+                    TrustedRuntimeError, "replacement|descend|integrity"
+                ):
+                    load_frozen_strategy_manifest_binding(
+                        repository_root=copied_root
+                    )
+
+    def test_r20_rejects_r19_format_only_byte_drift(self) -> None:
+        copied_root = self.copy_source_binding_repository("r20-r19-byte-drift")
+        r19_path = copied_root / R19_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r19_path.write_bytes(r19_path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(TrustedRuntimeError, "r19|predecessor|integrity"):
+            load_frozen_strategy_manifest_binding(repository_root=copied_root)
+
+    def test_r20_rejects_coordinated_r19_companion_reseal(self) -> None:
+        copied_root = self.copy_source_binding_repository("r20-r19-companion-reseal")
+        companion_path = copied_root / "alpaca_bot" / "status_monitor.py"
+        companion_path.write_bytes(companion_path.read_bytes() + b"\n")
+        companion_raw = companion_path.read_bytes()
+        r19_path = copied_root / R19_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r19 = json.loads(r19_path.read_text(encoding="utf-8"))
+        status_row = next(
+            row
+            for row in r19["companion_bindings"]
+            if row["path"] == "alpaca_bot/status_monitor.py"
+        )
+        status_row["effective_length_bytes"] = len(companion_raw)
+        status_row["effective_sha256"] = hashlib.sha256(companion_raw).hexdigest()
+        r19_material = {key: value for key, value in r19.items() if key != "integrity"}
+        r19_digest = hashlib.sha256(
+            json.dumps(
+                r19_material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        r19["integrity"]["content_sha256"] = r19_digest
+        r19["integrity"]["content_address"] = f"sha256:{r19_digest}"
+        r19_path.write_text(
+            json.dumps(r19, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        r20_path = copied_root / R20_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r20 = json.loads(r20_path.read_text(encoding="utf-8"))
+        r20["immutable_predecessor"]["manifest_byte_sha256"] = hashlib.sha256(
+            r19_path.read_bytes()
+        ).hexdigest()
+        r20["immutable_predecessor"]["content_sha256"] = r19_digest
+        r20_status = next(
+            row
+            for row in r20["companion_bindings"]
+            if row["path"] == "alpaca_bot/status_monitor.py"
+        )
+        r20_status["prior_length_bytes"] = len(companion_raw)
+        r20_status["prior_sha256"] = hashlib.sha256(companion_raw).hexdigest()
+        r20_status["effective_length_bytes"] = len(companion_raw)
+        r20_status["effective_sha256"] = hashlib.sha256(companion_raw).hexdigest()
+        r20_material = {key: value for key, value in r20.items() if key != "integrity"}
+        r20_digest = hashlib.sha256(
+            json.dumps(
+                r20_material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        r20["integrity"]["content_sha256"] = r20_digest
+        r20["integrity"]["content_address"] = f"sha256:{r20_digest}"
+        r20_path.write_text(
+            json.dumps(r20, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        with self.assertRaisesRegex(TrustedRuntimeError, "r19|predecessor|integrity"):
+            load_frozen_strategy_manifest_binding(repository_root=copied_root)
+
+    def test_r20_rejects_coordinated_r19_replacement_reseal(self) -> None:
+        copied_root = self.copy_source_binding_repository("r20-r19-replacement-reseal")
+        source_path = copied_root / "alpaca_bot" / "autonomy_runtime.py"
+        source_path.write_bytes(source_path.read_bytes() + b"\n")
+        source_raw = source_path.read_bytes()
+        source_digest = hashlib.sha256(source_raw).hexdigest()
+        r19_path = copied_root / R19_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r19 = json.loads(r19_path.read_text(encoding="utf-8"))
+        r19["replacements"][0]["effective_length_bytes"] = len(source_raw)
+        r19["replacements"][0]["effective_sha256"] = source_digest
+        r19_material = {key: value for key, value in r19.items() if key != "integrity"}
+        r19_digest = hashlib.sha256(
+            json.dumps(
+                r19_material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        r19["integrity"]["content_sha256"] = r19_digest
+        r19["integrity"]["content_address"] = f"sha256:{r19_digest}"
+        r19_path.write_text(
+            json.dumps(r19, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        r20_path = copied_root / R20_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r20 = json.loads(r20_path.read_text(encoding="utf-8"))
+        r20["immutable_predecessor"]["manifest_byte_sha256"] = hashlib.sha256(
+            r19_path.read_bytes()
+        ).hexdigest()
+        r20["immutable_predecessor"]["content_sha256"] = r19_digest
+        r20_runtime = next(
+            row
+            for row in r20["replacements"]
+            if row["path"] == "alpaca_bot/autonomy_runtime.py"
+        )
+        r20_runtime["prior_length_bytes"] = len(source_raw)
+        r20_runtime["prior_sha256"] = source_digest
+        r20_runtime["effective_length_bytes"] = len(source_raw)
+        r20_runtime["effective_sha256"] = source_digest
+        r20_material = {key: value for key, value in r20.items() if key != "integrity"}
+        r20_digest = hashlib.sha256(
+            json.dumps(
+                r20_material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        r20["integrity"]["content_sha256"] = r20_digest
+        r20["integrity"]["content_address"] = f"sha256:{r20_digest}"
+        r20_path.write_text(
+            json.dumps(r20, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        with self.assertRaisesRegex(TrustedRuntimeError, "r19|predecessor|integrity"):
+            load_frozen_strategy_manifest_binding(repository_root=copied_root)
+
+    def test_r20_rejects_coordinated_cli_and_head_manifest_reseal(self) -> None:
+        copied_root = self.copy_source_binding_repository("r20-cli-head-reseal")
+        cli_path = copied_root / "alpaca_bot" / "cli.py"
+        cli_path.write_bytes(cli_path.read_bytes() + b"\n")
+        cli_raw = cli_path.read_bytes()
+        r20_path = copied_root / R20_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r20 = json.loads(r20_path.read_text(encoding="utf-8"))
+        cli_row = next(
+            row
+            for row in r20["replacements"]
+            if row["path"] == "alpaca_bot/cli.py"
+        )
+        cli_row["effective_length_bytes"] = len(cli_raw)
+        cli_row["effective_sha256"] = hashlib.sha256(cli_raw).hexdigest()
+        material = {key: value for key, value in r20.items() if key != "integrity"}
+        digest = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        r20["integrity"]["content_sha256"] = digest
+        r20["integrity"]["content_address"] = f"sha256:{digest}"
+        r20_path.write_text(
+            json.dumps(r20, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        with self.assertRaisesRegex(TrustedRuntimeError, "replacement|integrity"):
+            load_frozen_strategy_manifest_binding(repository_root=copied_root)
+
+    def test_r20_rejects_coordinated_companion_and_head_manifest_reseal(
+        self,
+    ) -> None:
+        for relative in (
+            "alpaca_bot/ladder_evidence.py",
+            "alpaca_bot/status_monitor.py",
+        ):
+            with self.subTest(path=relative):
+                copied_root = self.copy_source_binding_repository(
+                    "r20-companion-head-" + Path(relative).stem
+                )
+                source_path = copied_root / relative
+                source_path.write_bytes(source_path.read_bytes() + b"\n")
+                source_raw = source_path.read_bytes()
+                r20_path = copied_root / R20_SOURCE_BINDING_AMENDMENT_MANIFEST
+                r20 = json.loads(r20_path.read_text(encoding="utf-8"))
+                companion_row = next(
+                    row
+                    for row in r20["companion_bindings"]
+                    if row["path"] == relative
+                )
+                companion_row["effective_length_bytes"] = len(source_raw)
+                companion_row["effective_sha256"] = hashlib.sha256(
+                    source_raw
+                ).hexdigest()
+                material = {
+                    key: value for key, value in r20.items() if key != "integrity"
+                }
+                digest = hashlib.sha256(
+                    json.dumps(
+                        material,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+                r20["integrity"]["content_sha256"] = digest
+                r20["integrity"]["content_address"] = f"sha256:{digest}"
+                r20_path.write_text(
+                    json.dumps(r20, indent=2) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                with self.assertRaisesRegex(
+                    TrustedRuntimeError, "companion|integrity"
+                ):
+                    load_frozen_strategy_manifest_binding(
+                        repository_root=copied_root
+                    )
 
     def test_frozen_strategy_manifest_rejects_bound_source_drift_at_runtime(
         self,

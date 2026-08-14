@@ -27,9 +27,13 @@ from alpaca_bot.automated_research import AutomatedResearchCoordinator
 from alpaca_bot.cli import main
 from alpaca_bot.ladder_evidence import (
     AssemblyStatus,
+    MAX_EVALUATION_RECEIPT_BYTES,
+    MAX_EVALUATION_RECEIPT_DISCOVERY_ENTRIES,
     MAX_SESSION_EVIDENCE_ARTIFACTS,
+    MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES,
     assemble_ladder_evidence,
     evaluate_and_record,
+    load_prior_receipt,
     load_session_artifacts,
     report_only_nightly_hook,
 )
@@ -64,6 +68,22 @@ class _Invocation:
 class _Invoker:
     def invoke(self, workflow: str, arguments: Sequence[str]) -> _Invocation:
         raise AssertionError("the nightly report-only hook must not invoke providers")
+
+
+class _NamedEntry:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _ScandirNames:
+    def __init__(self, names: Sequence[str]) -> None:
+        self._names = names
+
+    def __enter__(self) -> object:
+        return (_NamedEntry(name) for name in self._names)
+
+    def __exit__(self, *args: object) -> None:
+        return None
 
 
 class LadderEvidenceTests(unittest.TestCase):
@@ -242,8 +262,8 @@ class LadderEvidenceTests(unittest.TestCase):
                 for index in range(MAX_SESSION_EVIDENCE_ARTIFACTS + 1)
             ]
             with patch(
-                "alpaca_bot.ladder_evidence.os.walk",
-                return_value=[(str(root), [], names)],
+                "alpaca_bot.ladder_evidence._bounded_tree_files",
+                return_value=tuple(root / name for name in names),
             ):
                 result = report_only_nightly_hook(
                     state_root=state,
@@ -260,6 +280,33 @@ class LadderEvidenceTests(unittest.TestCase):
             )
         )
 
+    def test_session_discovery_bound_stops_streaming_directory_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            root = state / "autonomy" / "session_evidence"
+            root.mkdir(parents=True)
+            names = [
+                f"ignored-{index}.txt"
+                for index in range(MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES + 1)
+            ]
+            with patch(
+                "alpaca_bot.ladder_evidence.os.scandir",
+                return_value=_ScandirNames(names),
+            ):
+                result = report_only_nightly_hook(
+                    state_root=state,
+                    evaluated_at_utc=NOW,
+                )
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(
+            any(
+                "fixed report-only discovery bound" in reason
+                for _, reason in result.assembly.field_reasons
+            )
+        )
+
     def test_session_evidence_file_byte_bound_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -270,6 +317,258 @@ class LadderEvidenceTests(unittest.TestCase):
                 handle.truncate(1024 * 1024 + 1)
             with self.assertRaisesRegex(RuntimeError, "fixed byte bound"):
                 load_session_artifacts(root)
+
+    def test_receipt_discovery_bound_fails_closed_before_materializing_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipts = Path(temporary) / "receipts"
+            receipts.mkdir()
+            names = [
+                f"ignored-{index}.txt"
+                for index in range(MAX_EVALUATION_RECEIPT_DISCOVERY_ENTRIES + 1)
+            ]
+            with patch(
+                "alpaca_bot.ladder_evidence.os.scandir",
+                return_value=_ScandirNames(names),
+            ):
+                assembled = assemble_ladder_evidence(
+                    ROOT / "complete_clean",
+                    receipts_root=receipts,
+                    now_utc=NOW,
+                )
+
+        self.assertEqual(AssemblyStatus.INSUFFICIENT_EVIDENCE, assembled.status)
+        self.assertTrue(
+            any(
+                "fixed discovery bound" in reason
+                for _, reason in assembled.field_reasons
+            )
+        )
+
+    def test_oversized_evaluation_receipt_fails_closed_without_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipts = Path(temporary) / "receipts"
+            target = receipts / f"{'a' * 64}.json"
+            target.parent.mkdir()
+            with target.open("wb") as handle:
+                handle.truncate(MAX_EVALUATION_RECEIPT_BYTES + 1)
+            assembled = assemble_ladder_evidence(
+                ROOT / "complete_clean",
+                receipts_root=receipts,
+                now_utc=NOW,
+            )
+
+        self.assertEqual(AssemblyStatus.INSUFFICIENT_EVIDENCE, assembled.status)
+        self.assertTrue(
+            any(
+                "evaluation receipt exceeds its fixed byte bound" in reason
+                for _, reason in assembled.field_reasons
+            )
+        )
+
+    def test_receipt_reparse_directory_is_rejected_before_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipts = Path(temporary) / "receipts"
+            linked = receipts / "linked"
+            linked.mkdir(parents=True)
+            with patch(
+                "alpaca_bot.ladder_evidence._is_link_or_reparse",
+                side_effect=lambda path, name="path": path == linked,
+            ):
+                assembled = assemble_ladder_evidence(
+                    ROOT / "complete_clean",
+                    receipts_root=receipts,
+                    now_utc=NOW,
+                )
+
+        self.assertEqual(AssemblyStatus.INSUFFICIENT_EVIDENCE, assembled.status)
+        self.assertTrue(
+            any(
+                "reparse points are forbidden" in reason
+                for _, reason in assembled.field_reasons
+            )
+        )
+
+    def test_session_evidence_root_reparse_is_rejected_before_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "evidence"
+            root.mkdir()
+            with patch(
+                "alpaca_bot.ladder_evidence._is_link_or_reparse",
+                side_effect=lambda path, name="path": path == root,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "reparse point"):
+                    load_session_artifacts(root)
+
+    def test_session_evidence_descendant_reparse_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "evidence"
+            linked = root / "linked"
+            linked.mkdir(parents=True)
+            with patch(
+                "alpaca_bot.ladder_evidence._is_link_or_reparse",
+                side_effect=lambda path, name="path": path == linked,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "reparse points"):
+                    load_session_artifacts(root)
+
+    def test_session_evidence_symlink_root_is_rejected_when_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary_root = Path(temporary)
+            target = temporary_root / "target"
+            target.mkdir()
+            linked = temporary_root / "linked"
+            try:
+                linked.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+            with self.assertRaisesRegex(RuntimeError, "link or reparse point"):
+                load_session_artifacts(linked)
+
+    def test_evaluation_receipt_aggregate_bound_fails_before_json_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipts = Path(temporary) / "receipts"
+            receipts.mkdir()
+            for raw in (b"12345678", b"abcdefgh"):
+                sha256 = hashlib.sha256(raw).hexdigest()
+                (receipts / f"{sha256}.json").write_bytes(raw)
+            with patch(
+                "alpaca_bot.ladder_evidence.MAX_EVALUATION_RECEIPT_TOTAL_BYTES",
+                10,
+            ):
+                assembled = assemble_ladder_evidence(
+                    ROOT / "complete_clean",
+                    receipts_root=receipts,
+                    now_utc=NOW,
+                )
+
+        self.assertEqual(AssemblyStatus.INSUFFICIENT_EVIDENCE, assembled.status)
+        self.assertTrue(
+            any(
+                "fixed aggregate byte bound" in reason
+                for _, reason in assembled.field_reasons
+            )
+        )
+
+    def test_bounded_receipt_loading_preserves_valid_chain_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipts = Path(temporary) / "receipts"
+            recorded = evaluate_and_record(
+                ROOT / "complete_clean",
+                receipts_root=receipts,
+                now_utc=NOW,
+            )
+            loaded = load_prior_receipt(receipts)
+
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(recorded.envelope_sha256, loaded.envelope_sha256)
+        self.assertEqual(
+            recorded.transition.receipt_sha256,
+            loaded.transition.receipt_sha256,
+        )
+
+    def test_tampered_prior_cannot_publish_a_new_genesis_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            receipts = state / "autonomy" / "ladder_receipts"
+            first = evaluate_and_record(
+                ROOT / "complete_clean",
+                receipts_root=receipts,
+                now_utc=NOW,
+            )
+            assert first.persisted_path is not None
+            first.persisted_path.write_bytes(first.persisted_path.read_bytes() + b" ")
+            before = len(tuple(receipts.rglob("*.json")))
+            result = report_only_nightly_hook(
+                state_root=state,
+                evaluated_at_utc=NOW + timedelta(minutes=1),
+            )
+            after = len(tuple(receipts.rglob("*.json")))
+
+        self.assertIsNone(result)
+        self.assertEqual(before, after)
+
+    def test_over_bound_prior_cannot_publish_a_new_genesis_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            receipts = state / "autonomy" / "ladder_receipts"
+            first = evaluate_and_record(
+                ROOT / "complete_clean",
+                receipts_root=receipts,
+                now_utc=NOW,
+            )
+            self.assertIsNotNone(first.persisted_path)
+            before = len(tuple(receipts.rglob("*.json")))
+            with patch(
+                "alpaca_bot.ladder_evidence.MAX_EVALUATION_RECEIPT_BYTES",
+                1,
+            ):
+                result = report_only_nightly_hook(
+                    state_root=state,
+                    evaluated_at_utc=NOW + timedelta(minutes=1),
+                )
+            after = len(tuple(receipts.rglob("*.json")))
+
+        self.assertIsNone(result)
+        self.assertEqual(before, after)
+
+    def test_precreated_reparse_shard_cannot_receive_receipt_or_temp_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            receipts = Path(temporary) / "receipts"
+            preview = evaluate_and_record(
+                ROOT / "complete_clean",
+                receipts_root=receipts,
+                now_utc=NOW,
+                dry_run=True,
+            )
+            shard = receipts / preview.envelope_sha256[:2]
+            shard.mkdir(parents=True)
+            with patch(
+                "alpaca_bot.ladder_evidence._is_link_or_reparse",
+                side_effect=lambda path, name="path": (
+                    name == "receipt shard" and path == shard
+                ),
+            ), patch(
+                "alpaca_bot.ladder_evidence.load_prior_receipt",
+                return_value=None,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "receipt shard"):
+                    evaluate_and_record(
+                        ROOT / "complete_clean",
+                        receipts_root=receipts,
+                        now_utc=NOW,
+                    )
+            self.assertEqual((), tuple(shard.iterdir()))
+
+    def test_precreated_symlink_shard_cannot_write_outside_receipts_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary_root = Path(temporary)
+            receipts = temporary_root / "receipts"
+            external = temporary_root / "external"
+            external.mkdir()
+            preview = evaluate_and_record(
+                ROOT / "complete_clean",
+                receipts_root=receipts,
+                now_utc=NOW,
+                dry_run=True,
+            )
+            receipts.mkdir()
+            shard = receipts / preview.envelope_sha256[:2]
+            try:
+                shard.symlink_to(external, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+            with patch(
+                "alpaca_bot.ladder_evidence.load_prior_receipt",
+                return_value=None,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "receipt shard"):
+                    evaluate_and_record(
+                        ROOT / "complete_clean",
+                        receipts_root=receipts,
+                        now_utc=NOW,
+                    )
+            self.assertEqual((), tuple(external.iterdir()))
 
 
 class MachineEvidenceAuthorityTests(unittest.TestCase):

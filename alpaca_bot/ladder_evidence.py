@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -58,6 +59,10 @@ MAX_SESSION_EVIDENCE_ARTIFACTS = 10_000
 MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES = 20_000
 MAX_SESSION_EVIDENCE_ARTIFACT_BYTES = 1 * 1024 * 1024
 MAX_SESSION_EVIDENCE_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_EVALUATION_RECEIPTS = 10_000
+MAX_EVALUATION_RECEIPT_DISCOVERY_ENTRIES = 20_000
+MAX_EVALUATION_RECEIPT_BYTES = 1 * 1024 * 1024
+MAX_EVALUATION_RECEIPT_TOTAL_BYTES = 64 * 1024 * 1024
 
 
 class LadderEvidenceError(RuntimeError):
@@ -182,11 +187,82 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _is_link_or_reparse(path: Path, name: str = "path") -> bool:
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise LadderEvidenceError(f"{name} metadata is unavailable") from exc
+    reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    file_attributes = getattr(metadata, "st_file_attributes", 0)
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        file_attributes & reparse_attribute
+    )
+
+
 def _safe_root(path: Path, name: str) -> Path:
-    root = Path(path).resolve()
-    if root.is_symlink():
-        raise LadderEvidenceError(f"{name} may not be a link")
-    return root
+    supplied = Path(path)
+    if (supplied.exists() or supplied.is_symlink()) and _is_link_or_reparse(
+        supplied, name
+    ):
+        raise LadderEvidenceError(f"{name} may not be a link or reparse point")
+    return supplied.resolve()
+
+
+def _require_contained_path(path: Path, root: Path, name: str) -> None:
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise LadderEvidenceError(f"{name} escapes its trusted root") from exc
+
+
+def _bounded_tree_files(
+    root: Path,
+    *,
+    max_entries: int,
+    bound_name: str,
+    link_name: str,
+) -> tuple[Path, ...]:
+    """Discover regular files deterministically without unbounded listing."""
+
+    files: list[Path] = []
+    pending = [root]
+    discovered_entries = 0
+    while pending:
+        directory = pending.pop()
+        names: list[str] = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    discovered_entries += 1
+                    if discovered_entries > max_entries:
+                        raise LadderEvidenceError(bound_name)
+                    # This per-directory buffer is itself bounded by the global
+                    # discovery ceiling, so deterministic sorting cannot
+                    # materialize an attacker-sized directory.
+                    names.append(entry.name)
+        except LadderEvidenceError:
+            raise
+        except OSError as exc:
+            raise LadderEvidenceError(
+                f"{link_name} directory enumeration failed"
+            ) from exc
+        child_directories: list[Path] = []
+        for name in sorted(names):
+            child = directory / name
+            if _is_link_or_reparse(child, link_name):
+                raise LadderEvidenceError(
+                    f"{link_name} links or reparse points are forbidden"
+                )
+            _require_contained_path(child, root, link_name)
+            if child.is_dir():
+                child_directories.append(child)
+            elif child.is_file():
+                files.append(child)
+            else:
+                raise LadderEvidenceError(f"{link_name} must be a regular file")
+        pending.extend(reversed(child_directories))
+    return tuple(files)
 
 
 def _artifact_files(root: Path) -> tuple[Path, ...]:
@@ -200,41 +276,29 @@ def _artifact_files(root: Path) -> tuple[Path, ...]:
     # report-only; an oversized runtime must skip its snapshot promptly instead
     # of exhausting memory and preventing Nightly from recording its real
     # terminal result.
-    discovered_entries = 0
-    for directory_name, directory_names, file_names in os.walk(
-        root, topdown=True, followlinks=False
-    ):
-        directory_names.sort()
-        file_names.sort()
-        discovered_entries += len(directory_names) + len(file_names)
-        if discovered_entries > MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES:
+    discovered = _bounded_tree_files(
+        root,
+        max_entries=MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES,
+        bound_name="session evidence exceeds the fixed report-only discovery bound",
+        link_name="evidence",
+    )
+    for path in discovered:
+        if not path.name.endswith(".json"):
+            continue
+        if path.name.startswith("SYNTHETIC_MECHANICS_ONLY"):
+            continue
+        relative = path.relative_to(root)
+        if path.parent.name == "nightly_inbox":
+            continue
+        if "swing_execution" in relative.parts:
+            # Swing receipts are co-located for operator evidence but are
+            # not day-strategy ladder observations.
+            continue
+        files.append(path)
+        if len(files) > MAX_SESSION_EVIDENCE_ARTIFACTS:
             raise LadderEvidenceError(
-                "session evidence exceeds the fixed report-only discovery bound"
+                "session evidence exceeds the fixed report-only artifact bound"
             )
-        directory = Path(directory_name)
-        for name in directory_names:
-            if (directory / name).is_symlink():
-                raise LadderEvidenceError("evidence links are forbidden")
-        for name in file_names:
-            if not name.endswith(".json"):
-                continue
-            path = directory / name
-            if path.is_symlink():
-                raise LadderEvidenceError("evidence links are forbidden")
-            if path.name.startswith("SYNTHETIC_MECHANICS_ONLY"):
-                continue
-            relative = path.relative_to(root)
-            if path.parent.name == "nightly_inbox":
-                continue
-            if "swing_execution" in relative.parts:
-                # Swing receipts are co-located for operator evidence but are
-                # not day-strategy ladder observations.
-                continue
-            files.append(path)
-            if len(files) > MAX_SESSION_EVIDENCE_ARTIFACTS:
-                raise LadderEvidenceError(
-                    "session evidence exceeds the fixed report-only artifact bound"
-                )
     return tuple(files)
 
 
@@ -245,6 +309,9 @@ def load_session_artifacts(evidence_root: Path) -> tuple[VerifiedSessionArtifact
     verified: list[VerifiedSessionArtifact] = []
     total_bytes = 0
     for path in _artifact_files(root):
+        if _is_link_or_reparse(path, "evidence"):
+            raise LadderEvidenceError("evidence links or reparse points are forbidden")
+        _require_contained_path(path, root, "evidence artifact")
         relative = path.relative_to(root)
         if len(relative.parts) < 2:
             raise LadderEvidenceError(
@@ -268,6 +335,9 @@ def load_session_artifacts(evidence_root: Path) -> tuple[VerifiedSessionArtifact
             raise LadderEvidenceError(
                 "session evidence exceeds the fixed report-only byte bound"
             )
+        if _is_link_or_reparse(path, "evidence"):
+            raise LadderEvidenceError("evidence links or reparse points are forbidden")
+        _require_contained_path(path, root, "evidence artifact")
         raw = path.read_bytes()
         if len(raw) != size:
             raise LadderEvidenceError(
@@ -435,12 +505,46 @@ def _receipt_envelopes(receipts_root: Path) -> tuple[PriorReceipt, ...]:
     if not root.is_dir():
         raise LadderEvidenceError("receipts root must be a directory")
     receipts: list[PriorReceipt] = []
-    for path in sorted(root.rglob("*.json"), key=lambda item: item.as_posix()):
-        if path.is_symlink():
-            raise LadderEvidenceError("receipt links are forbidden")
+    total_bytes = 0
+    files: list[tuple[Path, int]] = []
+    discovered = _bounded_tree_files(
+        root,
+        max_entries=MAX_EVALUATION_RECEIPT_DISCOVERY_ENTRIES,
+        bound_name="evaluation receipts exceed the fixed discovery bound",
+        link_name="receipt",
+    )
+    for path in discovered:
+        if not path.name.endswith(".json"):
+            continue
         if _SHA256.fullmatch(path.stem) is None:
             raise LadderEvidenceError("receipt filename is not content-addressed")
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise LadderEvidenceError(
+                "evaluation receipt metadata is unavailable"
+            ) from exc
+        if not 1 <= size <= MAX_EVALUATION_RECEIPT_BYTES:
+            raise LadderEvidenceError(
+                "evaluation receipt exceeds its fixed byte bound"
+            )
+        total_bytes += size
+        if total_bytes > MAX_EVALUATION_RECEIPT_TOTAL_BYTES:
+            raise LadderEvidenceError(
+                "evaluation receipts exceed the fixed aggregate byte bound"
+            )
+        files.append((path, size))
+        if len(files) > MAX_EVALUATION_RECEIPTS:
+            raise LadderEvidenceError(
+                "evaluation receipts exceed the fixed receipt-count bound"
+            )
+    for path, expected_size in files:
+        if _is_link_or_reparse(path, "receipt"):
+            raise LadderEvidenceError("receipt links or reparse points are forbidden")
+        _require_contained_path(path, root, "evaluation receipt")
         raw = path.read_bytes()
+        if len(raw) != expected_size:
+            raise LadderEvidenceError("evaluation receipt changed during verification")
         if hashlib.sha256(raw).hexdigest() != path.stem:
             raise LadderEvidenceError("evaluation receipt content hash mismatch")
         document = _strict_json(raw, "evaluation receipt")
@@ -783,28 +887,72 @@ def _persist_immutable(root: Path, payload: Mapping[str, object]) -> tuple[Path,
     digest = hashlib.sha256(encoded).hexdigest()
     directory = resolved / digest[:2]
     directory.mkdir(parents=True, exist_ok=True)
+    if _is_link_or_reparse(resolved, "receipts root"):
+        raise LadderEvidenceError(
+            "receipts root may not be a link or reparse point"
+        )
+    if not resolved.is_dir():
+        raise LadderEvidenceError("receipts root must be a regular directory")
+    if _is_link_or_reparse(directory, "receipt shard"):
+        raise LadderEvidenceError(
+            "receipt shard may not be a link or reparse point"
+        )
+    _require_contained_path(directory, resolved, "receipt shard")
+    if not directory.is_dir():
+        raise LadderEvidenceError("receipt shard must be a regular directory")
     target = directory / f"{digest}.json"
-    if target.exists():
-        if target.is_symlink() or target.read_bytes() != encoded:
+    if target.exists() or target.is_symlink():
+        if _is_link_or_reparse(target, "evaluation receipt"):
+            raise LadderEvidenceError(
+                "evaluation receipt may not be a link or reparse point"
+            )
+        _require_contained_path(target, resolved, "evaluation receipt")
+        if not target.is_file() or target.read_bytes() != encoded:
             raise LadderEvidenceError("evaluation receipt content address is inconsistent")
         return target, digest
     descriptor, temporary_name = tempfile.mkstemp(
         dir=directory, prefix=f".{digest}.", suffix=".tmp"
     )
     temporary = Path(temporary_name)
+    descriptor_open = True
     try:
-        with os.fdopen(descriptor, "wb") as handle:
+        if _is_link_or_reparse(temporary, "temporary evaluation receipt"):
+            raise LadderEvidenceError(
+                "temporary evaluation receipt may not be a link or reparse point"
+            )
+        _require_contained_path(temporary, resolved, "temporary evaluation receipt")
+        if not temporary.is_file():
+            raise LadderEvidenceError(
+                "temporary evaluation receipt must be a regular file"
+            )
+        handle = os.fdopen(descriptor, "wb")
+        descriptor_open = False
+        with handle:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
         try:
             os.link(temporary, target)
         except FileExistsError:
-            if target.is_symlink() or target.read_bytes() != encoded:
+            if _is_link_or_reparse(target, "evaluation receipt"):
+                raise LadderEvidenceError(
+                    "evaluation receipt may not be a link or reparse point"
+                ) from None
+            _require_contained_path(target, resolved, "evaluation receipt")
+            if not target.is_file() or target.read_bytes() != encoded:
                 raise LadderEvidenceError(
                     "evaluation receipt publication raced with different bytes"
                 ) from None
+        if _is_link_or_reparse(target, "evaluation receipt"):
+            raise LadderEvidenceError(
+                "evaluation receipt may not be a link or reparse point"
+            )
+        _require_contained_path(target, resolved, "evaluation receipt")
+        if not target.is_file():
+            raise LadderEvidenceError("evaluation receipt must be a regular file")
     finally:
+        if descriptor_open:
+            os.close(descriptor)
         try:
             temporary.unlink()
         except FileNotFoundError:
@@ -827,6 +975,16 @@ def evaluate_and_record(
         receipts_root=receipts_root,
         now_utc=now,
     )
+    continuity_rejected = any(
+        field == "continuity" and reason.startswith("PRIOR_RECEIPT_REJECTED:")
+        for field, reason in assembly.field_reasons
+    )
+    if continuity_rejected:
+        # An unreadable/tampered/over-bound prior set is not trusted genesis.
+        # Refuse publication so report-only handling cannot create a fork.
+        raise LadderEvidenceError(
+            "prior receipt continuity is invalid; publication is forbidden"
+        )
     previous = (
         None
         if assembly.prior_receipt is None

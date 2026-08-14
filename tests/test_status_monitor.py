@@ -5,9 +5,11 @@ from pathlib import Path
 import inspect
 import sqlite3
 import tempfile
+from typing import Any, Mapping
 import unittest
 from unittest import mock
 
+import alpaca_bot.cli as cli
 import alpaca_bot.status_monitor as status_monitor
 
 from alpaca_bot.status_monitor import (
@@ -18,6 +20,7 @@ from alpaca_bot.status_monitor import (
     _StatusWindow,
     _read_research_worker_status,
     _window_size,
+    build_status_state,
     project_compact_status,
     refresh_failure_status,
 )
@@ -80,7 +83,8 @@ def payload(
     session_phase_reason: str = "SESSION_ENGINE_FAILED_CLOSED",
     session_phase_age_seconds: int = 5,
     nightly_status: str | None = None,
-    nightly_reason: str = "FOUR_SYMBOL_CAPTURE_INCOMPLETE",
+    nightly_reason: str | None = "FOUR_SYMBOL_CAPTURE_INCOMPLETE",
+    nightly_result_status: str | None = "DUE_WORK_PERSISTED",
     nightly_worker_active: bool = False,
 ) -> dict[str, object]:
     observed = NOW - timedelta(seconds=age_seconds)
@@ -189,9 +193,20 @@ def payload(
             "scheduled_for_utc": nightly_started.isoformat(),
             "started_at_utc": nightly_started.isoformat(),
             "finished_at_utc": (
-                NOW.isoformat() if nightly_status == "COMPLETED" else None
+                (nightly_started + timedelta(minutes=5)).isoformat()
+                if nightly_status == "COMPLETED"
+                else None
             ),
-            "result": {"reason_code": nightly_reason},
+            "result": {
+                **(
+                    {}
+                    if nightly_result_status is None
+                    else {"status": nightly_result_status}
+                ),
+                **(
+                    {} if nightly_reason is None else {"reason_code": nightly_reason}
+                ),
+            },
         }
         document["scheduler"] = {"status": "AVAILABLE", "jobs": [nightly_job]}
         document["night_research_worker"] = {
@@ -213,6 +228,44 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHT WORK STARTING", result.headline)
         self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
 
+    def test_nightly_due_uses_central_standard_time_in_winter(self) -> None:
+        winter_due = datetime(2026, 1, 15, 0, 0, tzinfo=timezone.utc)
+        result = project_compact_status(
+            payload(worker_active=False), now_utc=winter_due
+        )
+
+        self.assertEqual(AMBER, result.lamp)
+        self.assertEqual("NIGHT WORK STARTING", result.headline)
+        self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
+
+    def test_nightly_due_uses_central_daylight_time_in_summer(self) -> None:
+        summer_due = datetime(2026, 7, 23, 23, 0, tzinfo=timezone.utc)
+        result = project_compact_status(
+            payload(worker_active=False), now_utc=summer_due
+        )
+
+        self.assertEqual(AMBER, result.lamp)
+        self.assertEqual("NIGHT WORK STARTING", result.headline)
+        self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
+
+    def test_nightly_exact_five_minute_start_grace_is_inclusive(self) -> None:
+        grace_boundary = datetime(2026, 7, 23, 23, 5, tzinfo=timezone.utc)
+        result = project_compact_status(
+            payload(worker_active=False), now_utc=grace_boundary
+        )
+
+        self.assertEqual(AMBER, result.lamp)
+        self.assertEqual("NIGHT WORK STARTING", result.headline)
+        self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
+
+        after_grace = grace_boundary + timedelta(microseconds=1)
+        missed = project_compact_status(
+            payload(worker_active=False), now_utc=after_grace
+        )
+        self.assertEqual(RED, missed.lamp)
+        self.assertEqual("NIGHT WORK MISSED", missed.headline)
+        self.assertEqual("NIGHTLY_RESEARCH_MISSED", missed.reason_code)
+
     def test_research_worker_status_reads_fresh_lease_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "scheduler.sqlite3"
@@ -221,6 +274,10 @@ class StatusProjectionTests(unittest.TestCase):
             expires = NOW + timedelta(minutes=30)
             connection = sqlite3.connect(database)
             try:
+                self.assertEqual(
+                    "wal",
+                    connection.execute("PRAGMA journal_mode=WAL").fetchone()[0],
+                )
                 connection.executescript(
                     """
                     CREATE TABLE scheduler_leases (
@@ -276,11 +333,220 @@ class StatusProjectionTests(unittest.TestCase):
             self.assertNotIn("owner", result)
             self.assertNotIn("invocation_token", result)
 
-    def test_after_hours_active_nightly_overrides_old_day_session_failure(self) -> None:
+    def test_research_worker_status_rejects_unresolved_database_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "actual.sqlite3"
+            sqlite3.connect(target).close()
+            link = root / "scheduler.sqlite3"
+            try:
+                link.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"symlink creation is unavailable: {exc}")
+
+            result = _read_research_worker_status(
+                link,
+                state_root=root,
+                now_utc=NOW,
+            )
+
+            self.assertEqual("INVALID", result["status"])
+            self.assertFalse(result["active"])
+
+    def test_research_worker_status_rejects_database_outside_state_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            state_root = parent / "runtime"
+            state_root.mkdir()
+            outside = parent / "outside.sqlite3"
+            sqlite3.connect(outside).close()
+
+            result = _read_research_worker_status(
+                outside,
+                state_root=state_root,
+                now_utc=NOW,
+            )
+
+            self.assertEqual("INVALID", result["status"])
+            self.assertFalse(result["active"])
+
+    def test_monitor_refresh_preserves_active_runtime_wal_files(self) -> None:
+        class ReadOnlyConnection:
+            def __init__(self, connection: sqlite3.Connection) -> None:
+                self.connection = connection
+
+            @property
+            def row_factory(self) -> object:
+                return self.connection.row_factory
+
+            @row_factory.setter
+            def row_factory(self, value: Any) -> None:
+                self.connection.row_factory = value
+
+            def execute(
+                self, statement: str, parameters: object = ()
+            ) -> sqlite3.Cursor:
+                normalized = " ".join(statement.upper().split())
+                self.assert_read_only_statement(normalized)
+                return self.connection.execute(statement, parameters)  # type: ignore[arg-type]
+
+            @staticmethod
+            def assert_read_only_statement(statement: str) -> None:
+                allowed = (
+                    "PRAGMA QUERY_ONLY=ON",
+                    "PRAGMA JOURNAL_MODE",
+                    "PRAGMA QUICK_CHECK",
+                    "SELECT ",
+                )
+                if not statement.startswith(allowed):
+                    raise AssertionError(f"status monitor attempted SQL mutation: {statement}")
+
+            def close(self) -> None:
+                self.connection.close()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = root / "scheduler.sqlite3"
+            observed_now = datetime.now(timezone.utc)
+            started = observed_now - timedelta(minutes=5)
+            heartbeat = observed_now - timedelta(seconds=10)
+            expires = observed_now + timedelta(minutes=30)
+            writer = sqlite3.connect(database)
+            try:
+                self.assertEqual(
+                    "wal", writer.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                )
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.executescript(
+                    """
+                    CREATE TABLE scheduler_leases (
+                        lane TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL,
+                        invocation_token TEXT NOT NULL,
+                        expires_at_utc TEXT NOT NULL,
+                        heartbeat_at_utc TEXT NOT NULL
+                    );
+                    CREATE TABLE scheduler_jobs (
+                        job_id TEXT PRIMARY KEY,
+                        job_name TEXT NOT NULL,
+                        lane TEXT NOT NULL,
+                        scheduled_for_utc TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        started_at_utc TEXT NOT NULL,
+                        finished_at_utc TEXT,
+                        result_json TEXT NOT NULL
+                    );
+                    """
+                )
+                writer.execute(
+                    "INSERT INTO scheduler_leases VALUES (?,?,?,?,?)",
+                    (
+                        "research",
+                        "private-owner",
+                        "private-token",
+                        expires.isoformat(),
+                        heartbeat.isoformat(),
+                    ),
+                )
+                writer.execute(
+                    "INSERT INTO scheduler_jobs VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        "job-read-only",
+                        "autonomy_nightly_r19_bounded_evidence",
+                        "research",
+                        started.isoformat(),
+                        "running",
+                        started.isoformat(),
+                        None,
+                        "{}",
+                    ),
+                )
+                writer.commit()
+                before = {
+                    item.relative_to(root).as_posix(): (
+                        item.read_bytes(),
+                        item.stat().st_mtime_ns,
+                    )
+                    for item in root.rglob("*")
+                    if item.is_file()
+                }
+                self.assertTrue(
+                    {
+                        "scheduler.sqlite3",
+                        "scheduler.sqlite3-wal",
+                        "scheduler.sqlite3-shm",
+                    }.issubset(before)
+                )
+                real_connect: Any = sqlite3.connect
+                opened: list[str] = []
+
+                def read_only_connect(
+                    database_uri: object, *args: object, **kwargs: object
+                ) -> ReadOnlyConnection:
+                    self.assertIsInstance(database_uri, str)
+                    self.assertIn("mode=ro", str(database_uri))
+                    self.assertNotIn(database.as_posix(), str(database_uri))
+                    self.assertTrue(kwargs.get("uri"))
+                    opened.append(str(database_uri))
+                    return ReadOnlyConnection(
+                        real_connect(database_uri, *args, **kwargs)
+                    )
+
+                with (
+                    mock.patch.object(
+                        cli,
+                        "LocalScheduler",
+                        side_effect=AssertionError(
+                            "status constructed LocalScheduler"
+                        ),
+                    ),
+                    mock.patch.object(
+                        Path,
+                        "mkdir",
+                        side_effect=AssertionError("status attempted mkdir"),
+                    ),
+                    mock.patch.object(
+                        sqlite3, "connect", side_effect=read_only_connect
+                    ),
+                ):
+                    state = build_status_state(root)
+                    loader = state.snapshot_loader
+                    self.assertIsNotNone(loader)
+                    assert loader is not None
+                    refreshed = loader()
+
+                scheduler = refreshed["scheduler"]
+                self.assertIsInstance(scheduler, Mapping)
+                assert isinstance(scheduler, Mapping)
+                jobs = scheduler["jobs"]
+                self.assertIsInstance(jobs, (list, tuple))
+                assert isinstance(jobs, (list, tuple))
+                self.assertEqual("AVAILABLE", scheduler["status"])
+                self.assertEqual(
+                    "autonomy_nightly_r19_bounded_evidence",
+                    jobs[0]["job_name"],
+                )
+                worker = refreshed["night_research_worker"]
+                self.assertIsInstance(worker, Mapping)
+                assert isinstance(worker, Mapping)
+                self.assertTrue(worker["active"])
+                self.assertGreaterEqual(len(opened), 2)
+                after = {
+                    item.relative_to(root).as_posix(): (
+                        item.read_bytes(),
+                        item.stat().st_mtime_ns,
+                    )
+                    for item in root.rglob("*")
+                    if item.is_file()
+                }
+                self.assertEqual(before, after)
+            finally:
+                writer.close()
+
+    def test_after_hours_active_nightly_reports_same_day_session_failure(self) -> None:
         after_hours = NOW.replace(hour=23, minute=5)
         result = project_compact_status(
             payload(
-                state="OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED",
                 worker_active=False,
                 session_phase_status="BLOCKED_SAFE",
                 nightly_status="RUNNING",
@@ -294,6 +560,23 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual(
             "NIGHTLY_RESEARCH_ACTIVE_DAY_LANE_STOPPED", result.reason_code
         )
+
+    def test_after_hours_active_nightly_ignores_prior_day_session_failure(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=5)
+        result = project_compact_status(
+            payload(
+                worker_active=False,
+                session_phase_status="BLOCKED_SAFE",
+                session_phase_age_seconds=86_400,
+                nightly_status="RUNNING",
+                nightly_worker_active=True,
+            ),
+            now_utc=after_hours,
+        )
+
+        self.assertEqual(AMBER, result.lamp)
+        self.assertEqual("NIGHT WORK RUNNING", result.headline)
+        self.assertEqual("NIGHTLY_RESEARCH_ACTIVE", result.reason_code)
 
     def test_after_hours_stale_running_job_is_red(self) -> None:
         after_hours = NOW.replace(hour=23, minute=5)
@@ -323,6 +606,215 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual(AMBER, result.lamp)
         self.assertEqual("NIGHT WORK NEEDS DATA", result.headline)
         self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", result.reason_code)
+
+    def test_after_hours_completed_nightly_requires_proven_success_reason(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        result = project_compact_status(
+            payload(
+                nightly_status="COMPLETED",
+                nightly_reason="NIGHTLY_WORK_COMPLETED",
+                nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+            ),
+            now_utc=after_hours,
+        )
+
+        self.assertEqual(GREEN, result.lamp)
+        self.assertEqual("NIGHT WORK COMPLETE", result.headline)
+        self.assertEqual("NIGHTLY_WORK_COMPLETED", result.reason_code)
+
+    def test_after_hours_completed_nightly_rejects_inner_outcome_reasons(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        for reason in (
+            "NIGHTLY_VERIFIED_LABEL_EVIDENCE_COMPLETED",
+            "NIGHTLY_VERIFIED_NO_CANDIDATES_NO_MODEL_MUTATION",
+        ):
+            with self.subTest(reason=reason):
+                result = project_compact_status(
+                    payload(
+                        nightly_status="COMPLETED",
+                        nightly_reason=reason,
+                        nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+                    ),
+                    now_utc=after_hours,
+                )
+
+                self.assertEqual(RED, result.lamp)
+                self.assertEqual("NIGHT WORK FAILED", result.headline)
+                self.assertEqual(reason, result.reason_code)
+
+    def test_after_hours_completed_nightly_reports_same_day_session_failure(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        result = project_compact_status(
+            payload(
+                worker_active=False,
+                session_phase_status="BLOCKED_SAFE",
+                nightly_status="COMPLETED",
+                nightly_reason="NIGHTLY_WORK_COMPLETED",
+                nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+            ),
+            now_utc=after_hours,
+        )
+
+        self.assertEqual(AMBER, result.lamp)
+        self.assertEqual("NIGHT WORK COMPLETE", result.headline)
+        self.assertEqual(
+            "NIGHTLY_WORK_COMPLETED_DAY_LANE_STOPPED", result.reason_code
+        )
+        self.assertIn("trading lane remains stopped", result.message)
+
+    def test_after_hours_completed_nightly_ignores_prior_day_session_failure(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        result = project_compact_status(
+            payload(
+                worker_active=False,
+                session_phase_status="BLOCKED_SAFE",
+                session_phase_age_seconds=86_400,
+                nightly_status="COMPLETED",
+                nightly_reason="NIGHTLY_WORK_COMPLETED",
+                nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+            ),
+            now_utc=after_hours,
+        )
+
+        self.assertEqual(GREEN, result.lamp)
+        self.assertEqual("NIGHT WORK COMPLETE", result.headline)
+        self.assertEqual("NIGHTLY_WORK_COMPLETED", result.reason_code)
+
+    def test_after_hours_completed_nightly_requires_valid_timeline(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        valid = payload(
+            nightly_status="COMPLETED",
+            nightly_reason="NIGHTLY_WORK_COMPLETED",
+            nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+        )
+        scheduler = valid["scheduler"]
+        self.assertIsInstance(scheduler, dict)
+        job = scheduler["jobs"][0]  # type: ignore[index]
+        self.assertIsInstance(job, dict)
+        assert isinstance(job, dict)
+        scheduled = str(job["scheduled_for_utc"])
+        started = str(job["started_at_utc"])
+
+        invalid_timelines = {
+            "missing_scheduled": {"scheduled_for_utc": None},
+            "malformed_scheduled": {"scheduled_for_utc": "not-a-timestamp"},
+            "missing_started": {"started_at_utc": None},
+            "malformed_started": {"started_at_utc": "not-a-timestamp"},
+            "missing_finished": {"finished_at_utc": None},
+            "malformed_finished": {"finished_at_utc": "not-a-timestamp"},
+            "started_before_scheduled": {
+                "started_at_utc": (
+                    datetime.fromisoformat(scheduled) - timedelta(microseconds=1)
+                ).isoformat()
+            },
+            "finished_before_started": {
+                "finished_at_utc": (
+                    datetime.fromisoformat(started) - timedelta(microseconds=1)
+                ).isoformat()
+            },
+            "finished_in_future": {
+                "finished_at_utc": (
+                    after_hours + timedelta(microseconds=1)
+                ).isoformat()
+            },
+        }
+        for name, changes in invalid_timelines.items():
+            with self.subTest(name=name):
+                document = payload(
+                    nightly_status="COMPLETED",
+                    nightly_reason="NIGHTLY_WORK_COMPLETED",
+                    nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+                )
+                scheduler = document["scheduler"]
+                assert isinstance(scheduler, dict)
+                candidate = scheduler["jobs"][0]  # type: ignore[index]
+                assert isinstance(candidate, dict)
+                candidate.update(changes)
+
+                result = project_compact_status(document, now_utc=after_hours)
+
+                self.assertEqual(RED, result.lamp)
+                self.assertEqual("NIGHT WORK EVIDENCE INVALID", result.headline)
+                self.assertEqual(
+                    "NIGHTLY_RESEARCH_INVALID_TIMELINE", result.reason_code
+                )
+
+    def test_after_hours_completed_nightly_with_incomplete_inputs_is_amber(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+
+        for reason in (
+            "LATEST_OFFICIAL_SESSION_NOT_CAPTURED",
+            "NIGHTLY_VERIFIED_FIXTURES_MISSING",
+            "NIGHTLY_FIXTURE_ACCOUNTING_INCOMPLETE",
+        ):
+            with self.subTest(reason=reason):
+                result = project_compact_status(
+                    payload(nightly_status="COMPLETED", nightly_reason=reason),
+                    now_utc=after_hours,
+                )
+
+                self.assertEqual(AMBER, result.lamp)
+                self.assertEqual("NIGHT WORK NEEDS DATA", result.headline)
+                self.assertEqual(reason, result.reason_code)
+
+    def test_after_hours_completed_nightly_blocked_reasons_fail_closed(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+
+        for reason in (
+            "NIGHTLY_EVIDENCE_INTEGRITY_FAILED",
+            "NIGHTLY_WORKFLOW_EVIDENCE_REJECTED",
+            "MACHINE_EVIDENCE_AUTHORITY_NOT_CONFIGURED",
+            "NIGHTLY_SOMETHING_NEW_AND_UNCLASSIFIED",
+        ):
+            with self.subTest(reason=reason):
+                result = project_compact_status(
+                    payload(
+                        nightly_status="COMPLETED",
+                        nightly_reason=reason,
+                        nightly_result_status=(
+                            "BLOCKED_SAFE"
+                            if reason
+                            != "NIGHTLY_SOMETHING_NEW_AND_UNCLASSIFIED"
+                            else "TRUSTED_WORKFLOW_COMPLETED"
+                        ),
+                    ),
+                    now_utc=after_hours,
+                )
+
+                self.assertEqual(RED, result.lamp)
+                self.assertEqual("NIGHT WORK FAILED", result.headline)
+                self.assertEqual(reason, result.reason_code)
+
+    def test_after_hours_completed_nightly_missing_reason_fails_closed(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        result = project_compact_status(
+            payload(
+                nightly_status="COMPLETED",
+                nightly_reason=None,
+                nightly_result_status="TRUSTED_WORKFLOW_COMPLETED",
+            ),
+            now_utc=after_hours,
+        )
+
+        self.assertEqual(RED, result.lamp)
+        self.assertEqual("NIGHT WORK FAILED", result.headline)
+        self.assertEqual("NIGHTLY_RESULT_NOT_RECORDED", result.reason_code)
+
+    def test_after_hours_completed_nightly_missing_result_status_fails_closed(self) -> None:
+        after_hours = NOW.replace(hour=23, minute=10)
+        result = project_compact_status(
+            payload(
+                nightly_status="COMPLETED",
+                nightly_reason="NIGHTLY_WORK_COMPLETED",
+                nightly_result_status=None,
+            ),
+            now_utc=after_hours,
+        )
+
+        self.assertEqual(RED, result.lamp)
+        self.assertEqual("NIGHT WORK FAILED", result.headline)
+        self.assertEqual("NIGHTLY_WORK_COMPLETED", result.reason_code)
+
     def test_detailed_dashboard_uses_canonical_loopback_service(self) -> None:
         """The compact server never substitutes for the approvals dashboard."""
 
