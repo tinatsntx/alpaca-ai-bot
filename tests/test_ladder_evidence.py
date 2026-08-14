@@ -257,13 +257,14 @@ class LadderEvidenceTests(unittest.TestCase):
             state = Path(temporary)
             root = state / "autonomy" / "session_evidence"
             root.mkdir(parents=True)
+            canonical_root = root.resolve()
             names = [
                 f"{index:064x}.json"
                 for index in range(MAX_SESSION_EVIDENCE_ARTIFACTS + 1)
             ]
             with patch(
                 "alpaca_bot.ladder_evidence._bounded_tree_files",
-                return_value=tuple(root / name for name in names),
+                return_value=tuple(canonical_root / name for name in names),
             ):
                 result = report_only_nightly_hook(
                     state_root=state,
@@ -370,9 +371,10 @@ class LadderEvidenceTests(unittest.TestCase):
             receipts = Path(temporary) / "receipts"
             linked = receipts / "linked"
             linked.mkdir(parents=True)
+            canonical_linked = linked.resolve()
             with patch(
                 "alpaca_bot.ladder_evidence._is_link_or_reparse",
-                side_effect=lambda path, name="path": path == linked,
+                side_effect=lambda path, name="path": path == canonical_linked,
             ):
                 assembled = assemble_ladder_evidence(
                     ROOT / "complete_clean",
@@ -404,9 +406,10 @@ class LadderEvidenceTests(unittest.TestCase):
             root = Path(temporary) / "evidence"
             linked = root / "linked"
             linked.mkdir(parents=True)
+            canonical_linked = linked.resolve()
             with patch(
                 "alpaca_bot.ladder_evidence._is_link_or_reparse",
-                side_effect=lambda path, name="path": path == linked,
+                side_effect=lambda path, name="path": path == canonical_linked,
             ):
                 with self.assertRaisesRegex(RuntimeError, "reparse points"):
                     load_session_artifacts(root)
@@ -523,10 +526,11 @@ class LadderEvidenceTests(unittest.TestCase):
             )
             shard = receipts / preview.envelope_sha256[:2]
             shard.mkdir(parents=True)
+            canonical_shard = shard.resolve()
             with patch(
                 "alpaca_bot.ladder_evidence._is_link_or_reparse",
                 side_effect=lambda path, name="path": (
-                    name == "receipt shard" and path == shard
+                    name == "receipt shard" and path == canonical_shard
                 ),
             ), patch(
                 "alpaca_bot.ladder_evidence.load_prior_receipt",
