@@ -652,8 +652,8 @@ as stale operational evidence, not as an active research lease.
 - additive Runtime V9 r19 then r20 source-binding successors seal this bounded
   recovery without broker, order, risk, strategy, or universe authority changes.
 
-The implementation commits are `baf384d`, `9b98fad`, and `9dd6e20`. The r20
-artifact is
+The implementation commits are `baf384d`, `9b98fad`, `9dd6e20`, and the
+test-only canonical-Windows-path correction `2b1c8ec`. The r20 artifact is
 `artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r20.json`:
 
 - byte SHA-256: `4e99437a67d03bf576e0d397626f361903131cba6dac2a5dd4be33d064751800`;
@@ -663,18 +663,27 @@ artifact is
 ## Release evidence and boundaries
 
 The authoritative clean receipt is
-`runtime/verification/verify-release-20260814T022039Z-bdc7aee22146.json`,
+`runtime/verification/verify-release-20260814T031809Z-d2e3a0dd09b9.json`,
 canonical content SHA-256
-`bdc7aee22146fb2fa4bc8da013bb243316c4a761047a9666a57af601554dfb14`. It is
-bound to clean implementation HEAD `9dd6e20f58dd16544290f42b818d786c7430cc0e`
-and records **13/13 PASSED** in 1,953.594 seconds. It includes 1,668 discovery
-tests (10 skipped), 1,670 offline-runner tests (10 skipped), and 1,670
-coverage-gate tests (10 skipped), plus the static, replay, dependency,
+`d2e3a0dd09b9ac22950e89adba6d841914feb72785755ce83b16d91add15b11d`. It is
+bound to clean implementation/test HEAD
+`2b1c8ec9c27f18fd18ffaa05b425374f84514a43` and records **13/13 PASSED** in
+1,961.969 seconds. It includes 1,668 discovery tests (10 skipped; test runtime
+467.287 seconds; receipt check duration 469.609 seconds), 1,670 offline-runner
+tests (10 skipped; 424.375/425.828 seconds), and 1,670 coverage-gate tests (10
+skipped; 1,050.627/1,057.797 seconds), plus the static, replay, dependency,
 preflight, lock, Ruff, Pyright, and whitespace gates.
 
 Receipt `verify-release-20260814T013744Z-a6ad9b383a29` is superseded. Its
 coverage failure `COV003` was resolved only by test additions (+17 statements,
 82.65% coverage); no threshold, source gate, or production safety rule changed.
+The prior clean local receipt
+`verify-release-20260814T022039Z-bdc7aee22146` is also superseded by the final
+test-only canonical-path correction; r20 and production source bytes are
+unchanged. GitHub Actions run `31765224275` on `158f5ca` failed only four test
+mocks because the hosted runner exposed the equivalent temporary path through
+the `RUNNER~1`/`runneradmin` alias. The replacement run is pending recheck; this
+is not deployment evidence.
 The required `.venv` was absent, so the receipt uses system Python 3.12.10 with
 the verified pinned Ruff 0.15.22 and Pyright 1.1.411. This is an environment
 deviation, not a relaxation.
