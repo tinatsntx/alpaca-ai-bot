@@ -27,8 +27,10 @@ from alpaca_bot.automated_research import AutomatedResearchCoordinator
 from alpaca_bot.cli import main
 from alpaca_bot.ladder_evidence import (
     AssemblyStatus,
+    MAX_SESSION_EVIDENCE_ARTIFACTS,
     assemble_ladder_evidence,
     evaluate_and_record,
+    load_session_artifacts,
     report_only_nightly_hook,
 )
 
@@ -229,6 +231,45 @@ class LadderEvidenceTests(unittest.TestCase):
             )
 
         self.assertIsNone(direct)
+
+    def test_report_only_inventory_fails_before_materializing_unbounded_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            root = state / "autonomy" / "session_evidence"
+            root.mkdir(parents=True)
+            names = [
+                f"{index:064x}.json"
+                for index in range(MAX_SESSION_EVIDENCE_ARTIFACTS + 1)
+            ]
+            with patch(
+                "alpaca_bot.ladder_evidence.os.walk",
+                return_value=[(str(root), [], names)],
+            ):
+                result = report_only_nightly_hook(
+                    state_root=state,
+                    evaluated_at_utc=NOW,
+                )
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(AssemblyStatus.INSUFFICIENT_EVIDENCE, result.assembly.status)
+        self.assertTrue(
+            any(
+                "fixed report-only artifact bound" in reason
+                for _, reason in result.assembly.field_reasons
+            )
+        )
+
+    def test_session_evidence_file_byte_bound_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            digest_value = "a" * 64
+            target = root / "session_receipt" / f"{digest_value}.json"
+            target.parent.mkdir(parents=True)
+            with target.open("wb") as handle:
+                handle.truncate(1024 * 1024 + 1)
+            with self.assertRaisesRegex(RuntimeError, "fixed byte bound"):
+                load_session_artifacts(root)
 
 
 class MachineEvidenceAuthorityTests(unittest.TestCase):

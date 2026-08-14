@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
+import sqlite3
 import sys
 import threading
 from typing import Callable, Mapping, Sequence
@@ -31,6 +32,7 @@ GREEN = "GREEN"
 AMBER = "AMBER"
 RED = "RED"
 _NEW_YORK = ZoneInfo("America/New_York")
+_CHICAGO = ZoneInfo("America/Chicago")
 _ACTIVE_CANARY_STATES = {
     "RUNNING_AWAITING_CANDIDATE",
     "ACTIVE_AUTONOMOUS_PAPER",
@@ -81,6 +83,9 @@ _BLOCKED_PHASE_STATUSES = {
     "SAFE_DISABLED",
 }
 _WATCHDOG_FRESHNESS_SECONDS = 15 * 60
+_NIGHTLY_DUE_HOUR_CHICAGO = 18
+_NIGHTLY_START_GRACE_SECONDS = 5 * 60
+_RESEARCH_LEASE_MAX_AGE_SECONDS = 6 * 60 * 60
 _OFFICIAL_PREMARKET_STATES = frozenset({"PRE_MARKET", "PREMARKET"})
 _OFFICIAL_OPEN_STATES = frozenset({"OPEN"})
 _OFFICIAL_CLOSED_STATES = frozenset(
@@ -137,6 +142,137 @@ def _same_new_york_date(value: object, now_utc: datetime) -> bool:
         and parsed.astimezone(_NEW_YORK).date()
         == now_utc.astimezone(_NEW_YORK).date()
     )
+
+
+def _latest_nightly_job(payload: Mapping[str, object]) -> Mapping[str, object]:
+    scheduler = _mapping(payload.get("scheduler"))
+    jobs = scheduler.get("jobs")
+    if not isinstance(jobs, (list, tuple)):
+        return {}
+    nightly = [
+        item
+        for item in jobs
+        if isinstance(item, Mapping)
+        and isinstance(item.get("job_name"), str)
+        and str(item["job_name"]).startswith("autonomy_nightly_")
+    ]
+    return nightly[-1] if nightly else {}
+
+
+def _nightly_projection(
+    payload: Mapping[str, object], now_utc: datetime
+) -> tuple[str, Mapping[str, object], object, float | None] | None:
+    """Return today's after-hours research state without inferring trade health."""
+
+    local_now = now_utc.astimezone(_CHICAGO)
+    if local_now.hour < _NIGHTLY_DUE_HOUR_CHICAGO:
+        return None
+    job = _latest_nightly_job(payload)
+    scheduled_at = job.get("scheduled_for_utc")
+    scheduled = _parse_timestamp(scheduled_at)
+    if scheduled is None or scheduled.astimezone(_CHICAGO).date() != local_now.date():
+        due = local_now.replace(
+            hour=_NIGHTLY_DUE_HOUR_CHICAGO,
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+        if (local_now - due).total_seconds() <= _NIGHTLY_START_GRACE_SECONDS:
+            return ("DUE", {}, due.astimezone(timezone.utc), None)
+        return ("MISSED", {}, None, None)
+    worker = _mapping(payload.get("night_research_worker"))
+    status = _label(job.get("status"), "UNKNOWN")
+    observed_at = (
+        worker.get("heartbeat_at_utc")
+        or job.get("finished_at_utc")
+        or job.get("started_at_utc")
+        or scheduled_at
+    )
+    age = _age_seconds(observed_at, now_utc)
+    if status == "RUNNING":
+        if (
+            worker.get("active") is True
+            and _label(worker.get("status")) == "ACTIVE"
+            and str(worker.get("job_name", "")).startswith("autonomy_nightly_")
+        ):
+            return ("ACTIVE", job, observed_at, age)
+        return ("STALLED", job, observed_at, age)
+    if status == "COMPLETED":
+        return ("COMPLETED", job, observed_at, age)
+    if status == "FAILED":
+        return ("FAILED", job, observed_at, age)
+    return ("INVALID", job, observed_at, age)
+
+
+def _read_research_worker_status(
+    database: Path, *, now_utc: datetime | None = None
+) -> Mapping[str, object]:
+    """Read the research lease without migrations or scheduler writes."""
+
+    path = Path(database).resolve()
+    if path.is_symlink() or not path.is_file():
+        return {"status": "INACTIVE", "active": False, "lane": "research"}
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    try:
+        connection = sqlite3.connect(
+            f"file:{path.as_posix()}?mode=ro",
+            uri=True,
+            timeout=1.0,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            integrity = connection.execute("PRAGMA quick_check").fetchone()
+            lease = connection.execute(
+                "SELECT expires_at_utc,heartbeat_at_utc "
+                "FROM scheduler_leases WHERE lane='research'"
+            ).fetchone()
+            job = connection.execute(
+                "SELECT job_id,job_name,started_at_utc FROM scheduler_jobs "
+                "WHERE lane='research' AND status='running' "
+                "ORDER BY started_at_utc DESC,job_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return {"status": "INVALID", "active": False, "lane": "research"}
+    if (
+        integrity is None
+        or str(integrity[0]).lower() != "ok"
+        or lease is None
+        or job is None
+    ):
+        return {"status": "INACTIVE", "active": False, "lane": "research"}
+    expires = _parse_timestamp(lease["expires_at_utc"])
+    heartbeat = _parse_timestamp(lease["heartbeat_at_utc"])
+    started = _parse_timestamp(job["started_at_utc"])
+    if expires is None or heartbeat is None or started is None:
+        return {"status": "INVALID", "active": False, "lane": "research"}
+    valid = (
+        started <= now
+        and heartbeat <= now
+        and heartbeat >= started
+        and expires > now
+        and (expires - heartbeat).total_seconds()
+        <= _RESEARCH_LEASE_MAX_AGE_SECONDS
+        and (now - heartbeat).total_seconds() <= _RESEARCH_LEASE_MAX_AGE_SECONDS
+    )
+    if not valid:
+        return {
+            "status": "STALE_OR_INVALID",
+            "active": False,
+            "lane": "research",
+        }
+    return {
+        "status": "ACTIVE",
+        "active": True,
+        "lane": "research",
+        "job_id": str(job["job_id"]),
+        "job_name": str(job["job_name"]),
+        "started_at_utc": started.isoformat(),
+        "heartbeat_at_utc": heartbeat.isoformat(),
+        "expires_at_utc": expires.isoformat(),
+    }
 
 
 def _official_session_phase(
@@ -333,6 +469,7 @@ def project_compact_status(
         reconciliation.get("status"), "NOT VERIFIED"
     )
     official_session_phase = _official_session_phase(payload, now)
+    nightly = _nightly_projection(payload, now)
 
     hard_failures: list[str] = []
     if refresh.get("status") != "LIVE_LOCAL_SNAPSHOT":
@@ -353,6 +490,110 @@ def project_compact_status(
         hard_failures.append(f"RECONCILIATION_{reconciliation_status}")
     if _label(raw_autonomy.get("status")) == "TAMPERED_FAIL_CLOSED":
         hard_failures.append("AUTONOMY_STATUS_INTEGRITY_FAILED")
+
+    absolute_hard_failures = [
+        reason for reason in hard_failures if not reason.startswith("RUNTIME_STATE_")
+    ]
+    if absolute_hard_failures:
+        reason = absolute_hard_failures[0]
+        return _status(
+            RED,
+            "STOPPED SAFELY",
+            "The bot needs attention before it can keep monitoring.",
+            activity=state.replace("_", " ").title(),
+            data=feed_status.replace("_", " ").title(),
+            broker=broker,
+            trade_status="No new strategy order expected",
+            last_verified=observed_at,
+            age_seconds=age,
+            reason_code=reason,
+        )
+
+    if nightly is not None:
+        nightly_state, nightly_job, nightly_observed, nightly_age = nightly
+        nightly_result = _mapping(nightly_job.get("result"))
+        nightly_reason = _label(
+            nightly_result.get("reason_code"), "NIGHTLY_RESULT_NOT_RECORDED"
+        )
+        daytime_stopped = any(
+            reason.startswith("RUNTIME_STATE_") for reason in hard_failures
+        )
+        if nightly_state == "ACTIVE":
+            return _status(
+                AMBER,
+                "NIGHT WORK RUNNING",
+                (
+                    "After-hours research is active; today's trading lane remains stopped."
+                    if daytime_stopped
+                    else "The bounded after-hours research job is active."
+                ),
+                activity="Autonomous Nightly research worker is active",
+                data="GET-only research; no broker or order authority",
+                broker=broker,
+                trade_status="No overnight strategy order is expected",
+                last_verified=nightly_observed,
+                age_seconds=nightly_age,
+                reason_code=(
+                    "NIGHTLY_RESEARCH_ACTIVE_DAY_LANE_STOPPED"
+                    if daytime_stopped
+                    else "NIGHTLY_RESEARCH_ACTIVE"
+                ),
+            )
+        if nightly_state == "COMPLETED":
+            complete = nightly_reason not in {
+                "FOUR_SYMBOL_CAPTURE_INCOMPLETE",
+                "LATEST_OFFICIAL_SESSION_NOT_CAPTURED",
+            }
+            return _status(
+                GREEN if complete and not daytime_stopped else AMBER,
+                "NIGHT WORK COMPLETE" if complete else "NIGHT WORK NEEDS DATA",
+                (
+                    "The after-hours job finished, but its verified research inputs are incomplete."
+                    if not complete
+                    else "The bounded after-hours research job completed."
+                ),
+                activity="Autonomous Nightly job finished",
+                data=(
+                    "Verified evidence inputs remain incomplete"
+                    if not complete
+                    else "After-hours evidence processing completed"
+                ),
+                broker=broker,
+                trade_status="No overnight strategy order is expected",
+                last_verified=nightly_observed,
+                age_seconds=nightly_age,
+                reason_code=nightly_reason,
+            )
+        if nightly_state == "DUE":
+            return _status(
+                AMBER,
+                "NIGHT WORK STARTING",
+                "The scheduled after-hours research launch is within its start grace.",
+                activity="Waiting for the autonomous Nightly task to acquire its lease",
+                data="GET-only research; no broker or order authority",
+                broker=broker,
+                trade_status="No overnight strategy order is expected",
+                last_verified=nightly_observed,
+                age_seconds=nightly_age,
+                reason_code="NIGHTLY_RESEARCH_DUE",
+            )
+        headline = {
+            "MISSED": "NIGHT WORK MISSED",
+            "STALLED": "NIGHT WORK STALLED",
+            "FAILED": "NIGHT WORK FAILED",
+        }.get(nightly_state, "NIGHT WORK STATUS INVALID")
+        return _status(
+            RED,
+            headline,
+            "The scheduled after-hours research job is not progressing safely.",
+            activity="Autonomous Nightly research requires attention",
+            data="No current verified research progress",
+            broker=broker,
+            trade_status="No overnight strategy order is expected",
+            last_verified=nightly_observed,
+            age_seconds=nightly_age,
+            reason_code=f"NIGHTLY_RESEARCH_{nightly_state}",
+        )
 
     if hard_failures:
         reason = hard_failures[0]
@@ -1090,6 +1331,17 @@ def build_status_state(state_root: Path) -> DashboardState:
         base["scheduled_evolution"] = load_scheduled_evolution_status(
             state_root
         )
+        scheduler_database = Path(state_root).resolve() / "scheduler.sqlite3"
+        if scheduler_database.is_file() and not scheduler_database.is_symlink():
+            base["night_research_worker"] = _read_research_worker_status(
+                scheduler_database
+            )
+        else:
+            base["night_research_worker"] = {
+                "status": "NOT_RUN",
+                "active": False,
+                "lane": "research",
+            }
         return base
 
     state.snapshot = load()

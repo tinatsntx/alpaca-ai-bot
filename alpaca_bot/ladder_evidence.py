@@ -54,6 +54,10 @@ LIVE_MONEY_AUTHORITY = "STRUCTURALLY_FORBIDDEN"
 DEFAULT_CHAIN_ID = "AUTONOMY_LADDER_V1"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SESSION_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_SESSION_EVIDENCE_ARTIFACTS = 10_000
+MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES = 20_000
+MAX_SESSION_EVIDENCE_ARTIFACT_BYTES = 1 * 1024 * 1024
+MAX_SESSION_EVIDENCE_TOTAL_BYTES = 64 * 1024 * 1024
 
 
 class LadderEvidenceError(RuntimeError):
@@ -191,19 +195,47 @@ def _artifact_files(root: Path) -> tuple[Path, ...]:
     if not root.is_dir():
         raise LadderEvidenceError("evidence root must be a directory")
     files: list[Path] = []
-    for path in root.rglob("*.json"):
-        if path.is_symlink():
-            raise LadderEvidenceError("evidence links are forbidden")
-        if path.name.startswith("SYNTHETIC_MECHANICS_ONLY"):
-            continue
-        if path.parent.name == "nightly_inbox":
-            continue
-        if "swing_execution" in path.relative_to(root).parts:
-            # Swing receipts are co-located for operator evidence but are not
-            # day-strategy ladder observations.
-            continue
-        files.append(path)
-    return tuple(sorted(files, key=lambda item: item.as_posix()))
+    # Walk in deterministic order and enforce the bound while discovering,
+    # rather than first materializing an unbounded rglob result.  This hook is
+    # report-only; an oversized runtime must skip its snapshot promptly instead
+    # of exhausting memory and preventing Nightly from recording its real
+    # terminal result.
+    discovered_entries = 0
+    for directory_name, directory_names, file_names in os.walk(
+        root, topdown=True, followlinks=False
+    ):
+        directory_names.sort()
+        file_names.sort()
+        discovered_entries += len(directory_names) + len(file_names)
+        if discovered_entries > MAX_SESSION_EVIDENCE_DISCOVERY_ENTRIES:
+            raise LadderEvidenceError(
+                "session evidence exceeds the fixed report-only discovery bound"
+            )
+        directory = Path(directory_name)
+        for name in directory_names:
+            if (directory / name).is_symlink():
+                raise LadderEvidenceError("evidence links are forbidden")
+        for name in file_names:
+            if not name.endswith(".json"):
+                continue
+            path = directory / name
+            if path.is_symlink():
+                raise LadderEvidenceError("evidence links are forbidden")
+            if path.name.startswith("SYNTHETIC_MECHANICS_ONLY"):
+                continue
+            relative = path.relative_to(root)
+            if path.parent.name == "nightly_inbox":
+                continue
+            if "swing_execution" in relative.parts:
+                # Swing receipts are co-located for operator evidence but are
+                # not day-strategy ladder observations.
+                continue
+            files.append(path)
+            if len(files) > MAX_SESSION_EVIDENCE_ARTIFACTS:
+                raise LadderEvidenceError(
+                    "session evidence exceeds the fixed report-only artifact bound"
+                )
+    return tuple(files)
 
 
 def load_session_artifacts(evidence_root: Path) -> tuple[VerifiedSessionArtifact, ...]:
@@ -211,6 +243,7 @@ def load_session_artifacts(evidence_root: Path) -> tuple[VerifiedSessionArtifact
 
     root = _safe_root(evidence_root, "evidence root")
     verified: list[VerifiedSessionArtifact] = []
+    total_bytes = 0
     for path in _artifact_files(root):
         relative = path.relative_to(root)
         if len(relative.parts) < 2:
@@ -220,7 +253,26 @@ def load_session_artifacts(evidence_root: Path) -> tuple[VerifiedSessionArtifact
         digest = path.stem
         if _SHA256.fullmatch(digest) is None:
             raise LadderEvidenceError(f"evidence filename is not content-addressed: {relative}")
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise LadderEvidenceError(
+                f"evidence artifact metadata is unavailable: {relative}"
+            ) from exc
+        if not 1 <= size <= MAX_SESSION_EVIDENCE_ARTIFACT_BYTES:
+            raise LadderEvidenceError(
+                f"evidence artifact exceeds its fixed byte bound: {relative}"
+            )
+        total_bytes += size
+        if total_bytes > MAX_SESSION_EVIDENCE_TOTAL_BYTES:
+            raise LadderEvidenceError(
+                "session evidence exceeds the fixed report-only byte bound"
+            )
         raw = path.read_bytes()
+        if len(raw) != size:
+            raise LadderEvidenceError(
+                f"evidence artifact changed during verification: {relative}"
+            )
         if hashlib.sha256(raw).hexdigest() != digest:
             raise LadderEvidenceError(f"evidence content hash mismatch: {relative}")
         document = _strict_json(raw, f"evidence artifact {relative}")
