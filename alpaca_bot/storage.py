@@ -144,6 +144,23 @@ def token_digest(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _valid_lease_acquisition_token(value: object) -> bool:
+    """Recognize an opaque, process-held lease acquisition capability."""
+
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _require_lease_acquisition_token(value: object) -> str:
+    if not _valid_lease_acquisition_token(value):
+        raise ValueError("lease acquisition token is invalid")
+    assert isinstance(value, str)
+    return value
+
+
 def redact_details(value: Any, key: str = "") -> Any:
     """Remove secret-like fields before they enter durable audit data."""
 
@@ -221,6 +238,7 @@ class CoreStore:
         CREATE TABLE IF NOT EXISTS leases (
             name TEXT PRIMARY KEY,
             owner_id TEXT NOT NULL,
+            acquisition_token TEXT NOT NULL,
             acquired_at_utc TEXT NOT NULL,
             heartbeat_at_utc TEXT NOT NULL,
             expires_at_utc TEXT NOT NULL
@@ -269,6 +287,7 @@ class CoreStore:
             risk_json TEXT NOT NULL,
             approval_snapshot_json TEXT NOT NULL,
             approval_expires_at_utc TEXT NOT NULL,
+            lease_acquisition_token TEXT,
             state TEXT NOT NULL,
             submission_attempts INTEGER NOT NULL DEFAULT 0,
             broker_order_id TEXT,
@@ -279,6 +298,12 @@ class CoreStore:
 
         CREATE INDEX IF NOT EXISTS ix_order_intents_run_state
         ON order_intents(run_id, state);
+
+        CREATE INDEX IF NOT EXISTS ix_order_intents_symbol_purpose_state
+        ON order_intents(symbol, purpose, state);
+
+        CREATE INDEX IF NOT EXISTS ix_order_intents_run_symbol_purpose_state
+        ON order_intents(run_id, symbol, purpose, state);
 
         CREATE TABLE IF NOT EXISTS outbox (
             intent_id TEXT PRIMARY KEY REFERENCES order_intents(intent_id),
@@ -294,6 +319,7 @@ class CoreStore:
             action TEXT NOT NULL CHECK (action IN ('submit', 'cancel')),
             issued_at_utc TEXT NOT NULL,
             expires_at_utc TEXT NOT NULL,
+            lease_acquisition_token TEXT NOT NULL,
             consumed_at_utc TEXT
         );
 
@@ -349,6 +375,17 @@ class CoreStore:
                     ADD COLUMN enrollment_process_nonce TEXT NOT NULL DEFAULT 'legacy'
                     """
                 )
+            lease_columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(leases)")
+            }
+            if "acquisition_token" not in lease_columns:
+                # A pre-generation lease is diagnostic evidence only.  NULL is
+                # deliberately never accepted as writer authority; the next
+                # acquisition replaces it with a freshly minted capability.
+                self._connection.execute(
+                    "ALTER TABLE leases ADD COLUMN acquisition_token TEXT"
+                )
             intent_columns = {
                 row["name"]
                 for row in self._connection.execute("PRAGMA table_info(order_intents)")
@@ -375,6 +412,24 @@ class CoreStore:
             if "purpose" not in intent_columns:
                 self._connection.execute(
                     "ALTER TABLE order_intents ADD COLUMN purpose TEXT"
+                )
+            if "lease_acquisition_token" not in intent_columns:
+                self._connection.execute(
+                    "ALTER TABLE order_intents "
+                    "ADD COLUMN lease_acquisition_token TEXT"
+                )
+            dispatch_proof_columns = {
+                row["name"]
+                for row in self._connection.execute(
+                    "PRAGMA table_info(dispatch_proofs)"
+                )
+            }
+            if "lease_acquisition_token" not in dispatch_proof_columns:
+                # Legacy proofs remain readable for recovery evidence but can
+                # never cross the final mutation boundary with a NULL binding.
+                self._connection.execute(
+                    "ALTER TABLE dispatch_proofs "
+                    "ADD COLUMN lease_acquisition_token TEXT"
                 )
             # Older pre-contract databases can be upgraded deterministically
             # from the immutable payload.  Missing/corrupt identity data stops
@@ -426,18 +481,81 @@ class CoreStore:
             )
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._lock:
+    def _transaction(
+        self,
+        *,
+        lock_wait_seconds: float | None = None,
+        sqlite_busy_timeout_ms: int | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        if lock_wait_seconds is None:
+            acquired = self._lock.acquire()
+        else:
+            if lock_wait_seconds <= 0:
+                raise ValueError("transaction lock wait must be positive")
+            acquired = self._lock.acquire(timeout=lock_wait_seconds)
+        if not acquired:
+            raise StorageError("store transaction lock is busy")
+        prior_busy_timeout: int | None = None
+        transaction_started = False
+        transaction_error: BaseException | None = None
+        try:
             if self._closed:
                 raise StorageError("store is closed")
+            if self._connection.in_transaction:
+                raise StorageError("nested store transaction is forbidden")
+            if sqlite_busy_timeout_ms is not None:
+                if sqlite_busy_timeout_ms <= 0:
+                    raise ValueError("SQLite busy timeout must be positive")
+                prior_busy_timeout = int(
+                    self._connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                )
+                self._connection.execute(
+                    f"PRAGMA busy_timeout = {int(sqlite_busy_timeout_ms)}"
+                )
             self._connection.execute("BEGIN IMMEDIATE")
+            transaction_started = True
+            yield self._connection
+            self._connection.execute("COMMIT")
+            transaction_started = False
+        except BaseException as exc:
+            transaction_error = exc
+            if transaction_started:
+                try:
+                    self._connection.execute("ROLLBACK")
+                    transaction_started = False
+                except sqlite3.Error:
+                    self._closed = True
+                    try:
+                        self._connection.close()
+                    except sqlite3.Error:
+                        pass
+            if (
+                isinstance(exc, sqlite3.Error)
+                and lock_wait_seconds is not None
+            ):
+                raise StorageError("bounded store transaction failed") from exc
+            raise
+        finally:
             try:
-                yield self._connection
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
-            else:
-                self._connection.execute("COMMIT")
+                restore_error: sqlite3.Error | None = None
+                if prior_busy_timeout is not None and not self._closed:
+                    try:
+                        self._connection.execute(
+                            f"PRAGMA busy_timeout = {prior_busy_timeout}"
+                        )
+                    except sqlite3.Error as exc:
+                        restore_error = exc
+                        self._closed = True
+                        try:
+                            self._connection.close()
+                        except sqlite3.Error:
+                            pass
+                if restore_error is not None and transaction_error is None:
+                    raise StorageError(
+                        "store transaction timeout restoration failed"
+                    ) from restore_error
+            finally:
+                self._lock.release()
 
     def _fetchone(self, sql: str, parameters: Sequence[Any] = ()) -> sqlite3.Row | None:
         with self._lock:
@@ -517,33 +635,53 @@ class CoreStore:
         owner_id: str,
         *,
         now_utc: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
         ttl: timedelta,
-    ) -> bool:
+    ) -> str | None:
+        """Acquire an expired/absent lease and return its one-generation token.
+
+        A non-expired lease is never attachable by owner ID alone.  Repeated
+        calls from the same ``SQLiteLease`` are handled idempotently by that
+        object only after it proves possession of its exact current token.
+        """
+
         require_identifier(name, "lease name")
         require_identifier(owner_id, "lease owner_id")
         if ttl <= timedelta(0):
             raise ValueError("lease ttl must be positive")
-        now = require_utc(now_utc or utc_now(), "now_utc")
-        expires = now + ttl
+        lower_bound = (
+            None if now_utc is None else require_utc(now_utc, "now_utc")
+        )
+        acquisition_token = secrets.token_hex(32)
         with self._transaction() as connection:
+            now = require_utc(
+                clock() if clock is not None else lower_bound or utc_now(),
+                "lease acquisition time",
+            )
+            if lower_bound is not None and now < lower_bound:
+                raise StorageError("lease acquisition clock regressed")
+            expires = now + ttl
             row = connection.execute("SELECT * FROM leases WHERE name = ?", (name,)).fetchone()
             if row is not None:
                 current_expiry = _from_db_time(row["expires_at_utc"])
-                if row["owner_id"] != owner_id and current_expiry > now:
-                    return False
-                acquired = (
-                    _from_db_time(row["acquired_at_utc"])
-                    if row["owner_id"] == owner_id and current_expiry > now
-                    else now
-                )
+                if current_expiry > now:
+                    return None
+                # NULL/malformed migration rows are not authoritative, but a
+                # still-live legacy row remains occupied until its bounded
+                # expiry so mixed-version startup cannot create split brain.
+                acquired = now
             else:
                 acquired = now
             connection.execute(
                 """
-                INSERT INTO leases(name, owner_id, acquired_at_utc, heartbeat_at_utc, expires_at_utc)
-                VALUES(?, ?, ?, ?, ?)
+                INSERT INTO leases(
+                    name, owner_id, acquisition_token, acquired_at_utc,
+                    heartbeat_at_utc, expires_at_utc
+                )
+                VALUES(?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     owner_id = excluded.owner_id,
+                    acquisition_token = excluded.acquisition_token,
                     acquired_at_utc = excluded.acquired_at_utc,
                     heartbeat_at_utc = excluded.heartbeat_at_utc,
                     expires_at_utc = excluded.expires_at_utc
@@ -551,43 +689,74 @@ class CoreStore:
                 (
                     name,
                     owner_id,
+                    acquisition_token,
                     _to_db_time(acquired),
                     _to_db_time(now),
                     _to_db_time(expires),
                 ),
             )
-        return True
+        return acquisition_token
 
     def heartbeat_lease(
         self,
         name: str,
         owner_id: str,
+        acquisition_token: str,
         *,
         now_utc: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
         ttl: timedelta,
     ) -> bool:
-        now = require_utc(now_utc or utc_now(), "now_utc")
+        require_identifier(name, "lease name")
+        require_identifier(owner_id, "lease owner_id")
+        token = _require_lease_acquisition_token(acquisition_token)
+        if ttl <= timedelta(0):
+            raise ValueError("lease ttl must be positive")
+        lower_bound = (
+            None if now_utc is None else require_utc(now_utc, "now_utc")
+        )
         with self._transaction() as connection:
+            now = require_utc(
+                clock() if clock is not None else lower_bound or utc_now(),
+                "lease heartbeat time",
+            )
+            if lower_bound is not None and now < lower_bound:
+                raise StorageError("lease heartbeat clock regressed")
             row = connection.execute("SELECT * FROM leases WHERE name = ?", (name,)).fetchone()
             if (
                 row is None
                 or row["owner_id"] != owner_id
+                or not isinstance(row["acquisition_token"], str)
+                or not secrets.compare_digest(row["acquisition_token"], token)
                 or _from_db_time(row["expires_at_utc"]) <= now
             ):
                 return False
             connection.execute(
                 """
                 UPDATE leases SET heartbeat_at_utc = ?, expires_at_utc = ?
-                WHERE name = ? AND owner_id = ?
+                WHERE name = ? AND owner_id = ? AND acquisition_token = ?
                 """,
-                (_to_db_time(now), _to_db_time(now + ttl), name, owner_id),
+                (
+                    _to_db_time(now),
+                    _to_db_time(now + ttl),
+                    name,
+                    owner_id,
+                    token,
+                ),
             )
         return True
 
-    def release_lease(self, name: str, owner_id: str) -> bool:
+    def release_lease(
+        self, name: str, owner_id: str, acquisition_token: str
+    ) -> bool:
+        require_identifier(name, "lease name")
+        require_identifier(owner_id, "lease owner_id")
+        token = _require_lease_acquisition_token(acquisition_token)
         with self._transaction() as connection:
             cursor = connection.execute(
-                "DELETE FROM leases WHERE name = ? AND owner_id = ?", (name, owner_id)
+                "DELETE FROM leases "
+                "WHERE name = ? AND owner_id = ? AND acquisition_token = ?",
+                (name, owner_id, token),
             )
             return cursor.rowcount == 1
 
@@ -604,15 +773,64 @@ class CoreStore:
         )
 
     def lease_is_held(
-        self, name: str, owner_id: str, *, now_utc: datetime | None = None
+        self,
+        name: str,
+        owner_id: str,
+        acquisition_token: str,
+        *,
+        now_utc: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> bool:
-        record = self.get_lease(name)
-        now = require_utc(now_utc or utc_now(), "now_utc")
-        return (
-            record is not None
-            and record.owner_id == owner_id
-            and record.expires_at_utc > now
+        require_identifier(name, "lease name")
+        require_identifier(owner_id, "lease owner_id")
+        token = _require_lease_acquisition_token(acquisition_token)
+        row = self._fetchone(
+            "SELECT owner_id,acquisition_token,expires_at_utc "
+            "FROM leases WHERE name=?",
+            (name,),
         )
+        lower_bound = (
+            None if now_utc is None else require_utc(now_utc, "now_utc")
+        )
+        now = require_utc(
+            clock() if clock is not None else lower_bound or utc_now(),
+            "lease observed time",
+        )
+        if lower_bound is not None and now < lower_bound:
+            return False
+        return (
+            row is not None
+            and row["owner_id"] == owner_id
+            and isinstance(row["acquisition_token"], str)
+            and secrets.compare_digest(row["acquisition_token"], token)
+            and _from_db_time(row["expires_at_utc"]) > now
+        )
+
+    @staticmethod
+    def _require_exact_lease(
+        connection: sqlite3.Connection,
+        *,
+        name: str,
+        owner_id: str,
+        acquisition_token: str,
+        now_utc: datetime,
+    ) -> None:
+        require_identifier(name, "lease name")
+        require_identifier(owner_id, "lease owner_id")
+        token = _require_lease_acquisition_token(acquisition_token)
+        row = connection.execute(
+            "SELECT owner_id,acquisition_token,expires_at_utc "
+            "FROM leases WHERE name=?",
+            (name,),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["owner_id"]) != owner_id
+            or not isinstance(row["acquisition_token"], str)
+            or not secrets.compare_digest(row["acquisition_token"], token)
+            or _from_db_time(str(row["expires_at_utc"])) <= now_utc
+        ):
+            raise LeaseLost("required writer lease is absent, replaced, or expired")
 
     # ---- bounded arm tokens -------------------------------------------------
 
@@ -935,6 +1153,27 @@ class CoreStore:
     ) -> bool:
         """Persist one immutable V8 sizing authority before intent creation."""
 
+        authority_id, run_id, source_candidate_id, issued, expires, encoded = (
+            self._validated_percentage_execution_authority(authority, now_utc=now_utc)
+        )
+        with self._transaction() as connection:
+            return self._insert_percentage_execution_authority(
+                connection,
+                authority=authority,
+                authority_id=authority_id,
+                run_id=run_id,
+                source_candidate_id=source_candidate_id,
+                issued=issued,
+                expires=expires,
+                encoded=encoded,
+            )
+
+    def _validated_percentage_execution_authority(
+        self,
+        authority: Mapping[str, Any],
+        *,
+        now_utc: datetime | None,
+    ) -> tuple[str, str, str, datetime, datetime, str]:
         required = {
             "schema_version",
             "authority_id",
@@ -963,7 +1202,10 @@ class CoreStore:
             "expires_at_utc",
             "authority_sha256",
         }
-        if set(authority) != required:
+        if frozenset(authority) not in {
+            frozenset(required),
+            frozenset({*required, "controller_revision"}),
+        }:
             raise StorageError("percentage execution authority schema is invalid")
         if authority.get("schema_version") != "percentage_execution_authority_v1":
             raise StorageError("percentage execution authority version is invalid")
@@ -974,6 +1216,14 @@ class CoreStore:
         source_candidate_id = require_identifier(
             authority.get("source_candidate_id"), "percentage source_candidate_id"
         )
+        if "controller_revision" in authority:
+            controller_revision = authority.get("controller_revision")
+            if (
+                not isinstance(controller_revision, int)
+                or isinstance(controller_revision, bool)
+                or controller_revision < 0
+            ):
+                raise StorageError("percentage authority controller_revision is invalid")
         require_identifier(
             authority.get("candidate_proof_id"), "percentage candidate_proof_id"
         )
@@ -1037,43 +1287,56 @@ class CoreStore:
         ):
             raise StorageError("percentage execution authority hash is invalid")
         encoded = canonical_json(authority)
-        with self._transaction() as connection:
-            existing = connection.execute(
-                "SELECT authority_json FROM percentage_execution_authorities_v1 "
-                "WHERE authority_id=?",
-                (authority_id,),
-            ).fetchone()
-            if existing is not None:
-                if str(existing["authority_json"]) != encoded:
-                    raise IntentCollision(
-                        "percentage authority ID already has different immutable data"
-                    )
-                return False
-            try:
-                connection.execute(
-                    """
-                    INSERT INTO percentage_execution_authorities_v1(
-                        authority_id,run_id,source_candidate_id,decision_sha256,
-                        candidate_proof_sha256,authority_sha256,authority_json,
-                        issued_at_utc,expires_at_utc,consumed_by_intent_id,consumed_at_utc
-                    ) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)
-                    """,
-                    (
-                        authority_id,
-                        run_id,
-                        source_candidate_id,
-                        str(authority["decision_sha256"]),
-                        str(authority["candidate_proof_sha256"]),
-                        str(authority["authority_sha256"]),
-                        encoded,
-                        _to_db_time(issued),
-                        _to_db_time(expires),
-                    ),
-                )
-            except sqlite3.IntegrityError as exc:
+        return authority_id, run_id, source_candidate_id, issued, expires, encoded
+
+    @staticmethod
+    def _insert_percentage_execution_authority(
+        connection: sqlite3.Connection,
+        *,
+        authority: Mapping[str, Any],
+        authority_id: str,
+        run_id: str,
+        source_candidate_id: str,
+        issued: datetime,
+        expires: datetime,
+        encoded: str,
+    ) -> bool:
+        existing = connection.execute(
+            "SELECT authority_json FROM percentage_execution_authorities_v1 "
+            "WHERE authority_id=?",
+            (authority_id,),
+        ).fetchone()
+        if existing is not None:
+            if str(existing["authority_json"]) != encoded:
                 raise IntentCollision(
-                    "percentage execution authority was already registered"
-                ) from exc
+                    "percentage authority ID already has different immutable data"
+                )
+            return False
+        try:
+            connection.execute(
+                """
+                INSERT INTO percentage_execution_authorities_v1(
+                    authority_id,run_id,source_candidate_id,decision_sha256,
+                    candidate_proof_sha256,authority_sha256,authority_json,
+                    issued_at_utc,expires_at_utc,consumed_by_intent_id,consumed_at_utc
+                ) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)
+                """,
+                (
+                    authority_id,
+                    run_id,
+                    source_candidate_id,
+                    str(authority["decision_sha256"]),
+                    str(authority["candidate_proof_sha256"]),
+                    str(authority["authority_sha256"]),
+                    encoded,
+                    _to_db_time(issued),
+                    _to_db_time(expires),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise IntentCollision(
+                "percentage execution authority was already registered"
+            ) from exc
         return True
 
     def percentage_execution_authority(
@@ -1102,6 +1365,13 @@ class CoreStore:
         approval_expires_at_utc: datetime,
         approval_snapshot: Mapping[str, Any],
         percentage_authority_id: str | None = None,
+        percentage_authority: Mapping[str, Any] | None = None,
+        required_lease_name: str | None = None,
+        required_lease_owner_id: str | None = None,
+        required_lease_acquisition_token: str | None = None,
+        required_lease_now_utc: datetime | None = None,
+        required_lease_clock: Callable[[], datetime] | None = None,
+        write_audit: bool = True,
         now_utc: datetime | None = None,
     ) -> bool:
         if not decision.approved or decision.decision_id != intent.risk_decision_id:
@@ -1117,6 +1387,36 @@ class CoreStore:
         payload_json = canonical_json(intent.to_dict())
         candidate_json = canonical_json(candidate.to_dict())
         approval_snapshot_json = canonical_json(redact_details(approval_snapshot))
+        prepared_authority: tuple[str, str, str, datetime, datetime, str] | None = None
+        if percentage_authority is not None:
+            prepared_authority = self._validated_percentage_execution_authority(
+                percentage_authority,
+                now_utc=now,
+            )
+            if percentage_authority_id != prepared_authority[0]:
+                raise ValueError("percentage authority ID differs from its authority")
+            if "controller_revision" not in percentage_authority:
+                raise ValueError("atomic percentage authority requires controller revision")
+        lease_parameters = (
+            required_lease_name,
+            required_lease_owner_id,
+            required_lease_acquisition_token,
+        )
+        if any(item is not None for item in lease_parameters):
+            if not all(item is not None for item in lease_parameters):
+                raise ValueError("required lease binding is incomplete")
+            if (required_lease_now_utc is None) == (required_lease_clock is None):
+                raise ValueError("required lease clock binding is invalid")
+            assert required_lease_acquisition_token is not None
+            required_lease_acquisition_token = _require_lease_acquisition_token(
+                required_lease_acquisition_token
+            )
+            if required_lease_now_utc is not None:
+                required_lease_now_utc = require_utc(
+                    required_lease_now_utc, "required_lease_now_utc"
+                )
+        elif required_lease_now_utc is not None or required_lease_clock is not None:
+            raise ValueError("required lease binding is incomplete")
         risk_json = canonical_json(
             {
                 "decision_id": decision.decision_id,
@@ -1130,11 +1430,59 @@ class CoreStore:
                 "approved_quantity": decision.approved_quantity,
             }
         )
-        with self._transaction() as connection:
+        authority_transaction = required_lease_name is not None
+        with self._transaction(
+            lock_wait_seconds=0.25 if authority_transaction else None,
+            sqlite_busy_timeout_ms=250 if authority_transaction else None,
+        ) as connection:
+            if required_lease_name is not None:
+                transaction_now = require_utc(
+                    required_lease_clock()
+                    if required_lease_clock is not None
+                    else required_lease_now_utc,
+                    "required lease transaction time",
+                )
+                if transaction_now < now:
+                    raise StorageError("required lease clock regressed")
+                now = transaction_now
+                if approval_expires <= now:
+                    raise StorageError("approval expired before persistence")
+                frozen = connection.execute(
+                    "SELECT frozen FROM system_state WHERE singleton=1"
+                ).fetchone()
+                if (
+                    frozen is None
+                    or (
+                        intent.purpose is OrderPurpose.ENTRY
+                        and bool(frozen["frozen"])
+                    )
+                ):
+                    raise StorageError("new-entry persistence is frozen")
+                assert required_lease_owner_id is not None
+                assert required_lease_acquisition_token is not None
+                self._require_exact_lease(
+                    connection,
+                    name=required_lease_name,
+                    owner_id=required_lease_owner_id,
+                    acquisition_token=required_lease_acquisition_token,
+                    now_utc=now,
+                )
+            if prepared_authority is not None:
+                self._insert_percentage_execution_authority(
+                    connection,
+                    authority=percentage_authority,
+                    authority_id=prepared_authority[0],
+                    run_id=prepared_authority[1],
+                    source_candidate_id=prepared_authority[2],
+                    issued=prepared_authority[3],
+                    expires=prepared_authority[4],
+                    encoded=prepared_authority[5],
+                )
             existing = connection.execute(
                 """
                 SELECT payload_json, candidate_json, risk_json,
-                       approval_snapshot_json, approval_expires_at_utc
+                       approval_snapshot_json, approval_expires_at_utc,
+                       lease_acquisition_token
                 FROM order_intents WHERE intent_id = ?
                 """,
                 (intent.intent_id,),
@@ -1146,6 +1494,8 @@ class CoreStore:
                     or existing["risk_json"] != risk_json
                     or existing["approval_snapshot_json"] != approval_snapshot_json
                     or existing["approval_expires_at_utc"] != _to_db_time(approval_expires)
+                    or existing["lease_acquisition_token"]
+                    != required_lease_acquisition_token
                 ):
                     raise IntentCollision("intent ID already exists with different immutable data")
                 if percentage_authority_id is not None:
@@ -1275,6 +1625,7 @@ class CoreStore:
                     "snapshot_sha256",
                     "request_sha256",
                     "decision_sha256",
+                    "controller_revision",
                 )
                 try:
                     authority_quantity = Decimal(
@@ -1326,10 +1677,10 @@ class CoreStore:
                         intent_id, client_order_id, run_id, candidate_id, symbol,
                         purpose, payload_json,
                         candidate_json, risk_json, approval_snapshot_json,
-                        approval_expires_at_utc,
+                        approval_expires_at_utc, lease_acquisition_token,
                         state, submission_attempts, broker_order_id, last_error_code,
                         created_at_utc, updated_at_utc
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)
                     """,
                     (
                         intent.intent_id,
@@ -1343,6 +1694,7 @@ class CoreStore:
                         risk_json,
                         approval_snapshot_json,
                         _to_db_time(approval_expires),
+                        required_lease_acquisition_token,
                         OrderState.PERSISTED.value,
                         _to_db_time(intent.created_at_utc),
                         _to_db_time(now),
@@ -1379,17 +1731,18 @@ class CoreStore:
                     "{}",
                 ),
             )
-        self.append_audit(
-            "intent_persisted",
-            intent.run_id,
-            {
-                "intent_id": intent.intent_id,
-                "client_order_id": intent.client_order_id,
-                "symbol": intent.symbol,
-                "risk_decision_id": decision.decision_id,
-            },
-            occurred_at_utc=now,
-        )
+        if write_audit:
+            self.append_audit(
+                "intent_persisted",
+                intent.run_id,
+                {
+                    "intent_id": intent.intent_id,
+                    "client_order_id": intent.client_order_id,
+                    "symbol": intent.symbol,
+                    "risk_decision_id": decision.decision_id,
+                },
+                occurred_at_utc=now,
+            )
         return True
 
     def get_intent(self, intent_id: str) -> StoredIntent | None:
@@ -1558,22 +1911,32 @@ class CoreStore:
         *,
         action: str,
         now_utc: datetime,
-        ttl: timedelta = timedelta(seconds=5),
+        required_lease_name: str,
+        required_lease_owner_id: str,
+        required_lease_acquisition_token: str,
+        clock: Callable[[], datetime] = utc_now,
+        ttl: timedelta | None = None,
         valid_until_utc: datetime | None = None,
     ) -> str:
         """Issue a one-use mutation proof after an executor-owned transition."""
 
         if action not in {"submit", "cancel"}:
             raise ValueError("dispatch proof action is invalid")
-        now = require_utc(now_utc, "now_utc")
-        if ttl <= timedelta(0) or ttl > timedelta(seconds=10):
-            raise ValueError("dispatch proof TTL must be positive and at most ten seconds")
+        ttl = timedelta(seconds=35 if action == "cancel" else 5) if ttl is None else ttl
+        lower_bound = require_utc(now_utc, "now_utc")
+        require_identifier(required_lease_name, "lease name")
+        require_identifier(required_lease_owner_id, "lease owner_id")
+        acquisition_token = _require_lease_acquisition_token(
+            required_lease_acquisition_token
+        )
+        if ttl <= timedelta(0) or ttl > timedelta(seconds=40):
+            raise ValueError("dispatch proof TTL must be positive and at most forty seconds")
         caller_cutoff = (
             None
             if valid_until_utc is None
             else require_utc(valid_until_utc, "valid_until_utc")
         )
-        if caller_cutoff is not None and now >= caller_cutoff:
+        if caller_cutoff is not None and lower_bound >= caller_cutoff:
             raise DispatchProofError("dispatch proof validity window has expired")
         required_state = (
             OrderState.SUBMITTING if action == "submit" else OrderState.CANCEL_PENDING
@@ -1581,6 +1944,16 @@ class CoreStore:
         raw_proof = secrets.token_urlsafe(32)
         proof_hash = token_digest(raw_proof)
         with self._transaction() as connection:
+            now = require_utc(clock(), "dispatch proof issuance time")
+            if now < lower_bound:
+                raise DispatchProofError("dispatch proof issuance clock regressed")
+            self._require_exact_lease(
+                connection,
+                name=required_lease_name,
+                owner_id=required_lease_owner_id,
+                acquisition_token=acquisition_token,
+                now_utc=now,
+            )
             row = connection.execute(
                 """
                 SELECT state, submission_attempts, approval_expires_at_utc
@@ -1606,19 +1979,23 @@ class CoreStore:
             )
             if now >= proof_cutoff:
                 raise DispatchProofError("durable dispatch approval has expired")
-            connection.execute(
+            live_prior = connection.execute(
                 """
-                UPDATE dispatch_proofs SET consumed_at_utc = ?
-                WHERE intent_id = ? AND action = ? AND consumed_at_utc IS NULL
+                SELECT 1 FROM dispatch_proofs
+                WHERE intent_id = ? AND action = ?
+                  AND consumed_at_utc IS NULL AND expires_at_utc > ?
+                LIMIT 1
                 """,
-                (_to_db_time(now), intent_id, action),
-            )
+                (intent_id, action, _to_db_time(now)),
+            ).fetchone()
+            if live_prior is not None:
+                raise DispatchProofError("a live dispatch proof already exists")
             connection.execute(
                 """
                 INSERT INTO dispatch_proofs(
                     proof_hash, intent_id, action, issued_at_utc,
-                    expires_at_utc, consumed_at_utc
-                ) VALUES(?, ?, ?, ?, ?, NULL)
+                    expires_at_utc, lease_acquisition_token, consumed_at_utc
+                ) VALUES(?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     proof_hash,
@@ -1626,6 +2003,155 @@ class CoreStore:
                     action,
                     _to_db_time(now),
                     _to_db_time(proof_cutoff),
+                    acquisition_token,
+                ),
+            )
+        return raw_proof
+
+    def _reserve_entry_submit_dispatch(
+        self,
+        intent_id: str,
+        *,
+        controller_revision: int,
+        required_lease_name: str,
+        required_lease_owner_id: str,
+        required_lease_acquisition_token: str,
+        now_utc: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
+        valid_until_utc: datetime,
+        ttl: timedelta = timedelta(seconds=2),
+    ) -> str:
+        """Atomically reserve one autonomous ENTRY dispatch and issue its proof.
+
+        Under the controller fence, this transaction's commit is the authority
+        linearization point. Final proof consumption independently rechecks
+        exact lease, freeze, state, expiry, and one-use immediately before SDK.
+        """
+
+        require_identifier(intent_id, "intent_id")
+        if (
+            not isinstance(controller_revision, int)
+            or isinstance(controller_revision, bool)
+            or controller_revision < 0
+        ):
+            raise DispatchProofError("controller revision binding is invalid")
+        lower_bound = require_utc(now_utc, "now_utc") if now_utc is not None else None
+        acquisition_token = _require_lease_acquisition_token(
+            required_lease_acquisition_token
+        )
+        valid_until = require_utc(valid_until_utc, "valid_until_utc")
+        if ttl <= timedelta(0) or ttl > timedelta(seconds=2):
+            raise ValueError("entry dispatch proof TTL must be at most two seconds")
+        raw_proof = secrets.token_urlsafe(32)
+        proof_hash = token_digest(raw_proof)
+        with self._transaction(
+            lock_wait_seconds=0.25,
+            sqlite_busy_timeout_ms=250,
+        ) as connection:
+            now = require_utc(
+                clock() if clock is not None else lower_bound or utc_now(),
+                "dispatch reservation time",
+            )
+            if lower_bound is not None and now < lower_bound:
+                raise DispatchProofError("dispatch reservation clock regressed")
+            frozen = connection.execute(
+                "SELECT frozen FROM system_state WHERE singleton=1"
+            ).fetchone()
+            if frozen is None or bool(frozen["frozen"]):
+                raise DispatchProofError("new-entry dispatch is frozen")
+            self._require_exact_lease(
+                connection,
+                name=required_lease_name,
+                owner_id=required_lease_owner_id,
+                acquisition_token=acquisition_token,
+                now_utc=now,
+            )
+            row = connection.execute(
+                """
+                SELECT state,purpose,submission_attempts,approval_snapshot_json,
+                       approval_expires_at_utc,lease_acquisition_token
+                FROM order_intents WHERE intent_id=?
+                """,
+                (intent_id,),
+            ).fetchone()
+            if (
+                row is None
+                or OrderState(str(row["state"])) is not OrderState.PERSISTED
+                or OrderPurpose(str(row["purpose"])) is not OrderPurpose.ENTRY
+                or int(row["submission_attempts"]) != 0
+                or row["lease_acquisition_token"] != acquisition_token
+            ):
+                raise DispatchProofError("entry intent is not dispatch-reservable")
+            snapshot = json.loads(str(row["approval_snapshot_json"]))
+            binding = snapshot.get("percentage_execution_authority")
+            if (
+                not isinstance(binding, Mapping)
+                or binding.get("controller_revision") != controller_revision
+            ):
+                raise DispatchProofError("entry controller revision binding changed")
+            approval_cutoff = _from_db_time(str(row["approval_expires_at_utc"]))
+            proof_cutoff = min(now + ttl, approval_cutoff, valid_until)
+            if now >= proof_cutoff:
+                raise DispatchProofError("durable entry dispatch approval has expired")
+            connection.execute(
+                """
+                UPDATE order_intents SET state=?, submission_attempts=submission_attempts+1,
+                    last_error_code=NULL, updated_at_utc=? WHERE intent_id=?
+                """,
+                (OrderState.SUBMITTING.value, _to_db_time(now), intent_id),
+            )
+            connection.execute(
+                """
+                UPDATE outbox SET status='claimed', claimed_by=NULL,
+                    claim_expires_at_utc=NULL WHERE intent_id=?
+                """,
+                (intent_id,),
+            )
+            event_id = "oe_" + stable_digest(
+                {
+                    "intent": intent_id,
+                    "from": OrderState.PERSISTED.value,
+                    "to": OrderState.SUBMITTING.value,
+                    "source": "autonomous_entry_dispatch_reservation",
+                    "at": now,
+                    "payload": {},
+                },
+                24,
+            )
+            connection.execute(
+                """
+                INSERT INTO order_events(event_id,intent_id,from_state,to_state,source,
+                    occurred_at_utc,payload_json) VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    event_id,
+                    intent_id,
+                    OrderState.PERSISTED.value,
+                    OrderState.SUBMITTING.value,
+                    "autonomous_entry_dispatch_reservation",
+                    _to_db_time(now),
+                    canonical_json({}),
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE dispatch_proofs SET consumed_at_utc=?
+                WHERE intent_id=? AND action='submit' AND consumed_at_utc IS NULL
+                """,
+                (_to_db_time(now), intent_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO dispatch_proofs(proof_hash,intent_id,action,issued_at_utc,
+                    expires_at_utc,lease_acquisition_token,consumed_at_utc)
+                VALUES(?,?,'submit',?,?,?,NULL)
+                """,
+                (
+                    proof_hash,
+                    intent_id,
+                    _to_db_time(now),
+                    _to_db_time(proof_cutoff),
+                    acquisition_token,
                 ),
             )
         return raw_proof
@@ -1636,7 +2162,12 @@ class CoreStore:
         *,
         intent_id: str,
         action: str,
-        now_utc: datetime,
+        now_utc: datetime | None = None,
+        clock: Callable[[], datetime] = utc_now,
+        required_lease_name: str,
+        required_lease_owner_id: str,
+        required_lease_acquisition_token: str,
+        require_unfrozen_entry: bool = False,
     ) -> bool:
         """Atomically consume a state/action/TTL-bound mutation proof."""
 
@@ -1644,22 +2175,53 @@ class CoreStore:
             return False
         if not isinstance(raw_proof, str) or not raw_proof:
             return False
-        now = require_utc(now_utc, "now_utc")
+        try:
+            acquisition_token = _require_lease_acquisition_token(
+                required_lease_acquisition_token
+            )
+        except ValueError:
+            return False
         required_state = (
             OrderState.SUBMITTING if action == "submit" else OrderState.CANCEL_PENDING
         )
-        with self._transaction() as connection:
+        with self._transaction(
+            lock_wait_seconds=0.25,
+            sqlite_busy_timeout_ms=250,
+        ) as connection:
+            now = require_utc(
+                now_utc if now_utc is not None else clock(),
+                "dispatch proof observed time",
+            )
+            try:
+                self._require_exact_lease(
+                    connection,
+                    name=required_lease_name,
+                    owner_id=required_lease_owner_id,
+                    acquisition_token=acquisition_token,
+                    now_utc=now,
+                )
+            except (LeaseLost, ValueError):
+                return False
+            if require_unfrozen_entry:
+                frozen = connection.execute(
+                    "SELECT frozen FROM system_state WHERE singleton=1"
+                ).fetchone()
+                if frozen is None or bool(frozen["frozen"]):
+                    return False
             state_row = connection.execute(
-                "SELECT state FROM order_intents WHERE intent_id = ?",
+                "SELECT state,purpose FROM order_intents WHERE intent_id = ?",
                 (intent_id,),
             ).fetchone()
             if state_row is None or OrderState(state_row["state"]) is not required_state:
+                return False
+            if require_unfrozen_entry and OrderPurpose(state_row["purpose"]) is not OrderPurpose.ENTRY:
                 return False
             cursor = connection.execute(
                 """
                 UPDATE dispatch_proofs SET consumed_at_utc = ?
                 WHERE proof_hash = ? AND intent_id = ? AND action = ?
                   AND consumed_at_utc IS NULL
+                  AND lease_acquisition_token = ?
                   AND issued_at_utc <= ? AND expires_at_utc > ?
                 """,
                 (
@@ -1667,11 +2229,175 @@ class CoreStore:
                     token_digest(raw_proof),
                     intent_id,
                     action,
+                    acquisition_token,
                     _to_db_time(now),
                     _to_db_time(now),
                 ),
             )
             return cursor.rowcount == 1
+
+    def _latest_dispatch_proof_status(
+        self, intent_id: str, *, action: str
+    ) -> Mapping[str, Any] | None:
+        if action not in {"submit", "cancel"}:
+            raise ValueError("dispatch proof action is invalid")
+        row = self._fetchone(
+            """
+            SELECT issued_at_utc,expires_at_utc,consumed_at_utc,
+                   (SELECT COUNT(*) FROM dispatch_proofs
+                    WHERE intent_id=? AND action=?) AS proof_count,
+                   (SELECT COUNT(*) FROM dispatch_proofs
+                    WHERE intent_id=? AND action=?
+                      AND consumed_at_utc IS NOT NULL) AS consumed_count
+            FROM dispatch_proofs WHERE intent_id=? AND action=?
+            ORDER BY issued_at_utc DESC,rowid DESC LIMIT 1
+            """,
+            (intent_id, action, intent_id, action, intent_id, action),
+        )
+        if row is None:
+            return None
+        return {
+            "issued_at_utc": _from_db_time(str(row["issued_at_utc"])),
+            "expires_at_utc": _from_db_time(str(row["expires_at_utc"])),
+            "consumed_at_utc": (
+                None
+                if row["consumed_at_utc"] is None
+                else _from_db_time(str(row["consumed_at_utc"]))
+            ),
+            "proof_count": int(row["proof_count"]),
+            "consumed_count": int(row["consumed_count"]),
+        }
+
+    def _renew_emergency_exit_retry_authority(
+        self,
+        intent_id: str,
+        *,
+        required_lease_name: str,
+        required_lease_owner_id: str,
+        required_lease_acquisition_token: str,
+        observed_not_before_utc: datetime,
+        clock: Callable[[], datetime] = utc_now,
+        ttl: timedelta = timedelta(seconds=15),
+    ) -> datetime:
+        """Durably authorize one bounded retry of an exact absent owner exit."""
+
+        lower_bound = require_utc(
+            observed_not_before_utc,
+            "observed_not_before_utc",
+        )
+        if ttl <= timedelta(0) or ttl > timedelta(seconds=15):
+            raise ValueError("emergency exit retry TTL is invalid")
+        with self._transaction() as connection:
+            now = require_utc(clock(), "emergency exit retry observed time")
+            if now < lower_bound:
+                raise StorageError("emergency exit retry clock regressed")
+            self._require_exact_lease(
+                connection,
+                name=required_lease_name,
+                owner_id=required_lease_owner_id,
+                acquisition_token=required_lease_acquisition_token,
+                now_utc=now,
+            )
+            row = connection.execute(
+                """
+                SELECT run_id,client_order_id,purpose,state,submission_attempts,
+                       broker_order_id,approval_snapshot_json,
+                       approval_expires_at_utc,lease_acquisition_token
+                FROM order_intents WHERE intent_id=?
+                """,
+                (intent_id,),
+            ).fetchone()
+            if row is None:
+                raise StorageError("unknown intent")
+            snapshot = json.loads(str(row["approval_snapshot_json"]))
+            prior_deadline = _from_db_time(str(row["approval_expires_at_utc"]))
+            proof_shape = connection.execute(
+                """
+                SELECT COUNT(*) AS proof_count,
+                       SUM(CASE WHEN consumed_at_utc IS NOT NULL THEN 1 ELSE 0 END)
+                           AS consumed_count
+                FROM dispatch_proofs WHERE intent_id=? AND action='submit'
+                """,
+                (intent_id,),
+            ).fetchone()
+            if (
+                OrderPurpose(row["purpose"]) is not OrderPurpose.EXIT
+                or OrderState(row["state"]) is not OrderState.SUBMIT_UNKNOWN
+                or int(row["submission_attempts"]) != 1
+                or row["broker_order_id"] is not None
+                or not isinstance(snapshot, dict)
+                or snapshot.get("emergency_cleanup") is not True
+                or "emergency_cleanup_retry_authority" in snapshot
+                or now < prior_deadline
+                or proof_shape is None
+                or int(proof_shape["proof_count"]) != 1
+                or int(proof_shape["consumed_count"] or 0) != 1
+            ):
+                raise StorageError("emergency exit retry authority is unavailable")
+            deadline = now + ttl
+            retry_authority = {
+                "schema_version": "emergency_cleanup_retry_v1",
+                "issued_at_utc": now,
+                "expires_at_utc": deadline,
+                "submission_attempt": 2,
+            }
+            snapshot["cleanup_deadline_at_utc"] = deadline
+            snapshot["emergency_cleanup_retry_authority"] = retry_authority
+            changed = connection.execute(
+                """
+                UPDATE order_intents
+                SET approval_snapshot_json=?,approval_expires_at_utc=?,
+                    lease_acquisition_token=?,updated_at_utc=?
+                WHERE intent_id=? AND purpose=? AND state=?
+                  AND submission_attempts=1 AND broker_order_id IS NULL
+                """,
+                (
+                    canonical_json(redact_details(snapshot)),
+                    _to_db_time(deadline),
+                    required_lease_acquisition_token,
+                    _to_db_time(now),
+                    intent_id,
+                    OrderPurpose.EXIT.value,
+                    OrderState.SUBMIT_UNKNOWN.value,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise StorageError("emergency exit retry authority changed concurrently")
+            details = redact_details(
+                {
+                    "intent_id": intent_id,
+                    "client_order_id": str(row["client_order_id"]),
+                    "prior_deadline_at_utc": prior_deadline,
+                    "renewed_deadline_at_utc": deadline,
+                    "submission_attempt": 2,
+                    "broker_order_confirmed_absent": True,
+                    "broker_mutations": 0,
+                }
+            )
+            event_id = "ae_" + stable_digest(
+                {
+                    "type": "emergency_cleanup_exit_retry_authority_renewed",
+                    "run": str(row["run_id"]),
+                    "at": now,
+                    "details": details,
+                },
+                24,
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO audit_events(
+                    event_id,event_type,run_id,occurred_at_utc,details_json
+                ) VALUES(?,?,?,?,?)
+                """,
+                (
+                    event_id,
+                    "emergency_cleanup_exit_retry_authority_renewed",
+                    str(row["run_id"]),
+                    _to_db_time(now),
+                    canonical_json(details),
+                ),
+            )
+        return deadline
 
     def transition_intent(
         self,
@@ -2347,39 +3073,93 @@ class SQLiteLease:
         self.ttl = ttl
         self.clock = clock
         self._acquired = False
+        self._acquisition_token: str | None = None
+        self._ever_acquired = False
+
+    def _authority_acquisition_token(self) -> str:
+        """Return the private generation binding to trusted authority code."""
+
+        if not self._acquired or self._acquisition_token is None:
+            raise LeaseLost("the order-writer lease acquisition is unavailable")
+        return self._acquisition_token
 
     @property
     def acquired(self) -> bool:
-        return self._acquired and self.store.lease_is_held(
-            self.name, self.owner_id, now_utc=self.clock()
+        return (
+            self._acquired
+            and self._acquisition_token is not None
+            and self.store.lease_is_held(
+                self.name,
+                self.owner_id,
+                self._acquisition_token,
+                now_utc=self.clock(),
+                clock=self.clock,
+            )
         )
 
     def acquire(self) -> bool:
-        self._acquired = self.store.acquire_lease(
-            self.name, self.owner_id, now_utc=self.clock(), ttl=self.ttl
+        if self.acquired:
+            return True
+        if self._ever_acquired:
+            self._acquired = False
+            self._acquisition_token = None
+            return False
+        self._acquired = False
+        self._acquisition_token = None
+        observed_at = require_utc(self.clock(), "lease acquisition observed time")
+        acquired_token = self.store.acquire_lease(
+            self.name,
+            self.owner_id,
+            now_utc=observed_at,
+            clock=self.clock,
+            ttl=self.ttl,
         )
-        return self._acquired
+        if acquired_token is None:
+            return False
+        self._acquisition_token = acquired_token
+        self._acquired = True
+        self._ever_acquired = True
+        return True
 
     def require_held(self) -> None:
         if not self.acquired:
             self._acquired = False
+            self._acquisition_token = None
             raise LeaseLost("the order-writer lease is not held")
 
     def heartbeat(self) -> bool:
         if not self._acquired:
             return False
+        if self._acquisition_token is None:
+            self._acquired = False
+            return False
+        observed_at = require_utc(self.clock(), "lease heartbeat observed time")
         ok = self.store.heartbeat_lease(
-            self.name, self.owner_id, now_utc=self.clock(), ttl=self.ttl
+            self.name,
+            self.owner_id,
+            self._acquisition_token,
+            now_utc=observed_at,
+            clock=self.clock,
+            ttl=self.ttl,
         )
         if not ok:
             self._acquired = False
+            self._acquisition_token = None
         return ok
 
     def release(self) -> bool:
         if not self._acquired:
             return False
-        released = self.store.release_lease(self.name, self.owner_id)
+        if self._acquisition_token is None:
+            self._acquired = False
+            return False
+        released = self.store.release_lease(
+            self.name,
+            self.owner_id,
+            self._acquisition_token,
+        )
         self._acquired = False
+        self._acquisition_token = None
         return released
 
     def __enter__(self) -> "SQLiteLease":

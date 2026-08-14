@@ -14,8 +14,9 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 import json
 import os
 import secrets
+import sqlite3
 import ssl
-from typing import Mapping, Protocol, runtime_checkable
+from typing import Callable, Mapping, Protocol, runtime_checkable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,7 +46,7 @@ from .domain import (
     utc_now,
 )
 from .safety import PaperArmToken, PaperSafetyGuard
-from .storage import CoreStore, SQLiteLease
+from .storage import CoreStore, SQLiteLease, StorageError
 
 
 class BrokerError(RuntimeError):
@@ -322,6 +323,19 @@ def _require_fixed_paper_sdk(client: object) -> None:
         raise ConfigurationError("paper SDK client sandbox flag is not enabled")
     if getattr(client, "_retry", None) != 0:
         raise ConfigurationError("paper SDK automatic mutation retries are not disabled")
+    if getattr(client, "_retry_codes", None) not in ([], ()):
+        raise ConfigurationError("paper SDK mutation retry codes are not disabled")
+    session = getattr(client, "_session", None)
+    if type(session) is not _FixedPaperSdkSession:
+        raise ConfigurationError("paper SDK fixed session is not installed")
+    delegate = session._delegate
+    if (
+        not callable(getattr(delegate, "request", None))
+        or getattr(delegate, "trust_env", None) is not False
+        or getattr(delegate, "proxies", None) != {}
+        or not 0 < session._timeout_seconds <= 30
+    ):
+        raise ConfigurationError("paper SDK fixed session was modified")
 
 
 class _FixedPaperSdkSession:
@@ -335,6 +349,8 @@ class _FixedPaperSdkSession:
         self._timeout_seconds = timeout_seconds
         if hasattr(delegate, "trust_env"):
             delegate.trust_env = False
+        if hasattr(delegate, "proxies"):
+            delegate.proxies = {}
 
     def request(self, method: str, url: str, **kwargs: object) -> object:
         parsed = urllib.parse.urlsplit(url)
@@ -348,6 +364,7 @@ class _FixedPaperSdkSession:
             raise BrokerError("paper SDK request escaped the fixed origin")
         kwargs["allow_redirects"] = False
         kwargs["timeout"] = self._timeout_seconds
+        kwargs["proxies"] = {}
         return self._delegate.request(method, url, **kwargs)
 
 
@@ -408,7 +425,31 @@ class EndpointGuardedBroker:
 
     def __init__(self, delegate: PaperBroker) -> None:
         self._delegate = delegate
+        self._dispatch_guard: Callable[[str, str, str], bool] | None = None
         self._assert_safe_transport()
+
+    def bind_dispatch_guard(
+        self, guard: Callable[[str, str, str], bool]
+    ) -> None:
+        """Bind the executor's final durable proof consumer exactly once."""
+
+        if self._dispatch_guard is not None:
+            raise ConfigurationError("paper broker dispatch guard is already bound")
+        self._dispatch_guard = guard
+
+    def require_executor_authority_binding(
+        self, *, store: CoreStore, lease: SQLiteLease
+    ) -> None:
+        """Require the concrete SDK sink to share the executor's exact fence."""
+
+        if type(self._delegate) is AlpacaPaperExecutionAdapter and (
+            self._delegate._lease is not lease
+            or self._delegate._safety_guard.store is not store
+            or lease.store is not store
+        ):
+            raise ConfigurationError(
+                "paper adapter and executor authority binding differs"
+            )
 
     @property
     def trading_host(self) -> str:
@@ -453,12 +494,22 @@ class EndpointGuardedBroker:
         self, intent: OrderIntent, *, dispatch_proof: str
     ) -> BrokerOrder:
         self._assert_safe_transport()
+        if type(self._delegate) is not AlpacaPaperExecutionAdapter:
+            if self._dispatch_guard is None or not self._dispatch_guard(
+                dispatch_proof, intent.intent_id, "submit"
+            ):
+                raise BrokerError("durable executor dispatch proof is invalid or expired")
         return self._delegate.submit_order(intent, dispatch_proof=dispatch_proof)
 
     def cancel_order(
         self, client_order_id: str, *, dispatch_proof: str
     ) -> BrokerOrder:
         self._assert_safe_transport()
+        if type(self._delegate) is not AlpacaPaperExecutionAdapter:
+            if self._dispatch_guard is None or not self._dispatch_guard(
+                dispatch_proof, client_order_id, "cancel"
+            ):
+                raise BrokerError("durable executor dispatch proof is invalid or expired")
         return self._delegate.cancel_order(
             client_order_id, dispatch_proof=dispatch_proof
         )
@@ -837,11 +888,11 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
         # deterministic client order ID instead.
         trading_client._retry = 0  # type: ignore[attr-defined]
         trading_client._retry_codes = []  # type: ignore[attr-defined]
-        _require_fixed_paper_sdk(trading_client)
         trading_client._session = _FixedPaperSdkSession(  # type: ignore[attr-defined]
             trading_client._session,  # type: ignore[attr-defined]
             timeout_seconds,
         )
+        _require_fixed_paper_sdk(trading_client)
         self._safety_guard = safety_guard
         self._lease = lease
         self._arm_token = arm_token
@@ -908,12 +959,14 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
     def submit_order(
         self, intent: OrderIntent, *, dispatch_proof: str
     ) -> BrokerOrder:
+        _require_fixed_paper_sdk(self._trading_client)
         self._require_submit_authority(intent)
         sdk_request = _sdk_order_request(intent)
         self._consume_dispatch_authority(
             intent_id=intent.intent_id,
             action="submit",
             dispatch_proof=dispatch_proof,
+            require_unfrozen_entry=(intent.purpose is OrderPurpose.ENTRY),
         )
         try:
             payload = self._trading_client.submit_order(sdk_request)
@@ -938,6 +991,7 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
     ) -> BrokerOrder:
         if not is_owned_client_order_id(client_order_id):
             raise BrokerError("refusing to cancel an order outside the AAB4 namespace")
+        _require_fixed_paper_sdk(self._trading_client)
         intent_id = self._require_cancel_authority(client_order_id)
         stored = self._safety_guard.store.get_intent(intent_id)
         if stored is None or stored.broker_order_id is None:
@@ -955,6 +1009,7 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
             intent_id=intent_id,
             action="cancel",
             dispatch_proof=dispatch_proof,
+            require_unfrozen_entry=False,
         )
         try:
             self._trading_client.cancel_order_by_id(stored.broker_order_id)
@@ -1015,32 +1070,28 @@ class AlpacaPaperExecutionAdapter(AlpacaPaperPreflightClient):
         intent_id: str,
         action: str,
         dispatch_proof: str,
+        require_unfrozen_entry: bool,
     ) -> None:
         if action not in {"submit", "cancel"}:
             raise BrokerError("paper mutation action is invalid")
         _require_fixed_paper_sdk(self._trading_client)
-        stored = self._safety_guard.store.get_intent(intent_id)
-        if stored is None:
-            raise BrokerError("paper mutation intent is absent from durable storage")
-        if action == "submit":
-            if stored.state is not OrderState.SUBMITTING:
-                raise BrokerError("paper submission is outside durable executor state")
-        else:
-            if (
-                stored.state is not OrderState.CANCEL_PENDING
-                or stored.broker_order_id is None
-            ):
-                raise BrokerError("paper cancellation has no durable broker order id")
-        # Consume the short-lived one-use proof only after every local route
-        # and identity check passes and immediately before the SDK mutation.
-        if not self._safety_guard.store._consume_dispatch_proof(
-            dispatch_proof,
-            intent_id=intent_id,
-            action=action,
-            now_utc=self._safety_guard.arm_tokens.clock(),
-        ):
+        try:
+            consumed = self._safety_guard.store._consume_dispatch_proof(
+                dispatch_proof,
+                intent_id=intent_id,
+                action=action,
+                clock=self._safety_guard.arm_tokens.clock,
+                required_lease_name=self._lease.name,
+                required_lease_owner_id=self._lease.owner_id,
+                required_lease_acquisition_token=(
+                    self._lease._authority_acquisition_token()
+                ),
+                require_unfrozen_entry=require_unfrozen_entry,
+            )
+        except (StorageError, sqlite3.Error):
+            consumed = False
+        if not consumed:
             raise BrokerError("durable executor dispatch proof is invalid or expired")
-
 
 _FROZEN_CLEANUP_STATES = frozenset(
     {

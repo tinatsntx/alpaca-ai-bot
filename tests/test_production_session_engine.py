@@ -45,7 +45,11 @@ from alpaca_bot.session_market_stream import (
     SessionMarketLineage,
     StreamFirstSessionDataSource,
 )
-from alpaca_bot.strategy import OpeningRangeConfig, OpeningRangeMomentumStrategy
+from alpaca_bot.strategy import (
+    OpeningRangeConfig,
+    OpeningRangeMomentumStrategy,
+    registered_v1r2_config,
+)
 from tests.test_autonomous_session import (
     ACCOUNT_ID,
     MANIFEST_BYTE_SHA256,
@@ -105,6 +109,8 @@ class ReceiptStampedSource:
         self.normalized_gap_symbols: set[str] = set()
         self.duplicate_symbols: set[str] = set()
         self.failures: dict[str, BaseException] = {}
+        self.provider_ahead_quote = timedelta(0)
+        self.bar_count = 32
 
     def closed_bars(
         self,
@@ -126,7 +132,7 @@ class ReceiptStampedSource:
         if self.future_availability:
             available_at += timedelta(seconds=1)
         bars = []
-        for index in range(32):
+        for index in range(self.bar_count):
             start = session.open_utc + timedelta(minutes=index)
             breakout = index == self.breakout_indices[symbol]
             bars.append(
@@ -140,7 +146,7 @@ class ReceiptStampedSource:
                     high=Decimal("100.50") if breakout else Decimal("100"),
                     low=Decimal("99.90"),
                     close=Decimal("100.50") if breakout else Decimal("100"),
-                    volume=Decimal("1000"),
+                    volume=Decimal("2000") if breakout else Decimal("1000"),
                     feed=Feed.IEX,
                     sequence=index,
                 )
@@ -165,17 +171,23 @@ class ReceiptStampedSource:
         if symbol in self.missing_quote_symbols:
             raise MarketDataUnavailableError("simulated missing quote")
         now = self.clock()
-        event_at = now - (
-            timedelta(seconds=10)
-            if symbol in self.stale_quote_symbols
-            else timedelta(seconds=1)
+        event_at = (
+            now + self.provider_ahead_quote
+            if self.provider_ahead_quote
+            else now
+            - (
+                timedelta(seconds=10)
+                if symbol in self.stale_quote_symbols
+                else timedelta(seconds=1)
+            )
         )
+        available_at = max(now, event_at)
         ask = Decimal("101") if symbol in self.wide_quote_symbols else Decimal("100.01")
         return MarketQuote(
             event_id=f"{symbol}-quote-{len(self.quote_calls)}",
             symbol=symbol,
             event_at=event_at,
-            available_at=now,
+            available_at=available_at,
             bid=Decimal("100"),
             ask=ask,
             bid_size=Decimal("100"),
@@ -478,6 +490,119 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual("SPY-quote-1", lock_rows[0]["admitting_quote_event_id"])
         self.assertTrue(lock_rows[0]["quote_fresh"])
         self.assertTrue(lock_rows[0]["spread_within_bound"])
+
+    def test_expired_signal_is_rejected_before_quote_request(self) -> None:
+        failure_session = session_from_eastern(
+            date(2026, 8, 14),
+            calendar_version="aug14-timestamp-regression-v1",
+            source="unit_test",
+        )
+        failure_calendar = OfficialSessionCalendar(
+            (failure_session,),
+            covered_dates=(failure_session.session_date,),
+            calendar_name=failure_session.calendar_name,
+            calendar_version=failure_session.calendar_version,
+            source=failure_session.source,
+        )
+        requested_at = datetime(2026, 8, 14, 14, 38, 7, tzinfo=UTC)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.bar_count = 68
+        source.breakout_indices = {
+            "SPY": None,
+            "QQQ": None,
+            "IWM": 41,
+            "DIA": None,
+        }
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+        engine.sessions.record.session_date = failure_session.session_date.isoformat()
+        strategy = OpeningRangeMomentumStrategy(
+            registered_v1r2_config(expected_feed=Feed.IEX),
+            failure_calendar,
+        )
+
+        selections, _hashes = engine._scan_universe(
+            session=failure_session,
+            strategy=strategy,
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertEqual("IWM-bar-41", selections["IWM"].signal.event_id)
+        self.assertEqual([], source.quote_calls)
+        self.assertEqual([], engine.sessions.lock_calls)
+        admission = next(
+            payload
+            for kind, payload in evidence.rows
+            if kind == "candidate_quote_admission"
+        )
+        self.assertEqual("IWM", admission["symbol"])
+        self.assertFalse(admission["quote_request_performed"])
+        self.assertEqual(
+            "admission_signal_expired_before_quote_request",
+            admission["reason_code"],
+        )
+        self.assertEqual(
+            datetime(2026, 8, 14, 14, 17, tzinfo=UTC),
+            admission["signal_expires_at_utc"],
+        )
+
+    def test_bounded_provider_ahead_quote_uses_causal_admission_clock(self) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.provider_ahead_quote = timedelta(seconds=2)
+        evidence = CapturingEvidence()
+        engine = make_engine(clock, source, evidence)
+
+        engine._scan_universe(
+            session=SESSION,
+            strategy=make_strategy(),
+            run_id="causal-production-run",
+            now=requested_at,
+        )
+
+        self.assertEqual(["SPY"], source.quote_calls)
+        lock = engine.sessions.lock_calls[0]
+        self.assertEqual("SPY", lock["symbol"])
+        self.assertEqual(clock() + timedelta(seconds=2), lock["now_utc"])
+        lock_row = next(
+            payload
+            for kind, payload in evidence.rows
+            if kind == "candidate_causal_lock"
+        )
+        self.assertEqual(lock["now_utc"], lock_row["decision_at_utc"])
+        self.assertEqual(0, lock_row["admitting_quote_age_microseconds"])
+
+    def test_quote_availability_beyond_skew_bound_fails_closed_with_stage(self) -> None:
+        requested_at = SESSION.open_utc + timedelta(minutes=32, seconds=2)
+        clock = MutableClock(requested_at)
+        source = ReceiptStampedSource(clock)
+        source.provider_ahead_quote = timedelta(seconds=5, microseconds=1)
+        engine = make_engine(clock, source, CapturingEvidence())
+
+        with self.assertRaises(SanitizedTimestampFailure) as captured:
+            engine._scan_universe(
+                session=SESSION,
+                strategy=make_strategy(),
+                run_id="causal-production-run",
+                now=requested_at,
+            )
+
+        self.assertEqual("QUOTE_ADMISSION", captured.exception.stage_code.value)
+        self.assertEqual(
+            "QUOTE_AVAILABILITY_EXCEEDS_SKEW_BOUND",
+            captured.exception.relation_code.value,
+        )
+        evidence = captured.exception.to_evidence()
+        self.assertEqual("SPY", evidence["failure_symbol"])
+        self.assertEqual(
+            clock() + source.provider_ahead_quote,
+            evidence["latest_quote_available_at_utc"],
+        )
+        self.assertFalse(evidence["exception_message_recorded"])
+        self.assertFalse(evidence["raw_provider_payload_recorded"])
 
     def test_inclusive_current_minute_repair_scans_without_broker_stack(
         self,

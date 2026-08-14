@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
@@ -32,6 +33,7 @@ ACCOUNT_ID = "paper-account-adapter"
 class _NeverNetworkSession:
     def __init__(self) -> None:
         self.trust_env = True
+        self.proxies: dict[str, str] = {}
         self.calls: list[tuple[str, str, dict[str, object]]] = []
 
     def request(self, method: str, url: str, **kwargs: object) -> object:
@@ -80,6 +82,7 @@ class _StatusError(RuntimeError):
 class _RecordingSession:
     def __init__(self) -> None:
         self.trust_env = True
+        self.proxies: dict[str, str] = {}
         self.calls: list[tuple[str, str, dict[str, object]]] = []
 
     def request(self, method: str, url: str, **kwargs: object) -> str:
@@ -195,12 +198,14 @@ class AdapterPureContractTests(unittest.TestCase):
         _, _, options = delegate.calls[0]
         self.assertEqual(3.5, options["timeout"])
         self.assertIs(options["allow_redirects"], False)
+        self.assertEqual({}, options["proxies"])
         with self.assertRaises(BrokerError):
             session.request("POST", "https://api.alpaca.markets/v2/orders")
         self.assertEqual(1, len(delegate.calls))
 
     def test_fixed_sdk_contract_disables_automatic_mutation_retries(self) -> None:
         client = _FakeTradingClient()
+        client._session = broker_module._FixedPaperSdkSession(client._session, 2)
         broker_module._require_fixed_paper_sdk(client)
         client._retry = 1
         with self.assertRaises(ConfigurationError):
@@ -223,6 +228,7 @@ class AdapterGuardedMutationTests(unittest.TestCase):
         offline = patch.dict("os.environ", {"AAB4_CI_OFFLINE": ""})
         offline.start()
         self.addCleanup(offline.stop)
+        self.now = NOW
         self.store = CoreStore(":memory:")
         AccountEnrollmentManager(
             self.store, process_nonce="adapter-enrollment"
@@ -242,10 +248,12 @@ class AdapterGuardedMutationTests(unittest.TestCase):
         self.guard = PaperSafetyGuard(
             self.config,
             self.store,
-            clock=lambda: NOW,
+            clock=lambda: self.now,
             process_nonce="adapter-armed",
         )
-        self.lease = SQLiteLease(self.store, owner_id="adapter-writer", clock=lambda: NOW)
+        self.lease = SQLiteLease(
+            self.store, owner_id="adapter-writer", clock=lambda: self.now
+        )
         self.assertTrue(self.lease.acquire())
         self.token = self.guard.arm_tokens.issue(
             self.config,
@@ -272,7 +280,7 @@ class AdapterGuardedMutationTests(unittest.TestCase):
             broker=self.adapter,
             lease=self.lease,
             risk_engine=self.guard.risk,
-            clock=lambda: NOW,
+            clock=lambda: self.now,
         )
 
     def tearDown(self) -> None:
@@ -346,7 +354,15 @@ class AdapterGuardedMutationTests(unittest.TestCase):
         self.assertIsNotNone(intent)
         self.executor.state_machine._begin_submission(intent.intent_id, source="adapter_test")
         proof = self.store._issue_dispatch_proof(
-            intent.intent_id, action="submit", now_utc=NOW
+            intent.intent_id,
+            action="submit",
+            now_utc=NOW,
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=(
+                self.lease._authority_acquisition_token()
+            ),
+            clock=lambda: self.now,
         )
         return intent, proof
 
@@ -367,6 +383,9 @@ class AdapterGuardedMutationTests(unittest.TestCase):
     def test_submit_requires_durable_proof_and_preserves_exact_client_identity(self) -> None:
         intent, proof = self._begin_submit()
         self.sdk.submit_response = self._response(intent)
+        with self.assertRaises(BrokerError):
+            self.adapter.submit_order(intent, dispatch_proof="forged-not-durable")
+        self.assertEqual([], self.sdk.submit_calls)
         order = self.adapter.submit_order(intent, dispatch_proof=proof)
         self.assertEqual(intent.client_order_id, order.client_order_id)
         self.assertEqual(OrderState.ACCEPTED, order.state)
@@ -377,6 +396,228 @@ class AdapterGuardedMutationTests(unittest.TestCase):
             self.adapter.submit_order(intent, dispatch_proof=proof)
         self.assertEqual(1, len(self.sdk.submit_calls))
 
+    def test_malformed_lease_generation_proof_never_reaches_sdk(self) -> None:
+        intent, proof = self._begin_submit("malformed-proof-generation")
+        with self.store._transaction() as connection:
+            connection.execute(
+                "UPDATE dispatch_proofs SET lease_acquisition_token=? "
+                "WHERE intent_id=? AND action='submit'",
+                ("legacy-unbound", intent.intent_id),
+            )
+        self.sdk.submit_response = self._response(intent)
+
+        with self.assertRaises(BrokerError):
+            self.adapter.submit_order(intent, dispatch_proof=proof)
+
+        self.assertEqual([], self.sdk.submit_calls)
+        status = self.store._latest_dispatch_proof_status(
+            intent.intent_id,
+            action="submit",
+        )
+        self.assertIsNotNone(status)
+        assert status is not None
+        self.assertIsNone(status["consumed_at_utc"])
+
+    def test_same_owner_reacquire_rejects_old_proof_and_new_proof_succeeds(self) -> None:
+        intent, stale_proof = self._begin_submit("same-owner-aba")
+        self.sdk.submit_response = self._response(intent)
+        self.assertTrue(self.lease.release())
+        successor = SQLiteLease(
+            self.store,
+            owner_id="adapter-writer",
+            clock=lambda: self.now,
+        )
+        self.assertTrue(successor.acquire())
+        successor_sdk = _FakeTradingClient()
+        successor_sdk.submit_response = self._response(intent)
+        with patch(
+            "alpaca.trading.client.TradingClient", return_value=successor_sdk
+        ):
+            successor_adapter = AlpacaPaperExecutionAdapter(
+                api_key="fake-key",
+                secret_key="fake-secret",
+                safety_guard=self.guard,
+                lease=successor,
+                arm_token=self.token,
+                timeout_seconds=2,
+                _construction_token=broker_module._ADAPTER_CONSTRUCTION_TOKEN,
+            )
+
+        with self.assertRaises(BrokerError):
+            successor_adapter.submit_order(intent, dispatch_proof=stale_proof)
+        self.assertEqual([], successor_sdk.submit_calls)
+        stale_status = self.store._latest_dispatch_proof_status(
+            intent.intent_id,
+            action="submit",
+        )
+        self.assertIsNotNone(stale_status)
+        assert stale_status is not None
+        self.assertIsNone(stale_status["consumed_at_utc"])
+
+        self.now += timedelta(seconds=6)
+        successor.heartbeat()
+        successor_executor = OrderExecutor(
+            store=self.store,
+            broker=successor_adapter,
+            lease=successor,
+            risk_engine=self.guard.risk,
+            clock=lambda: self.now,
+        )
+        successor_executor.state_machine.transition(
+            intent.intent_id,
+            OrderState.REJECTED,
+            source="same_owner_stale_proof_confirmed_unreached",
+        )
+        decision, fresh_intent = successor_executor.approve_and_persist(
+            self._candidate("fresh-successor"),
+            self._context(),
+            self.token,
+        )
+        self.assertTrue(decision.approved)
+        self.assertIsNotNone(fresh_intent)
+        assert fresh_intent is not None
+        successor_executor.state_machine._begin_submission(
+            fresh_intent.intent_id,
+            source="same_owner_successor_test",
+        )
+        fresh_proof = self.store._issue_dispatch_proof(
+            fresh_intent.intent_id,
+            action="submit",
+            now_utc=self.now,
+            required_lease_name=successor.name,
+            required_lease_owner_id=successor.owner_id,
+            required_lease_acquisition_token=(
+                successor._authority_acquisition_token()
+            ),
+            clock=lambda: self.now,
+        )
+        successor_sdk.submit_response = self._response(fresh_intent)
+        accepted = successor_adapter.submit_order(
+            fresh_intent,
+            dispatch_proof=fresh_proof,
+        )
+        self.assertEqual(fresh_intent.client_order_id, accepted.client_order_id)
+        self.assertEqual(1, len(successor_sdk.submit_calls))
+        self.assertTrue(successor.release())
+
+    def test_submit_samples_proof_time_after_core_lock_wait(self) -> None:
+        intent, proof = self._begin_submit("proof-expiry")
+        with self.store._transaction() as connection:
+            connection.execute(
+                "UPDATE dispatch_proofs SET expires_at_utc=? "
+                "WHERE intent_id=? AND action='submit'",
+                (
+                    (self.now + timedelta(seconds=2)).isoformat(
+                        timespec="microseconds"
+                    ),
+                    intent.intent_id,
+                ),
+            )
+        self.sdk.submit_response = self._response(intent)
+        original_consume = self.adapter._consume_dispatch_authority
+        core_locked = Event()
+        release_core = Event()
+        clock_called = Event()
+        sampled_before_release: list[bool] = []
+        original_clock = self.guard.arm_tokens.clock
+
+        def observed_clock():
+            clock_called.set()
+            return original_clock()
+
+        self.guard.arm_tokens.clock = observed_clock
+
+        def briefly_hold_core() -> None:
+            with self.store._lock:
+                core_locked.set()
+                if not release_core.wait(1):
+                    raise AssertionError("proof expiry core holder timed out")
+
+        def contend_then_consume(**kwargs):
+            holder = Thread(target=briefly_hold_core, daemon=True)
+            holder.start()
+            self.assertTrue(core_locked.wait(1))
+            clock_called.clear()
+
+            def expire_then_release() -> None:
+                Event().wait(0.05)
+                sampled_before_release.append(clock_called.is_set())
+                self.now += timedelta(seconds=3)
+                release_core.set()
+
+            expiry = Thread(target=expire_then_release, daemon=True)
+            expiry.start()
+            try:
+                return original_consume(**kwargs)
+            finally:
+                holder.join(1)
+                expiry.join(1)
+
+        self.adapter._consume_dispatch_authority = contend_then_consume  # type: ignore[method-assign]
+        with self.assertRaises(BrokerError):
+            self.adapter.submit_order(intent, dispatch_proof=proof)
+        self.assertEqual([False], sampled_before_release)
+        self.assertEqual([], self.sdk.submit_calls)
+
+    def test_executor_rejects_adapter_with_different_lease_or_store(self) -> None:
+        other_store = CoreStore(":memory:")
+        self.addCleanup(other_store.close)
+        other_lease = SQLiteLease(
+            other_store, owner_id="different-adapter-writer", clock=lambda: NOW
+        )
+        self.assertTrue(other_lease.acquire())
+        self.addCleanup(other_lease.release)
+
+        with self.assertRaises(ConfigurationError):
+            OrderExecutor(
+                store=other_store,
+                broker=self.adapter,
+                lease=other_lease,
+                risk_engine=self.guard.risk,
+                clock=lambda: NOW,
+            )
+
+    def test_final_sink_rechecks_fixed_paper_origin_sandbox_and_no_retry(self) -> None:
+        intent, proof = self._begin_submit("fixed-sink")
+        self.sdk.submit_response = self._response(intent)
+        for name, unsafe in (
+            ("_retry", 1),
+            ("_sandbox", False),
+            ("_base_url", "https://api.alpaca.markets"),
+        ):
+            with self.subTest(name=name):
+                original = getattr(self.sdk, name)
+                setattr(self.sdk, name, unsafe)
+                try:
+                    with self.assertRaises(ConfigurationError):
+                        self.adapter.submit_order(intent, dispatch_proof=proof)
+                finally:
+                    setattr(self.sdk, name, original)
+                self.assertIsNone(
+                    self.store._latest_dispatch_proof_status(
+                        intent.intent_id, action="submit"
+                    )["consumed_at_utc"]
+                )
+        fixed_session = self.sdk._session
+        self.sdk._session = _NeverNetworkSession()
+        try:
+            with self.assertRaises(ConfigurationError):
+                self.adapter.submit_order(intent, dispatch_proof=proof)
+        finally:
+            self.sdk._session = fixed_session
+        fixed_session._delegate.trust_env = True
+        try:
+            with self.assertRaises(ConfigurationError):
+                self.adapter.submit_order(intent, dispatch_proof=proof)
+        finally:
+            fixed_session._delegate.trust_env = False
+        fixed_session._delegate.proxies = {"https": "http://proxy.invalid"}
+        try:
+            with self.assertRaises(ConfigurationError):
+                self.adapter.submit_order(intent, dispatch_proof=proof)
+        finally:
+            fixed_session._delegate.proxies = {}
+        self.assertEqual([], self.sdk.submit_calls)
     def test_duplicate_response_becomes_unknown_for_reconciliation(self) -> None:
         intent, proof = self._begin_submit("duplicate")
         self.sdk.submit_error = _StatusError(422)
@@ -396,16 +637,118 @@ class AdapterGuardedMutationTests(unittest.TestCase):
             intent.intent_id, OrderState.CANCEL_PENDING, source="adapter_test_cancel"
         )
         cancel_proof = self.store._issue_dispatch_proof(
-            intent.intent_id, action="cancel", now_utc=NOW
+            intent.intent_id,
+            action="cancel",
+            now_utc=NOW,
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=(
+                self.lease._authority_acquisition_token()
+            ),
+            clock=lambda: self.now,
         )
         self.sdk.lookup_response = self._response(intent)
+        with self.assertRaises(BrokerError):
+            self.adapter.cancel_order(
+                intent.client_order_id, dispatch_proof="forged-not-durable"
+            )
+        self.assertEqual([], self.sdk.cancel_calls)
         canceled = self.adapter.cancel_order(
             intent.client_order_id, dispatch_proof=cancel_proof
         )
         self.assertEqual(OrderState.CANCEL_PENDING, canceled.state)
         self.assertEqual(["broker-order-adapter"], self.sdk.cancel_calls)
         with self.assertRaises(BrokerError):
+            self.adapter.cancel_order(
+                intent.client_order_id, dispatch_proof=cancel_proof
+            )
+        self.assertEqual(["broker-order-adapter"], self.sdk.cancel_calls)
+        with self.assertRaises(BrokerError):
             self.adapter.cancel_order("not-owned", dispatch_proof="unused")
+        self.assertEqual(["broker-order-adapter"], self.sdk.cancel_calls)
+
+    def test_cancel_lookup_lease_takeover_prevents_final_sdk_mutation(self) -> None:
+        intent, proof = self._begin_submit("cancel-takeover")
+        self.sdk.submit_response = self._response(intent)
+        accepted = self.adapter.submit_order(intent, dispatch_proof=proof)
+        self.executor.state_machine.apply_broker_order(
+            intent.intent_id, accepted, source="adapter_test_submit"
+        )
+        self.executor.state_machine.transition(
+            intent.intent_id,
+            OrderState.CANCEL_PENDING,
+            source="adapter_test_cancel_takeover",
+        )
+        cancel_proof = self.store._issue_dispatch_proof(
+            intent.intent_id,
+            action="cancel",
+            now_utc=self.now,
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=(
+                self.lease._authority_acquisition_token()
+            ),
+            clock=lambda: self.now,
+        )
+        response = self._response(intent)
+
+        def lookup_then_take_over(_client_order_id):
+            self.assertTrue(self.lease.release())
+            self.assertTrue(
+                self.store.acquire_lease(
+                    "order_writer",
+                    "successor-adapter-writer",
+                    now_utc=self.now,
+                    ttl=timedelta(seconds=30),
+                )
+            )
+            return response
+
+        self.sdk.get_order_by_client_id = lookup_then_take_over
+        with self.assertRaises(BrokerError):
+            self.adapter.cancel_order(
+                intent.client_order_id,
+                dispatch_proof=cancel_proof,
+            )
+        self.assertEqual([], self.sdk.cancel_calls)
+
+    def test_six_second_exact_cancel_lookup_keeps_bounded_proof_live(self) -> None:
+        intent, proof = self._begin_submit("cancel-delayed-lookup")
+        self.sdk.submit_response = self._response(intent)
+        accepted = self.adapter.submit_order(intent, dispatch_proof=proof)
+        self.executor.state_machine.apply_broker_order(
+            intent.intent_id,
+            accepted,
+            source="adapter_test_submit",
+        )
+        self.executor.state_machine.transition(
+            intent.intent_id,
+            OrderState.CANCEL_PENDING,
+            source="adapter_test_delayed_cancel",
+        )
+        cancel_proof = self.store._issue_dispatch_proof(
+            intent.intent_id,
+            action="cancel",
+            now_utc=self.now,
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=(
+                self.lease._authority_acquisition_token()
+            ),
+            clock=lambda: self.now,
+        )
+        response = self._response(intent)
+
+        def delayed_exact_lookup(_client_order_id):
+            self.now += timedelta(seconds=6)
+            return response
+
+        self.sdk.get_order_by_client_id = delayed_exact_lookup
+        canceled = self.adapter.cancel_order(
+            intent.client_order_id,
+            dispatch_proof=cancel_proof,
+        )
+        self.assertEqual(OrderState.CANCEL_PENDING, canceled.state)
         self.assertEqual(["broker-order-adapter"], self.sdk.cancel_calls)
 
 

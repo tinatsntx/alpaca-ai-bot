@@ -19,14 +19,20 @@ from .autonomous_session import (
     FROZEN_UNIVERSE,
     ScheduledPaperSessionEngine,
 )
-from .data import DataGapError, TimestampIntegrityError, require_feed, require_utc
+from .data import (
+    DataGapError,
+    MarketQuote,
+    TimestampIntegrityError,
+    require_feed,
+    require_utc,
+)
 from .evidence_ledgers import EvidenceLedgerKind, ImmutableEvidenceLedger
 from .live_bar_gap_normalization import (
     LiveBarGapError,
     summarize_live_bar_batch,
 )
 from .market_calendar import MarketSession
-from .market_data_adapter import MarketDataUnavailableError
+from .market_data_adapter import MAX_PROVIDER_CLOCK_SKEW, MarketDataUnavailableError
 from .strategy import OpeningRangeMomentumStrategy, QualifyingSignalSelection
 from .timestamp_diagnostics import (
     SanitizedTimestampFailure,
@@ -58,6 +64,42 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
     """Use actual post-read availability without changing frozen V1 code."""
 
     _quote_completability_lock_in_scan = True
+
+    def _quote_admission_observed_at(
+        self,
+        *,
+        quote_requested_at: datetime,
+        quote: MarketQuote | None,
+    ) -> datetime:
+        """Use the bounded provider-normalized post-GET availability clock."""
+
+        requested_at = require_utc(quote_requested_at, "quote request clock")
+        local_observed_at = require_utc(
+            self._clock(), "quote post-fetch local clock"
+        )
+        if local_observed_at < requested_at:
+            raise SanitizedTimestampFailure(
+                TimestampFailureStage.DECISION_CLOCK,
+                TimestampRelation.CLOCK_REGRESSED_DURING_READ,
+                None,
+                requested_at,
+                local_observed_at,
+            )
+        if quote is None:
+            return local_observed_at
+        available_at = require_utc(
+            getattr(quote, "available_at"), "quote available_at"
+        )
+        if available_at - local_observed_at > MAX_PROVIDER_CLOCK_SKEW:
+            raise SanitizedTimestampFailure(
+                TimestampFailureStage.QUOTE_ADMISSION,
+                TimestampRelation.QUOTE_AVAILABILITY_EXCEEDS_SKEW_BOUND,
+                str(getattr(quote, "symbol", "")) or None,
+                requested_at,
+                local_observed_at,
+                latest_quote_available_at_utc=available_at,
+            )
+        return max(local_observed_at, available_at)
 
     def _append_causal_decision_ledger(
         self,

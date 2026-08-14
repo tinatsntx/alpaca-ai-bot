@@ -126,6 +126,27 @@ def _label(value: object, default: str = "UNKNOWN") -> str:
     return value.strip().upper() if isinstance(value, str) and value.strip() else default
 
 
+def _reason_code(value: object) -> str | None:
+    """Accept only bounded machine reason codes, never provider diagnostics."""
+
+    if not isinstance(value, str):
+        return None
+    reason = value.strip()
+    if (
+        not reason
+        or reason == "UNKNOWN"
+        or len(reason) > 160
+        or reason != reason.upper()
+        or not all(
+            character.isascii()
+            and (character.isupper() or character.isdigit() or character == "_")
+            for character in reason
+        )
+    ):
+        return None
+    return reason
+
+
 def _parse_timestamp(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -144,6 +165,18 @@ def _age_seconds(value: object, now_utc: datetime) -> float | None:
     if parsed is None:
         return None
     return max(0.0, (now_utc - parsed).total_seconds())
+
+
+def _past_timestamp(value: object, now_utc: datetime) -> datetime | None:
+    parsed = _parse_timestamp(value)
+    if parsed is None or parsed > now_utc:
+        return None
+    return parsed
+
+
+def _past_age_seconds(value: object, now_utc: datetime) -> float | None:
+    parsed = _past_timestamp(value, now_utc)
+    return None if parsed is None else (now_utc - parsed).total_seconds()
 
 
 def _count(value: object) -> int | None:
@@ -408,6 +441,30 @@ def _broker_text(reconciliation: Mapping[str, object]) -> str:
     return status.replace("_", " ").title()
 
 
+def _stopped_broker_text(
+    payload: Mapping[str, object],
+    reconciliation: Mapping[str, object],
+    now_utc: datetime,
+) -> str:
+    """Describe historical flat proof without claiming current broker truth."""
+
+    source = _mapping(payload.get("reconciliation"))
+    observed_at = _past_timestamp(source.get("observed_at_utc"), now_utc)
+    if (
+        _label(reconciliation.get("status"), "NOT VERIFIED") == "RECONCILED_FLAT"
+        and _count(reconciliation.get("owned_open_orders")) == 0
+        and _count(reconciliation.get("owned_positions")) == 0
+        and _label(source.get("status"), "NOT VERIFIED") == "RECONCILED_FLAT"
+        and source.get("broker_truth_queried") is True
+        and source.get("flat") is True
+        and _count(source.get("local_owned_open_orders")) == 0
+        and _count(source.get("local_owned_positions")) == 0
+        and observed_at is not None
+    ):
+        return f"Not reverified — last flat proof at {observed_at.isoformat()}"
+    return "UNKNOWN"
+
+
 @dataclass(frozen=True, slots=True)
 class CompactStatus:
     lamp: str
@@ -421,6 +478,10 @@ class CompactStatus:
     last_verified_at_utc: str | None
     last_activity_age_seconds: int | None
     reason_code: str
+    session_failure_reason_code: str | None = None
+    session_failure_at_utc: str | None = None
+    watchdog_reason_code: str | None = None
+    watchdog_activity_age_seconds: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -438,8 +499,13 @@ def _status(
     last_verified: object,
     age_seconds: float | None,
     reason_code: str,
+    session_failure_reason_code: str | None = None,
+    session_failure_at: object = None,
+    watchdog_reason_code: str | None = None,
+    watchdog_age_seconds: float | None = None,
 ) -> CompactStatus:
     parsed = _parse_timestamp(last_verified)
+    parsed_session_failure = _parse_timestamp(session_failure_at)
     return CompactStatus(
         lamp=lamp,
         headline=headline,
@@ -453,7 +519,19 @@ def _status(
         last_activity_age_seconds=(
             None if age_seconds is None else int(round(age_seconds))
         ),
-        reason_code=reason_code,
+        reason_code=_reason_code(reason_code) or "STATUS_REASON_NOT_RECORDED",
+        session_failure_reason_code=_reason_code(session_failure_reason_code),
+        session_failure_at_utc=(
+            None
+            if parsed_session_failure is None
+            else parsed_session_failure.isoformat()
+        ),
+        watchdog_reason_code=_reason_code(watchdog_reason_code),
+        watchdog_activity_age_seconds=(
+            None
+            if watchdog_age_seconds is None
+            else int(round(watchdog_age_seconds))
+        ),
     )
 
 
@@ -478,6 +556,9 @@ def project_compact_status(
     )
     latest_session_receipt = _mapping(
         latest_receipts_by_phase.get("session")
+    )
+    latest_watchdog_receipt = _mapping(
+        latest_receipts_by_phase.get("watchdog")
     )
     market = _mapping(view.get("market"))
     reconciliation = _mapping(view.get("reconciliation"))
@@ -508,12 +589,35 @@ def project_compact_status(
     worker_active = executor_worker.get("active") is True
     scheduler_heartbeat = _mapping(raw_autonomy.get("scheduler_heartbeat"))
     scheduler_heartbeat_at = scheduler_heartbeat.get("observed_at_utc")
-    scheduler_heartbeat_age = _age_seconds(scheduler_heartbeat_at, now)
+    scheduler_heartbeat_age = _past_age_seconds(scheduler_heartbeat_at, now)
     watchdog_fresh = bool(
         scheduler_heartbeat.get("fresh") is True
         and scheduler_heartbeat_age is not None
         and scheduler_heartbeat_age <= _WATCHDOG_FRESHNESS_SECONDS
     )
+    watchdog_receipt_at = latest_watchdog_receipt.get("observed_at_utc")
+    watchdog_receipt_age = _past_age_seconds(watchdog_receipt_at, now)
+    watchdog_receipt_reason = _reason_code(
+        latest_watchdog_receipt.get("reason_code")
+    )
+    watchdog_receipt_fresh = bool(
+        _label(latest_watchdog_receipt.get("phase"), "") == "WATCHDOG"
+        and watchdog_receipt_reason is not None
+        and watchdog_receipt_age is not None
+        and watchdog_receipt_age <= _WATCHDOG_FRESHNESS_SECONDS
+    )
+    if watchdog_receipt_fresh:
+        stopped_watchdog_at = watchdog_receipt_at
+        stopped_watchdog_age = watchdog_receipt_age
+        stopped_watchdog_reason = watchdog_receipt_reason
+    elif watchdog_fresh:
+        stopped_watchdog_at = scheduler_heartbeat_at
+        stopped_watchdog_age = scheduler_heartbeat_age
+        stopped_watchdog_reason = "WATCHDOG_HEARTBEAT_FRESH"
+    else:
+        stopped_watchdog_at = None
+        stopped_watchdog_age = None
+        stopped_watchdog_reason = None
     latest_phase = _label(latest_receipt.get("phase"), "NOT RECORDED")
     latest_phase_status = _label(
         latest_receipt.get("status"), "NOT RECORDED"
@@ -524,16 +628,35 @@ def project_compact_status(
     session_receipt_status = _label(
         latest_session_receipt.get("status"), "NOT RECORDED"
     )
-    session_receipt_reason = _label(
-        latest_session_receipt.get("reason_code"), "SESSION_ATTEMPT_FAILED"
+    session_receipt_phase = _reason_code(
+        _label(latest_session_receipt.get("phase"), "")
     )
-    same_day_blocked_session = bool(
+    session_receipt_reason = _reason_code(
+        latest_session_receipt.get("reason_code")
+    )
+    controller_reason = _reason_code(autonomy.get("controller_reason"))
+    dangerous_state = any(part in state for part in _DANGEROUS_STATE_PARTS)
+    session_failure_reason = (
+        controller_reason
+        or session_receipt_reason
+        or "SESSION_ATTEMPT_FAILED"
+    )
+    session_observed_at = _past_timestamp(
+        latest_session_receipt.get("observed_at_utc"), now
+    )
+    blocked_session_candidate = bool(
         not worker_active
         and session_receipt_status in _BLOCKED_PHASE_STATUSES
         and session_receipt_reason not in _HEALTHY_IDLE_REASONS
-        and _same_new_york_date(
-            latest_session_receipt.get("observed_at_utc"), now
-        )
+    )
+    blocked_session_attempt = bool(
+        blocked_session_candidate and session_receipt_phase == "SESSION"
+    )
+    same_day_blocked_session = bool(
+        blocked_session_attempt
+        and session_observed_at is not None
+        and session_observed_at.astimezone(_NEW_YORK).date()
+        == now.astimezone(_NEW_YORK).date()
     )
     reconciliation_status = _label(
         reconciliation.get("status"), "NOT VERIFIED"
@@ -554,6 +677,10 @@ def project_compact_status(
         hard_failures.append("KILL_SWITCH_ACTIVE")
     if not _task_contract_valid(raw_autonomy):
         hard_failures.append("WINDOWS_TASK_CONTRACT_NOT_PROVEN")
+    if blocked_session_candidate and (
+        session_receipt_phase != "SESSION" or session_observed_at is None
+    ):
+        hard_failures.append("SESSION_ATTEMPT_EVIDENCE_INVALID")
     if any(part in state for part in _DANGEROUS_STATE_PARTS):
         hard_failures.append(f"RUNTIME_STATE_{state}")
     if any(part in reconciliation_status for part in _BAD_RECONCILIATION_PARTS):
@@ -564,6 +691,36 @@ def project_compact_status(
     absolute_hard_failures = [
         reason for reason in hard_failures if not reason.startswith("RUNTIME_STATE_")
     ]
+    blocked_session_disqualifiers = [
+        reason
+        for reason in hard_failures
+        if reason != "WINDOWS_TASK_CONTRACT_NOT_PROVEN"
+        and not reason.startswith("RUNTIME_STATE_")
+    ]
+    if same_day_blocked_session and not blocked_session_disqualifiers:
+        return _status(
+            RED,
+            "STOPPED SAFELY",
+            (
+                "Today's session attempt stopped; a later Watchdog check does "
+                "not restore entry authority."
+            ),
+            activity="Autonomous session worker is inactive",
+            data="Current market phase is not inferred from stopped-session evidence",
+            broker=_stopped_broker_text(payload, reconciliation, now),
+            trade_status="No new entries; recovery state is not inferred",
+            last_verified=stopped_watchdog_at,
+            age_seconds=stopped_watchdog_age,
+            reason_code=session_failure_reason,
+            session_failure_reason_code=session_failure_reason,
+            session_failure_at=(
+                None
+                if session_observed_at is None
+                else session_observed_at.isoformat()
+            ),
+            watchdog_reason_code=stopped_watchdog_reason,
+            watchdog_age_seconds=stopped_watchdog_age,
+        )
     if absolute_hard_failures:
         reason = absolute_hard_failures[0]
         return _status(
@@ -572,7 +729,11 @@ def project_compact_status(
             "The bot needs attention before it can keep monitoring.",
             activity=state.replace("_", " ").title(),
             data=feed_status.replace("_", " ").title(),
-            broker=broker,
+            broker=(
+                _stopped_broker_text(payload, reconciliation, now)
+                if dangerous_state or blocked_session_candidate
+                else broker
+            ),
             trade_status="No new strategy order expected",
             last_verified=observed_at,
             age_seconds=age,
@@ -706,7 +867,11 @@ def project_compact_status(
             "The bot needs attention before it can keep monitoring.",
             activity=state.replace("_", " ").title(),
             data=feed_status.replace("_", " ").title(),
-            broker=broker,
+            broker=(
+                _stopped_broker_text(payload, reconciliation, now)
+                if dangerous_state or blocked_session_candidate
+                else broker
+            ),
             trade_status="No new strategy order expected",
             last_verified=observed_at,
             age_seconds=age,
@@ -719,20 +884,6 @@ def project_compact_status(
         and full_autonomy in _ACTIVE_AUTONOMY_STATES
         and control_plane == "ACTIVE"
     )
-    if same_day_blocked_session:
-        session_observed_at = latest_session_receipt.get("observed_at_utc")
-        return _status(
-            RED,
-            "STOPPED SAFELY",
-            "Today's trusted session attempt stopped and the worker is no longer active.",
-            activity="Autonomous session worker is inactive",
-            data=feed_status.replace("_", " ").title(),
-            broker=broker,
-            trade_status="No new strategy order expected",
-            last_verified=session_observed_at or observed_at,
-            age_seconds=_age_seconds(session_observed_at or observed_at, now),
-            reason_code=session_receipt_reason,
-        )
     if (
         not worker_active
         and latest_phase in _SESSION_PHASES
@@ -1202,6 +1353,7 @@ class _StatusWindow:
 
         rows = tk.Frame(root, bg="#172235", padx=16, pady=10)
         rows.pack(fill="x", padx=18)
+        self._row_labels: dict[str, tk.StringVar] = {}
         self._row_values: dict[str, tk.StringVar] = {}
         for index, (key, label) in enumerate(
             (
@@ -1212,9 +1364,11 @@ class _StatusWindow:
                 ("verified", "Last verified"),
             )
         ):
+            label_variable = tk.StringVar(value=label)
+            self._row_labels[key] = label_variable
             tk.Label(
                 rows,
-                text=label,
+                textvariable=label_variable,
                 bg="#172235",
                 fg="#8fa1bb",
                 font=("Segoe UI", 9),
@@ -1297,8 +1451,28 @@ class _StatusWindow:
         self._lamp.create_oval(5, 5, 59, 59, fill=color, outline="")
         self._headline.set(status.headline)
         self._message.set(status.message)
-        self._row_values["activity"].set(status.activity)
-        self._row_values["data"].set(status.data)
+        if (
+            status.session_failure_reason_code is not None
+            and status.session_failure_at_utc is not None
+        ):
+            self._row_labels["activity"].set("Session failure")
+            self._row_values["activity"].set(
+                f"{status.session_failure_reason_code} at "
+                f"{status.session_failure_at_utc}"
+            )
+        else:
+            self._row_labels["activity"].set("Activity")
+            self._row_values["activity"].set(status.activity)
+        watchdog_age = status.watchdog_activity_age_seconds
+        if status.watchdog_reason_code is not None and watchdog_age is not None:
+            self._row_labels["data"].set("Watchdog replay / heartbeat")
+            self._row_values["data"].set(
+                f"Fresh — {status.watchdog_reason_code} — "
+                f"{watchdog_age} second(s) ago"
+            )
+        else:
+            self._row_labels["data"].set("Market data")
+            self._row_values["data"].set(status.data)
         self._row_values["trade"].set(status.trade_status)
         self._row_values["broker"].set(status.broker)
         age = status.last_activity_age_seconds

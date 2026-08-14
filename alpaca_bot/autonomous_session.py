@@ -134,6 +134,9 @@ _ACTIVE_AUTONOMY_STATES = frozenset(
         AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
     }
 )
+_SESSION_CONTROLLER_AUTHORITY_STATES = frozenset(
+    {AutonomyState.DETERMINISTIC_CANARY_READY, *_ACTIVE_AUTONOMY_STATES}
+)
 _WORKING_STATES = frozenset(
     {
         OrderState.SUBMITTING,
@@ -499,6 +502,7 @@ class CanarySessionStack(Protocol):
         proof: FrozenCandidateProof,
         risk_snapshot: RiskBudgetSnapshot,
         size_request: PercentEquitySizeRequest,
+        controller_revision: int,
     ) -> PercentageEntryOutcome: ...
 
     def renew_session_authority(
@@ -1835,6 +1839,18 @@ class ScheduledPaperSessionEngine:
             strategy_specification_sha256=self.specification_sha256,
             strategy_manifest_byte_sha256=self.manifest_byte_sha256,
         )
+        controller_abort = self._external_session_fence_abort(
+            record=record,
+            session=session,
+            evidence_hashes=[],
+            stack=None,
+            candidate=None,
+            quote=None,
+            broker_mutations=0,
+            owner_recovery_required=record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"},
+        )
+        if controller_abort is not None:
+            return controller_abort
         # The policy is fixed at the session's first durable creation. A later
         # process restart must resume management/recovery under that exact
         # binding even if the lifetime controller has since demoted the next
@@ -2466,6 +2482,21 @@ class ScheduledPaperSessionEngine:
         try:
             while True:
                 now = self._clock()
+                fence_abort = self._external_session_fence_abort(
+                    record=record,
+                    session=session,
+                    evidence_hashes=evidence_hashes,
+                    stack=stack,
+                    candidate=candidate,
+                    quote=None,
+                    broker_mutations=broker_mutations,
+                    owner_recovery_required=(
+                        broker_recovery_boundary_entered
+                        or record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"}
+                    ),
+                )
+                if fence_abort is not None:
+                    return fence_abort
                 if max_iterations is not None and iterations >= max_iterations:
                     next_run = min(now + self.poll_interval, session.close_utc)
                     record = self.sessions.update(
@@ -2872,6 +2903,19 @@ class ScheduledPaperSessionEngine:
                         raise SessionEngineError("stack factory returned no stack")
                     stack = cast(CanarySessionStack, stack_value)
 
+                    fence_abort = self._external_session_fence_abort(
+                        record=record,
+                        session=session,
+                        evidence_hashes=evidence_hashes,
+                        stack=stack,
+                        candidate=candidate,
+                        quote=quote,
+                        broker_mutations=broker_mutations,
+                        owner_recovery_required=False,
+                    )
+                    if fence_abort is not None:
+                        return fence_abort
+
                     failing_step = "DECISION_FENCE"
                     _fence_value, record, infrastructure_failure = (
                         self._run_bounded_infrastructure_step(
@@ -3026,6 +3070,19 @@ class ScheduledPaperSessionEngine:
                         proof = None
                         continue
 
+                    fence_abort = self._external_session_fence_abort(
+                        record=record,
+                        session=session,
+                        evidence_hashes=evidence_hashes,
+                        stack=stack,
+                        candidate=candidate,
+                        quote=quote,
+                        broker_mutations=broker_mutations,
+                        owner_recovery_required=False,
+                    )
+                    if fence_abort is not None:
+                        return fence_abort
+
                     failing_step = "SIZING"
                     sizing_value, record, infrastructure_failure = (
                         self._run_bounded_infrastructure_step(
@@ -3105,6 +3162,18 @@ class ScheduledPaperSessionEngine:
                             ),
                         )
                     )
+                    fence_abort = self._external_session_fence_abort(
+                        record=record,
+                        session=session,
+                        evidence_hashes=evidence_hashes,
+                        stack=stack,
+                        candidate=candidate,
+                        quote=quote,
+                        broker_mutations=broker_mutations,
+                        owner_recovery_required=False,
+                    )
+                    if fence_abort is not None:
+                        return fence_abort
                     if not preview_decision.approved:
                         drawdown_lock_required = (
                             preview_decision.action is RiskEntryAction.BLOCK_NEW_ENTRIES
@@ -3217,6 +3286,19 @@ class ScheduledPaperSessionEngine:
                             "FIXED_RISK_OR_ENTRY_GATE_NO_TRADE",
                         )
 
+                    fence_abort = self._external_session_fence_abort(
+                        record=record,
+                        session=session,
+                        evidence_hashes=evidence_hashes,
+                        stack=stack,
+                        candidate=candidate,
+                        quote=quote,
+                        broker_mutations=broker_mutations,
+                        owner_recovery_required=True,
+                    )
+                    if fence_abort is not None:
+                        return fence_abort
+
                 assert stack is not None
                 if not self._renew_if_due(stack, session, now):
                     return self._recover_and_receipt(
@@ -3251,6 +3333,18 @@ class ScheduledPaperSessionEngine:
                         },
                     )
                 )
+                fence_abort = self._external_session_fence_abort(
+                    record=record,
+                    session=session,
+                    evidence_hashes=evidence_hashes,
+                    stack=stack,
+                    candidate=candidate,
+                    quote=quote,
+                    broker_mutations=broker_mutations,
+                    owner_recovery_required=True,
+                )
+                if fence_abort is not None:
+                    return fence_abort
                 if not stream.healthy or not stream.connected:
                     return self._recover_and_receipt(
                         stack=stack,
@@ -3326,6 +3420,18 @@ class ScheduledPaperSessionEngine:
                         broker_mutations=broker_mutations,
                         reason=controls.reason_codes[0],
                     )
+                fence_abort = self._external_session_fence_abort(
+                    record=record,
+                    session=session,
+                    evidence_hashes=evidence_hashes,
+                    stack=stack,
+                    candidate=candidate,
+                    quote=quote,
+                    broker_mutations=broker_mutations,
+                    owner_recovery_required=True,
+                )
+                if fence_abort is not None:
+                    return fence_abort
                 managed = stack.canary.manage_position(
                     candidate,
                     self._risk_context(stack, record, session, quote, bars),
@@ -3519,6 +3625,38 @@ class ScheduledPaperSessionEngine:
         for symbol, selected in eligible:
             assert selected.signal is not None
             quote_requested_at = self._clock()
+            signal_expires_at = (
+                selected.signal.end_at + strategy.config.signal_expiry
+            )
+            if quote_requested_at >= signal_expires_at:
+                hashes.append(
+                    self.evidence.append(
+                        "candidate_quote_admission",
+                        {
+                            "run_id": run_id,
+                            "session_date": record.session_date,
+                            "symbol": symbol,
+                            "signal_event_id": selected.signal.event_id,
+                            "signal_created_at_utc": selected.signal.end_at,
+                            "signal_expires_at_utc": signal_expires_at,
+                            "quote_requested_at_utc": quote_requested_at,
+                            "quote_observed_at_utc": quote_requested_at,
+                            "quote_request_performed": False,
+                            "admitted": False,
+                            "reason_code": (
+                                "admission_signal_expired_before_quote_request"
+                            ),
+                            "exception_class": None,
+                            "exception_message_recorded": False,
+                            "quote_event_id": None,
+                            "max_quote_age_seconds": int(
+                                strategy.config.max_quote_age.total_seconds()
+                            ),
+                            "max_spread_bps": strategy.config.max_spread_bps,
+                        },
+                    )
+                )
+                continue
             if quote_requested_at >= cutoff:
                 hashes.append(
                     self.evidence.append(
@@ -3551,7 +3689,10 @@ class ScheduledPaperSessionEngine:
             except (MarketDataAdapterError, ConnectionError, TimeoutError) as error:
                 rejection_reason = "admission_quote_missing"
                 exception_class = type(error).__name__
-            quote_observed_at = self._clock()
+            quote_observed_at = self._quote_admission_observed_at(
+                quote_requested_at=quote_requested_at,
+                quote=quote,
+            )
             if quote_observed_at < quote_requested_at:
                 raise SessionEngineError(
                     "session engine clock regressed during quote admission"
@@ -3577,9 +3718,6 @@ class ScheduledPaperSessionEngine:
                     and quote.spread_bps > strategy.config.max_spread_bps
                 ):
                     rejection_reason = "admission_quote_spread_too_wide"
-                signal_expires_at = (
-                    selected.signal.end_at + strategy.config.signal_expiry
-                )
                 if rejection_reason is None and quote.event_at < selected.signal.end_at:
                     rejection_reason = "admission_quote_precedes_signal"
                 if rejection_reason is None and (
@@ -3662,6 +3800,153 @@ class ScheduledPaperSessionEngine:
             )
             return tuple(hashes)
         return tuple(hashes)
+
+    def _quote_admission_observed_at(
+        self,
+        *,
+        quote_requested_at: datetime,
+        quote: MarketQuote | None,
+    ) -> datetime:
+        """Return the local post-fetch clock for generic injected sources."""
+
+        del quote_requested_at, quote
+        return self._clock()
+
+    def _external_session_fence_abort(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: list[str],
+        stack: CanarySessionStack | None,
+        candidate: TradeCandidate | None,
+        quote: MarketQuote | None,
+        broker_mutations: int,
+        owner_recovery_required: bool,
+    ) -> ScheduledSessionResult | None:
+        """Stop a stale worker after controller demotion or writer-fence loss.
+
+        The lifetime controller is the external authority fence for the
+        long-lived worker.  A watchdog may revoke that authority while this
+        process is sleeping or reading market data, so the loop must re-read
+        durable state before it can create an intent or mutate owned broker
+        state.  Controller demotion remains compatible with the existing
+        exact-owner recovery path; a lost writer lease is instead persisted as
+        recovery due for a newly fenced worker.
+        """
+
+        observed_at = self._clock()
+        controller_state = "UNAVAILABLE"
+        controller_revision: int | None = None
+        controller_reason_code: str | None = None
+        controller_exception_class: str | None = None
+        controller_authorized = False
+        try:
+            status = self.controller.status()
+            controller_state = status.state.value
+            controller_revision = status.revision
+            controller_reason_code = status.last_reason_code
+            controller_authorized = status.state in _SESSION_CONTROLLER_AUTHORITY_STATES
+        except Exception as error:
+            controller_exception_class = self._sanitized_exception_class(error)
+
+        lease_held = stack is None
+        lease_exception_class: str | None = None
+        lease_name: str | None = None
+        lease_owner_sha256: str | None = None
+        if stack is not None:
+            observed_lease_name = getattr(stack.lease, "name", None)
+            if isinstance(observed_lease_name, str) and re.fullmatch(
+                r"[A-Za-z0-9_.:-]{1,128}", observed_lease_name
+            ):
+                lease_name = observed_lease_name
+            observed_owner_id = getattr(stack.lease, "owner_id", None)
+            if isinstance(observed_owner_id, str):
+                lease_owner_sha256 = hashlib.sha256(
+                    observed_owner_id.encode("utf-8")
+                ).hexdigest()
+            require_held = getattr(stack.lease, "require_held", None)
+            if callable(require_held):
+                try:
+                    require_held()
+                    lease_held = True
+                except Exception as error:
+                    lease_exception_class = self._sanitized_exception_class(error)
+            else:
+                lease_exception_class = "SessionEngineError"
+
+        if controller_authorized and lease_held:
+            return None
+
+        reason = (
+            "SESSION_EXECUTOR_LEASE_LOST"
+            if not lease_held
+            else "SESSION_CONTROLLER_STATE_UNAVAILABLE"
+            if controller_exception_class is not None
+            else "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+        )
+        evidence_kind = (
+            "session_execution_fence_loss"
+            if not lease_held
+            else "session_controller_authority_revoked"
+        )
+        try:
+            evidence_hashes.append(
+                self.evidence.append(
+                    evidence_kind,
+                    {
+                        "run_id": record.run_id,
+                        "session_date": record.session_date,
+                        "selected_symbol": record.selected_symbol,
+                        "observed_at_utc": observed_at,
+                        "reason_code": reason,
+                        "controller_state": controller_state,
+                        "controller_revision": controller_revision,
+                        "controller_reason_code": controller_reason_code,
+                        "controller_exception_class": controller_exception_class,
+                        "executor_lease_held": lease_held,
+                        "executor_lease_name": lease_name,
+                        "executor_lease_owner_sha256": lease_owner_sha256,
+                        "lease_exception_class": lease_exception_class,
+                        "owner_scoped_recovery_required": owner_recovery_required,
+                        "owner_scoped_recovery_preserved": owner_recovery_required,
+                        "new_entry_authority": "NONE",
+                        "broker_mutations_before_detection": broker_mutations,
+                        "exception_message_recorded": False,
+                    },
+                )
+            )
+        except Exception:
+            # The durable controller/lease observations still revoke authority
+            # when evidence storage itself is unavailable.
+            pass
+
+        if (
+            reason
+            in {
+                "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+                "SESSION_CONTROLLER_STATE_UNAVAILABLE",
+            }
+            and owner_recovery_required
+            and stack is not None
+            and lease_held
+        ):
+            return self._recover_and_receipt(
+                stack=stack,
+                record=record,
+                session=session,
+                candidate=candidate,
+                quote=quote,
+                evidence_hashes=evidence_hashes,
+                broker_mutations=broker_mutations,
+                reason=reason,
+            )
+        return self._blocked_receipt(
+            record,
+            session,
+            evidence_hashes,
+            reason,
+        )
 
     @staticmethod
     def _sanitized_exception_class(error: BaseException) -> str:
@@ -4036,7 +4321,7 @@ class ScheduledPaperSessionEngine:
                     ),
                     None,
                 )
-            self.controller.transition(
+            status = self.controller.transition(
                 AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
                 facts={
                     "official_regular_session_open": True,
@@ -4068,6 +4353,7 @@ class ScheduledPaperSessionEngine:
             proof,
             risk_snapshot,
             size_request,
+            status.revision,
         )
         if (
             outcome.source_candidate_sha256 != canonical_sha256(candidate)

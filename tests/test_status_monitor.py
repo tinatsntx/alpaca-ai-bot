@@ -555,10 +555,12 @@ class StatusProjectionTests(unittest.TestCase):
             now_utc=after_hours,
         )
 
-        self.assertEqual(AMBER, result.lamp)
-        self.assertEqual("NIGHT WORK RUNNING", result.headline)
+        self.assertEqual(RED, result.lamp)
+        self.assertEqual("STOPPED SAFELY", result.headline)
+        self.assertEqual("SESSION_ENGINE_FAILED_CLOSED", result.reason_code)
         self.assertEqual(
-            "NIGHTLY_RESEARCH_ACTIVE_DAY_LANE_STOPPED", result.reason_code
+            "SESSION_ENGINE_FAILED_CLOSED",
+            result.session_failure_reason_code,
         )
 
     def test_after_hours_active_nightly_ignores_prior_day_session_failure(self) -> None:
@@ -655,12 +657,13 @@ class StatusProjectionTests(unittest.TestCase):
             now_utc=after_hours,
         )
 
-        self.assertEqual(AMBER, result.lamp)
-        self.assertEqual("NIGHT WORK COMPLETE", result.headline)
+        self.assertEqual(RED, result.lamp)
+        self.assertEqual("STOPPED SAFELY", result.headline)
+        self.assertEqual("SESSION_ENGINE_FAILED_CLOSED", result.reason_code)
         self.assertEqual(
-            "NIGHTLY_WORK_COMPLETED_DAY_LANE_STOPPED", result.reason_code
+            "SESSION_ENGINE_FAILED_CLOSED",
+            result.session_failure_reason_code,
         )
-        self.assertIn("trading lane remains stopped", result.message)
 
     def test_after_hours_completed_nightly_ignores_prior_day_session_failure(self) -> None:
         after_hours = NOW.replace(hour=23, minute=10)
@@ -1062,6 +1065,211 @@ class StatusProjectionTests(unittest.TestCase):
             "ACQUIRED_MARKETDATAADAPTERERROR",
             status.reason_code,
         )
+        self.assertEqual(
+            status.reason_code, status.session_failure_reason_code
+        )
+        self.assertEqual(
+            (NOW - timedelta(seconds=5)).isoformat(),
+            status.session_failure_at_utc,
+        )
+        self.assertEqual("WATCHDOG_HEARTBEAT_FRESH", status.watchdog_reason_code)
+        self.assertEqual(5, status.watchdog_activity_age_seconds)
+        self.assertEqual(5, status.last_activity_age_seconds)
+        self.assertEqual("UNKNOWN", status.broker)
+
+    def test_blocked_session_keeps_original_failure_separate_from_replay(self) -> None:
+        document = payload(
+            age_seconds=2,
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="NO_NEW_ENTRIES",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="SESSION_TERMINAL_RECORD_REUSED",
+            session_phase_status="BLOCKED_SAFE",
+            session_phase_reason="SESSION_ENGINE_FAILED_CLOSED",
+            session_phase_age_seconds=600,
+        )
+        autonomy = document["operator_view"]["autonomy"]  # type: ignore[index]
+        autonomy["controller_reason"] = "WINDOWS_RUNTIME_CONTRACT_FAILED"  # type: ignore[index]
+        task_installation = document["autonomy"]["task_installation"]  # type: ignore[index]
+        task_installation["task_contract_valid"] = False  # type: ignore[index]
+        phase_work = document["autonomy"]["phase_work"]  # type: ignore[index]
+        by_phase = phase_work["latest_receipts_by_phase"]  # type: ignore[index]
+        by_phase["watchdog"] = {  # type: ignore[index]
+            "phase": "watchdog",
+            "status": "DUE_WORK_PENDING",
+            "reason_code": "SESSION_TERMINAL_RECORD_REUSED",
+            "observed_at_utc": (NOW - timedelta(seconds=4)).isoformat(),
+        }
+        flat_proof_at = NOW - timedelta(hours=2)
+        document["reconciliation"] = {
+            "status": "RECONCILED_FLAT",
+            "observed_at_utc": flat_proof_at.isoformat(),
+            "broker_truth_queried": True,
+            "flat": True,
+            "local_owned_open_orders": 0,
+            "local_owned_positions": 0,
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", status.reason_code)
+        self.assertEqual(
+            "WINDOWS_RUNTIME_CONTRACT_FAILED",
+            status.session_failure_reason_code,
+        )
+        self.assertEqual(
+            (NOW - timedelta(seconds=600)).isoformat(),
+            status.session_failure_at_utc,
+        )
+        self.assertEqual(
+            "SESSION_TERMINAL_RECORD_REUSED", status.watchdog_reason_code
+        )
+        self.assertEqual(4, status.watchdog_activity_age_seconds)
+        self.assertEqual(4, status.last_activity_age_seconds)
+        self.assertEqual(
+            f"Not reverified — last flat proof at {flat_proof_at.isoformat()}",
+            status.broker,
+        )
+        rendered = " ".join(str(value) for value in status.as_dict().values()).lower()
+        self.assertNotIn("market closed", rendered)
+        self.assertNotIn("next session", rendered)
+
+    def test_blocked_session_rejects_malformed_or_provider_text_evidence(
+        self,
+    ) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="NO_NEW_ENTRIES",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="DUE_WORK_NOT_READY",
+            session_phase_status="BLOCKED_SAFE",
+        )
+        autonomy = document["operator_view"]["autonomy"]  # type: ignore[index]
+        autonomy["controller_reason"] = (  # type: ignore[index]
+            "RuntimeError: provider secret payload"
+        )
+        phase_work = document["autonomy"]["phase_work"]  # type: ignore[index]
+        by_phase = phase_work["latest_receipts_by_phase"]  # type: ignore[index]
+        session_receipt = by_phase["session"]  # type: ignore[index]
+        session_receipt["reason_code"] = "BrokerError: secret provider response"  # type: ignore[index]
+        session_receipt["observed_at_utc"] = "malformed-session-time"  # type: ignore[index]
+        by_phase["watchdog"] = {  # type: ignore[index]
+            "phase": "watchdog",
+            "status": "DUE_WORK_PENDING",
+            "reason_code": "ProviderError: secret replay response",
+            "observed_at_utc": (NOW + timedelta(seconds=1)).isoformat(),
+        }
+        document["autonomy"]["scheduler_heartbeat"] = {  # type: ignore[index]
+            "fresh": True,
+            "observed_at_utc": "malformed-heartbeat-time",
+        }
+        document["reconciliation"] = {
+            "status": "RECONCILED_FLAT",
+            "observed_at_utc": "malformed-flat-proof-time",
+            "broker_truth_queried": True,
+            "flat": True,
+            "local_owned_open_orders": 0,
+            "local_owned_positions": 0,
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual("SESSION_ATTEMPT_EVIDENCE_INVALID", status.reason_code)
+        self.assertEqual("UNKNOWN", status.broker)
+        self.assertIsNone(status.session_failure_reason_code)
+        self.assertIsNone(status.session_failure_at_utc)
+        self.assertIsNone(status.watchdog_reason_code)
+        self.assertIsNone(status.watchdog_activity_age_seconds)
+        rendered = str(status.as_dict()).lower()
+        self.assertNotIn("provider", rendered)
+        self.assertNotIn("brokererror", rendered)
+        self.assertNotIn("secret", rendered)
+
+    def test_same_day_blocked_session_with_bad_reason_uses_safe_fallback(
+        self,
+    ) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="READ_ONLY_PREFLIGHT",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="DUE_WORK_NOT_READY",
+            session_phase_status="BLOCKED_SAFE",
+        )
+        by_phase = document["autonomy"]["phase_work"][  # type: ignore[index]
+            "latest_receipts_by_phase"
+        ]
+        session_receipt = by_phase["session"]  # type: ignore[index]
+        session_receipt["reason_code"] = "ProviderError: secret response"  # type: ignore[index]
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual("SESSION_ATTEMPT_FAILED", status.reason_code)
+        self.assertEqual(
+            "SESSION_ATTEMPT_FAILED", status.session_failure_reason_code
+        )
+        self.assertEqual(
+            (NOW - timedelta(seconds=5)).isoformat(),
+            status.session_failure_at_utc,
+        )
+        rendered = str(status.as_dict()).lower()
+        self.assertNotIn("provider", rendered)
+        self.assertNotIn("secret", rendered)
+
+    def test_session_provenance_rejects_misbound_or_missing_phase(self) -> None:
+        for embedded_phase in ("watchdog", None):
+            with self.subTest(embedded_phase=embedded_phase):
+                document = payload(
+                    canary="NOT_ACTIVE",
+                    full_autonomy="NOT_PROVEN",
+                    state="READ_ONLY_PREFLIGHT",
+                    worker_active=False,
+                    latest_phase="watchdog",
+                    latest_phase_status="DUE_WORK_PENDING",
+                    latest_reason="DUE_WORK_NOT_READY",
+                    session_phase_status="BLOCKED_SAFE",
+                )
+                by_phase = document["autonomy"]["phase_work"][  # type: ignore[index]
+                    "latest_receipts_by_phase"
+                ]
+                session_receipt = by_phase["session"]  # type: ignore[index]
+                if embedded_phase is None:
+                    del session_receipt["phase"]  # type: ignore[index]
+                else:
+                    session_receipt["phase"] = embedded_phase  # type: ignore[index]
+                by_phase["watchdog"] = {  # type: ignore[index]
+                    "phase": "watchdog",
+                    "status": "DUE_WORK_PENDING",
+                    "reason_code": "SESSION_TERMINAL_RECORD_REUSED",
+                    "observed_at_utc": (NOW - timedelta(seconds=2)).isoformat(),
+                }
+
+                status = project_compact_status(document, now_utc=NOW)
+
+                self.assertEqual(RED, status.lamp)
+                self.assertEqual("STOPPED SAFELY", status.headline)
+                self.assertEqual(
+                    "SESSION_ATTEMPT_EVIDENCE_INVALID", status.reason_code
+                )
+                self.assertEqual("UNKNOWN", status.broker)
+                self.assertIsNone(status.session_failure_reason_code)
+                self.assertIsNone(status.session_failure_at_utc)
+                self.assertIsNone(status.watchdog_reason_code)
+                self.assertIsNone(status.watchdog_activity_age_seconds)
 
     def test_prior_day_session_failure_does_not_poison_premarket(self) -> None:
         status = project_compact_status(
@@ -1177,7 +1385,7 @@ class StatusProjectionTests(unittest.TestCase):
 
         self.assertEqual(RED, status.lamp)
         self.assertEqual("RUNTIME_STATE_NO_NEW_ENTRIES", status.reason_code)
-        self.assertEqual("Flat - no owned open orders", status.broker)
+        self.assertEqual("UNKNOWN", status.broker)
 
     def test_paper_authority_disabled_while_waiting_is_not_a_failure(self) -> None:
         document = payload()
@@ -1493,6 +1701,10 @@ class StatusProjectionTests(unittest.TestCase):
                 "last_verified_at_utc",
                 "last_activity_age_seconds",
                 "reason_code",
+                "session_failure_reason_code",
+                "session_failure_at_utc",
+                "watchdog_reason_code",
+                "watchdog_activity_age_seconds",
             },
             set(status.as_dict()),
         )

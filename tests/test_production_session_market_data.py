@@ -585,6 +585,44 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             self.assertEqual(0, market.quote_batch_calls)
             coordinator.close()
 
+    def test_bounded_provider_ahead_quote_uses_causal_availability_clock(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=3))
+        with TemporaryDirectory() as temporary:
+            coordinator, rest, _risk, _market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+            provider_at = clock() + timedelta(seconds=2)
+            provider_quote = MarketQuote(
+                event_id="quote-SPY-bounded-provider-ahead",
+                symbol="SPY",
+                event_at=provider_at,
+                available_at=provider_at,
+                bid=Decimal("100"),
+                ask=Decimal("100.1"),
+                bid_size=Decimal("10"),
+                ask_size=Decimal("12"),
+                feed=Feed.IEX,
+            )
+
+            def bounded_provider_ahead_quote(
+                symbol: str, **_kwargs: Any
+            ) -> MarketQuote:
+                rest.quote_calls += 1
+                self.assertEqual("SPY", symbol)
+                return provider_quote
+
+            rest.latest_quote = bounded_provider_ahead_quote  # type: ignore[method-assign]
+
+            observed = coordinator.latest_quote(
+                "SPY", deadline_at_utc=clock() + timedelta(seconds=5)
+            )
+
+            self.assertEqual(provider_quote, observed)
+            self.assertGreater(observed.available_at, clock())
+            self.assertEqual(1, rest.quote_calls)
+            self.assertIsNone(coordinator.health().last_error_code)
+            coordinator.close()
+
     def test_integrity_hashed_latest_health_loader_rejects_tampering(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:

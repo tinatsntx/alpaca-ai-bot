@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -186,15 +187,114 @@ class AccountAndLeaseTests(unittest.TestCase):
         )
         self.assertTrue(first.acquire())
         self.assertFalse(second.acquire())
-        self.assertTrue(
-            store.acquire_lease(
-                "order_writer",
-                "writer-2",
-                now_utc=NOW + timedelta(seconds=6),
-                ttl=timedelta(seconds=5),
-            )
+        successor_token = store.acquire_lease(
+            "order_writer",
+            "writer-2",
+            now_utc=NOW + timedelta(seconds=6),
+            ttl=timedelta(seconds=5),
         )
+        self.assertIsInstance(successor_token, str)
         self.assertFalse(first.heartbeat())
+
+    def test_same_owner_reacquisition_irrevocably_fences_stale_object(self) -> None:
+        clock = [NOW]
+        store = CoreStore(":memory:")
+        self.addCleanup(store.close)
+        stale = SQLiteLease(
+            store,
+            owner_id="same-owner",
+            ttl=timedelta(seconds=1),
+            clock=lambda: clock[0],
+        )
+        successor = SQLiteLease(
+            store,
+            owner_id="same-owner",
+            ttl=timedelta(seconds=10),
+            clock=lambda: clock[0],
+        )
+        self.assertTrue(stale.acquire())
+        stale_token = stale._authority_acquisition_token()
+        clock[0] += timedelta(seconds=2)
+        self.assertTrue(successor.acquire())
+        successor_token = successor._authority_acquisition_token()
+        self.assertNotEqual(stale_token, successor_token)
+        before = store.get_lease("order_writer")
+
+        self.assertFalse(stale.heartbeat())
+        self.assertFalse(
+            store.release_lease("order_writer", "same-owner", stale_token)
+        )
+        self.assertEqual(before, store.get_lease("order_writer"))
+        self.assertTrue(successor.heartbeat())
+        self.assertTrue(successor.release())
+        self.assertFalse(stale.acquire())
+        self.assertFalse(successor.acquire())
+        third = SQLiteLease(
+            store,
+            owner_id="same-owner",
+            ttl=timedelta(seconds=10),
+            clock=lambda: clock[0],
+        )
+        self.assertTrue(third.acquire())
+        self.assertNotEqual(successor_token, third._authority_acquisition_token())
+        self.assertTrue(third.release())
+
+    def test_live_legacy_lease_blocks_until_expiry_then_reacquires_tokenized(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "legacy-lease.sqlite3"
+            connection = sqlite3.connect(path)
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE leases (
+                        name TEXT PRIMARY KEY,
+                        owner_id TEXT NOT NULL,
+                        acquired_at_utc TEXT NOT NULL,
+                        heartbeat_at_utc TEXT NOT NULL,
+                        expires_at_utc TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO leases VALUES(?,?,?,?,?)",
+                    (
+                        "order_writer",
+                        "legacy-owner",
+                        NOW.isoformat(timespec="microseconds"),
+                        NOW.isoformat(timespec="microseconds"),
+                        (NOW + timedelta(seconds=5)).isoformat(
+                            timespec="microseconds"
+                        ),
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            clock = [NOW]
+            store = CoreStore(path)
+            try:
+                blocked = SQLiteLease(
+                    store,
+                    owner_id="new-owner",
+                    ttl=timedelta(seconds=10),
+                    clock=lambda: clock[0],
+                )
+                self.assertFalse(blocked.acquire())
+                clock[0] += timedelta(seconds=6)
+                lease = SQLiteLease(
+                    store,
+                    owner_id="new-owner",
+                    ttl=timedelta(seconds=10),
+                    clock=lambda: clock[0],
+                )
+                self.assertTrue(lease.acquire())
+                token = lease._authority_acquisition_token()
+                self.assertRegex(token, r"^[0-9a-f]{64}$")
+                self.assertNotIn(token, repr(store.get_lease("order_writer")))
+                self.assertTrue(lease.release())
+            finally:
+                store.close()
 
     def test_watchdog_freezes_after_lease_loss(self) -> None:
         store = CoreStore(":memory:")
@@ -204,7 +304,13 @@ class AccountAndLeaseTests(unittest.TestCase):
         watchdog = LeaseWatchdog(lease, interval=timedelta(milliseconds=40))
         watchdog.start()
         self.addCleanup(watchdog.stop)
-        self.assertTrue(store.release_lease("order_writer", "writer-1"))
+        self.assertTrue(
+            store.release_lease(
+                "order_writer",
+                "writer-1",
+                lease._authority_acquisition_token(),
+            )
+        )
         deadline = time.monotonic() + 1.0
         while not watchdog.lost and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -430,12 +536,16 @@ class ArmAndRiskTests(CoreSafetyFixture):
             {
                 "api_key": "fake-secret-value",
                 "nested": {"arm_token": "fake-arm-value"},
+                "lease_acquisition_token": "fake-lease-capability",
                 "safe": "visible",
             },
         )
         event = self.store.audit_events("test_redaction")[0]
         self.assertEqual("[REDACTED]", event.details["api_key"])
         self.assertEqual("[REDACTED]", event.details["nested"]["arm_token"])
+        self.assertEqual(
+            "[REDACTED]", event.details["lease_acquisition_token"]
+        )
         self.assertEqual("visible", event.details["safe"])
 
     def test_store_never_persists_raw_arm_token(self) -> None:

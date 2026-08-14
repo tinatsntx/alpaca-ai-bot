@@ -5,11 +5,11 @@ The dynamic-cohort binding chain preserves its immutable current head and
 adds a narrow successor over only the explicitly registered changed paths.
 This tool makes that operation mechanical:
 
-1. Reads the current successor manifest and copies its prior hashes,
+1. Reads the immutable r5 and r6 successor manifests and copies the r6
    authority, audit mapping, private-material block, and limitations
    verbatim.
-2. Hashes only the registered additive paths and binds each current working-
-   tree file over the effective hash recorded by the immutable predecessor.
+2. Resolves the effective r6-head binding for each registered path, including
+   paths last replaced by r5, then hashes only the registered additive paths.
 3. Emits the new content-addressed successor manifest.
 It never deletes the predecessor, never force-adds anything to Git, and never
 weakens a gate. Run the full verification battery afterwards.
@@ -27,8 +27,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from alpaca_bot.autonomy_service import (  # noqa: E402
+    DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB,
     DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY,
-    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS,
+    DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX,
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB,
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX,
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS,
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB,
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX,
 )
@@ -36,6 +40,10 @@ from alpaca_bot.autonomy_service import (  # noqa: E402
 _DATE_RE = re.compile(r"^20[0-9]{6}$")
 _REVISION_RE = re.compile(r"^r[1-9][0-9]*$")
 _ORIGIN_RE = re.compile(r"^HUMAN_AUTHORIZED_[A-Z0-9_]+$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SOURCE_BINDING_SCOPE = (
+    "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE"
+)
 
 
 class SuccessorBuildError(RuntimeError):
@@ -64,12 +72,18 @@ def _sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def discover_current_successor(root: Path) -> tuple[Path, dict[str, object], bytes]:
+def _discover_successor(
+    root: Path,
+    *,
+    pattern: str,
+    prefix: str,
+    label: str,
+) -> tuple[Path, dict[str, object], bytes]:
     directory = root / DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
-    candidates = sorted(directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB))
+    candidates = sorted(directory.glob(pattern))
     if len(candidates) != 1:
         raise SuccessorBuildError(
-            f"expected exactly one current successor, found {len(candidates)}"
+            f"expected exactly one {label}, found {len(candidates)}"
         )
     raw = candidates[0].read_bytes()
     try:
@@ -77,10 +91,8 @@ def discover_current_successor(root: Path) -> tuple[Path, dict[str, object], byt
     except (UnicodeDecodeError, ValueError) as exc:
         raise SuccessorBuildError("current successor is not valid JSON") from exc
     if not isinstance(document, dict):
-        raise SuccessorBuildError("current successor is not a document")
-    expected_name = (
-        f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX}{_sha256(raw)}.json"
-    )
+        raise SuccessorBuildError(f"{label} is not a document")
+    expected_name = f"{prefix}{_sha256(raw)}.json"
     integrity = document.get("integrity")
     material = {key: value for key, value in document.items() if key != "integrity"}
     if (
@@ -90,8 +102,53 @@ def discover_current_successor(root: Path) -> tuple[Path, dict[str, object], byt
         or integrity.get("content_address")
         != f"sha256:{integrity.get('content_sha256')}"
     ):
-        raise SuccessorBuildError("current successor integrity is invalid")
+        raise SuccessorBuildError(f"{label} integrity is invalid")
     return candidates[0], document, raw
+
+
+def discover_current_successor(root: Path) -> tuple[Path, dict[str, object], bytes]:
+    return _discover_successor(
+        root,
+        pattern=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB,
+        prefix=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX,
+        label="current r6 successor",
+    )
+
+
+def discover_r5_predecessor(root: Path) -> tuple[Path, dict[str, object], bytes]:
+    return _discover_successor(
+        root,
+        pattern=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB,
+        prefix=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREFIX,
+        label="immutable r5 predecessor",
+    )
+
+
+def discover_capture_manifest(root: Path) -> dict[str, object]:
+    directory = root / DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+    candidates = sorted(directory.glob(DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB))
+    if len(candidates) != 1:
+        raise SuccessorBuildError(
+            f"expected exactly one capture manifest, found {len(candidates)}"
+        )
+    raw = candidates[0].read_bytes()
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SuccessorBuildError("capture manifest is not valid JSON") from exc
+    if not isinstance(document, dict):
+        raise SuccessorBuildError("capture manifest is not a document")
+    integrity = document.get("integrity")
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    if (
+        candidates[0].name
+        != f"{DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}{_sha256(raw)}.json"
+        or not isinstance(integrity, dict)
+        or integrity.get("specification_sha256")
+        != _sha256(_content_bytes(material))
+    ):
+        raise SuccessorBuildError("capture manifest integrity is invalid")
+    return document
 
 
 def build_successor(
@@ -113,23 +170,84 @@ def build_successor(
         raise SuccessorBuildError("date or revision is invalid")
     if _ORIGIN_RE.fullmatch(approval_origin) is None:
         raise SuccessorBuildError("approval origin is invalid")
-    bound_paths = set(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS)
-    rows_by_path = {
-        row.get("path"): row for row in rows if isinstance(row, dict)
+    r5_path, r5, r5_raw = discover_r5_predecessor(root)
+    r5_rows = r5.get("replacements")
+    r5_integrity = r5.get("integrity")
+    current_predecessor = current.get("immutable_predecessor")
+    if (
+        not isinstance(r5_rows, list)
+        or not isinstance(r5_integrity, dict)
+        or not isinstance(current_predecessor, dict)
+        or current_predecessor
+        != {
+            "path": r5_path.relative_to(root).as_posix(),
+            "manifest_byte_sha256": _sha256(r5_raw),
+            "content_sha256": r5_integrity.get("content_sha256"),
+        }
+    ):
+        raise SuccessorBuildError("r6 immutable r5 predecessor is invalid")
+    r5_rows_by_path = {
+        row.get("path"): row for row in r5_rows if isinstance(row, dict)
     }
+    rows_by_path = dict(r5_rows_by_path)
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            raise SuccessorBuildError("current successor row is invalid")
+        prior = r5_rows_by_path.get(row["path"])
+        if prior is not None and row.get("prior_sha256") != prior.get(
+            "effective_sha256"
+        ):
+            raise SuccessorBuildError("r6 effective ancestry is invalid")
+        rows_by_path[row["path"]] = row
+    bound_paths = set(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS)
+    missing_paths = bound_paths - set(rows_by_path)
+    if missing_paths:
+        capture_manifest = discover_capture_manifest(root)
+        amendment = capture_manifest.get("source_binding_amendment")
+        if not isinstance(amendment, dict):
+            raise SuccessorBuildError("capture manifest source amendment is invalid")
+        parent_rows = amendment.get("replacements_for_parent_source_bindings")
+        if not isinstance(parent_rows, list):
+            raise SuccessorBuildError("capture manifest replacement rows are invalid")
+        parent_rows_by_path = {
+            row.get("path"): row for row in parent_rows if isinstance(row, dict)
+        }
+        for path in missing_paths:
+            row = parent_rows_by_path.get(path)
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("effective_sha256"), str)
+                or _SHA256_RE.fullmatch(row["effective_sha256"]) is None
+                or DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS[path]
+                != (
+                    "source_binding_amendment."
+                    "replacements_for_parent_source_bindings"
+                )
+            ):
+                raise SuccessorBuildError(
+                    "capture manifest lacks an additive prior path"
+                )
+            rows_by_path[path] = {
+                "binding_group": (
+                    "source_binding_amendment."
+                    "replacements_for_parent_source_bindings"
+                ),
+                "effective_sha256": row["effective_sha256"],
+            }
     if not bound_paths.issubset(rows_by_path):
         raise SuccessorBuildError("current successor lacks an additive prior path")
     replacements: list[dict[str, object]] = []
     for path in sorted(bound_paths):
         row = rows_by_path[path]
         prior = row.get("effective_sha256")
-        group = DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS[path]
-        scope = row.get("scope")
+        group = DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS[path]
+        scope = _SOURCE_BINDING_SCOPE
         if (
             not isinstance(path, str)
             or not isinstance(prior, str)
+            or _SHA256_RE.fullmatch(prior) is None
             or not isinstance(group, str)
-            or not isinstance(scope, str)
+            or row.get("binding_group") != group
         ):
             raise SuccessorBuildError("current successor row is invalid")
         raw = (root / path).read_bytes()
@@ -160,15 +278,11 @@ def build_successor(
         if key not in current:
             raise SuccessorBuildError(f"current successor is missing {key}")
         successor[key] = current[key]
-    predecessor_candidates = sorted(
-        (root / DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).glob(
-            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB
-        )
+    predecessor_path, predecessor_document, predecessor_raw = (
+        discover_current_successor(root)
     )
-    if len(predecessor_candidates) != 1:
-        raise SuccessorBuildError("expected exactly one immutable r5 predecessor")
-    predecessor_path = predecessor_candidates[0]
-    predecessor_raw = predecessor_path.read_bytes()
+    if predecessor_document != current:
+        raise SuccessorBuildError("current r6 successor changed during build")
     predecessor_integrity = current.get("integrity")
     if not isinstance(predecessor_integrity, dict):
         raise SuccessorBuildError("current successor integrity is invalid")
@@ -236,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline-tree", required=True)
     parser.add_argument(
         "--schema-version",
-        default="basic-iex-cohort-cutoff-capture-source-amendment-v3",
+        default="basic-iex-cohort-cutoff-capture-source-amendment-v7",
     )
     args = parser.parse_args(argv)
     try:

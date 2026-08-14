@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 import unittest
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from types import SimpleNamespace
-from typing import Callable
+from typing import Callable, cast
 
 from alpaca_bot.autonomous_canary import (
     AutonomousPaperCanary,
@@ -26,21 +30,24 @@ from alpaca_bot.autonomous_session import (
 from alpaca_bot.autonomy import (
     BOOTSTRAP_ACKNOWLEDGEMENT,
     AutonomyController,
+    AutonomyError,
     AutonomyState,
 )
 from alpaca_bot.autonomy_runtime import ProductionCanaryStack
-from alpaca_bot.broker import BrokerError, FakeBroker
+from alpaca_bot.broker import BrokerError, BrokerSubmissionUnknown, FakeBroker
 from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
 from alpaca_bot.data import Feed, MarketBar, MarketQuote
 from alpaca_bot.domain import (
+    BrokerOrder,
     OrderIntent,
     OrderPurpose,
     OrderSide,
     OrderState,
     RiskProfileName,
     RuntimeMode,
+    TradeCandidate,
 )
-from alpaca_bot.execution import OrderExecutor
+from alpaca_bot.execution import ExecutionError, OrderExecutor
 from alpaca_bot.market_calendar import (
     MarketSession,
     OfficialSessionCalendar,
@@ -55,8 +62,13 @@ from alpaca_bot.percent_equity_risk import (
 )
 from alpaca_bot.production_risk import ProductionPaperRiskSnapshotSource
 from alpaca_bot.reconciliation import Reconciler
-from alpaca_bot.safety import AccountEnrollmentManager, PaperArmToken, PaperSafetyGuard
-from alpaca_bot.storage import CoreStore, SQLiteLease
+from alpaca_bot.safety import (
+    AccountEnrollmentManager,
+    PaperArmToken,
+    PaperSafetyGuard,
+    RiskContext,
+)
+from alpaca_bot.storage import CoreStore, SQLiteLease, StorageError
 from alpaca_bot.strategy import (
     OpeningRangeMomentumStrategy,
     registered_v1r2_config,
@@ -507,6 +519,7 @@ class TestStack:
         proof,
         risk_snapshot,
         size_request,
+        controller_revision,
     ) -> PercentageEntryOutcome:
         # Exercise the production proof -> V8 risk authority -> exact-quantity
         # executor bridge while keeping every dependency fake and network-free.
@@ -527,6 +540,7 @@ class TestStack:
             proof,
             risk_snapshot,
             size_request,
+            controller_revision,
         )
 
     def renew_session_authority(
@@ -740,6 +754,394 @@ class AutonomousSessionTests(unittest.TestCase):
             now=self.clock,
             sleeper=self.clock.sleep,
         )
+
+    def _install_fresh_recovery_lease(self, stack: TestStack) -> SQLiteLease:
+        """Replace a retired lease object with a fresh acquisition identity."""
+
+        successor = SQLiteLease(
+            self.factory.store,
+            owner_id=stack.lease.owner_id,
+            clock=self.clock,
+        )
+        self.assertTrue(successor.acquire())
+        stack.lease = successor
+        stack.executor.lease = successor
+        return successor
+
+    def test_bounded_transaction_releases_lock_when_timeout_restore_fails(
+        self,
+    ) -> None:
+        store = CoreStore(self.root / "restore-failure.sqlite3")
+
+        class RestoreFailingConnection:
+            def __init__(self, delegate) -> None:
+                self.delegate = delegate
+                self.timeout_writes = 0
+
+            def execute(self, statement, parameters=()):
+                if statement.startswith("PRAGMA busy_timeout ="):
+                    self.timeout_writes += 1
+                    if self.timeout_writes == 2:
+                        raise sqlite3.OperationalError("injected restore failure")
+                return self.delegate.execute(statement, parameters)
+
+            def close(self) -> None:
+                self.delegate.close()
+
+            @property
+            def in_transaction(self) -> bool:
+                return bool(self.delegate.in_transaction)
+
+        store._connection = RestoreFailingConnection(  # type: ignore[assignment]
+            store._connection
+        )
+        with self.assertRaises(StorageError):
+            with store._transaction(
+                lock_wait_seconds=0.25,
+                sqlite_busy_timeout_ms=250,
+            ):
+                pass
+        self.assertTrue(store._closed)
+        acquired: list[bool] = []
+
+        def acquire_after_failure() -> None:
+            result = store._lock.acquire(timeout=0.5)
+            acquired.append(result)
+            if result:
+                store._lock.release()
+
+        probe = Thread(target=acquire_after_failure, daemon=True)
+        probe.start()
+        probe.join(2)
+        self.assertEqual([True], acquired)
+
+    def test_execution_fence_event_bound_fails_closed_and_releases_trip_writer(
+        self,
+    ) -> None:
+        revision = self.controller.status().revision
+        connection = sqlite3.connect(self.controller.database)
+        try:
+            connection.executemany(
+                "INSERT INTO autonomy_events_v1(prior_hash,event_hash,event_json) "
+                "VALUES(?,?,?)",
+                (
+                    ("0" * 64, f"{index + 1:064x}", "{}")
+                    for index in range(8193)
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with self.assertRaises(AutonomyError):
+            with self.controller.execution_authority_fence(
+                expected_revision=revision
+            ):
+                self.fail("over-bound event chain admitted execution authority")
+        tripped = self.controller.trip_safety(
+            reason_code="TEST_EVENT_BOUND_TRIP",
+            facts={
+                "safety_failure_detected": True,
+                "new_entries_disabled": True,
+            },
+        )
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, tripped.state)
+        raw = sqlite3.connect(self.controller.database)
+        try:
+            state = raw.execute(
+                "SELECT state FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()[0]
+        finally:
+            raw.close()
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES.value, state)
+
+    def test_execution_fence_rejects_state_row_divergent_from_event_tail(self) -> None:
+        tripped = self.controller.trip_safety(
+            reason_code="TEST_STATE_LEDGER_DIVERGENCE",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        connection = sqlite3.connect(self.controller.database)
+        try:
+            connection.execute(
+                "UPDATE autonomy_state_v1 SET state=? WHERE singleton=1",
+                (AutonomyState.DETERMINISTIC_CANARY_ACTIVE.value,),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with self.assertRaisesRegex(AutonomyError, "differs from event ledger"):
+            self.controller.status()
+        entered = False
+        with self.assertRaisesRegex(AutonomyError, "differs from event ledger"):
+            with self.controller.execution_authority_fence(
+                expected_revision=tripped.revision
+            ):
+                entered = True
+        self.assertFalse(entered)
+
+    def test_trip_commits_during_fence_preverification_and_stale_gate_rejects(
+        self,
+    ) -> None:
+        revision = self.controller.status().revision
+        snapshot_ready = Event()
+        release_snapshot = Event()
+        body_entered: list[bool] = []
+        failures: list[BaseException] = []
+        original_snapshot = self.controller._bounded_execution_event_snapshot
+
+        def blocked_snapshot(connection, **kwargs):
+            snapshot = original_snapshot(connection, **kwargs)
+            snapshot_ready.set()
+            if not release_snapshot.wait(5):
+                raise AssertionError("controller snapshot barrier timed out")
+            return snapshot
+
+        self.controller._bounded_execution_event_snapshot = blocked_snapshot  # type: ignore[method-assign]
+
+        def enter_stale_fence() -> None:
+            try:
+                with self.controller.execution_authority_fence(
+                    expected_revision=revision
+                ):
+                    body_entered.append(True)
+            except AutonomyError:
+                return
+            except BaseException as error:
+                failures.append(error)
+
+        worker = Thread(target=enter_stale_fence, daemon=True)
+        worker.start()
+        self.assertTrue(snapshot_ready.wait(5))
+        tripped = self.controller.trip_safety(
+            reason_code="TEST_TRIP_DURING_PREVERIFY",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, tripped.state)
+        release_snapshot.set()
+        worker.join(5)
+        self.controller._bounded_execution_event_snapshot = original_snapshot  # type: ignore[method-assign]
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([], failures)
+        self.assertEqual([], body_entered)
+
+    def test_execution_fence_rejects_malformed_hash_and_bootstrap_storage_types(
+        self,
+    ) -> None:
+        revision = self.controller.status().revision
+        raw = sqlite3.connect(self.controller.database)
+        try:
+            head = raw.execute(
+                "SELECT sequence,event_hash FROM autonomy_events_v1 "
+                "ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            receipt = raw.execute(
+                "SELECT receipt_id,receipt_json,receipt_sha256 "
+                "FROM autonomy_bootstrap_v1 WHERE singleton=1"
+            ).fetchone()
+            assert head is not None and receipt is not None
+            event_cases = (
+                ("event_hash", sqlite3.Binary(b"0" * 64)),
+                ("event_hash", "A" * 64),
+                ("event_hash", "0" * 63),
+                ("event_hash", "0" * 65),
+                ("prior_hash", sqlite3.Binary(b"0" * 64)),
+                ("event_json", sqlite3.Binary(b"{}")),
+                ("event_json", "x" * 20000),
+            )
+            original_event = raw.execute(
+                "SELECT prior_hash,event_hash,event_json FROM autonomy_events_v1 "
+                "WHERE sequence=?",
+                (head[0],),
+            ).fetchone()
+            assert original_event is not None
+            for column, malformed in event_cases:
+                with self.subTest(event_column=column, malformed=repr(malformed)):
+                    raw.execute(
+                        f"UPDATE autonomy_events_v1 SET {column}=? WHERE sequence=?",
+                        (malformed, head[0]),
+                    )
+                    raw.commit()
+                    with self.assertRaises(AutonomyError):
+                        with self.controller.execution_authority_fence(
+                            expected_revision=revision
+                        ):
+                            self.fail("malformed event hash admitted authority")
+                    raw.execute(
+                        f"UPDATE autonomy_events_v1 SET {column}=? WHERE sequence=?",
+                        (
+                            {
+                                "prior_hash": original_event[0],
+                                "event_hash": original_event[1],
+                                "event_json": original_event[2],
+                            }[column],
+                            head[0],
+                        ),
+                    )
+                    raw.commit()
+            bootstrap_cases = (
+                ("receipt_sha256", sqlite3.Binary(b"0" * 64)),
+                ("receipt_sha256", "A" * 64),
+                ("receipt_sha256", "0" * 63),
+                ("receipt_sha256", "0" * 65),
+                ("receipt_id", sqlite3.Binary(b"bootstrap_" + b"0" * 24)),
+                ("receipt_id", "bootstrap_" + "0" * 23),
+                ("receipt_id", "bootstrap_" + "0" * 25),
+                ("receipt_json", "x" * 20000),
+            )
+            for column, malformed in bootstrap_cases:
+                with self.subTest(bootstrap_column=column):
+                    raw.execute(
+                        f"UPDATE autonomy_bootstrap_v1 SET {column}=? WHERE singleton=1",
+                        (malformed,),
+                    )
+                    raw.commit()
+                    with self.assertRaises(AutonomyError):
+                        with self.controller.execution_authority_fence(
+                            expected_revision=revision
+                        ):
+                            self.fail("malformed bootstrap admitted authority")
+                    restore = {
+                        "receipt_id": receipt[0],
+                        "receipt_json": receipt[1],
+                        "receipt_sha256": receipt[2],
+                    }[column]
+                    raw.execute(
+                        f"UPDATE autonomy_bootstrap_v1 SET {column}=? WHERE singleton=1",
+                        (restore,),
+                    )
+                    raw.commit()
+        finally:
+            raw.close()
+        tripped = self.controller.trip_safety(
+            reason_code="TEST_MALFORMED_FENCE_TRIP",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, tripped.state)
+
+    def test_safety_trip_commits_while_event_payload_is_malformed_and_oversized(
+        self,
+    ) -> None:
+        controller = ready_controller(
+            self.root / "autonomy-malformed-trip.sqlite3",
+            self.clock,
+        )
+        revision = controller.status().revision
+        raw = sqlite3.connect(controller.database)
+        try:
+            head = raw.execute(
+                "SELECT sequence FROM autonomy_events_v1 ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            assert head is not None
+            raw.execute(
+                "UPDATE autonomy_events_v1 SET event_json=? WHERE sequence=?",
+                (sqlite3.Binary(b"x" * 20000), head[0]),
+            )
+            raw.commit()
+            with self.assertRaises(AutonomyError):
+                with controller.execution_authority_fence(
+                    expected_revision=revision
+                ):
+                    self.fail("malformed event payload admitted authority")
+            tripped = controller.trip_safety(
+                reason_code="TEST_MALFORMED_LEDGER_TRIP",
+                facts={
+                    "safety_failure_detected": True,
+                    "new_entries_disabled": True,
+                },
+            )
+            self.assertEqual(AutonomyState.NO_NEW_ENTRIES, tripped.state)
+            durable_state = raw.execute(
+                "SELECT state FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()
+            self.assertEqual(
+                AutonomyState.NO_NEW_ENTRIES.value,
+                durable_state[0],
+            )
+        finally:
+            raw.close()
+
+    def test_safety_trip_reports_corrupt_bootstrap_false_but_still_revokes(self) -> None:
+        raw = sqlite3.connect(self.controller.database)
+        try:
+            raw.execute(
+                "UPDATE autonomy_bootstrap_v1 SET receipt_json=? WHERE singleton=1",
+                ("{}",),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+        tripped = self.controller.trip_safety(
+            reason_code="TEST_CORRUPT_BOOTSTRAP_TRIP",
+            facts={
+                "safety_failure_detected": True,
+                "new_entries_disabled": True,
+            },
+        )
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, tripped.state)
+        self.assertFalse(tripped.bootstrap_complete)
+        raw = sqlite3.connect(self.controller.database)
+        try:
+            durable_state = raw.execute(
+                "SELECT state FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()
+        finally:
+            raw.close()
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES.value, durable_state[0])
+
+    def test_valid_replacement_bootstrap_receipt_cannot_escape_event_binding(
+        self,
+    ) -> None:
+        revision = self.controller.status().revision
+        raw = sqlite3.connect(self.controller.database)
+        try:
+            receipt_json = raw.execute(
+                "SELECT receipt_json FROM autonomy_bootstrap_v1 WHERE singleton=1"
+            ).fetchone()[0]
+            document = json.loads(receipt_json)
+            document["acknowledged_at_utc"] = (
+                self.clock() + timedelta(microseconds=1)
+            ).isoformat()
+            replacement_json = json.dumps(
+                document,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            replacement_sha = hashlib.sha256(
+                replacement_json.encode("utf-8")
+            ).hexdigest()
+            replacement_id = "bootstrap_" + replacement_sha[:24]
+            raw.execute(
+                "UPDATE autonomy_bootstrap_v1 "
+                "SET receipt_id=?,receipt_json=?,receipt_sha256=?,acknowledged_at_utc=? "
+                "WHERE singleton=1",
+                (
+                    replacement_id,
+                    replacement_json,
+                    replacement_sha,
+                    document["acknowledged_at_utc"],
+                ),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+
+        with self.assertRaisesRegex(AutonomyError, "bootstrap event differs"):
+            self.controller.status()
+        with self.assertRaisesRegex(AutonomyError, "bootstrap event differs"):
+            with self.controller.execution_authority_fence(
+                expected_revision=revision
+            ):
+                self.fail("replacement bootstrap receipt admitted authority")
+        tripped = self.controller.trip_safety(
+            reason_code="TEST_BOOTSTRAP_EVENT_BINDING_TRIP",
+            facts={
+                "safety_failure_detected": True,
+                "new_entries_disabled": True,
+            },
+        )
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, tripped.state)
+        self.assertTrue(tripped.bootstrap_complete)
 
     def test_universe_scan_uses_causal_post_fetch_timestamp(self) -> None:
         requested_as_of = self.clock()
@@ -1000,6 +1402,1324 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(1, self.factory.count)
         self.assertIsNone(self.factory.store.get_lease("order_writer"))
         self.assertEqual([], self.broker.submission_history)
+
+    def test_controller_demotion_before_candidate_aborts_without_broker_stack(
+        self,
+    ) -> None:
+        self.controller.trip_safety(
+            reason_code="TEST_PRIVATE_ACL_VERIFIER_TIMEOUT",
+            facts={
+                "safety_failure_detected": True,
+                "new_entries_disabled": True,
+            },
+        )
+
+        result = self.engine().run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("SESSION_CONTROLLER_AUTHORITY_REVOKED", result.reason_codes)
+        self.assertEqual(0, self.risk_snapshots.startup_calls)
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual([], self.broker.submission_history)
+        evidence_path = next(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "session_controller_authority_revoked"
+            ).rglob("*.json")
+        )
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))["payload"]
+        self.assertEqual("NO_NEW_ENTRIES", evidence["controller_state"])
+        self.assertGreater(evidence["controller_revision"], 0)
+        self.assertEqual(
+            "TEST_PRIVATE_ACL_VERIFIER_TIMEOUT",
+            evidence["controller_reason_code"],
+        )
+        self.assertFalse(evidence["owner_scoped_recovery_required"])
+        self.assertFalse(evidence["exception_message_recorded"])
+
+    def test_controller_demotion_with_flat_stack_closes_writer_lease(self) -> None:
+        original_capture = self.risk_snapshots.capture_decision_snapshot
+
+        def demote_after_flat_snapshot(*args, **kwargs):
+            snapshot = original_capture(*args, **kwargs)
+            self.controller.trip_safety(
+                reason_code="TEST_EXTERNAL_CONTROLLER_DEMOTION",
+                facts={
+                    "safety_failure_detected": True,
+                    "new_entries_disabled": True,
+                },
+            )
+            return snapshot
+
+        self.risk_snapshots.capture_decision_snapshot = demote_after_flat_snapshot
+
+        result = self.engine().run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("SESSION_CONTROLLER_AUTHORITY_REVOKED", result.reason_codes)
+        self.assertEqual(1, self.factory.count)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual(0, result.broker_mutations)
+
+    def test_lost_writer_fence_aborts_before_intent_and_releases_stack(self) -> None:
+        stacks: list[TestStack] = []
+        delegate = self.factory
+
+        def capturing_factory(**kwargs):
+            stack = delegate(**kwargs)
+            stacks.append(stack)
+            return stack
+
+        def lose_writer_fence() -> None:
+            self.assertEqual(1, len(stacks))
+            self.assertTrue(stacks[0].lease.release())
+
+        engine = self.engine()
+        engine.stack_factory = capturing_factory
+        self.risk_snapshots.decision_probe = lose_writer_fence
+
+        result = engine.run(max_iterations=1)
+
+        self.assertEqual(SessionStatus.BLOCKED_SAFE, result.status)
+        self.assertIn("SESSION_EXECUTOR_LEASE_LOST", result.reason_codes)
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+        evidence_path = next(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "session_execution_fence_loss"
+            ).rglob("*.json")
+        )
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))["payload"]
+        self.assertFalse(evidence["executor_lease_held"])
+        self.assertEqual("order_writer", evidence["executor_lease_name"])
+        self.assertRegex(evidence["executor_lease_owner_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual("LeaseLost", evidence["lease_exception_class"])
+        self.assertFalse(evidence["owner_scoped_recovery_required"])
+
+    def test_controller_demotion_after_owned_fill_uses_owner_scoped_recovery(
+        self,
+    ) -> None:
+        original_poll = self.trade_updates.poll
+        demoted = False
+
+        def poll_then_demote(**kwargs):
+            nonlocal demoted
+            observation = original_poll(**kwargs)
+            if not demoted and self.broker.list_positions():
+                self.controller.trip_safety(
+                    reason_code="TEST_EXTERNAL_CONTROLLER_DEMOTION",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+                demoted = True
+            return observation
+
+        self.trade_updates.poll = poll_then_demote
+
+        result = self.engine().run(max_iterations=12)
+
+        self.assertTrue(demoted)
+        self.assertIn("SESSION_CONTROLLER_AUTHORITY_REVOKED", result.reason_codes)
+        self.assertIn(
+            result.status,
+            {SessionStatus.RECOVERY_DUE, SessionStatus.SAFE_DISABLED},
+        )
+        self.assertIsNone(self.factory.store.get_lease("order_writer"))
+        self.assertTrue(self.broker.submission_history)
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        entries = tuple(
+            intent for intent in intents if intent.intent.purpose is OrderPurpose.ENTRY
+        )
+        exits = tuple(
+            intent for intent in intents if intent.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(entries))
+        self.assertTrue(exits)
+        for intent in exits:
+            self.assertEqual(OrderSide.SELL, intent.intent.side)
+        record = self.engine().sessions.get(SESSION_DATE)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertIn(record.state, {"RECOVERY_DUE", "SAFE_DISABLED", "COMPLETE"})
+        evidence_path = next(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "session_controller_authority_revoked"
+            ).rglob("*.json")
+        )
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))["payload"]
+        self.assertTrue(evidence["owner_scoped_recovery_required"])
+        self.assertTrue(evidence["owner_scoped_recovery_preserved"])
+
+    def test_controller_unavailable_after_owned_fill_still_submits_owned_exit(
+        self,
+    ) -> None:
+        original_poll = self.trade_updates.poll
+        original_status = self.controller.status
+        unavailable = False
+
+        def fail_when_unavailable():
+            if unavailable:
+                raise sqlite3.OperationalError("sensitive controller path unavailable")
+            return original_status()
+
+        def poll_then_fail_controller(**kwargs):
+            nonlocal unavailable
+            observation = original_poll(**kwargs)
+            if not unavailable and self.broker.list_positions():
+                unavailable = True
+            return observation
+
+        setattr(self.controller, "status", fail_when_unavailable)
+        self.trade_updates.poll = poll_then_fail_controller
+
+        result = self.engine().run(max_iterations=12)
+
+        self.assertTrue(unavailable)
+        self.assertIn("SESSION_CONTROLLER_STATE_UNAVAILABLE", result.reason_codes)
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        entries = tuple(
+            item for item in intents if item.intent.purpose is OrderPurpose.ENTRY
+        )
+        exits = tuple(
+            item for item in intents if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(entries))
+        self.assertEqual(1, len(exits))
+        self.assertEqual(OrderSide.SELL, exits[0].intent.side)
+        self.assertEqual(2, len(self.broker.submission_history))
+        evidence_path = next(
+            (
+                self.root
+                / "autonomy"
+                / "session_evidence"
+                / "session_controller_authority_revoked"
+            ).rglob("*.json")
+        )
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))["payload"]
+        self.assertEqual("OperationalError", evidence["controller_exception_class"])
+        self.assertFalse(evidence["exception_message_recorded"])
+        self.assertNotIn("sensitive controller path", evidence_path.read_text(encoding="utf-8"))
+
+    def test_controller_demotion_at_entry_sink_persists_nothing(self) -> None:
+        delegate = self.factory
+
+        def demoting_factory(**kwargs):
+            stack = delegate(**kwargs)
+            original = stack.canary._entry_rejection_reasons
+
+            def demote_after_reasons(*args, **inner_kwargs):
+                reasons = original(*args, **inner_kwargs)
+                if not reasons:
+                    self.controller.trip_safety(
+                        reason_code="TEST_DEMOTION_WINS_ENTRY_SINK_RACE",
+                        facts={
+                            "safety_failure_detected": True,
+                            "new_entries_disabled": True,
+                        },
+                    )
+                return reasons
+
+            setattr(stack.canary, "_entry_rejection_reasons", demote_after_reasons)
+            return stack
+
+        engine = self.engine()
+        engine.stack_factory = demoting_factory
+
+        result = engine.run(max_iterations=1)
+
+        self.assertIn("ENTRY_BLOCKED_OR_UNCERTAIN", result.reason_codes)
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+        connection = sqlite3.connect(self.factory.store.path)
+        try:
+            authority_count = connection.execute(
+                "SELECT COUNT(*) FROM percentage_execution_authorities_v1"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(0, authority_count)
+        canary_documents = tuple(
+            document["payload"]["result"]
+            for path in (
+                self.root / "autonomy" / "session_evidence" / "canary_result"
+            ).rglob("*.json")
+            if "result"
+            in (document := json.loads(path.read_text(encoding="utf-8")))["payload"]
+        )
+        self.assertTrue(
+            any(
+                "PERCENTAGE_ENTRY_AUTHORITY_REVOKED" in item["reason_codes"]
+                for item in canary_documents
+            )
+        )
+
+    def test_writer_lease_loss_at_entry_sink_persists_nothing(self) -> None:
+        delegate = self.factory
+
+        def lease_losing_factory(**kwargs):
+            stack = delegate(**kwargs)
+            original = stack.canary._entry_rejection_reasons
+
+            def release_after_reasons(*args, **inner_kwargs):
+                reasons = original(*args, **inner_kwargs)
+                if not reasons:
+                    stale_token = stack.lease._authority_acquisition_token()
+                    self.assertTrue(stack.lease.release())
+                    successor_token = self.factory.store.acquire_lease(
+                        "order_writer",
+                        stack.lease.owner_id,
+                        now_utc=self.clock(),
+                        ttl=timedelta(seconds=30),
+                    )
+                    self.assertIsInstance(successor_token, str)
+                    self.assertNotEqual(stale_token, successor_token)
+                return reasons
+
+            setattr(stack.canary, "_entry_rejection_reasons", release_after_reasons)
+            return stack
+
+        engine = self.engine()
+        engine.stack_factory = lease_losing_factory
+
+        result = engine.run(max_iterations=1)
+
+        self.assertIn("ENTRY_BLOCKED_OR_UNCERTAIN", result.reason_codes)
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+        connection = sqlite3.connect(self.factory.store.path)
+        try:
+            authority_count = connection.execute(
+                "SELECT COUNT(*) FROM percentage_execution_authorities_v1"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(0, authority_count)
+        successor = self.factory.store.get_lease("order_writer")
+        self.assertIsNotNone(successor)
+        assert successor is not None
+        self.assertEqual("session-owner-1", successor.owner_id)
+        canary_documents = tuple(
+            document["payload"]["result"]
+            for path in (
+                self.root / "autonomy" / "session_evidence" / "canary_result"
+            ).rglob("*.json")
+            if "result"
+            in (document := json.loads(path.read_text(encoding="utf-8")))["payload"]
+        )
+        self.assertTrue(
+            any(
+                "PERCENTAGE_ENTRY_PERSISTENCE_UNCERTAIN" in item["reason_codes"]
+                for item in canary_documents
+            )
+        )
+
+    def test_same_owner_reacquire_before_entry_reservation_dispatches_nothing(
+        self,
+    ) -> None:
+        original_fence = self.controller.execution_authority_fence
+        stacks: list[TestStack] = []
+        fence_calls = 0
+
+        def capturing_factory(**kwargs):
+            stack = self.factory(**kwargs)
+            stacks.append(stack)
+            return stack
+
+        @contextmanager
+        def replace_lease_before_reservation(*, expected_revision):
+            nonlocal fence_calls
+            fence_calls += 1
+            if fence_calls == 2:
+                stack = stacks[0]
+                stale_token = stack.lease._authority_acquisition_token()
+                self.assertTrue(stack.lease.release())
+                successor_token = self.factory.store.acquire_lease(
+                    "order_writer",
+                    stack.lease.owner_id,
+                    now_utc=self.clock(),
+                    ttl=timedelta(seconds=30),
+                )
+                self.assertIsInstance(successor_token, str)
+                self.assertNotEqual(stale_token, successor_token)
+            with original_fence(expected_revision=expected_revision) as revision:
+                yield revision
+
+        setattr(
+            self.controller,
+            "execution_authority_fence",
+            replace_lease_before_reservation,
+        )
+        engine = self.engine()
+        engine.stack_factory = capturing_factory
+
+        result = engine.run(max_iterations=1)
+
+        self.assertEqual([], self.broker.submission_history)
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(0, intents[0].submission_attempts)
+        proof_count = self.factory.store._connection.execute(
+            "SELECT COUNT(*) FROM dispatch_proofs WHERE intent_id=?",
+            (intents[0].intent.intent_id,),
+        ).fetchone()[0]
+        self.assertEqual(0, proof_count)
+
+    def test_entry_fence_wins_then_demotion_commits_after_submit(self) -> None:
+        submit_entered = Event()
+        allow_submit = Event()
+        demotion_finished = Event()
+        original_submit = self.broker.submit_order
+
+        def blocking_submit(*args, **kwargs):
+            submit_entered.set()
+            if not allow_submit.wait(5):
+                raise AssertionError("entry-fence test submit barrier timed out")
+            return original_submit(*args, **kwargs)
+
+        setattr(self.broker, "submit_order", blocking_submit)
+        engine = self.engine()
+        results: list[object] = []
+        failures: list[BaseException] = []
+
+        def run_session() -> None:
+            try:
+                results.append(engine.run(max_iterations=1))
+            except BaseException as error:
+                failures.append(error)
+
+        def demote() -> None:
+            try:
+                self.controller.trip_safety(
+                    reason_code="TEST_FENCE_WINS_BEFORE_DEMOTION",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                demotion_finished.set()
+
+        session_thread = Thread(target=run_session, daemon=True)
+        session_thread.start()
+        self.assertTrue(submit_entered.wait(5))
+        demotion_thread = Thread(target=demote, daemon=True)
+        demotion_thread.start()
+        # Durable reservation/proof issuance under the exact controller
+        # revision already linearized this one-use submit. Demotion must not
+        # wait on the broker call; exact-ID recovery owns the in-flight result.
+        self.assertTrue(demotion_finished.wait(2))
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, self.controller.status().state)
+        allow_submit.set()
+        session_thread.join(10)
+        demotion_thread.join(10)
+
+        self.assertFalse(session_thread.is_alive())
+        self.assertFalse(demotion_thread.is_alive())
+        self.assertEqual([], failures)
+        self.assertEqual(1, len(results))
+        self.assertEqual(1, len(self.broker.submission_history))
+        self.assertTrue(demotion_finished.is_set())
+
+    def test_demotion_between_persist_and_dispatch_retires_confirmed_absent_entry(
+        self,
+    ) -> None:
+        original_fence = self.controller.execution_authority_fence
+        calls = 0
+        lookups: list[str] = []
+        original_lookup = self.broker.get_order_by_client_order_id
+
+        @contextmanager
+        def demote_before_second_gate(*, expected_revision):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.controller.trip_safety(
+                    reason_code="TEST_DEMOTION_WINS_DISPATCH_RESERVATION_RACE",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+            with original_fence(expected_revision=expected_revision) as revision:
+                yield revision
+
+        def recording_lookup(client_order_id):
+            lookups.append(client_order_id)
+            return original_lookup(client_order_id)
+
+        setattr(self.controller, "execution_authority_fence", demote_before_second_gate)
+        setattr(self.broker, "get_order_by_client_order_id", recording_lookup)
+
+        result = self.engine().run(max_iterations=1)
+
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.REJECTED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertIsNone(intents[0].broker_order_id)
+        self.assertEqual([intents[0].intent.client_order_id], lookups)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_core_lock_contention_during_persist_releases_controller_for_trip(
+        self,
+    ) -> None:
+        core_locked = Event()
+        release_core = Event()
+        fence_entered = Event()
+        trip_finished = Event()
+        failures: list[BaseException] = []
+        holder_threads: list[Thread] = []
+        trip_states: list[AutonomyState] = []
+        original_fence = self.controller.execution_authority_fence
+
+        def hold_core_store() -> None:
+            try:
+                with self.factory.store._lock:
+                    core_locked.set()
+                    if not release_core.wait(5):
+                        raise AssertionError("core lock holder timed out")
+            except BaseException as error:
+                failures.append(error)
+
+        @contextmanager
+        def observed_fence(*, expected_revision):
+            with original_fence(expected_revision=expected_revision) as revision:
+                holder = Thread(target=hold_core_store, daemon=True)
+                holder_threads.append(holder)
+                holder.start()
+                if not core_locked.wait(2):
+                    raise AssertionError("core lock was not acquired")
+                fence_entered.set()
+                yield revision
+
+        def trip_controller() -> None:
+            try:
+                if not fence_entered.wait(5):
+                    raise AssertionError("controller fence was not entered")
+                trip_status = self.controller.trip_safety(
+                    reason_code="TEST_CORE_PERSIST_CONTENTION_TRIP",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+                trip_states.append(trip_status.state)
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                trip_finished.set()
+                release_core.set()
+
+        setattr(self.controller, "execution_authority_fence", observed_fence)
+        trip_thread = Thread(target=trip_controller, daemon=True)
+        trip_thread.start()
+        result = self.engine().run(max_iterations=1)
+        trip_thread.join(5)
+        for holder in holder_threads:
+            holder.join(5)
+
+        self.assertTrue(trip_finished.is_set())
+        self.assertEqual([], failures)
+        self.assertEqual([AutonomyState.NO_NEW_ENTRIES], trip_states)
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_post_persist_audit_contention_does_not_hold_controller_fence(
+        self,
+    ) -> None:
+        core_locked = Event()
+        release_core = Event()
+        audit_entered = Event()
+        trip_finished = Event()
+        failures: list[BaseException] = []
+        trip_states: list[AutonomyState] = []
+        holder_threads: list[Thread] = []
+        original_append_audit = self.factory.store.append_audit
+        blocked_once = False
+
+        def hold_core_store() -> None:
+            try:
+                with self.factory.store._lock:
+                    core_locked.set()
+                    if not release_core.wait(5):
+                        raise AssertionError("post-persist audit lock timed out")
+            except BaseException as error:
+                failures.append(error)
+
+        def contended_append(event_type, *args, **kwargs):
+            nonlocal blocked_once
+            if event_type == "intent_persisted" and not blocked_once:
+                blocked_once = True
+                holder = Thread(target=hold_core_store, daemon=True)
+                holder_threads.append(holder)
+                holder.start()
+                if not core_locked.wait(2):
+                    raise AssertionError("post-persist core lock was not acquired")
+                audit_entered.set()
+            return original_append_audit(event_type, *args, **kwargs)
+
+        def trip_controller() -> None:
+            try:
+                if not audit_entered.wait(5):
+                    raise AssertionError("post-persist audit was not entered")
+                trip_status = self.controller.trip_safety(
+                    reason_code="TEST_POST_PERSIST_AUDIT_CONTENTION_TRIP",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+                trip_states.append(trip_status.state)
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                trip_finished.set()
+                release_core.set()
+
+        self.factory.store.append_audit = contended_append  # type: ignore[method-assign]
+        trip_thread = Thread(target=trip_controller, daemon=True)
+        trip_thread.start()
+        result = self.engine().run(max_iterations=1)
+        trip_thread.join(5)
+        for holder in holder_threads:
+            holder.join(5)
+
+        self.assertTrue(trip_finished.is_set())
+        self.assertEqual([], failures)
+        self.assertEqual([AutonomyState.NO_NEW_ENTRIES], trip_states)
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.REJECTED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_sqlite_writer_contention_is_bounded_and_restores_timeout(self) -> None:
+        fence_entered = Event()
+        trip_finished = Event()
+        failures: list[BaseException] = []
+        trip_states: list[AutonomyState] = []
+        original_fence = self.controller.execution_authority_fence
+
+        @contextmanager
+        def sqlite_contended_fence(*, expected_revision):
+            try:
+                with original_fence(expected_revision=expected_revision) as revision:
+                    writer = sqlite3.connect(
+                        self.factory.store.path,
+                        timeout=0.1,
+                        isolation_level=None,
+                    )
+                    writer.execute("BEGIN IMMEDIATE")
+                    fence_entered.set()
+                    try:
+                        yield revision
+                    finally:
+                        writer.execute("ROLLBACK")
+                        writer.close()
+            finally:
+                if fence_entered.is_set() and not trip_finished.wait(2):
+                    failures.append(
+                        AssertionError("SQLite contention trip did not finish")
+                    )
+
+        def trip_controller() -> None:
+            try:
+                if not fence_entered.wait(5):
+                    raise AssertionError("SQLite-contended fence was not entered")
+                trip_status = self.controller.trip_safety(
+                    reason_code="TEST_SQLITE_CORE_CONTENTION_TRIP",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+                trip_states.append(trip_status.state)
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                trip_finished.set()
+
+        setattr(
+            self.controller,
+            "execution_authority_fence",
+            sqlite_contended_fence,
+        )
+        trip_thread = Thread(target=trip_controller, daemon=True)
+        trip_thread.start()
+        result = self.engine().run(max_iterations=1)
+        trip_thread.join(5)
+
+        self.assertTrue(trip_finished.is_set())
+        self.assertEqual([], failures)
+        self.assertEqual([AutonomyState.NO_NEW_ENTRIES], trip_states)
+        timeout = self.factory.store._connection.execute(
+            "PRAGMA busy_timeout"
+        ).fetchone()[0]
+        self.assertEqual(5000, int(timeout))
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_core_lock_contention_during_reservation_releases_trip_and_retires(
+        self,
+    ) -> None:
+        core_locked = Event()
+        release_core = Event()
+        reservation_fence_entered = Event()
+        trip_finished = Event()
+        failures: list[BaseException] = []
+        holder_threads: list[Thread] = []
+        trip_states: list[AutonomyState] = []
+        original_fence = self.controller.execution_authority_fence
+        calls = 0
+
+        def hold_core_store() -> None:
+            try:
+                with self.factory.store._lock:
+                    core_locked.set()
+                    if not release_core.wait(5):
+                        raise AssertionError("core lock holder timed out")
+            except BaseException as error:
+                failures.append(error)
+
+        @contextmanager
+        def contend_on_reservation(*, expected_revision):
+            nonlocal calls
+            calls += 1
+            with original_fence(expected_revision=expected_revision) as revision:
+                if calls == 2:
+                    holder = Thread(target=hold_core_store, daemon=True)
+                    holder_threads.append(holder)
+                    holder.start()
+                    if not core_locked.wait(2):
+                        raise AssertionError("core lock was not acquired")
+                    reservation_fence_entered.set()
+                yield revision
+
+        def trip_controller() -> None:
+            try:
+                if not reservation_fence_entered.wait(5):
+                    raise AssertionError("reservation fence was not entered")
+                trip_status = self.controller.trip_safety(
+                    reason_code="TEST_CORE_RESERVATION_CONTENTION_TRIP",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+                trip_states.append(trip_status.state)
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                trip_finished.set()
+                release_core.set()
+
+        setattr(
+            self.controller,
+            "execution_authority_fence",
+            contend_on_reservation,
+        )
+        trip_thread = Thread(target=trip_controller, daemon=True)
+        trip_thread.start()
+        result = self.engine().run(max_iterations=1)
+        trip_thread.join(5)
+        for holder in holder_threads:
+            holder.join(5)
+
+        self.assertTrue(trip_finished.is_set())
+        self.assertEqual([], failures)
+        self.assertEqual([AutonomyState.NO_NEW_ENTRIES], trip_states)
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.REJECTED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_persist_samples_lease_clock_after_bounded_transaction_begins(self) -> None:
+        original_transaction = self.factory.store._transaction
+        authority_transactions = 0
+
+        @contextmanager
+        def advance_after_begin(*, lock_wait_seconds=None, sqlite_busy_timeout_ms=None):
+            nonlocal authority_transactions
+            with original_transaction(
+                lock_wait_seconds=lock_wait_seconds,
+                sqlite_busy_timeout_ms=sqlite_busy_timeout_ms,
+            ) as connection:
+                if lock_wait_seconds == 0.25:
+                    authority_transactions += 1
+                    if authority_transactions == 1:
+                        self.clock.value += timedelta(seconds=16)
+                yield connection
+
+        self.factory.store._transaction = advance_after_begin  # type: ignore[method-assign]
+        try:
+            result = self.engine().run(max_iterations=1)
+        finally:
+            self.factory.store._transaction = original_transaction  # type: ignore[method-assign]
+
+        self.assertEqual((), self.factory.store.list_intents(run_id=result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_reservation_samples_lease_clock_after_bounded_transaction_begins(
+        self,
+    ) -> None:
+        original_transaction = self.factory.store._transaction
+        authority_transactions = 0
+
+        @contextmanager
+        def advance_after_begin(*, lock_wait_seconds=None, sqlite_busy_timeout_ms=None):
+            nonlocal authority_transactions
+            with original_transaction(
+                lock_wait_seconds=lock_wait_seconds,
+                sqlite_busy_timeout_ms=sqlite_busy_timeout_ms,
+            ) as connection:
+                if lock_wait_seconds == 0.25:
+                    authority_transactions += 1
+                    if authority_transactions == 2:
+                        self.clock.value += timedelta(seconds=16)
+                yield connection
+
+        self.factory.store._transaction = advance_after_begin  # type: ignore[method-assign]
+        try:
+            result = self.engine().run(max_iterations=1)
+        finally:
+            self.factory.store._transaction = original_transaction  # type: ignore[method-assign]
+
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.PERSISTED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_core_store_rejects_nested_transactions_with_typed_error(self) -> None:
+        with self.assertRaisesRegex(StorageError, "nested store transaction"):
+            with self.factory.store._transaction():
+                with self.factory.store._transaction():
+                    self.fail("nested transaction unexpectedly entered")
+        self.assertEqual((), self.factory.store.list_intents())
+
+    def test_pending_entry_lookup_uses_bounded_composite_index(self) -> None:
+        pending_states = (
+            OrderState.PERSISTED.value,
+            OrderState.SUBMITTING.value,
+            OrderState.SUBMITTED.value,
+        )
+        plan = self.factory.store._fetchall(
+            "EXPLAIN QUERY PLAN SELECT intent_id FROM order_intents "
+            "WHERE symbol=? AND purpose=? AND state IN (?,?,?) LIMIT 1",
+            ("SPY", OrderPurpose.ENTRY.value, *pending_states),
+        )
+        details = tuple(str(row[3]) for row in plan)
+        self.assertTrue(
+            any(
+                "SEARCH order_intents" in detail
+                and "ix_order_intents_symbol_purpose_state" in detail
+                for detail in details
+            ),
+            details,
+        )
+        self.assertFalse(any("SCAN order_intents" in detail for detail in details))
+
+    def test_restart_recovery_retires_confirmed_absent_persisted_entry(self) -> None:
+        original_fence = self.controller.execution_authority_fence
+        calls = 0
+        stacks: list[TestStack] = []
+        captured: dict[str, object] = {}
+        original_factory = self.factory
+
+        @contextmanager
+        def demote_before_second_gate(*, expected_revision):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.controller.trip_safety(
+                    reason_code="TEST_PERSISTED_ENTRY_RESTART_RECOVERY",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+            with original_fence(expected_revision=expected_revision) as revision:
+                yield revision
+
+        def crash_after_persist_factory(**kwargs):
+            stack = original_factory(**kwargs)
+            stacks.append(stack)
+            original_start = stack.canary._start_verified_percentage_entry
+            original_retire = stack.executor.retire_unsubmitted_revoked_entry
+            captured["retire"] = original_retire
+
+            def capture_start(
+                original_candidate,
+                sized_candidate,
+                context,
+                arm_token,
+                **inner_kwargs,
+            ):
+                captured["candidate"] = original_candidate
+                captured["context"] = context
+                return original_start(
+                    original_candidate,
+                    sized_candidate,
+                    context,
+                    arm_token,
+                    **inner_kwargs,
+                )
+
+            def simulate_crash_before_retirement(_intent_id):
+                raise ValueError("simulated restart seam")
+
+            setattr(stack.canary, "_start_verified_percentage_entry", capture_start)
+            setattr(
+                stack.executor,
+                "retire_unsubmitted_revoked_entry",
+                simulate_crash_before_retirement,
+            )
+            return stack
+
+        setattr(self.controller, "execution_authority_fence", demote_before_second_gate)
+        engine = self.engine()
+        engine.stack_factory = crash_after_persist_factory
+        initial = engine.run(max_iterations=1)
+        intents = self.factory.store.list_intents(run_id=initial.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.PERSISTED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertEqual([], self.broker.submission_history)
+
+        stack = stacks[0]
+        setattr(
+            stack.executor,
+            "retire_unsubmitted_revoked_entry",
+            captured["retire"],
+        )
+        recovery_lease = self._install_fresh_recovery_lease(stack)
+        try:
+            recovery = stack.canary.recover_failure(
+                run_id=initial.run_id,
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+                context=captured["context"],
+                arm_token=stack.arm_token,
+                candidate=captured["candidate"],
+            )
+        finally:
+            recovery_lease.release()
+
+        refreshed = self.factory.store.list_intents(run_id=initial.run_id)
+        self.assertEqual(1, len(refreshed))
+        self.assertEqual(OrderState.REJECTED, refreshed[0].state)
+        self.assertEqual(0, refreshed[0].submission_attempts)
+        self.assertEqual([], self.broker.submission_history)
+        self.assertNotIn("OWNED_ENTRY_NOT_EXACTLY_CANCELABLE", recovery.reason_codes)
+
+    def test_broker_present_persisted_entry_is_reconciled_and_exactly_canceled(
+        self,
+    ) -> None:
+        original_fence = self.controller.execution_authority_fence
+        calls = 0
+        retirement_refusals: list[tuple[OrderState, int]] = []
+        original_factory = self.factory
+
+        @contextmanager
+        def broker_present_before_second_gate(*, expected_revision):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                stored = self.factory.store.list_intents()[0]
+                self.broker._orders[stored.intent.client_order_id] = BrokerOrder(
+                    client_order_id=stored.intent.client_order_id,
+                    broker_order_id="broker-present-owned-entry",
+                    symbol=stored.intent.symbol,
+                    side=stored.intent.side,
+                    state=OrderState.NEW,
+                    updated_at_utc=self.clock(),
+                    quantity=stored.intent.quantity,
+                    notional=stored.intent.notional,
+                    run_id=stored.intent.run_id,
+                )
+                self.controller.trip_safety(
+                    reason_code="TEST_BROKER_PRESENT_BEFORE_DISPATCH",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+            with original_fence(expected_revision=expected_revision) as revision:
+                yield revision
+
+        setattr(self.controller, "execution_authority_fence", broker_present_before_second_gate)
+
+        def observing_factory(**kwargs):
+            stack = original_factory(**kwargs)
+            original_retire = stack.executor.retire_unsubmitted_revoked_entry
+
+            def observe_refusal(intent_id):
+                try:
+                    return original_retire(intent_id)
+                except ExecutionError:
+                    stored = self.factory.store.get_intent(intent_id)
+                    assert stored is not None
+                    retirement_refusals.append(
+                        (stored.state, stored.submission_attempts)
+                    )
+                    raise
+
+            setattr(
+                stack.executor,
+                "retire_unsubmitted_revoked_entry",
+                observe_refusal,
+            )
+            return stack
+
+        engine = self.engine()
+        engine.stack_factory = observing_factory
+        result = engine.run(max_iterations=1)
+
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual([(OrderState.PERSISTED, 0)], retirement_refusals)
+        self.assertEqual(OrderState.CANCELED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertEqual("broker-present-owned-entry", intents[0].broker_order_id)
+        self.assertEqual(
+            [intents[0].intent.client_order_id],
+            self.broker.cancel_history,
+        )
+        self.assertEqual({}, self.factory.store.owned_positions(result.run_id))
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_revoked_persisted_entry_lookup_uncertainty_refuses_retirement(self) -> None:
+        original_fence = self.controller.execution_authority_fence
+        calls = 0
+
+        @contextmanager
+        def demote_before_second_gate(*, expected_revision):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.controller.trip_safety(
+                    reason_code="TEST_LOOKUP_UNCERTAIN_BEFORE_DISPATCH",
+                    facts={
+                        "safety_failure_detected": True,
+                        "new_entries_disabled": True,
+                    },
+                )
+            with original_fence(expected_revision=expected_revision) as revision:
+                yield revision
+
+        def uncertain_lookup(_client_order_id):
+            raise BrokerError("sensitive broker lookup failure")
+
+        setattr(self.controller, "execution_authority_fence", demote_before_second_gate)
+        setattr(self.broker, "get_order_by_client_order_id", uncertain_lookup)
+        result = self.engine().run(max_iterations=1)
+
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.PERSISTED, intents[0].state)
+        self.assertEqual(0, intents[0].submission_attempts)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_consumed_protected_dispatch_unknown_reconciles_without_retry(self) -> None:
+        original_submit = self.broker.submit_order
+        fired = False
+
+        def accept_then_unknown(*args, **kwargs):
+            nonlocal fired
+            order = original_submit(*args, **kwargs)
+            if not fired:
+                fired = True
+                raise BrokerSubmissionUnknown("test accepted response lost")
+            return order
+
+        setattr(self.broker, "submit_order", accept_then_unknown)
+
+        result = self.engine().run(max_iterations=1)
+
+        self.assertTrue(fired)
+        self.assertEqual(1, len(self.broker.submission_history))
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(1, intents[0].submission_attempts)
+        self.assertIn(
+            intents[0].state,
+            {
+                OrderState.ACCEPTED,
+                OrderState.NEW,
+                OrderState.SUBMITTED,
+                OrderState.FILLED,
+            },
+        )
+
+    def _lease_loss_before_final_proof_fixture(self):
+        delegate = self.factory
+        stacks: list[TestStack] = []
+        captured: dict[str, object] = {}
+
+        def lease_losing_factory(**kwargs):
+            stack = delegate(**kwargs)
+            stacks.append(stack)
+            original_start = stack.canary._start_verified_percentage_entry
+            original_guard = stack.executor.broker._dispatch_guard
+            assert original_guard is not None
+
+            def capture_start(
+                original_candidate,
+                sized_candidate,
+                context,
+                arm_token,
+                **inner_kwargs,
+            ):
+                captured["candidate"] = original_candidate
+                captured["context"] = context
+                return original_start(
+                    original_candidate,
+                    sized_candidate,
+                    context,
+                    arm_token,
+                    **inner_kwargs,
+                )
+
+            def lose_lease_then_consume(raw_proof, mutation_id, action):
+                self.assertTrue(stack.lease.release())
+                self.assertTrue(
+                    successor_token := self.factory.store.acquire_lease(
+                        "order_writer",
+                        "successor-owner-before-consume",
+                        now_utc=self.clock(),
+                        ttl=timedelta(seconds=30),
+                    )
+                )
+                captured["successor_token"] = successor_token
+                return original_guard(raw_proof, mutation_id, action)
+
+            stack.executor.broker._dispatch_guard = lose_lease_then_consume
+            setattr(stack.canary, "_start_verified_percentage_entry", capture_start)
+            return stack
+
+        engine = self.engine()
+        engine.stack_factory = lease_losing_factory
+
+        result = engine.run(max_iterations=1)
+
+        return (
+            result,
+            stacks[0],
+            cast(TradeCandidate, captured["candidate"]),
+            cast(RiskContext, captured["context"]),
+            cast(str, captured["successor_token"]),
+        )
+
+    def test_lease_loss_before_final_proof_consumption_calls_no_broker(self) -> None:
+        result, stack, candidate, context, _successor_token = (
+            self._lease_loss_before_final_proof_fixture()
+        )
+
+        self.assertEqual([], self.broker.submission_history)
+        intents = self.factory.store.list_intents(run_id=result.run_id)
+        self.assertEqual(1, len(intents))
+        self.assertEqual(OrderState.SUBMITTING, intents[0].state)
+        self.assertEqual(1, intents[0].submission_attempts)
+        self.assertIsNone(intents[0].broker_order_id)
+        successor = self.factory.store.get_lease("order_writer")
+        self.assertIsNotNone(successor)
+        assert successor is not None
+        self.assertEqual("successor-owner-before-consume", successor.owner_id)
+        self.clock.value += timedelta(seconds=31)
+        recovery_lease = self._install_fresh_recovery_lease(stack)
+        try:
+            recovery = stack.canary.recover_failure(
+                run_id=result.run_id,
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+                context=context,
+                arm_token=stack.arm_token,
+                candidate=candidate,
+            )
+        finally:
+            recovery_lease.release()
+        retired = self.factory.store.get_intent(intents[0].intent.intent_id)
+        self.assertIsNotNone(retired)
+        assert retired is not None
+        self.assertEqual(OrderState.REJECTED, retired.state)
+        self.assertNotIn("FAILURE_RECOVERY_OWNERSHIP_CONFLICT", recovery.reason_codes)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_live_unconsumed_dispatch_is_preserved_on_restart(self) -> None:
+        result, stack, candidate, context, successor_token = (
+            self._lease_loss_before_final_proof_fixture()
+        )
+        intent = self.factory.store.list_intents(run_id=result.run_id)[0]
+        self.assertTrue(
+            self.factory.store.release_lease(
+                "order_writer",
+                "successor-owner-before-consume",
+                successor_token,
+            )
+        )
+        recovery_lease = self._install_fresh_recovery_lease(stack)
+        try:
+            recovery = stack.canary.recover_failure(
+                run_id=result.run_id,
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+                context=context,
+                arm_token=stack.arm_token,
+                candidate=candidate,
+            )
+        finally:
+            recovery_lease.release()
+        preserved = self.factory.store.get_intent(intent.intent.intent_id)
+        self.assertIsNotNone(preserved)
+        assert preserved is not None
+        self.assertEqual(OrderState.SUBMITTING, preserved.state)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovery.status)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_expired_unconsumed_dispatch_broker_presence_is_preserved(self) -> None:
+        result, stack, candidate, context, _successor_token = (
+            self._lease_loss_before_final_proof_fixture()
+        )
+        intent = self.factory.store.list_intents(run_id=result.run_id)[0]
+        self.broker._orders[intent.intent.client_order_id] = BrokerOrder(
+            client_order_id=intent.intent.client_order_id,
+            broker_order_id="broker-present-reserved-entry",
+            symbol=intent.intent.symbol,
+            side=intent.intent.side,
+            state=OrderState.NEW,
+            updated_at_utc=self.clock(),
+            quantity=intent.intent.quantity,
+            notional=intent.intent.notional,
+            run_id=intent.intent.run_id,
+        )
+        self.clock.value += timedelta(seconds=31)
+        recovery_lease = self._install_fresh_recovery_lease(stack)
+        try:
+            recovery = stack.canary.recover_failure(
+                run_id=result.run_id,
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+                context=context,
+                arm_token=stack.arm_token,
+                candidate=candidate,
+            )
+        finally:
+            recovery_lease.release()
+        preserved = self.factory.store.get_intent(intent.intent.intent_id)
+        self.assertIsNotNone(preserved)
+        assert preserved is not None
+        self.assertEqual(OrderState.SUBMITTING, preserved.state)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovery.status)
+        self.assertEqual([], self.broker.cancel_history)
+
+    def test_expired_unconsumed_dispatch_lookup_uncertainty_is_preserved(self) -> None:
+        result, stack, candidate, context, _successor_token = (
+            self._lease_loss_before_final_proof_fixture()
+        )
+        intent = self.factory.store.list_intents(run_id=result.run_id)[0]
+
+        def uncertain_lookup(_client_order_id):
+            raise BrokerError("sensitive reserved lookup failure")
+
+        setattr(self.broker, "get_order_by_client_order_id", uncertain_lookup)
+        self.clock.value += timedelta(seconds=31)
+        recovery_lease = self._install_fresh_recovery_lease(stack)
+        try:
+            recovery = stack.canary.recover_failure(
+                run_id=result.run_id,
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+                context=context,
+                arm_token=stack.arm_token,
+                candidate=candidate,
+            )
+        finally:
+            recovery_lease.release()
+        preserved = self.factory.store.get_intent(intent.intent.intent_id)
+        self.assertIsNotNone(preserved)
+        assert preserved is not None
+        self.assertEqual(OrderState.SUBMITTING, preserved.state)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovery.status)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_missing_dispatch_proof_is_preserved_on_restart(self) -> None:
+        result, stack, candidate, context, _successor_token = (
+            self._lease_loss_before_final_proof_fixture()
+        )
+        intent = self.factory.store.list_intents(run_id=result.run_id)[0]
+        with self.factory.store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM dispatch_proofs WHERE intent_id=? AND action='submit'",
+                (intent.intent.intent_id,),
+            )
+        self.clock.value += timedelta(seconds=31)
+        recovery_lease = self._install_fresh_recovery_lease(stack)
+        try:
+            recovery = stack.canary.recover_failure(
+                run_id=result.run_id,
+                expected_account_id=ACCOUNT_ID,
+                dedicated_account=True,
+                context=context,
+                arm_token=stack.arm_token,
+                candidate=candidate,
+            )
+        finally:
+            recovery_lease.release()
+        preserved = self.factory.store.get_intent(intent.intent.intent_id)
+        self.assertIsNotNone(preserved)
+        assert preserved is not None
+        self.assertEqual(OrderState.SUBMITTING, preserved.state)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovery.status)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_broker_exception_releases_controller_fence_lock(self) -> None:
+        def failing_submit(*_args, **_kwargs):
+            raise BrokerError("test broker failure at fenced submit")
+
+        setattr(self.broker, "submit_order", failing_submit)
+
+        result = self.engine().run(max_iterations=1)
+
+        self.assertIn("SESSION_ENGINE_EXCEPTION_SESSION_LOOP_BrokerError", result.reason_codes)
+        status = self.controller.status()
+        if status.state in {
+            AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+            AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+            AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+            AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+        }:
+            status = self.controller.trip_safety(
+                reason_code="TEST_FENCE_LOCK_RELEASED_AFTER_BROKER_ERROR",
+                facts={
+                    "safety_failure_detected": True,
+                    "new_entries_disabled": True,
+                },
+            )
+        self.assertIn(
+            status.state,
+            {
+                AutonomyState.NO_NEW_ENTRIES,
+                AutonomyState.RECONCILE,
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                AutonomyState.SAFE_DISABLED_STATE,
+            },
+        )
 
     def test_transient_stack_factory_failure_retries_same_candidate(self) -> None:
         attempts = 0

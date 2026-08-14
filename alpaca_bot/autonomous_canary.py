@@ -22,8 +22,9 @@ import hashlib
 import hmac
 import re
 import secrets
+import sqlite3
 from threading import Lock
-from typing import Iterable, Protocol
+from typing import Callable, ContextManager, Iterable, Mapping, Protocol
 from zoneinfo import ZoneInfo
 
 from .autonomy import (
@@ -38,6 +39,7 @@ from .autonomy import (
     AutonomyStatus,
 )
 from .config import get_risk_profile
+from .broker import BrokerError
 from .data import MarketBar, MarketQuote, canonical_json, canonical_sha256
 from .domain import (
     TERMINAL_ORDER_STATES,
@@ -80,6 +82,7 @@ MAX_GROSS_EXPOSURE = Decimal("25")
 MAX_POSITIONS = 1
 MAX_ROUND_TRIPS_PER_SESSION = 1
 MAX_DAILY_LOSS = Decimal("5")
+_MAX_AUTOMATIC_OWNER_CANCEL_PROOFS = 2
 FROZEN_CANDIDATE_PROOF_SCHEMA = "frozen_v1_candidate_proof_v1"
 
 _SAFE_EXCEPTION_CLASS_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -162,6 +165,7 @@ class CanaryResult:
     order_state: OrderState | None = None
     owned_quantity: Decimal = Decimal("0")
     broker_mutations: int = 0
+    owner_action: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -696,6 +700,8 @@ class AutonomousPaperCanary:
         *,
         percentage_decision: PercentEquityRiskDecision,
         percentage_authority: dict[str, object],
+        controller_revision: int,
+        entry_execution_fence: Callable[[], ContextManager[int]],
     ) -> CanaryResult:
         """Consume a durable V8 authority after the source proof was verified.
 
@@ -774,6 +780,8 @@ class AutonomousPaperCanary:
                 original_candidate.run_id,
                 original_candidate.symbol,
             )
+        sink_failure_reason = "PERCENTAGE_ENTRY_PERSISTENCE_UNCERTAIN"
+        intent = None
         try:
             decision, intent = self.executor.approve_percentage_and_persist(
                 sized_candidate,
@@ -781,12 +789,40 @@ class AutonomousPaperCanary:
                 arm_token,
                 percentage_decision=percentage_decision,
                 percentage_authority=percentage_authority,
+                controller_revision=controller_revision,
+                entry_execution_fence=entry_execution_fence,
             )
-        except (ExecutionError, StorageError, ValueError) as exc:
+            if intent is not None:
+                sink_failure_reason = "PERCENTAGE_ENTRY_SUBMISSION_UNCERTAIN"
+                submission = self.executor.submit_intent(
+                    intent.intent_id,
+                    dispatch_context=context,
+                    arm_token=arm_token,
+                    controller_revision=controller_revision,
+                    entry_execution_fence=entry_execution_fence,
+                )
+        except (AutonomyError, sqlite3.Error) as exc:
+            if intent is not None:
+                try:
+                    self.executor.retire_unsubmitted_revoked_entry(intent.intent_id)
+                except (ExecutionError, StorageError, ValueError):
+                    pass
             return self._uncertain_result(
                 original_candidate.run_id,
                 original_candidate.symbol,
-                "PERCENTAGE_ENTRY_PERSISTENCE_UNCERTAIN",
+                "PERCENTAGE_ENTRY_AUTHORITY_REVOKED",
+                error=exc,
+            )
+        except (ExecutionError, StorageError, ValueError) as exc:
+            if intent is not None:
+                try:
+                    self.executor.retire_unsubmitted_revoked_entry(intent.intent_id)
+                except (ExecutionError, StorageError, ValueError):
+                    pass
+            return self._uncertain_result(
+                original_candidate.run_id,
+                original_candidate.symbol,
+                sink_failure_reason,
                 error=exc,
             )
         if intent is None:
@@ -799,19 +835,6 @@ class AutonomousPaperCanary:
                 reasons,
                 original_candidate.run_id,
                 original_candidate.symbol,
-            )
-        try:
-            submission = self.executor.submit_intent(
-                intent.intent_id,
-                dispatch_context=context,
-                arm_token=arm_token,
-            )
-        except (ExecutionError, StorageError, ValueError) as exc:
-            return self._uncertain_result(
-                original_candidate.run_id,
-                original_candidate.symbol,
-                "PERCENTAGE_ENTRY_SUBMISSION_UNCERTAIN",
-                error=exc,
             )
         self.store.append_audit(
             "autonomous_percentage_entry_dispatched",
@@ -1009,7 +1032,7 @@ class AutonomousPaperCanary:
                 )
                 broker_mutations += 1
                 result = self.reconciler.reconcile_intent(entry.intent.intent_id)
-            except (ExecutionError, StorageError, ValueError) as exc:
+            except (BrokerError, ExecutionError, StorageError, ValueError) as exc:
                 return self._uncertain_result(
                     candidate.run_id,
                     candidate.symbol,
@@ -1039,14 +1062,34 @@ class AutonomousPaperCanary:
                 bounded,
                 arm_token,
             )
-        except (ExecutionError, OwnershipViolation, StorageError, ValueError) as exc:
+        except (
+            BrokerError,
+            ExecutionError,
+            OwnershipViolation,
+            StorageError,
+            ValueError,
+        ) as exc:
             return self._uncertain_result(
                 candidate.run_id,
                 candidate.symbol,
                 "OWNER_SCOPED_EXIT_UNCERTAIN",
                 error=exc,
             )
-        broker_mutations += 1 if submission.broker_order is not None else 0
+        submission_confirmed = (
+            submission.broker_order is not None
+            or submission.stored.state is not OrderState.SUBMIT_UNKNOWN
+        )
+        broker_mutations += int(submission_confirmed)
+        if (
+            submission.broker_order is None
+            and submission.stored.state is OrderState.SUBMIT_UNKNOWN
+        ):
+            return self._uncertain_result(
+                candidate.run_id,
+                candidate.symbol,
+                "OWNER_SCOPED_EXIT_OUTCOME_UNKNOWN",
+                broker_mutations=broker_mutations,
+            )
         self.store.append_audit(
             "autonomous_canary_exit_dispatched",
             candidate.run_id,
@@ -1153,6 +1196,17 @@ class AutonomousPaperCanary:
         try:
             self._require_paper_endpoint()
             self._require_exact_canary_config()
+        except (ExecutionError, StorageError, ValueError) as exc:
+            return self._uncertain_result(
+                run_id,
+                None,
+                "FAILURE_RECOVERY_RECONCILIATION_ERROR",
+                error=exc,
+            )
+
+        controller_unavailable = False
+        status = None
+        try:
             status = self.controller.status()
             if status.state in _ACTIVE_STATES:
                 status = self.controller.trip_safety(
@@ -1178,39 +1232,262 @@ class AutonomousPaperCanary:
                     ("FAILURE_RECOVERY_STATE_REQUIRED",),
                     run_id,
                 )
+        except Exception:
+            # Losing controller read/transition authority removes every entry
+            # right, but it must not strand locally proven owned exposure.
+            controller_unavailable = True
+            status = None
 
+        mutations = 0
+
+        # A protected submit reservation whose sole proof expired without
+        # consumption proves the SDK boundary was not reached.  Retire that
+        # exact broker-absent intent before general reconciliation, which
+        # correctly treats every other SUBMITTING shape as potentially live.
+        for item in tuple(
+            entry
+            for entry in self.store.list_intents(run_id=run_id)
+            if entry.intent.purpose is OrderPurpose.ENTRY
+            and entry.state is OrderState.SUBMITTING
+        ):
+            binding = item.approval_snapshot.get("percentage_execution_authority")
+            controller_revision = (
+                binding.get("controller_revision")
+                if isinstance(binding, Mapping)
+                else None
+            )
+            proof = self.store._latest_dispatch_proof_status(
+                item.intent.intent_id,
+                action="submit",
+            )
+            now = require_utc(self.executor.clock(), "recovery clock")
+            safely_unconsumed = bool(
+                isinstance(controller_revision, int)
+                and not isinstance(controller_revision, bool)
+                and item.submission_attempts == 1
+                and item.broker_order_id is None
+                and proof is not None
+                and proof["proof_count"] == 1
+                and proof["consumed_at_utc"] is None
+                and proof["expires_at_utc"] <= now
+            )
+            if not safely_unconsumed:
+                continue
+            try:
+                self.executor.retire_unconsumed_entry_dispatch(
+                    item.intent.intent_id
+                )
+            except (BrokerError, ExecutionError, StorageError, ValueError) as exc:
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "ENTRY_DISPATCH_RESERVATION_RECOVERY_UNCERTAIN",
+                    error=exc,
+                )
+
+        # An emergency owner EXIT may reserve a proof and then fail locally
+        # before the final SDK boundary (for example, lease expiry while the
+        # concrete adapter waits on CoreStore).  Exact broker absence plus the
+        # sole expired unconsumed proof permits retirement and construction of
+        # a fresh deterministic owner exit; every other shape remains blocked.
+        for item in tuple(
+            entry
+            for entry in self.store.list_intents(run_id=run_id)
+            if entry.intent.purpose is OrderPurpose.EXIT
+            and entry.state is OrderState.SUBMITTING
+        ):
+            proof = self.store._latest_dispatch_proof_status(
+                item.intent.intent_id,
+                action="submit",
+            )
+            now = require_utc(self.executor.clock(), "recovery clock")
+            safely_unconsumed = bool(
+                item.submission_attempts == 1
+                and item.broker_order_id is None
+                and item.approval_snapshot.get("emergency_cleanup") is True
+                and proof is not None
+                and proof["proof_count"] == 1
+                and proof["consumed_at_utc"] is None
+                and proof["expires_at_utc"] <= now
+            )
+            if not safely_unconsumed:
+                continue
+            try:
+                self.executor.retire_unconsumed_exit_dispatch(
+                    item.intent.intent_id
+                )
+            except (BrokerError, ExecutionError, StorageError, ValueError) as exc:
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "EXIT_DISPATCH_RESERVATION_RECOVERY_UNCERTAIN",
+                    error=exc,
+                    broker_mutations=mutations,
+                )
+
+        for item in tuple(
+            entry
+            for entry in self.store.list_intents(run_id=run_id)
+            if entry.state is OrderState.CANCEL_PENDING
+        ):
+            proof = self.store._latest_dispatch_proof_status(
+                item.intent.intent_id,
+                action="cancel",
+            )
+            now = require_utc(self.executor.clock(), "recovery clock")
+            retryable_cancel = bool(
+                item.broker_order_id is not None
+                and proof is not None
+                and proof["proof_count"] < _MAX_AUTOMATIC_OWNER_CANCEL_PROOFS
+                and (
+                    proof["consumed_at_utc"] is not None
+                    or proof["expires_at_utc"] <= now
+                )
+            )
+            if not retryable_cancel:
+                if (
+                    item.broker_order_id is not None
+                    and proof is not None
+                    and proof["proof_count"] >= _MAX_AUTOMATIC_OWNER_CANCEL_PROOFS
+                ):
+                    try:
+                        current = self.executor.resolve_owned_cancel_after_retry_cap(
+                            item.intent.intent_id,
+                            run_id=run_id,
+                        )
+                    except (BrokerError, ExecutionError, StorageError, ValueError) as exc:
+                        return self._uncertain_result(
+                            run_id,
+                            item.intent.symbol,
+                            "OWNER_CANCEL_CAP_BROKER_TRUTH_UNCERTAIN",
+                            error=exc,
+                            broker_mutations=mutations,
+                        )
+                    if current.state not in TERMINAL_ORDER_STATES:
+                        owner_action = {
+                            "action": "CANCEL_EXACT_PAPER_ORDER",
+                            "paper_endpoint": self.executor.broker.trading_host,
+                            "account_scope": "dedicated_enrolled_paper_account",
+                            "client_order_id": item.intent.client_order_id,
+                            "broker_order_id": current.broker_order_id,
+                            "symbol": current.symbol,
+                            "side": current.side.value,
+                            "instruction": "cancel_exact_paper_order_then_reconcile",
+                        }
+                        return self._uncertain_result(
+                            run_id,
+                            item.intent.symbol,
+                            "OWNER_ACTION_REQUIRED_EXACT_CANCEL",
+                            broker_mutations=mutations,
+                            owner_action=owner_action,
+                        )
+                continue
+            try:
+                _, broker_mutated = self.executor.retry_owned_cancel_dispatch(
+                    item.intent.intent_id,
+                    run_id=run_id,
+                )
+                mutations += int(broker_mutated)
+            except (BrokerError, ExecutionError, StorageError, ValueError) as exc:
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "CANCEL_DISPATCH_RESERVATION_RECOVERY_UNCERTAIN",
+                    error=exc,
+                    broker_mutations=mutations,
+                )
+
+        # Resolve owner EXIT unknown outcomes before the general reconciler so
+        # provider lookup failures are reported as uncertainty, not as an
+        # ownership conflict.  A found order must match the full exact exit
+        # identity, including quantity, before it can become working truth.
+        for item in tuple(
+            entry
+            for entry in self.store.list_intents(run_id=run_id)
+            if entry.intent.purpose is OrderPurpose.EXIT
+            and entry.state is OrderState.SUBMIT_UNKNOWN
+        ):
+            try:
+                broker_exit = self.executor.broker.get_order_by_client_order_id(
+                    item.intent.client_order_id
+                )
+            except BrokerError as exc:
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "OWNER_SCOPED_EXIT_BROKER_TRUTH_UNCERTAIN",
+                    error=exc,
+                    broker_mutations=mutations,
+                )
+            if broker_exit is None:
+                continue
+            if (
+                broker_exit.client_order_id != item.intent.client_order_id
+                or broker_exit.symbol != item.intent.symbol
+                or broker_exit.side is not item.intent.side
+                or broker_exit.quantity != item.intent.quantity
+            ):
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "OWNER_SCOPED_EXIT_BROKER_IDENTITY_MISMATCH",
+                    broker_mutations=mutations,
+                )
+            try:
+                self.executor.state_machine.apply_broker_order(
+                    item.intent.intent_id,
+                    broker_exit,
+                    source="owner_exit_unknown_broker_truth",
+                )
+                fill_error = self.reconciler._record_fill_delta(item, broker_exit)
+                if fill_error is not None:
+                    raise ExecutionError(fill_error)
+            except (ExecutionError, StorageError, ValueError) as exc:
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "OWNER_SCOPED_EXIT_BROKER_TRUTH_APPLY_UNCERTAIN",
+                    error=exc,
+                    broker_mutations=mutations,
+                )
+
+        try:
             report = self.reconciler.startup_reconcile(
                 run_id=run_id,
                 expected_account_id=expected_account_id,
                 dedicated_account=dedicated_account,
             )
-        except (AutonomyError, ExecutionError, StorageError, ValueError) as exc:
+        except (ExecutionError, StorageError, ValueError) as exc:
             return self._uncertain_result(
                 run_id,
                 None,
                 "FAILURE_RECOVERY_RECONCILIATION_ERROR",
                 error=exc,
+                broker_mutations=mutations,
             )
         if not report.ok:
             return CanaryResult(
                 CanaryStatus.BLOCKED_SAFE,
                 ("FAILURE_RECOVERY_OWNERSHIP_CONFLICT", *report.reason_codes),
                 run_id,
+                broker_mutations=mutations,
             )
-        if status.state is AutonomyState.SAFE_DISABLED_STATE:
+        if status is not None and status.state is AutonomyState.SAFE_DISABLED_STATE:
             if self._verified_flat(run_id, report):
                 return CanaryResult(
                     CanaryStatus.SAFE_DISABLED,
                     ("VERIFIED_FLAT_SAFE_DISABLED",),
                     run_id,
+                    broker_mutations=mutations,
                 )
             return CanaryResult(
                 CanaryStatus.BLOCKED_SAFE,
                 ("SAFE_DISABLED_STATE_NOT_FLAT",),
                 run_id,
+                broker_mutations=mutations,
             )
 
-        if status.state is AutonomyState.RECONCILE:
+        if status is not None and status.state is AutonomyState.RECONCILE:
             try:
                 status = self.controller.transition(
                     AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
@@ -1222,17 +1499,42 @@ class AutonomousPaperCanary:
                     },
                     reason_code="AUTONOMOUS_CANARY_OWNER_SCOPED_RECOVERY",
                 )
-            except AutonomyError as exc:
-                return self._uncertain_result(
-                    run_id,
-                    None,
-                    "FAILURE_RECOVERY_TRANSITION_FAILED",
-                    error=exc,
-                )
+            except Exception:
+                controller_unavailable = True
+                status = None
 
         # Cancel entry risk only.  A previously persisted owner-scoped exit is
         # reconciled and retained so a restart cannot create a duplicate sell.
-        mutations = 0
+        entries = tuple(
+            item
+            for item in self.store.list_intents(run_id=run_id)
+            if item.intent.purpose is OrderPurpose.ENTRY
+            and item.state not in TERMINAL_ORDER_STATES
+        )
+        for item in tuple(
+            entry for entry in entries if entry.state is OrderState.PERSISTED
+        ):
+            binding = item.approval_snapshot.get("percentage_execution_authority")
+            controller_revision = (
+                binding.get("controller_revision")
+                if isinstance(binding, Mapping)
+                else None
+            )
+            if (
+                not isinstance(controller_revision, int)
+                or isinstance(controller_revision, bool)
+            ):
+                continue
+            try:
+                self.executor.retire_unsubmitted_revoked_entry(item.intent.intent_id)
+            except (ExecutionError, StorageError, ValueError) as exc:
+                return self._uncertain_result(
+                    run_id,
+                    item.intent.symbol,
+                    "PERSISTED_ENTRY_RECOVERY_UNCERTAIN",
+                    error=exc,
+                    broker_mutations=mutations,
+                )
         entries = tuple(
             item
             for item in self.store.list_intents(run_id=run_id)
@@ -1247,6 +1549,7 @@ class AutonomousPaperCanary:
                 CanaryStatus.BLOCKED_SAFE,
                 ("OWNED_ENTRY_NOT_EXACTLY_CANCELABLE",),
                 run_id,
+                broker_mutations=mutations,
             )
         try:
             for item in entries:
@@ -1260,12 +1563,19 @@ class AutonomousPaperCanary:
                 expected_account_id=expected_account_id,
                 dedicated_account=dedicated_account,
             )
-        except (ExecutionError, OwnershipViolation, StorageError, ValueError) as exc:
+        except (
+            BrokerError,
+            ExecutionError,
+            OwnershipViolation,
+            StorageError,
+            ValueError,
+        ) as exc:
             return self._uncertain_result(
                 run_id,
                 None,
                 "OWNER_SCOPED_CANCEL_UNCERTAIN",
                 error=exc,
+                broker_mutations=mutations,
             )
         if not post_cancel.ok:
             return CanaryResult(
@@ -1288,6 +1598,13 @@ class AutonomousPaperCanary:
                 return CanaryResult(
                     CanaryStatus.BLOCKED_SAFE,
                     ("FLAT_NOT_YET_VERIFIED",),
+                    run_id,
+                    broker_mutations=mutations,
+                )
+            if controller_unavailable:
+                return CanaryResult(
+                    CanaryStatus.BLOCKED_SAFE,
+                    ("CONTROLLER_UNAVAILABLE_VERIFIED_FLAT_RECOVERY_PENDING",),
                     run_id,
                     broker_mutations=mutations,
                 )
@@ -1340,6 +1657,44 @@ class AutonomousPaperCanary:
             )
         if working_exits:
             existing = working_exits[0]
+            try:
+                broker_existing = self.executor.broker.get_order_by_client_order_id(
+                    existing.intent.client_order_id
+                )
+            except BrokerError as exc:
+                return self._uncertain_result(
+                    run_id,
+                    symbol,
+                    "OWNER_SCOPED_EXIT_BROKER_TRUTH_UNCERTAIN",
+                    error=exc,
+                    broker_mutations=mutations,
+                )
+            if broker_existing is not None and (
+                broker_existing.client_order_id != existing.intent.client_order_id
+                or broker_existing.symbol != existing.intent.symbol
+                or broker_existing.side is not existing.intent.side
+                or broker_existing.quantity != existing.intent.quantity
+                or (
+                    existing.broker_order_id is not None
+                    and broker_existing.broker_order_id != existing.broker_order_id
+                )
+            ):
+                return self._uncertain_result(
+                    run_id,
+                    symbol,
+                    "OWNER_SCOPED_EXIT_BROKER_IDENTITY_MISMATCH",
+                    broker_mutations=mutations,
+                )
+            if (
+                broker_existing is None
+                and existing.state is not OrderState.SUBMIT_UNKNOWN
+            ):
+                return self._uncertain_result(
+                    run_id,
+                    symbol,
+                    "OWNER_SCOPED_WORKING_EXIT_BROKER_ABSENT",
+                    broker_mutations=mutations,
+                )
             filled = self.store.recorded_fill_quantity(
                 existing.intent.client_order_id
             )
@@ -1356,10 +1711,135 @@ class AutonomousPaperCanary:
                     owned,
                     mutations,
                 )
+            if existing.state is OrderState.SUBMIT_UNKNOWN:
+                if (
+                    existing.submission_attempts != 1
+                    or existing.approval_snapshot.get("emergency_cleanup") is not True
+                ):
+                    self.store.append_audit(
+                        "owner_action_required_exact_exit",
+                        run_id,
+                        {
+                            "intent_id": existing.intent.intent_id,
+                            "client_order_id": existing.intent.client_order_id,
+                            "symbol": existing.intent.symbol,
+                            "quantity": existing.intent.quantity,
+                            "instruction": "resolve_exact_paper_exit_then_reconcile",
+                            "broker_mutations": 0,
+                        },
+                    )
+                    return self._uncertain_result(
+                        run_id,
+                        symbol,
+                        "OWNER_ACTION_REQUIRED_EXACT_EXIT",
+                        broker_mutations=mutations,
+                        owner_action={
+                            "action": "RESOLVE_EXACT_PAPER_EXIT",
+                            "paper_endpoint": self.executor.broker.trading_host,
+                            "account_scope": "dedicated_enrolled_paper_account",
+                            "client_order_id": existing.intent.client_order_id,
+                            "broker_order_id": existing.broker_order_id,
+                            "symbol": existing.intent.symbol,
+                            "side": existing.intent.side.value,
+                            "quantity": existing.intent.quantity,
+                            "instruction": "resolve_exact_paper_exit_then_reconcile",
+                        },
+                    )
+                submit_proof = self.store._latest_dispatch_proof_status(
+                    existing.intent.intent_id,
+                    action="submit",
+                )
+                if (
+                    submit_proof is None
+                    or submit_proof["proof_count"] != 1
+                    or submit_proof["consumed_count"] != 1
+                    or submit_proof["consumed_at_utc"] is None
+                ):
+                    return self._uncertain_result(
+                        run_id,
+                        symbol,
+                        "OWNER_SCOPED_EXIT_DISPATCH_PROOF_UNCERTAIN",
+                        broker_mutations=mutations,
+                    )
+                bounded = self._bounded_context(
+                    durable_candidate,
+                    context,
+                    owned_quantity=owned,
+                )
+                try:
+                    retried = self.executor.retry_submit_unknown(
+                        existing.intent.intent_id,
+                        dispatch_context=bounded,
+                        arm_token=arm_token,
+                    )
+                except (
+                    BrokerError,
+                    ExecutionError,
+                    OwnershipViolation,
+                    StorageError,
+                    ValueError,
+                ) as exc:
+                    return self._uncertain_result(
+                        run_id,
+                        symbol,
+                        "OWNER_SCOPED_EXIT_RETRY_UNCERTAIN",
+                        error=exc,
+                        broker_mutations=mutations,
+                    )
+                retry_dispatched = retried.stored.submission_attempts > (
+                    existing.submission_attempts
+                )
+                retry_confirmed = (
+                    retried.broker_order is not None
+                    or retried.stored.state is not OrderState.SUBMIT_UNKNOWN
+                )
+                mutations += int(retry_dispatched and retry_confirmed)
+                existing = retried.stored
+                if existing.state is OrderState.SUBMIT_UNKNOWN:
+                    self.store.append_audit(
+                        "owner_action_required_exact_exit",
+                        run_id,
+                        {
+                            "intent_id": existing.intent.intent_id,
+                            "client_order_id": existing.intent.client_order_id,
+                            "symbol": existing.intent.symbol,
+                            "quantity": existing.intent.quantity,
+                            "instruction": "resolve_exact_paper_exit_then_reconcile",
+                            "broker_mutations": mutations,
+                        },
+                    )
+                    return self._uncertain_result(
+                        run_id,
+                        symbol,
+                        "OWNER_ACTION_REQUIRED_EXACT_EXIT",
+                        broker_mutations=mutations,
+                        owner_action={
+                            "action": "RESOLVE_EXACT_PAPER_EXIT",
+                            "paper_endpoint": self.executor.broker.trading_host,
+                            "account_scope": "dedicated_enrolled_paper_account",
+                            "client_order_id": existing.intent.client_order_id,
+                            "broker_order_id": existing.broker_order_id,
+                            "symbol": existing.intent.symbol,
+                            "side": existing.intent.side.value,
+                            "quantity": existing.intent.quantity,
+                            "instruction": "resolve_exact_paper_exit_then_reconcile",
+                        },
+                    )
+                if existing.state not in _WORKING_ORDER_STATES:
+                    return self._uncertain_result(
+                        run_id,
+                        symbol,
+                        "OWNER_SCOPED_EXIT_RETRY_TERMINAL_UNCERTAIN",
+                        broker_mutations=mutations,
+                    )
             return self._stored_result(
                 CanaryStatus.EXIT_SUBMITTED,
                 existing,
-                ("RECOVERY_EXIT_ALREADY_WORKING",),
+                (
+                    "RECOVERY_EXIT_RETRIED_AFTER_CONFIRMED_ABSENT"
+                    if existing.submission_attempts > 1
+                    else "RECOVERY_EXIT_ALREADY_WORKING",
+                ),
                 owned_quantity=owned,
                 broker_mutations=mutations,
             )
@@ -1425,18 +1905,50 @@ class AutonomousPaperCanary:
                 bounded,
                 arm_token,
             )
-        except (ExecutionError, OwnershipViolation, StorageError, ValueError) as exc:
+        except (
+            BrokerError,
+            ExecutionError,
+            OwnershipViolation,
+            StorageError,
+            ValueError,
+        ) as exc:
             return self._uncertain_result(
                 run_id,
                 symbol,
                 "OWNER_SCOPED_RECOVERY_EXIT_UNCERTAIN",
                 error=exc,
             )
-        mutations += 1 if submission.broker_order is not None else 0
+        submission_confirmed = (
+            submission.broker_order is not None
+            or submission.stored.state is not OrderState.SUBMIT_UNKNOWN
+        )
+        mutations += int(submission_confirmed)
+        if (
+            submission.broker_order is None
+            and submission.stored.state is OrderState.SUBMIT_UNKNOWN
+        ):
+            return self._uncertain_result(
+                run_id,
+                symbol,
+                "OWNER_SCOPED_RECOVERY_EXIT_OUTCOME_UNKNOWN",
+                broker_mutations=mutations,
+            )
+        if submission.stored.state in TERMINAL_ORDER_STATES:
+            return self._stored_result(
+                CanaryStatus.BLOCKED_SAFE,
+                submission.stored,
+                ("EXIT_TERMINAL_RECONCILED_PENDING_RECOVERY",),
+                owned_quantity=self.store.owned_quantity(run_id, symbol),
+                broker_mutations=mutations,
+            )
         return self._stored_result(
             CanaryStatus.EXIT_SUBMITTED,
             submission.stored,
-            ("OWNER_SCOPED_EMERGENCY_EXIT_SUBMITTED",),
+            (
+                "CONTROLLER_UNAVAILABLE_OWNER_SCOPED_RECOVERY_EXIT_SUBMITTED"
+                if controller_unavailable
+                else "OWNER_SCOPED_EMERGENCY_EXIT_SUBMITTED",
+            ),
             owned_quantity=owned,
             broker_mutations=mutations,
         )
@@ -1972,6 +2484,8 @@ class AutonomousPaperCanary:
         reason_code: str,
         *,
         error: Exception | None = None,
+        broker_mutations: int = 0,
+        owner_action: Mapping[str, object] | None = None,
     ) -> CanaryResult:
         # Never persist provider text or exception payloads.  The sanitized
         # exception class name alone is a code identifier, not provider data,
@@ -1989,7 +2503,8 @@ class AutonomousPaperCanary:
             reason_codes,
             run_id,
             symbol,
-            broker_mutations=0,
+            broker_mutations=broker_mutations,
+            owner_action=owner_action,
         )
 
     @staticmethod

@@ -43,6 +43,12 @@ from .autonomy import (
     AutonomyState,
     active_production_paper_risk_profile,
 )
+from .dynamic_capture_r7_pins import (
+    DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256,
+    DYNAMIC_CAPTURE_R7_ARTIFACT_CONTENT_SHA256,
+    DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R7_REPLACEMENT_PINS,
+)
 from .percent_equity_risk import paper_canary_policy, paper_standard_policy
 from .path_identity import path_has_link_component
 from .scheduler import JobOverlap, LocalScheduler, SESSION_WORKER_LEASE_TTL
@@ -95,6 +101,10 @@ FULL_AUTONOMY_HEARTBEAT_FRESHNESS = timedelta(seconds=30)
 # Recursive private-ACL proof can take over 30 seconds on a loaded Windows host.
 # Keep the query fail-closed while allowing bounded scheduling/IO jitter.
 WINDOWS_JSON_QUERY_TIMEOUT_SECONDS = 60
+PRIVATE_ACL_SCAN_DEADLINE_SECONDS = 150
+PRIVATE_ACL_QUERY_TIMEOUT_SECONDS = 180
+PRIVATE_ACL_MAX_ENUMERATED_ENTRIES = 250_000
+PRIVATE_ACL_DIRECTORY_RETRY_COUNT = 2
 DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY = "artifacts/research"
 DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX = (
     "basic_iex_cohort_cutoff_capture_v1_manifest-"
@@ -120,6 +130,12 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX = (
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}*.json"
 )
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260814_r7-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX}*.json"
+)
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREDECESSOR = (
     "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-"
     "eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3.json"
@@ -139,6 +155,16 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BYTE_SHA256 = (
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_CONTENT_SHA256 = (
     "a445731ea2fc0d0ff3f160e13e7fafff07c66182210d5cba08511534bcd65b97"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREDECESSOR = (
+    "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
+    "20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c.json"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREDECESSOR_BYTE_SHA256 = (
+    "769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREDECESSOR_CONTENT_SHA256 = (
+    "0794820647eb27f818ae3dd404336ced81917e03b90e3bf8913cb315ef7d0ea0"
 )
 DYNAMIC_COHORT_PARENT_MANIFEST = (
     "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-"
@@ -184,11 +210,23 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS = {
     ),
     "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
 }
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS = {
+    "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
+    "alpaca_bot/dashboard.py": (
+        "source_binding_amendment.replacements_for_parent_source_bindings"
+    ),
+    "alpaca_bot/static_guard.py": (
+        "source_binding_amendment.replacements_for_parent_source_bindings"
+    ),
+}
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PATHS = frozenset(
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BINDINGS
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS = frozenset(
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_BINDINGS
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS = frozenset(
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS
 )
 _REGISTERED_DAY_RISK_POLICIES = {
     policy.stage.value: policy.policy_sha256
@@ -210,6 +248,10 @@ _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_NAME = re.compile(
 )
 _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_NAME = re.compile(
     rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+_DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX)}"
     r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
 )
 _WINDOWS_SID = re.compile(r"^S-\d+(?:-\d+)+$")
@@ -450,6 +492,51 @@ def _discover_dynamic_cohort_capture_source_successor(
         relative_path,
         byte_sha256,
         name="dynamic cohort capture source successor",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _discover_dynamic_cohort_capture_source_successor_r7(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "r7 source successor"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_NAME.fullmatch(
+        candidate.name
+    )
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture r7 source successor",
     )
     return relative_path, byte_sha256, raw
 
@@ -850,6 +937,7 @@ def _verify_dynamic_cohort_capture_source_successor(
     *,
     predecessor: Mapping[str, object],
     effective_bindings: Mapping[str, tuple[str, object]],
+    downstream_replacement_paths: frozenset[str] = frozenset(),
 ) -> Mapping[str, object]:
     """Verify the additive r6 binding over the immutable r5 successor."""
 
@@ -1011,20 +1099,256 @@ def _verify_dynamic_cohort_capture_source_successor(
             raise AutonomyServiceError(
                 "dynamic cohort capture r6 source successor row is invalid"
             )
-        body = _verified_repository_file(
-            repository_root,
-            relative_path,
-            effective_sha256,
-            name="dynamic cohort capture r6 successor implementation",
-        )
-        if len(body) != effective_length:
-            raise AutonomyServiceError(
-                "dynamic cohort capture r6 successor implementation length is invalid"
+        if relative_path not in downstream_replacement_paths:
+            body = _verified_repository_file(
+                repository_root,
+                relative_path,
+                effective_sha256,
+                name="dynamic cohort capture r6 successor implementation",
             )
+            if len(body) != effective_length:
+                raise AutonomyServiceError(
+                    "dynamic cohort capture r6 successor implementation length "
+                    "is invalid"
+                )
         observed[relative_path] = row
     if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS:
         raise AutonomyServiceError(
             "dynamic cohort capture r6 source successor replacement set is invalid"
+        )
+    return {
+        "path": successor_path,
+        "manifest_byte_sha256": successor_byte_sha256,
+        "content_sha256": claimed,
+        "replacements": observed,
+        "carried": {
+            key: document[key]
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        },
+    }
+
+
+def _verify_dynamic_cohort_capture_source_successor_r7(
+    repository_root: Path,
+    *,
+    predecessor: Mapping[str, object],
+    effective_bindings: Mapping[str, tuple[str, object]],
+) -> Mapping[str, object]:
+    """Verify the narrow r7 source binding over the immutable r6 head."""
+
+    successor_path, successor_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_source_successor_r7(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    immutable_predecessor = document.get("immutable_predecessor")
+    source_revision = document.get("source_revision")
+    replacements = document.get("replacements")
+    predecessor_carried = predecessor.get("carried")
+    if (
+        set(document)
+        != {
+            "approval_origin",
+            "approved_at_utc",
+            "authority",
+            "immutable_predecessor",
+            "integrity",
+            "known_limitations",
+            "manifest_id",
+            "percentage_risk_audit_mapping",
+            "private_material",
+            "reason",
+            "replacements",
+            "schema_version",
+            "source_revision",
+            "status",
+        }
+        or not isinstance(integrity, Mapping)
+        or not isinstance(immutable_predecessor, Mapping)
+        or not isinstance(source_revision, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(predecessor_carried, Mapping)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor structure is invalid"
+        )
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("content_sha256", ""))
+    expected_predecessor = {
+        "path": DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREDECESSOR,
+        "manifest_byte_sha256": (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREDECESSOR_BYTE_SHA256
+        ),
+        "content_sha256": (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREDECESSOR_CONTENT_SHA256
+        ),
+    }
+    if (
+        successor_path != DYNAMIC_CAPTURE_R7_ARTIFACT_PATH
+        or successor_byte_sha256 != DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256
+        or claimed != DYNAMIC_CAPTURE_R7_ARTIFACT_CONTENT_SHA256
+        or document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v7"
+        or document.get("manifest_id")
+        != (
+            "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
+            "amendment-20260814-r7"
+        )
+        or document.get("status")
+        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("approved_at_utc") != "2026-08-14T18:08:56Z"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_FIX"
+        or document.get("reason")
+        != (
+            "BIND_BOUNDED_PRIVATE_ACL_VERIFICATION_AND_TRUTHFUL_CONTROLLER_"
+            "REASON_PROJECTION_WITH_ALL_EXISTING_CHECKS_PRESERVED"
+        )
+        or dict(integrity)
+        != {
+            "algorithm": "sha256",
+            "canonicalization": (
+                "UTF-8 JSON sorted keys separators comma and colon ensure_ascii "
+                "false allow_nan false"
+            ),
+            "content_address": f"sha256:{claimed}",
+            "content_sha256": claimed,
+            "scope": "canonical_json_excluding_top_level_integrity",
+        }
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
+        or dict(immutable_predecessor) != expected_predecessor
+        or {
+            "path": predecessor.get("path"),
+            "manifest_byte_sha256": predecessor.get("manifest_byte_sha256"),
+            "content_sha256": predecessor.get("content_sha256"),
+        }
+        != expected_predecessor
+        or {
+            key: document.get(key)
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        }
+        != dict(predecessor_carried)
+        or dict(source_revision)
+        != {
+            "baseline_commit": "d232c63dc418313b60f4d15d0a805c220bd96d46",
+            "baseline_tree": "6f984eff31d73fd6b221dce6d962c562f237991e",
+            "branch": "main",
+            "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_SUCCESSOR_HASH_SET",
+            "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+        }
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor integrity did not verify"
+        )
+
+    pinned_rows = {pin.path: pin for pin in DYNAMIC_CAPTURE_R7_REPLACEMENT_PINS}
+    if (
+        len(pinned_rows) != len(DYNAMIC_CAPTURE_R7_REPLACEMENT_PINS)
+        or set(pinned_rows) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 external source pins are invalid"
+        )
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r7 source successor row is invalid"
+            )
+        relative_path = row.get("path")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        predecessor_binding = (
+            effective_bindings.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        expected_group = (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        pin = (
+            pinned_rows.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        expected_row = (
+            {
+                "binding_group": pin.binding_group,
+                "effective_length_bytes": pin.effective_length_bytes,
+                "effective_sha256": pin.effective_sha256,
+                "path": pin.path,
+                "prior_sha256": pin.prior_sha256,
+                "scope": pin.scope,
+            }
+            if pin is not None
+            else None
+        )
+        if (
+            not isinstance(relative_path, str)
+            or relative_path in observed
+            or relative_path not in DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS
+            or expected_row is None
+            or dict(row) != expected_row
+            or row.get("binding_group") != expected_group
+            or predecessor_binding is None
+            or predecessor_binding[0] != expected_group
+            or predecessor_binding[1] != prior_sha256
+            or pin is None
+            or _HEX_64.fullmatch(str(effective_sha256)) is None
+            or secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES
+            or row.get("scope")
+            != (
+                "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_"
+                "OR_AUTHORITY_CHANGE"
+            )
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r7 source successor row is invalid"
+            )
+        body = _verified_repository_file(
+            repository_root,
+            relative_path,
+            effective_sha256,
+            name="dynamic cohort capture r7 successor implementation",
+        )
+        if len(body) != effective_length:
+            raise AutonomyServiceError(
+                "dynamic cohort capture r7 successor implementation length is invalid"
+            )
+        observed[relative_path] = row
+    if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r7 source successor replacement set is invalid"
         )
     return {
         "path": successor_path,
@@ -1206,7 +1530,10 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_amendment,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS,
+        downstream_replacement_paths=(
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS
+        ),
     )
     source_successor_r5_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -1222,12 +1549,29 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r5,
         effective_bindings=effective_bindings,
+        downstream_replacement_paths=(
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS
+        ),
     )
     source_successor_replacements = cast(
         Mapping[str, Mapping[str, object]],
         source_successor["replacements"],
     )
     for relative_path, row in source_successor_replacements.items():
+        effective_bindings[relative_path] = (
+            cast(str, row["binding_group"]),
+            row.get("effective_sha256"),
+        )
+    source_successor_r7 = _verify_dynamic_cohort_capture_source_successor_r7(
+        repository_root,
+        predecessor=source_successor,
+        effective_bindings=effective_bindings,
+    )
+    source_successor_r7_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_successor_r7["replacements"],
+    )
+    for relative_path, row in source_successor_r7_replacements.items():
         effective_bindings[relative_path] = (
             cast(str, row["binding_group"]),
             row.get("effective_sha256"),
@@ -1260,6 +1604,20 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             "manifest_byte_sha256"
         ],
         "source_successor_predecessor_content_sha256": source_successor_r5[
+            "content_sha256"
+        ],
+        "source_successor_r7_path": source_successor_r7["path"],
+        "source_successor_r7_manifest_byte_sha256": source_successor_r7[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r7_content_sha256": source_successor_r7[
+            "content_sha256"
+        ],
+        "source_successor_r7_predecessor_path": source_successor["path"],
+        "source_successor_r7_predecessor_manifest_byte_sha256": source_successor[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r7_predecessor_content_sha256": source_successor[
             "content_sha256"
         ],
         "authority": "SHADOW_ONLY",
@@ -1521,6 +1879,19 @@ class ServicePaths:
         return self.autonomy_root / "latest_status.json"
 
 
+@dataclass(frozen=True, slots=True)
+class PrivateAclVerification:
+    """Sanitized result of the bounded private-state ACL proof."""
+
+    valid: bool
+    reason_code: str
+    enumerated_entry_count: int = 0
+    acl_target_count: int = 0
+
+    def __bool__(self) -> bool:
+        return self.valid
+
+
 class AutonomyService:
     """Durable, sanitized orchestration around the broker-neutral controller."""
 
@@ -1532,7 +1903,7 @@ class AutonomyService:
         phase_runner: object | None = None,
         task_verifier: Callable[[str], bool] | None = None,
         task_absence_verifier: Callable[[], bool] | None = None,
-        private_acl_verifier: Callable[[], bool] | None = None,
+        private_acl_verifier: Callable[[], bool | PrivateAclVerification] | None = None,
         dynamic_capture_integrity_verifier: (
             Callable[[Path], Mapping[str, object]] | None
         ) = None,
@@ -1576,9 +1947,13 @@ class AutonomyService:
         self.phase_runner = phase_runner
 
     @staticmethod
-    def _run_windows_json_query(script: str) -> object | None:
+    def _run_windows_json_query_with_status(
+        script: str,
+        *,
+        timeout_seconds: int = WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
+    ) -> tuple[object | None, str]:
         if os.name != "nt":
-            return None
+            return None, "WINDOWS_QUERY_UNAVAILABLE"
         try:
             completed = subprocess.run(
                 [
@@ -1592,18 +1967,26 @@ class AutonomyService:
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    script,
+                    "Invoke-Expression ([Console]::In.ReadToEnd())",
                 ],
                 check=False,
                 capture_output=True,
+                input=script,
                 text=True,
-                timeout=WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
+                timeout=timeout_seconds,
             )
             if completed.returncode != 0:
-                return None
-            return json.loads(completed.stdout)
+                return None, "WINDOWS_QUERY_FAILED"
+            return json.loads(completed.stdout), "WINDOWS_QUERY_SUCCEEDED"
+        except subprocess.TimeoutExpired:
+            return None, "WINDOWS_QUERY_TIMEOUT"
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-            return None
+            return None, "WINDOWS_QUERY_FAILED"
+
+    @staticmethod
+    def _run_windows_json_query(script: str) -> object | None:
+        payload, _reason_code = AutonomyService._run_windows_json_query_with_status(script)
+        return payload
 
     @staticmethod
     def _verify_windows_task_set(expected_watchdog_start_boundary: str) -> bool:
@@ -1690,7 +2073,7 @@ class AutonomyService:
         payload = AutonomyService._run_windows_json_query(script)
         return isinstance(payload, Mapping) and payload.get("Absent") is True
 
-    def _verify_private_acl_contract(self) -> bool:
+    def _verify_private_acl_contract(self) -> PrivateAclVerification:
         targets_json = json.dumps(
             [
                 str(self.paths.state_root),
@@ -1699,76 +2082,679 @@ class AutonomyService:
                 str(REPOSITORY_ROOT / ".env"),
             ],
             separators=(",", ":"),
-        )
+        ).replace("'", "''")
+        verifier_source = r"""
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class PrivateAclResult
+{
+    public string Status { get; set; }
+    public string ReasonCode { get; set; }
+    public int EnumeratedEntryCount { get; set; }
+    public int AclTargetCount { get; set; }
+}
+
+public sealed class PrivateAclTarget
+{
+    public string FullPath { get; set; }
+    public string Identity { get; set; }
+    public bool IsDirectory { get; set; }
+    public bool IsReparse { get; set; }
+}
+
+public static class PrivateAclContractVerifier
+{
+    private const int Valid = 0;
+    private const int Mismatch = 1;
+    private const int QueryFailed = 2;
+    private const int QueryLimit = 3;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
+    private const uint FileShareRead = 0x00000001;
+    private const uint FileShareWrite = 0x00000002;
+    private const uint FileShareDelete = 0x00000004;
+    private const uint ReadControl = 0x00020000;
+    private const uint FileReadAttributes = 0x00000080;
+    private const uint DeleteAccess = 0x00010000;
+    private const int OwnerSecurityInformation = 0x00000001;
+    private const int DaclSecurityInformation = 0x00000004;
+    private const int MaxDirectoryDepth = 128;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(
+        SafeFileHandle file,
+        out ByHandleFileInformation information);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(
+        SafeFileHandle file,
+        StringBuilder path,
+        uint pathLength,
+        uint flags);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetKernelObjectSecurity(
+        SafeFileHandle handle,
+        int requestedInformation,
+        byte[] securityDescriptor,
+        uint length,
+        out uint lengthNeeded);
+
+    public static PrivateAclResult Verify(
+        string[] baseTargets,
+        int maxEntries,
+        int deadlineSeconds,
+        int directoryRetryCount)
+    {
+        Stopwatch clock = Stopwatch.StartNew();
+        HashSet<string> allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        SecurityIdentifier current = WindowsIdentity.GetCurrent().User;
+        allowed.Add(current.Value);
+        allowed.Add("S-1-5-18");
+        allowed.Add("S-1-5-32-544");
+        HashSet<string> protectedTargets = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (baseTargets == null || baseTargets.Length != 4 || maxEntries < 1 ||
+            deadlineSeconds < 1 || directoryRetryCount < 1)
+        {
+            return Result(QueryFailed, 0, 0);
+        }
+
+        for (int index = 0; index < baseTargets.Length; index++)
+        {
+            protectedTargets.Add(Path.GetFullPath(baseTargets[index]));
+        }
+        bool[] baseDirectory = new bool[] { true, true, false, false };
+        string stateRoot = Path.GetFullPath(baseTargets[0]);
+        string repositoryRoot = Path.GetDirectoryName(
+            Path.GetFullPath(baseTargets[3]));
+        if (String.IsNullOrEmpty(repositoryRoot))
+        {
+            return Result(QueryFailed, 0, 0);
+        }
+        PrivateAclTarget root = null;
+        for (int index = 0; index < baseTargets.Length; index++)
+        {
+            PrivateAclTarget expected = new PrivateAclTarget {
+                FullPath = Path.GetFullPath(baseTargets[index]),
+                Identity = String.Empty,
+                IsDirectory = baseDirectory[index],
+                IsReparse = false
+            };
+            PrivateAclTarget verified;
+            int errorCode;
+            string trustedRoot = index == 3 ? repositoryRoot : stateRoot;
+            int state = CheckTarget(
+                expected, trustedRoot, allowed, protectedTargets,
+                out verified, out errorCode);
+            if (state != Valid)
+            {
+                return Result(state, 0, seen.Count);
+            }
+            seen.Add(verified.FullPath);
+            if (index == 0)
+            {
+                root = verified;
+            }
+        }
+        if (root == null)
+        {
+            return Result(QueryFailed, 0, seen.Count);
+        }
+
+        int entryCount = 0;
+        int scanState = ScanDirectory(
+            root, stateRoot, allowed, protectedTargets, seen, clock,
+            maxEntries, deadlineSeconds, directoryRetryCount,
+            0, ref entryCount);
+        return Result(scanState, entryCount, seen.Count);
+    }
+
+    private static int ScanDirectory(
+        PrivateAclTarget expected,
+        string trustedRoot,
+        HashSet<string> allowed,
+        HashSet<string> protectedTargets,
+        HashSet<string> seen,
+        Stopwatch clock,
+        int maxEntries,
+        int deadlineSeconds,
+        int retryCount,
+        int depth,
+        ref int entryCount)
+    {
+        if (depth > MaxDirectoryDepth)
+        {
+            return QueryLimit;
+        }
+        SafeFileHandle directoryHandle = null;
+        for (int attempt = 0; attempt < retryCount; attempt++)
+        {
+            SafeFileHandle candidate = CreateFile(
+                expected.FullPath,
+                ReadControl | FileReadAttributes | DeleteAccess,
+                FileShareRead | FileShareWrite,
+                IntPtr.Zero,
+                OpenExisting,
+                FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+                IntPtr.Zero);
+            if (!candidate.IsInvalid)
+            {
+                directoryHandle = candidate;
+                break;
+            }
+            candidate.Dispose();
+            Thread.Yield();
+        }
+        if (directoryHandle == null)
+        {
+            return QueryFailed;
+        }
+        using (directoryHandle)
+        {
+            PrivateAclTarget verified;
+            int state = ValidateOpenHandle(
+                expected, trustedRoot, directoryHandle, allowed, protectedTargets,
+                out verified);
+            if (state != Valid || verified == null || !verified.IsDirectory)
+            {
+                return state == Valid ? QueryFailed : state;
+            }
+            seen.Add(verified.FullPath);
+            try
+            {
+                DirectoryInfo directory = new DirectoryInfo(verified.FullPath);
+                foreach (FileSystemInfo child in directory.EnumerateFileSystemInfos())
+                {
+                    if (clock.Elapsed.TotalSeconds > deadlineSeconds)
+                    {
+                        return QueryLimit;
+                    }
+                    entryCount++;
+                    if (entryCount > maxEntries)
+                    {
+                        return QueryLimit;
+                    }
+                    PrivateAclTarget childExpected = new PrivateAclTarget {
+                        FullPath = Path.GetFullPath(child.FullName),
+                        Identity = String.Empty,
+                        IsDirectory = child is DirectoryInfo,
+                        IsReparse = false
+                    };
+                    if (childExpected.IsDirectory)
+                    {
+                        state = ScanDirectory(
+                            childExpected, trustedRoot, allowed, protectedTargets, seen,
+                            clock, maxEntries, deadlineSeconds, retryCount,
+                            depth + 1, ref entryCount);
+                    }
+                    else
+                    {
+                        PrivateAclTarget childVerified;
+                        int errorCode;
+                        state = CheckTarget(
+                            childExpected, trustedRoot, allowed, protectedTargets,
+                            out childVerified, out errorCode);
+                        if (state == QueryFailed &&
+                            (errorCode == 2 || errorCode == 3))
+                        {
+                            continue;
+                        }
+                        if (state == Valid)
+                        {
+                            seen.Add(childVerified.FullPath);
+                        }
+                    }
+                    if (state != Valid)
+                    {
+                        return state;
+                    }
+                }
+            }
+            catch
+            {
+                return QueryFailed;
+            }
+            PrivateAclTarget after = CaptureFromHandle(
+                verified.FullPath, directoryHandle);
+            if (after == null || after.IsReparse || !SameTarget(verified, after))
+            {
+                return after != null && after.IsReparse ? Mismatch : QueryFailed;
+            }
+            return Valid;
+        }
+    }
+
+    private static PrivateAclTarget Capture(string path)
+    {
+        int ignoredError;
+        return Capture(path, out ignoredError);
+    }
+
+    private static PrivateAclTarget Capture(string path, out int errorCode)
+    {
+        string fullPath;
+        errorCode = 0;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch
+        {
+            errorCode = -1;
+            return null;
+        }
+        using (SafeFileHandle handle = CreateFile(
+            fullPath,
+            0,
+            FileShareRead | FileShareWrite | FileShareDelete,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+            IntPtr.Zero))
+        {
+            if (handle.IsInvalid)
+            {
+                errorCode = Marshal.GetLastWin32Error();
+                return null;
+            }
+            PrivateAclTarget captured = CaptureFromHandle(fullPath, handle);
+            if (captured == null)
+            {
+                errorCode = Marshal.GetLastWin32Error();
+            }
+            return captured;
+        }
+    }
+
+    private static PrivateAclTarget CaptureFromHandle(
+        string fullPath,
+        SafeFileHandle handle)
+    {
+        ByHandleFileInformation information;
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out information))
+        {
+            return null;
+        }
+        bool isDirectory =
+            (information.FileAttributes & (uint)FileAttributes.Directory) != 0;
+        bool isReparse =
+            (information.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0;
+        string identity = String.Format(
+            "{0:X8}:{1:X8}{2:X8}:{3}",
+            information.VolumeSerialNumber,
+            information.FileIndexHigh,
+            information.FileIndexLow,
+            isDirectory ? "D" : "F");
+        return new PrivateAclTarget {
+            FullPath = fullPath,
+            Identity = identity,
+            IsDirectory = isDirectory,
+            IsReparse = isReparse
+        };
+    }
+
+    private static FileSystemSecurity ReadSecurity(
+        SafeFileHandle handle,
+        bool isDirectory)
+    {
+        int sections = OwnerSecurityInformation | DaclSecurityInformation;
+        uint lengthNeeded;
+        GetKernelObjectSecurity(handle, sections, null, 0, out lengthNeeded);
+        if (lengthNeeded == 0)
+        {
+            return null;
+        }
+        byte[] descriptor = new byte[lengthNeeded];
+        if (!GetKernelObjectSecurity(
+                handle, sections, descriptor, (uint)descriptor.Length,
+                out lengthNeeded))
+        {
+            return null;
+        }
+        FileSystemSecurity acl = isDirectory
+            ? (FileSystemSecurity)new DirectorySecurity()
+            : new FileSecurity();
+        acl.SetSecurityDescriptorBinaryForm(
+            descriptor,
+            AccessControlSections.Access | AccessControlSections.Owner);
+        return acl;
+    }
+
+    private static bool SameTarget(PrivateAclTarget expected, PrivateAclTarget observed)
+    {
+        return observed != null &&
+            String.Equals(expected.FullPath, observed.FullPath,
+                StringComparison.OrdinalIgnoreCase) &&
+            String.Equals(expected.Identity, observed.Identity,
+                StringComparison.Ordinal) &&
+            expected.IsDirectory == observed.IsDirectory;
+    }
+
+    private static bool MatchesExpectedTarget(
+        PrivateAclTarget expected,
+        PrivateAclTarget observed)
+    {
+        return observed != null &&
+            String.Equals(expected.FullPath, observed.FullPath,
+                StringComparison.OrdinalIgnoreCase) &&
+            expected.IsDirectory == observed.IsDirectory &&
+            (String.IsNullOrEmpty(expected.Identity) ||
+             String.Equals(expected.Identity, observed.Identity,
+                StringComparison.Ordinal));
+    }
+
+    private static string CanonicalFinalPath(SafeFileHandle handle)
+    {
+        int capacity = 512;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            StringBuilder buffer = new StringBuilder(capacity);
+            uint length = GetFinalPathNameByHandle(
+                handle, buffer, (uint)buffer.Capacity, 0);
+            if (length == 0)
+            {
+                return null;
+            }
+            if (length >= buffer.Capacity)
+            {
+                capacity = checked((int)length + 1);
+                continue;
+            }
+            string value = buffer.ToString();
+            if (value.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                value = @"\\" + value.Substring(8);
+            }
+            else if (value.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+            {
+                value = value.Substring(4);
+                if (value.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
+            else
+            {
+                return null;
+            }
+            try
+            {
+                return Path.GetFullPath(value);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static bool IsExpectedContainedPath(
+        string expectedPath,
+        string finalPath,
+        string trustedRoot)
+    {
+        string expected = Path.GetFullPath(expectedPath);
+        string observed = Path.GetFullPath(finalPath);
+        string root = Path.GetFullPath(trustedRoot);
+        string rootPrefix = root.TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+            Path.DirectorySeparatorChar;
+        return String.Equals(expected, observed, StringComparison.OrdinalIgnoreCase) &&
+            (String.Equals(observed, root, StringComparison.OrdinalIgnoreCase) ||
+             observed.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static int CheckTarget(
+        PrivateAclTarget target,
+        string trustedRoot,
+        HashSet<string> allowed,
+        HashSet<string> protectedTargets,
+        out PrivateAclTarget verifiedTarget,
+        out int errorCode)
+    {
+        verifiedTarget = null;
+        errorCode = 0;
+        try
+        {
+            string fullPath = Path.GetFullPath(target.FullPath);
+            using (SafeFileHandle handle = CreateFile(
+                fullPath,
+                ReadControl,
+                FileShareRead | FileShareWrite | FileShareDelete,
+                IntPtr.Zero,
+                OpenExisting,
+                FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+                IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                {
+                    errorCode = Marshal.GetLastWin32Error();
+                    return QueryFailed;
+                }
+                return ValidateOpenHandle(
+                    target, trustedRoot, handle, allowed, protectedTargets,
+                    out verifiedTarget);
+            }
+        }
+        catch
+        {
+            return QueryFailed;
+        }
+    }
+
+    private static int ValidateOpenHandle(
+        PrivateAclTarget target,
+        string trustedRoot,
+        SafeFileHandle handle,
+        HashSet<string> allowed,
+        HashSet<string> protectedTargets,
+        out PrivateAclTarget verifiedTarget)
+    {
+        verifiedTarget = null;
+        string finalPath = CanonicalFinalPath(handle);
+        if (finalPath == null)
+        {
+            return QueryFailed;
+        }
+        if (!IsExpectedContainedPath(target.FullPath, finalPath, trustedRoot))
+        {
+            return Mismatch;
+        }
+        PrivateAclTarget before = CaptureFromHandle(target.FullPath, handle);
+        if (before == null || !MatchesExpectedTarget(target, before))
+        {
+            return QueryFailed;
+        }
+        if (before.IsReparse)
+        {
+            return Mismatch;
+        }
+        FileSystemSecurity acl = ReadSecurity(handle, target.IsDirectory);
+        PrivateAclTarget handleAfter = CaptureFromHandle(target.FullPath, handle);
+        if (acl == null || handleAfter == null || !SameTarget(before, handleAfter))
+        {
+            return QueryFailed;
+        }
+        if (handleAfter.IsReparse)
+        {
+            return Mismatch;
+        }
+        SecurityIdentifier owner = (SecurityIdentifier)acl.GetOwner(
+            typeof(SecurityIdentifier));
+        if ((protectedTargets.Contains(target.FullPath) &&
+             !acl.AreAccessRulesProtected) || !allowed.Contains(owner.Value))
+        {
+            return Mismatch;
+        }
+        HashSet<string> observed = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+        AuthorizationRuleCollection rules = acl.GetAccessRules(
+            true, true, typeof(SecurityIdentifier));
+        foreach (AuthorizationRule authorizationRule in rules)
+        {
+            FileSystemAccessRule rule = authorizationRule as FileSystemAccessRule;
+            if (rule == null)
+            {
+                return Mismatch;
+            }
+            SecurityIdentifier identity =
+                rule.IdentityReference as SecurityIdentifier;
+            if (identity == null ||
+                rule.AccessControlType != AccessControlType.Allow ||
+                !allowed.Contains(identity.Value) ||
+                (rule.FileSystemRights & FileSystemRights.FullControl) !=
+                    FileSystemRights.FullControl)
+            {
+                return Mismatch;
+            }
+            observed.Add(identity.Value);
+        }
+        foreach (string sid in allowed)
+        {
+            if (!observed.Contains(sid))
+            {
+                return Mismatch;
+            }
+        }
+        verifiedTarget = before;
+        return Valid;
+    }
+
+    private static PrivateAclResult Result(int state, int entries, int targets)
+    {
+        string status = "QUERY_FAILED";
+        string reason = "PRIVATE_ACL_QUERY_FAILED";
+        if (state == Valid)
+        {
+            status = "VALID";
+            reason = "PRIVATE_ACL_CONTRACT_VALID";
+        }
+        else if (state == Mismatch)
+        {
+            status = "MISMATCH";
+            reason = "PRIVATE_ACL_CONTRACT_MISMATCH";
+        }
+        else if (state == QueryLimit)
+        {
+            status = "QUERY_LIMIT";
+            reason = "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED";
+        }
+        return new PrivateAclResult {
+            Status = status,
+            ReasonCode = reason,
+            EnumeratedEntryCount = entries,
+            AclTargetCount = targets
+        };
+    }
+}
+"""
         script = (
             "$ErrorActionPreference='Stop';"
-            f"$baseTargets=ConvertFrom-Json '{targets_json}';"
-            "$recursiveRootPath=$baseTargets[0];"
-            "$currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
-            "$allowed=@($currentSid,'S-1-5-18','S-1-5-32-544');"
-            "$comparer=[StringComparer]::OrdinalIgnoreCase;"
-            "$seenPaths=[Collections.Generic.HashSet[string]]::new($comparer);"
-            "$protectedTargets="
-            "[Collections.Generic.HashSet[string]]::new($comparer);"
-            "$targets=[Collections.Generic.List[IO.FileSystemInfo]]::new();"
-            "foreach($path in $baseTargets){"
-            "if([IO.Directory]::Exists($path)){"
-            "$item=[IO.DirectoryInfo]::new($path)}"
-            "elseif([IO.File]::Exists($path)){"
-            "$item=[IO.FileInfo]::new($path)}else{"
-            "[pscustomobject]@{Valid=$false}|ConvertTo-Json -Compress;exit 0};"
-            "if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
-            "[pscustomobject]@{Valid=$false}|ConvertTo-Json -Compress;exit 0};"
-            "[void]$seenPaths.Add($item.FullName);"
-            "$targets.Add($item);"
-            "[void]$protectedTargets.Add($item.FullName)};"
-            "$valid=$true;"
-            "if(-not ($targets[0] -is [IO.DirectoryInfo])){$valid=$false};"
-            "$pending=[Collections.Generic.Stack[IO.DirectoryInfo]]::new();"
-            "if($valid){$pending.Push([IO.DirectoryInfo]$targets[0])};"
-            "while($valid -and $pending.Count -gt 0){"
-            "$directory=$pending.Pop();"
-            "foreach($child in $directory.EnumerateFileSystemInfos()) {"
-            "if(($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
-            "$valid=$false;break};"
-            "$alreadySeen=-not $seenPaths.Add($child.FullName);"
-            "if(-not $alreadySeen){$targets.Add($child)};"
-            "if($child -is [IO.DirectoryInfo]){"
-            "$pending.Push([IO.DirectoryInfo]$child)}}};"
-            "$accessSections="
-            "[Security.AccessControl.AccessControlSections]::Access -bor "
-            "[Security.AccessControl.AccessControlSections]::Owner;"
-            "foreach($target in $targets){"
-            "if(-not $valid){break};"
-            "if(($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){"
-            "$valid=$false;break};"
-            "$acl=if($target -is [IO.DirectoryInfo]){"
-            "[IO.Directory]::GetAccessControl($target.FullName,$accessSections)}else{"
-            "[IO.File]::GetAccessControl($target.FullName,$accessSections)};"
-            "try{$ownerSid=$acl.GetOwner("
-            "[Security.Principal.SecurityIdentifier]).Value}"
-            "catch{$ownerSid=''};"
-            "$requiresProtection=$protectedTargets.Contains($target.FullName);"
-            "if(($requiresProtection -and -not $acl.AreAccessRulesProtected) "
-            "-or $allowed -notcontains $ownerSid){$valid=$false;break};"
-            "$rules=@($acl.GetAccessRules($true,$true,"
-            "[Security.Principal.SecurityIdentifier]));"
-            "$seen=@{};"
-            "foreach($rule in $rules){"
-            "$sid=$rule.IdentityReference.Value;"
-            "if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow "
-            "-or $allowed -notcontains $sid "
-            "-or (($rule.FileSystemRights -band "
-            "[Security.AccessControl.FileSystemRights]::FullControl) -ne "
-            "[Security.AccessControl.FileSystemRights]::FullControl)){"
-            "$valid=$false;break};$seen[$sid]=$true};"
-            "if(-not $valid){break};"
-            "foreach($sid in $allowed){if(-not $seen.ContainsKey($sid)){"
-            "$valid=$false;break}};if(-not $valid){break}};"
-            "[pscustomobject]@{Valid=$valid}|ConvertTo-Json -Compress"
+            "$source=@'\n"
+            f"{verifier_source}"
+            "\n'@;"
+            "Add-Type -TypeDefinition $source -Language CSharp;"
+            f"$baseTargets=[string[]](ConvertFrom-Json '{targets_json}');"
+            f"[PrivateAclContractVerifier]::Verify($baseTargets,"
+            f"{PRIVATE_ACL_MAX_ENUMERATED_ENTRIES},"
+            f"{PRIVATE_ACL_SCAN_DEADLINE_SECONDS},"
+            f"{PRIVATE_ACL_DIRECTORY_RETRY_COUNT})|ConvertTo-Json -Compress"
         )
-        payload = self._run_windows_json_query(script)
-        return isinstance(payload, Mapping) and payload.get("Valid") is True
+        payload, query_reason = self._run_windows_json_query_with_status(
+            script,
+            timeout_seconds=PRIVATE_ACL_QUERY_TIMEOUT_SECONDS,
+        )
+        if query_reason == "WINDOWS_QUERY_TIMEOUT":
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_TIMEOUT")
+        if query_reason != "WINDOWS_QUERY_SUCCEEDED" or not isinstance(payload, Mapping):
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
+        reason_code = str(payload.get("ReasonCode", ""))
+        status = str(payload.get("Status", ""))
+        allowed_results = {
+            ("VALID", "PRIVATE_ACL_CONTRACT_VALID"),
+            ("MISMATCH", "PRIVATE_ACL_CONTRACT_MISMATCH"),
+            ("QUERY_FAILED", "PRIVATE_ACL_QUERY_FAILED"),
+            ("QUERY_LIMIT", "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED"),
+        }
+        if (status, reason_code) not in allowed_results:
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
+        try:
+            enumerated_count = int(payload.get("EnumeratedEntryCount", 0))
+            acl_target_count = int(payload.get("AclTargetCount", 0))
+        except (TypeError, ValueError):
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
+        if enumerated_count < 0 or acl_target_count < 0:
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
+        return PrivateAclVerification(
+            status == "VALID",
+            reason_code,
+            enumerated_entry_count=enumerated_count,
+            acl_target_count=acl_target_count,
+        )
+
+    def _private_acl_status(self) -> PrivateAclVerification:
+        try:
+            result = self._private_acl_verifier()
+        except Exception:
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
+        if isinstance(result, PrivateAclVerification):
+            valid_reason = result.reason_code == "PRIVATE_ACL_CONTRACT_VALID"
+            invalid_reason = result.reason_code in {
+                "PRIVATE_ACL_CONTRACT_MISMATCH",
+                "PRIVATE_ACL_QUERY_FAILED",
+                "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
+                "PRIVATE_ACL_QUERY_TIMEOUT",
+            }
+            if (result.valid and valid_reason) or (
+                not result.valid and invalid_reason
+            ):
+                return result
+            return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
+        if result is True:
+            return PrivateAclVerification(True, "PRIVATE_ACL_CONTRACT_VALID")
+        if result is False:
+            return PrivateAclVerification(False, "PRIVATE_ACL_CONTRACT_MISMATCH")
+        return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
 
     def _now_utc(self) -> datetime:
         value = self._now()
@@ -1833,16 +2819,16 @@ class AutonomyService:
             }
         installed = material.get("status") == "INSTALLED"
         task_contract_valid = False
-        acl_contract_valid = False
+        acl_status = PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
         if installed:
             task_contract_valid = self._task_verifier(
                 str(material["watchdog_repeat_start_boundary"])
             )
-            acl_contract_valid = self._private_acl_verifier()
+            acl_status = self._private_acl_status()
         else:
             task_contract_valid = self._task_absence_verifier()
-            acl_contract_valid = True
-        if not task_contract_valid or not acl_contract_valid:
+            acl_status = PrivateAclVerification(True, "PRIVATE_ACL_NOT_APPLICABLE")
+        if not task_contract_valid or not acl_status.valid:
             return {
                 "status": (
                     "INSTALLATION_NOT_REPROVED"
@@ -1852,7 +2838,12 @@ class AutonomyService:
                 "receipt_valid": True,
                 "task_count": 0,
                 "task_contract_valid": task_contract_valid,
-                "private_acl_contract_valid": acl_contract_valid,
+                "private_acl_contract_valid": acl_status.valid,
+                "private_acl_reason_code": acl_status.reason_code,
+                "private_acl_enumerated_entry_count": (
+                    acl_status.enumerated_entry_count
+                ),
+                "private_acl_target_count": acl_status.acl_target_count,
             }
         return {
             "status": "INSTALLED" if installed else "NOT_INSTALLED",
@@ -1860,7 +2851,10 @@ class AutonomyService:
             "task_count": len(REQUIRED_TASK_NAMES) if installed else 0,
             "receipt_sha256": str(document["receipt_sha256"]),
             "task_contract_valid": task_contract_valid,
-            "private_acl_contract_valid": acl_contract_valid,
+            "private_acl_contract_valid": acl_status.valid,
+            "private_acl_reason_code": acl_status.reason_code,
+            "private_acl_enumerated_entry_count": acl_status.enumerated_entry_count,
+            "private_acl_target_count": acl_status.acl_target_count,
             "principal_current_user": installed,
             "tasks_enabled": installed,
         }
@@ -2081,8 +3075,19 @@ class AutonomyService:
         )
 
     def status(self) -> dict[str, object]:
+        return self._status()
+
+    def _status(
+        self,
+        *,
+        verified_task_status: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         controller_status = self.controller.status()
-        task_status = self._task_receipt_status()
+        task_status = (
+            dict(verified_task_status)
+            if verified_task_status is not None
+            else self._task_receipt_status()
+        )
         heartbeat = self._heartbeat_status()
         executor_worker = self._scheduler_executor_worker_status()
         control_plane_active = task_status["status"] == "INSTALLED" and (
@@ -2101,9 +3106,6 @@ class AutonomyService:
                     AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
                     AutonomyState.ADAPTIVE_CANARY_ACTIVE,
                     AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
-                    AutonomyState.NO_NEW_ENTRIES,
-                    AutonomyState.RECONCILE,
-                    AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
                 }
             ),
         )
@@ -2316,9 +3318,11 @@ class AutonomyService:
             raise AutonomyServiceError(
                 "the exact Windows task set could not be independently re-verified"
             )
-        if not self._private_acl_verifier():
+        acl_status = self._private_acl_status()
+        if not acl_status.valid:
             raise AutonomyServiceError(
-                "the exact private Windows ACL contract could not be independently re-verified"
+                "the exact private Windows ACL contract could not be independently "
+                f"re-verified ({acl_status.reason_code})"
             )
         installed_at = _parse_utc(
             str(manifest.get("installed_at_utc")), "installed_at_utc"
@@ -2423,13 +3427,21 @@ class AutonomyService:
             "orders_submitted": 0,
         }
 
-    def _bootstrap_transition_if_ready(self) -> bool:
+    def _bootstrap_transition_if_ready(
+        self,
+        *,
+        verified_task_status: Mapping[str, object] | None = None,
+    ) -> bool:
         status = self.controller.status()
         if status.state is not AutonomyState.BOOTSTRAP_REQUIRED:
             return False
         if not status.bootstrap_complete:
             return False
-        tasks = self._task_receipt_status()
+        tasks = (
+            dict(verified_task_status)
+            if verified_task_status is not None
+            else self._task_receipt_status()
+        )
         if tasks.get("status") != "INSTALLED" or tasks.get("receipt_valid") is not True:
             return False
         self.controller.transition(
@@ -2446,7 +3458,7 @@ class AutonomyService:
         )
         return True
 
-    def _require_current_windows_runtime_contract(self) -> None:
+    def _require_current_windows_runtime_contract(self) -> dict[str, object]:
         """Re-prove the installed task and private ACL boundary before work.
 
         The content-addressed receipt is historical evidence, not a perpetual
@@ -2462,18 +3474,31 @@ class AutonomyService:
             and tasks.get("task_contract_valid") is True
             and tasks.get("private_acl_contract_valid") is True
         ):
-            return
+            return tasks
 
         current = self.controller.status()
-        if current.state not in {
+        already_fail_closed = current.state in {
             AutonomyState.BOOTSTRAP_REQUIRED,
             AutonomyState.NO_NEW_ENTRIES,
             AutonomyState.RECONCILE,
             AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
             AutonomyState.SAFE_DISABLED_STATE,
-        }:
+        }
+        acl_reason = str(tasks.get("private_acl_reason_code", ""))
+        acl_mismatch = acl_reason == "PRIVATE_ACL_CONTRACT_MISMATCH"
+        acl_unverified = bool(acl_reason) and not acl_mismatch
+        task_mismatch = tasks.get("task_contract_valid") is not True
+        if not already_fail_closed and (task_mismatch or acl_mismatch or acl_unverified):
             self.controller.trip_safety(
-                reason_code="WINDOWS_RUNTIME_CONTRACT_FAILED",
+                reason_code=(
+                    "WINDOWS_RUNTIME_PRIVATE_ACL_MISMATCH"
+                    if acl_mismatch and not task_mismatch
+                    else (
+                        "WINDOWS_RUNTIME_PRIVATE_ACL_UNVERIFIED"
+                        if acl_unverified and not task_mismatch
+                        else "WINDOWS_RUNTIME_CONTRACT_FAILED"
+                    )
+                ),
                 facts={
                     "safety_failure_detected": True,
                     "windows_task_contract_valid": (
@@ -2485,7 +3510,8 @@ class AutonomyService:
                 },
             )
         raise AutonomyServiceError(
-            "the current Windows task and private ACL contract did not verify"
+            "the current Windows task and private ACL contract did not verify "
+            f"({acl_reason or 'WINDOWS_RUNTIME_CONTRACT_FAILED'})"
         )
 
     def _integrity_ok(self) -> bool:
@@ -2530,6 +3556,7 @@ class AutonomyService:
             raise AutonomyServiceError(
                 "external transition evidence is disabled; trusted workflows produce receipts"
             )
+        verified_task_status: dict[str, object] | None = None
         if phase in {"session", "watchdog"}:
             worker = self._scheduler_executor_worker_status()
             worker_state = self.controller.status().state
@@ -2539,13 +3566,10 @@ class AutonomyService:
                 AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
                 AutonomyState.ADAPTIVE_CANARY_ACTIVE,
                 AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
-                AutonomyState.NO_NEW_ENTRIES,
-                AutonomyState.RECONCILE,
-                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
             }:
                 if not self._integrity_ok():
                     raise AutonomyServiceError("durable state integrity check failed")
-                self._require_current_windows_runtime_contract()
+                verified_task_status = self._require_current_windows_runtime_contract()
                 job_id = str(worker.get("job_id", ""))
                 healthy = {
                     "status": "SESSION_WORKER_HEALTHY",
@@ -2571,7 +3595,44 @@ class AutonomyService:
                     "broker_clients_created": 0,
                     "orders_submitted": 0,
                 }
-                self.status()
+                self._status(verified_task_status=verified_task_status)
+                return payload
+            if worker.get("active") is True and worker_state in {
+                AutonomyState.NO_NEW_ENTRIES,
+                AutonomyState.RECONCILE,
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                AutonomyState.SAFE_DISABLED_STATE,
+            }:
+                if not self._integrity_ok():
+                    raise AutonomyServiceError("durable state integrity check failed")
+                verified_task_status = self._require_current_windows_runtime_contract()
+                job_id = str(worker.get("job_id", ""))
+                pending = {
+                    "status": "SESSION_RECOVERY_PENDING",
+                    "reason_code": "SESSION_WORKER_EXIT_REQUIRED_FOR_RECOVERY",
+                    "state": worker_state.value,
+                    "state_integrity_verified": True,
+                    "credentials_read": False,
+                    "broker_clients_created": 0,
+                    "orders_submitted": 0,
+                    "execution_lease_active": True,
+                    "recovery_required": True,
+                    "durable_lifecycle_proven": False,
+                }
+                self._write_heartbeat(phase=phase, job_id=job_id, result=pending)
+                payload = {
+                    "schema_version": 1,
+                    "phase": phase,
+                    "job_id": job_id,
+                    "job_status": "running",
+                    "reused": True,
+                    "result": pending,
+                    "paper_host": PAPER_HOST,
+                    "live_money_authority": LIVE_MONEY_AUTHORITY,
+                    "broker_clients_created": 0,
+                    "orders_submitted": 0,
+                }
+                self._status(verified_task_status=verified_task_status)
                 return payload
         initial = self.controller.status()
         invocation_key = f"r{initial.revision}_{initial.state.value.lower()}"
@@ -2597,12 +3658,15 @@ class AutonomyService:
         scheduled = scheduled_for_utc or self._stable_slot(phase)
 
         def handler(job_id: str) -> Mapping[str, object]:
+            nonlocal verified_task_status
             if not self._integrity_ok():
                 raise AutonomyServiceError("durable state integrity check failed")
-            self._require_current_windows_runtime_contract()
+            verified_task_status = self._require_current_windows_runtime_contract()
             bootstrap_advanced = False
             if phase in {"premarket", "session", "watchdog"}:
-                bootstrap_advanced = self._bootstrap_transition_if_ready()
+                bootstrap_advanced = self._bootstrap_transition_if_ready(
+                    verified_task_status=verified_task_status
+                )
             run_method = getattr(self.phase_runner, "run_phase", None)
             if not callable(run_method):
                 raise AutonomyServiceError("trusted phase runner is unavailable")
@@ -2762,7 +3826,7 @@ class AutonomyService:
         }
         # Refresh and atomically publish the sanitized dashboard artifact after
         # the scheduler commit, never while a job transaction is in progress.
-        self.status()
+        self._status(verified_task_status=verified_task_status)
         return payload
 
     def _stable_slot(self, phase: str) -> datetime:

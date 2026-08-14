@@ -337,6 +337,7 @@ class AutonomyControllerTests(unittest.TestCase):
             facts={"safety_failure_detected": True, "data_fresh": False},
         )
         self.assertEqual(AutonomyState.NO_NEW_ENTRIES, status.state)
+        self.assertTrue(status.bootstrap_complete)
         self.assertEqual("DISABLED", status.paper_order_authority)
         status = self.controller.transition(
             AutonomyState.RECONCILE,

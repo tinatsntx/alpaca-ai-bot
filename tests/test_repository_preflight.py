@@ -8,6 +8,8 @@ import unittest
 
 from tools.repository_preflight import (
     FORBIDDEN_WORKFLOW_COMMANDS,
+    REQUIRED_TRACKED_RELEASE_PATHS,
+    RUNTIME_R21_ARTIFACT_PATH,
     is_private_path,
     scan_repository,
     scan_staged_index,
@@ -24,6 +26,113 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_required_tracking_fails_closed_without_git_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            report = scan_repository(Path(temporary))
+        self.assertEqual("FAILED", report["status"])
+        self.assertEqual(
+            [
+                {
+                    "line": None,
+                    "path": ".",
+                    "rule_id": "REQUIRED_TRACKED_SET_UNAVAILABLE",
+                }
+            ],
+            report["findings"],
+        )
+
+    def test_required_release_paths_must_exist_and_be_tracked(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _git(root, "init", "--quiet")
+            missing_report = scan_repository(root)
+            missing = {
+                (item["rule_id"], item["path"])
+                for item in missing_report["findings"]
+            }
+            self.assertEqual(
+                {
+                    ("REQUIRED_RELEASE_PATH_MISSING", path)
+                    for path in REQUIRED_TRACKED_RELEASE_PATHS
+                },
+                missing,
+            )
+
+            for relative_path in REQUIRED_TRACKED_RELEASE_PATHS:
+                required_path = root / relative_path
+                required_path.parent.mkdir(parents=True, exist_ok=True)
+                required_path.write_text(
+                    "# synthetic external pins\n"
+                    if relative_path.endswith(".py")
+                    else "{}\n",
+                    encoding="utf-8",
+                )
+            (root / ".gitignore").write_text("artifacts/**\n", encoding="utf-8")
+            ignored_artifact = RUNTIME_R21_ARTIFACT_PATH
+            _git(root, "add", "--", ".gitignore", "alpaca_bot/dynamic_capture_r7_pins.py")
+            for relative_path in REQUIRED_TRACKED_RELEASE_PATHS:
+                if relative_path != ignored_artifact:
+                    _git(root, "add", "--force", "--", relative_path)
+            untracked_report = scan_repository(root)
+            untracked = {
+                (item["rule_id"], item["path"])
+                for item in untracked_report["findings"]
+                if item["rule_id"].startswith("REQUIRED_RELEASE_PATH_")
+            }
+            self.assertEqual(
+                {("REQUIRED_RELEASE_PATH_UNTRACKED", ignored_artifact)},
+                untracked,
+            )
+
+            _git(root, "add", "--force", "--", ignored_artifact)
+            self.assertEqual("PASSED", scan_repository(root)["status"])
+            self.assertEqual("PASSED", scan_staged_index(root)["status"])
+
+            duplicate = root / RUNTIME_R21_ARTIFACT_PATH.replace(
+                ".json", "_copy.json"
+            )
+            duplicate.write_text("{}\n", encoding="utf-8")
+            duplicate_ignored = scan_repository(root)
+            self.assertEqual("FAILED", duplicate_ignored["status"])
+            self.assertIn(
+                {
+                    "line": None,
+                    "path": duplicate.relative_to(root).as_posix(),
+                    "rule_id": "REQUIRED_RELEASE_ARTIFACT_DUPLICATE",
+                },
+                duplicate_ignored["findings"],
+            )
+
+            _git(root, "add", "--force", "--", duplicate.relative_to(root).as_posix())
+            duplicate_worktree = scan_repository(root)
+            duplicate_staged = scan_staged_index(root)
+            self.assertEqual("FAILED", duplicate_worktree["status"])
+            self.assertEqual("FAILED", duplicate_staged["status"])
+            self.assertIn(
+                {
+                    "line": None,
+                    "path": duplicate.relative_to(root).as_posix(),
+                    "rule_id": "PRIVATE_PATH_IS_TRACKED",
+                },
+                duplicate_worktree["findings"],
+            )
+            self.assertIn(
+                {
+                    "line": None,
+                    "path": duplicate.relative_to(root).as_posix(),
+                    "rule_id": "REQUIRED_RELEASE_ARTIFACT_DUPLICATE",
+                },
+                duplicate_worktree["findings"],
+            )
+            self.assertIn(
+                {
+                    "line": None,
+                    "path": duplicate.relative_to(root).as_posix(),
+                    "rule_id": "PRIVATE_PATH_IS_STAGED",
+                },
+                duplicate_staged["findings"],
+            )
+
     def test_private_operational_paths_are_never_candidates(self) -> None:
         for path in (
             ".env",
@@ -63,6 +172,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/audits/dynamic_universe_gap_scanner_audit.json",
             "artifacts/audits/dynamic_universe_gap_scanner_audit.md",
             "artifacts/audits/paper-lifecycles/pval_20260723T142728Z_60efb81ca65e.json",
+            "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json",
             "artifacts/baselines/paper_execution_validated_20260723.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723_r2.json",
@@ -84,6 +194,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r19.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r20.json",
+            "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json",
             "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
             "artifacts/coverage_baseline.json",
             "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json",
@@ -94,6 +205,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3.json",
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2.json",
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c.json",
+            "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260814_r7-2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
             "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
@@ -129,7 +241,22 @@ class RepositoryPreflightTests(unittest.TestCase):
         )
         self.assertTrue(
             is_private_path(
+                "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1_copy.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path(
+                "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21_copy.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path(
                 "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c-copy.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path(
+                "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260814_r7-2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3-copy.json"
             )
         )
         self.assertTrue(
@@ -149,7 +276,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             private_line = "OPENAI_API" + "_KEY=sk-private-value"
             (root / ".env").write_text(private_line, encoding="utf-8")
             (root / "source.py").write_text("value = 1\n", encoding="utf-8")
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         self.assertEqual("PASSED", report["status"])
         self.assertEqual([".env"], report["private_paths_present_but_excluded"])
         self.assertNotIn("private-value", json.dumps(report))
@@ -161,7 +288,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             (root / "bad.txt").write_text(
                 token_prefix + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8"
             )
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         self.assertEqual("FAILED", report["status"])
         finding = report["findings"][0]
         self.assertEqual("OPENAI_SECRET_PREFIX", finding["rule_id"])
@@ -182,7 +309,7 @@ class RepositoryPreflightTests(unittest.TestCase):
                 "key: ${{ secrets.ALPACA_API_KEY }}\n" + command_lines + "\n",
                 encoding="utf-8",
             )
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         rules = {item["rule_id"] for item in report["findings"]}
         self.assertIn("GITHUB_ACTION_SECRET_REFERENCE", rules)
         self.assertIn("GITHUB_ACTION_TRADING_COMMAND", rules)
@@ -202,7 +329,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             (root / "test_source.py").write_text(
                 'value = "ALPACA_SECRET_KEY=rotated-test-secret"\n', encoding="utf-8"
             )
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         self.assertEqual("PASSED", report["status"])
 
     def test_placeholder_matching_does_not_accept_secret_substrings(self) -> None:
@@ -211,7 +338,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             (root / "config.yml").write_text(
                 "password: contest-secret-value\n", encoding="utf-8"
             )
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         rules = {item["rule_id"] for item in report["findings"]}
         self.assertIn("NON_PLACEHOLDER_SECRET_ASSIGNMENT", rules)
 
@@ -233,7 +360,7 @@ class RepositoryPreflightTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         rules = {item["rule_id"] for item in report["findings"]}
         self.assertIn("NON_PLACEHOLDER_SECRET_ASSIGNMENT", rules)
         self.assertIn("CONNECTION_STRING_CREDENTIALS", rules)
@@ -247,7 +374,7 @@ class RepositoryPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "payload.txt").write_text(opaque_value + "\n", encoding="utf-8")
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         rules = {item["rule_id"] for item in report["findings"]}
         self.assertIn("HIGH_ENTROPY_TOKEN", rules)
 
@@ -255,7 +382,7 @@ class RepositoryPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "opaque.bin").write_bytes(b"\xff\xfe\x00\x81")
-            report = scan_repository(root)
+            report = scan_repository(root, enforce_required_tracking=False)
         self.assertEqual("FAILED", report["status"])
         self.assertEqual(
             "UNSUPPORTED_CANDIDATE_BINARY", report["findings"][0]["rule_id"]

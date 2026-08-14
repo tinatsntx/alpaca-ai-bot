@@ -1116,7 +1116,19 @@ class ProductionSessionMarketDataCoordinator:
                 symbol,
                 deadline_at_utc=deadline_at_utc,
             )
-            quote.require_fresh(self._now(), self.max_quote_age)
+            # The fixed REST adapter admits at most the configured bounded
+            # provider-ahead skew and preserves it by moving ``available_at``
+            # forward to the provider event time.  Rechecking that quote
+            # against only the local host clock would undo that causal
+            # normalization and reject the same accepted response as "not yet
+            # available".  The completed GET plus the quote's already-verified
+            # availability is the causal post-fetch boundary; neither the raw
+            # provider timestamp nor the freshness limit is changed here.
+            post_fetch_at = require_utc(self._now(), "quote post-fetch clock")
+            quote.require_fresh(
+                max(post_fetch_at, quote.available_at),
+                self.max_quote_age,
+            )
         except Exception as exc:
             with self._lock:
                 self._last_error_code = _error_code("REST_QUOTE", exc)

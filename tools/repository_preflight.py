@@ -65,6 +65,31 @@ PRIVATE_SUFFIXES = {
     ".sqlite3",
 }
 MAX_CANDIDATE_BYTES = 2_000_000
+DYNAMIC_CAPTURE_R7_ARTIFACT_PATH = (
+    "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
+    "20260814_r7-2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3.json"
+)
+PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH = (
+    "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
+)
+RUNTIME_R21_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json"
+)
+REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
+    {
+        "alpaca_bot/dynamic_capture_r7_pins.py",
+        DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
+        RUNTIME_R21_ARTIFACT_PATH,
+    }
+)
+REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
+    {
+        DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
+        RUNTIME_R21_ARTIFACT_PATH,
+    }
+)
 REVIEWED_ARTIFACT_PATHS = frozenset(
     {
         "artifacts/audits/historical_paper_execution_baseline.json",
@@ -83,6 +108,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/paper_execution_validated_20260721.json",
         "artifacts/baselines/paper_execution_validated_20260721_manifest_errata.json",
         "artifacts/baselines/paper_execution_validated_20260721_source_archive.json",
+        PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
         "artifacts/baselines/production_paper_runtime_v9_manifest.json",
         "artifacts/baselines/paper_execution_validated_20260723.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260723.json",
@@ -105,6 +131,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r18.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r19.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r20.json",
+        RUNTIME_R21_ARTIFACT_PATH,
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",
@@ -121,6 +148,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3.json",
         "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2.json",
         "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c.json",
+        DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
         "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
         "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
         "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
@@ -356,9 +384,9 @@ def candidate_paths(root: Path) -> tuple[Path, ...]:
     )
 
 
-def _tracked_paths(root: Path) -> tuple[str, ...]:
+def _tracked_paths(root: Path) -> tuple[str, ...] | None:
     if not (root / ".git").exists():
-        return ()
+        return None
     completed = subprocess.run(
         ["git", "ls-files", "-z"],
         cwd=root,
@@ -366,12 +394,53 @@ def _tracked_paths(root: Path) -> tuple[str, ...]:
         capture_output=True,
     )
     if completed.returncode != 0:
-        return ()
+        return None
     return tuple(
         item.decode("utf-8", "strict").replace("\\", "/")
         for item in completed.stdout.split(b"\0")
         if item
     )
+
+
+def _required_tracking_findings(
+    root: Path,
+    *,
+    require_worktree_file: bool,
+) -> list[Finding]:
+    tracked_paths = _tracked_paths(root)
+    if tracked_paths is None:
+        return [Finding("REQUIRED_TRACKED_SET_UNAVAILABLE", ".")]
+    tracked = set(tracked_paths)
+    findings: list[Finding] = []
+    for relative_path in sorted(REQUIRED_TRACKED_RELEASE_PATHS):
+        if require_worktree_file and not (root / relative_path).is_file():
+            findings.append(Finding("REQUIRED_RELEASE_PATH_MISSING", relative_path))
+        elif relative_path not in tracked:
+            findings.append(Finding("REQUIRED_RELEASE_PATH_UNTRACKED", relative_path))
+    return findings
+
+
+def _required_artifact_duplicate_findings(root: Path) -> list[Finding]:
+    """Reject unreviewed same-stem copies of required authority artifacts."""
+
+    findings: list[Finding] = []
+    for relative_path in sorted(REQUIRED_RELEASE_ARTIFACT_PATHS):
+        expected = root / relative_path
+        try:
+            candidates = expected.parent.glob(f"{expected.stem}*")
+        except OSError:
+            findings.append(Finding("REQUIRED_RELEASE_ARTIFACT_DIRECTORY_UNREADABLE", relative_path))
+            continue
+        for candidate in candidates:
+            if candidate == expected or not (candidate.is_file() or candidate.is_symlink()):
+                continue
+            findings.append(
+                Finding(
+                    "REQUIRED_RELEASE_ARTIFACT_DUPLICATE",
+                    _relative(candidate, root),
+                )
+            )
+    return findings
 
 
 def _is_sensitive_assignment_name(name: str) -> bool:
@@ -495,7 +564,11 @@ def _scan_text(path: Path, relative_path: str) -> list[Finding]:
     return _scan_bytes(data, relative_path)
 
 
-def scan_repository(root: Path) -> dict[str, object]:
+def scan_repository(
+    root: Path,
+    *,
+    enforce_required_tracking: bool = True,
+) -> dict[str, object]:
     resolved = root.resolve(strict=True)
     findings: list[Finding] = []
     private_present: list[str] = []
@@ -514,9 +587,14 @@ def scan_repository(root: Path) -> dict[str, object]:
         scanned += 1
         findings.extend(_scan_text(path, relative_path))
 
-    for tracked in _tracked_paths(resolved):
+    for tracked in _tracked_paths(resolved) or ():
         if is_private_path(tracked):
             findings.append(Finding("PRIVATE_PATH_IS_TRACKED", tracked))
+    if enforce_required_tracking:
+        findings.extend(
+            _required_tracking_findings(resolved, require_worktree_file=True)
+        )
+        findings.extend(_required_artifact_duplicate_findings(resolved))
 
     unique = sorted(
         set(findings),
@@ -618,6 +696,9 @@ def scan_staged_index(root: Path) -> dict[str, object]:
 
     resolved = root.resolve(strict=True)
     paths, findings = _staged_paths(resolved)
+    findings.extend(
+        _required_tracking_findings(resolved, require_worktree_file=False)
+    )
     scanned = 0
     for relative_path in paths:
         parts = relative_path.split("/")

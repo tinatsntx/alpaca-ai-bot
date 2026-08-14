@@ -91,6 +91,36 @@ _SESSION_DISPLAY_REASONS = frozenset(
         "NO_QUALIFYING_BREAKOUT_BEFORE_CUTOFF",
     }
 )
+_DANGEROUS_AUTONOMY_STATE_PARTS = (
+    "SAFE_DISABLED",
+    "TAMPERED",
+    "MISMATCH",
+    "FROZEN",
+    "NO_NEW_ENTRIES",
+    "RECONCILE",
+    "OWNER_SCOPED_CANCEL_OR_EXIT",
+)
+
+
+def _controller_reason(value: object) -> str:
+    """Return an allowlisted controller reason code, never diagnostic text."""
+
+    if not isinstance(value, str):
+        return _UNKNOWN
+    reason = value.strip()
+    if (
+        not reason
+        or len(reason) > 160
+        or reason != reason.upper()
+        or not all(character.isascii() and (character.isupper() or character.isdigit() or character == "_") for character in reason)
+    ):
+        return _UNKNOWN
+    return reason
+
+
+def _is_dangerous_autonomy_state(value: object) -> bool:
+    state = _status(value, _UNKNOWN)
+    return any(part in state for part in _DANGEROUS_AUTONOMY_STATE_PARTS)
 
 
 def load_session_resilience_status(state_root: Path) -> Mapping[str, object]:
@@ -762,9 +792,14 @@ def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
     full = _mapping(source.get("full_autonomy"))
     work = _mapping(source.get("phase_work"))
     receipt = _mapping(work.get("latest_receipt"))
+    state = _status(source.get("state"), "BOOTSTRAP_REQUIRED")
     return {
         "status": _status(source.get("status"), _NOT_RUN),
-        "state": _status(source.get("state"), "BOOTSTRAP_REQUIRED"),
+        "state": state,
+        # The phase receipt describes work; the controller records the current
+        # safety transition. Keep them distinct so a safety stop cannot appear
+        # to be caused by an older phase receipt.
+        "controller_reason": _controller_reason(source.get("last_reason_code")),
         "strategy_specification": _first(
             source.get("strategy_specification"), default="FROZEN_V1"
         ),
@@ -1969,7 +2004,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
   <div class='third'>{_kv('Strategy specification', autonomy.get('strategy_specification'))}{_kv('Durable state', autonomy.get('state'))}{_kv('Paper execution path', autonomy.get('paper_execution_path'))}{_kv('Deterministic canary', autonomy.get('deterministic_canary'))}</div>
   <div class='third'>{_kv('Adaptive shadow', autonomy.get('adaptive_shadow'))}{_kv('Adaptive champion', autonomy.get('adaptive_champion'))}{_kv('Scheduler', autonomy.get('autonomous_scheduler'))}{_kv('Control plane', autonomy.get('control_plane'))}</div>
   <div class='third'>{_kv('Paper order authority', autonomy.get('paper_order_authority'))}{_kv('Live-money authority', autonomy.get('live_money_authority'))}{_kv('Edge claim', autonomy.get('edge_claim'))}{_kv('Full autonomy proof', autonomy.get('full_autonomy'))}</div></div>
-  {_kv('Current session', autonomy.get('session_display'))}{_kv('Symbols remaining', autonomy.get('session_symbols_remaining'))}{_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
+  {_kv('Current session', autonomy.get('session_display'))}{_kv('Symbols remaining', autonomy.get('session_symbols_remaining'))}{_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Controller safety reason' if _is_dangerous_autonomy_state(autonomy.get('state')) else 'Controller reason', autonomy.get('controller_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
   <section class='card'><h2>Advancement evidence</h2>
   {_kv('Ladder evaluation', ladder_evaluation.get('status'))}{_kv('Decision', ladder_evaluation.get('decision'))}{_kv('Receipt age (seconds)', ladder_evaluation.get('age_seconds'))}{_kv('Receipt hash prefix', ladder_evaluation.get('receipt_hash_prefix'))}
   {_kv('Clock-skew status', clock_skew.get('status'))}{_kv('Last observation age (seconds)', clock_skew.get('last_observation_age_seconds'))}{_kv('Last-ten breach count', clock_skew.get('breach_count'))}

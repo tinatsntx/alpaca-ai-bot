@@ -20,6 +20,7 @@ class TimestampFailureStage(str, Enum):
     BAR_AVAILABILITY = "BAR_AVAILABILITY"
     DECISION_CLOCK = "DECISION_CLOCK"
     STRATEGY_EVALUATION = "STRATEGY_EVALUATION"
+    QUOTE_ADMISSION = "QUOTE_ADMISSION"
 
 
 class TimestampRelation(str, Enum):
@@ -28,6 +29,9 @@ class TimestampRelation(str, Enum):
     CLOCK_REGRESSED_DURING_READ = "CLOCK_REGRESSED_DURING_READ"
     EVALUATION_CLOCK_REJECTED_CLOSED_BAR = "EVALUATION_CLOCK_REJECTED_CLOSED_BAR"
     REQUEST_CLOCK_INVALID = "REQUEST_CLOCK_INVALID"
+    QUOTE_AVAILABILITY_EXCEEDS_SKEW_BOUND = (
+        "QUOTE_AVAILABILITY_EXCEEDS_SKEW_BOUND"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,7 @@ class SanitizedTimestampFailure(TimestampIntegrityError):
     observed_at_utc: datetime | None
     latest_bar_end_at_utc: datetime | None = None
     latest_bar_available_at_utc: datetime | None = None
+    latest_quote_available_at_utc: datetime | None = None
     exception_class: str = "TimestampIntegrityError"
     exception_message_recorded: bool = False
     raw_provider_payload_recorded: bool = False
@@ -70,6 +75,15 @@ class SanitizedTimestampFailure(TimestampIntegrityError):
                     self.latest_bar_available_at_utc, "latest_bar_available_at_utc"
                 ),
             )
+        if self.latest_quote_available_at_utc is not None:
+            object.__setattr__(
+                self,
+                "latest_quote_available_at_utc",
+                require_utc(
+                    self.latest_quote_available_at_utc,
+                    "latest_quote_available_at_utc",
+                ),
+            )
         if (
             self.exception_message_recorded is not False
             or self.raw_provider_payload_recorded is not False
@@ -88,6 +102,7 @@ class SanitizedTimestampFailure(TimestampIntegrityError):
             "observed_at_utc": self.observed_at_utc,
             "latest_bar_end_at_utc": self.latest_bar_end_at_utc,
             "latest_bar_available_at_utc": self.latest_bar_available_at_utc,
+            "latest_quote_available_at_utc": self.latest_quote_available_at_utc,
             "exception_class": self.exception_class,
             "exception_message_recorded": False,
             "raw_provider_payload_recorded": False,

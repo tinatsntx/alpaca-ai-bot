@@ -85,6 +85,11 @@ class AutonomyError(RuntimeError):
     """The durable autonomy policy rejected an unsafe or invalid operation."""
 
 
+_EXECUTION_FENCE_MAX_EVENTS = 8192
+_EXECUTION_FENCE_MAX_EVENT_BYTES = 16 * 1024
+_EXECUTION_FENCE_MAX_EVENT_BYTES_TOTAL = 8 * 1024 * 1024
+
+
 class AutonomyState(str, Enum):
     BOOTSTRAP_REQUIRED = "BOOTSTRAP_REQUIRED"
     READ_ONLY_PREFLIGHT = "READ_ONLY_PREFLIGHT"
@@ -457,6 +462,17 @@ class AutonomyController:
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
+    def _connect_execution_fence(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            self.database,
+            timeout=0.25,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=250")
+        connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         connection = self._connect()
@@ -632,10 +648,30 @@ class AutonomyController:
     def _append_event(
         self, connection: sqlite3.Connection, event: Mapping[str, object]
     ) -> str:
-        prior = connection.execute(
-            "SELECT event_hash FROM autonomy_events_v1 ORDER BY sequence DESC LIMIT 1"
+        prior_metadata = connection.execute(
+            "SELECT typeof(event_hash) AS hash_type,"
+            "LENGTH(CAST(event_hash AS BLOB)) AS hash_bytes "
+            "FROM autonomy_events_v1 ORDER BY sequence DESC LIMIT 1"
         ).fetchone()
-        prior_hash = "0" * 64 if prior is None else str(prior["event_hash"])
+        if prior_metadata is None:
+            prior_hash = "0" * 64
+        else:
+            if (
+                str(prior_metadata["hash_type"]) != "text"
+                or prior_metadata["hash_bytes"] != 64
+            ):
+                raise AutonomyError("autonomy event-chain head is invalid")
+            prior = connection.execute(
+                "SELECT event_hash FROM autonomy_events_v1 "
+                "ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            if (
+                prior is None
+                or not isinstance(prior["event_hash"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", prior["event_hash"]) is None
+            ):
+                raise AutonomyError("autonomy event-chain head is invalid")
+            prior_hash = prior["event_hash"]
         material = {"prior_hash": prior_hash, **dict(event)}
         encoded = _canonical(material)
         event_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -733,17 +769,49 @@ class AutonomyController:
         return BootstrapReceipt(receipt_id, acknowledged_at, POLICY_HASH)
 
     def _bootstrap_valid(self, connection: sqlite3.Connection) -> bool:
-        row = connection.execute(
-            "SELECT receipt_json,receipt_sha256 FROM autonomy_bootstrap_v1 WHERE singleton=1"
+        metadata = connection.execute(
+            "SELECT typeof(receipt_id) AS id_type,"
+            "typeof(receipt_json) AS json_type,"
+            "typeof(receipt_sha256) AS hash_type,"
+            "LENGTH(CAST(receipt_id AS BLOB)) AS id_bytes,"
+            "LENGTH(CAST(receipt_json AS BLOB)) AS receipt_bytes,"
+            "LENGTH(CAST(receipt_sha256 AS BLOB)) AS hash_bytes "
+            "FROM autonomy_bootstrap_v1 WHERE singleton=1"
         ).fetchone()
-        if row is None:
+        if metadata is None or (
+            str(metadata["id_type"]) != "text"
+            or str(metadata["json_type"]) != "text"
+            or str(metadata["hash_type"]) != "text"
+            or not all(
+                isinstance(metadata[name], int)
+                for name in ("id_bytes", "receipt_bytes", "hash_bytes")
+            )
+            or metadata["id_bytes"] != 34
+            or metadata["hash_bytes"] != 64
+            or metadata["receipt_bytes"] > _EXECUTION_FENCE_MAX_EVENT_BYTES
+        ):
+            return False
+        row = connection.execute(
+            "SELECT receipt_id,receipt_json,receipt_sha256 "
+            "FROM autonomy_bootstrap_v1 WHERE singleton=1"
+        ).fetchone()
+        if row is None or any(
+            not isinstance(row[name], str)
+            for name in ("receipt_id", "receipt_json", "receipt_sha256")
+        ):
             return False
         try:
-            document = json.loads(str(row["receipt_json"]))
-        except json.JSONDecodeError as exc:
-            raise AutonomyError("bootstrap receipt is not valid JSON") from exc
+            document = json.loads(row["receipt_json"])
+        except (json.JSONDecodeError, TypeError):
+            return False
         return (
-            _sha256(document) == str(row["receipt_sha256"])
+            isinstance(document, Mapping)
+            and re.fullmatch(r"bootstrap_[0-9a-f]{24}", row["receipt_id"])
+            is not None
+            and re.fullmatch(r"[0-9a-f]{64}", row["receipt_sha256"])
+            is not None
+            and row["receipt_id"] == "bootstrap_" + row["receipt_sha256"][:24]
+            and _sha256(document) == row["receipt_sha256"]
             and document.get("policy_hash") == POLICY_HASH
             and document.get("acknowledgement") == BOOTSTRAP_ACKNOWLEDGEMENT
             and document.get("paper_host") == PAPER_HOST
@@ -832,15 +900,49 @@ class AutonomyController:
         normalized = self._validated_facts(facts)
         if normalized.get("safety_failure_detected") is not True:
             raise AutonomyError("safety_failure_detected evidence is required")
+        committed: AutonomyStatus | None = None
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            bootstrap_complete = self._bootstrap_valid(connection)
+            state_metadata = connection.execute(
+                "SELECT typeof(state) AS state_type,"
+                "typeof(revision) AS revision_type,"
+                "typeof(policy_hash) AS policy_type,"
+                "LENGTH(CAST(state AS BLOB)) AS state_bytes,"
+                "LENGTH(CAST(policy_hash AS BLOB)) AS policy_bytes "
+                "FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()
+            if state_metadata is None or (
+                str(state_metadata["state_type"]) != "text"
+                or str(state_metadata["revision_type"]) != "integer"
+                or str(state_metadata["policy_type"]) != "text"
+                or not isinstance(state_metadata["state_bytes"], int)
+                or not isinstance(state_metadata["policy_bytes"], int)
+                or state_metadata["state_bytes"] > 64
+                or state_metadata["policy_bytes"] != 64
+            ):
+                connection.execute("ROLLBACK")
+                raise AutonomyError("autonomy policy state is unavailable or mismatched")
             row = connection.execute(
                 "SELECT state,revision,policy_hash FROM autonomy_state_v1 WHERE singleton=1"
             ).fetchone()
-            if row is None or str(row["policy_hash"]) != POLICY_HASH:
+            if (
+                row is None
+                or not isinstance(row["state"], str)
+                or not isinstance(row["revision"], int)
+                or isinstance(row["revision"], bool)
+                or not isinstance(row["policy_hash"], str)
+                or row["policy_hash"] != POLICY_HASH
+            ):
                 connection.execute("ROLLBACK")
                 raise AutonomyError("autonomy policy state is unavailable or mismatched")
-            source = AutonomyState(str(row["state"]))
+            try:
+                source = AutonomyState(row["state"])
+            except ValueError:
+                connection.execute("ROLLBACK")
+                raise AutonomyError(
+                    "autonomy policy state is unavailable or mismatched"
+                ) from None
             if source in _FAILURE_SEQUENCE:
                 connection.execute("ROLLBACK")
                 raise AutonomyError("failure recovery is already in progress")
@@ -870,19 +972,506 @@ class AutonomyController:
                 },
             )
             connection.execute("COMMIT")
-        return self.status()
+            committed = AutonomyStatus(
+                state=AutonomyState.NO_NEW_ENTRIES,
+                revision=int(row["revision"]) + 1,
+                bootstrap_complete=bootstrap_complete,
+                policy_hash=POLICY_HASH,
+                last_transition_at_utc=now,
+                last_reason_code=reason_code,
+                deterministic_execution_policy=STRATEGY_ID,
+                adaptive_model_authority="SHADOW_ONLY",
+                strategy_edge_claim=STRATEGY_EDGE_CLAIM,
+                paper_order_authority="DISABLED",
+                live_money_authority=LIVE_MONEY_AUTHORITY,
+            )
+        assert committed is not None
+        return committed
 
-    def verify_event_chain(self) -> int:
+    @contextmanager
+    def execution_authority_fence(
+        self,
+        *,
+        expected_revision: int,
+    ) -> Iterator[int]:
+        """Linearize one new-entry persistence or reservation against revocation.
+
+        The controller write lock is deliberately held only around the final
+        ENTRY authority plus durable intent persistence, or around durable
+        dispatch reservation/proof issuance. A reservation committed under
+        the exact revision is the authority ordering point: a later safety
+        trip does not wait on broker I/O and recovery reconciles that one-use,
+        same-client-ID in-flight submission. Exact owner-scoped cleanup never
+        uses this fence and cannot be delayed by missing new-entry authority.
+        """
+
+        if (
+            not isinstance(expected_revision, int)
+            or isinstance(expected_revision, bool)
+            or expected_revision < 0
+        ):
+            raise AutonomyError("execution fence revision is invalid")
+        connection = self._connect_execution_fence()
+        transaction_started = False
+        try:
+            snapshot = self._bounded_execution_event_snapshot(connection)
+            connection.execute("PRAGMA busy_timeout = 250")
+            connection.execute("BEGIN IMMEDIATE")
+            transaction_started = True
+            current_data_version = int(
+                connection.execute("PRAGMA data_version").fetchone()[0]
+            )
+            head = connection.execute(
+                "SELECT sequence,event_hash,typeof(event_hash) AS hash_type "
+                "FROM autonomy_events_v1 "
+                "ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            if head is not None and (
+                str(head["hash_type"]) != "text"
+                or not isinstance(head["event_hash"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", head["event_hash"]) is None
+            ):
+                raise AutonomyError("execution fence event-chain head is invalid")
+            current_head = (
+                0 if head is None else int(head["sequence"]),
+                "" if head is None else head["event_hash"],
+            )
+            receipt = connection.execute(
+                "SELECT receipt_id,receipt_sha256,"
+                "typeof(receipt_id) AS id_type,"
+                "typeof(receipt_sha256) AS hash_type "
+                "FROM autonomy_bootstrap_v1 "
+                "WHERE singleton=1"
+            ).fetchone()
+            if receipt is not None and (
+                str(receipt["id_type"]) != "text"
+                or str(receipt["hash_type"]) != "text"
+                or not isinstance(receipt["receipt_id"], str)
+                or not isinstance(receipt["receipt_sha256"], str)
+                or re.fullmatch(r"bootstrap_[0-9a-f]{24}", receipt["receipt_id"])
+                is None
+                or re.fullmatch(r"[0-9a-f]{64}", receipt["receipt_sha256"])
+                is None
+            ):
+                raise AutonomyError("execution fence bootstrap token is invalid")
+            current_receipt = (
+                "" if receipt is None else receipt["receipt_id"],
+                "" if receipt is None else receipt["receipt_sha256"],
+            )
+            if (
+                current_data_version != snapshot[0]
+                or current_head != snapshot[1]
+                or current_receipt != snapshot[2]
+            ):
+                raise AutonomyError("execution fence event-chain snapshot changed")
+            row = connection.execute(
+                "SELECT state,revision,policy_hash,updated_at_utc,last_reason_code,"
+                "typeof(state) AS state_type,typeof(revision) AS revision_type,"
+                "typeof(policy_hash) AS policy_type,"
+                "typeof(updated_at_utc) AS updated_type,"
+                "typeof(last_reason_code) AS reason_type "
+                "FROM autonomy_state_v1 "
+                "WHERE singleton=1"
+            ).fetchone()
+            if row is None or any(
+                str(row[name]) != expected
+                for name, expected in (
+                    ("state_type", "text"),
+                    ("revision_type", "integer"),
+                    ("policy_type", "text"),
+                    ("updated_type", "text"),
+                    ("reason_type", "text"),
+                )
+            ):
+                raise AutonomyError(
+                    "execution fence policy state is unavailable or mismatched"
+                )
+            state_token = (
+                row["state"],
+                int(row["revision"]),
+                row["policy_hash"],
+                row["updated_at_utc"],
+                row["last_reason_code"],
+            )
+            if state_token != snapshot[3]:
+                raise AutonomyError("execution fence state differs from event ledger")
+            state = AutonomyState(row["state"])
+            revision = int(row["revision"])
+            if revision != expected_revision:
+                raise AutonomyError("execution fence controller revision changed")
+            if state not in {
+                AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+            }:
+                raise AutonomyError("execution fence new-entry authority is revoked")
+            yield revision
+            connection.execute("COMMIT")
+            transaction_started = False
+        except BaseException:
+            if transaction_started:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            connection.close()
+
+    def _bounded_execution_event_snapshot(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        require_bootstrap: bool = True,
+    ) -> tuple[
+        int,
+        tuple[int, str],
+        tuple[str, str],
+        tuple[str, int, str, str, str],
+    ]:
+        transaction_started = False
+        try:
+            connection.execute("BEGIN")
+            transaction_started = True
+            data_version = int(connection.execute("PRAGMA data_version").fetchone()[0])
+            metadata = connection.execute(
+                "SELECT sequence,typeof(sequence) AS sequence_type,"
+                "typeof(prior_hash) AS prior_type,"
+                "typeof(event_hash) AS hash_type,"
+                "typeof(event_json) AS json_type,"
+                "LENGTH(CAST(prior_hash AS BLOB)) AS prior_bytes,"
+                "LENGTH(CAST(event_hash AS BLOB)) AS hash_bytes,"
+                "LENGTH(CAST(event_json AS BLOB)) AS json_bytes "
+                "FROM autonomy_events_v1 ORDER BY sequence LIMIT ?",
+                (_EXECUTION_FENCE_MAX_EVENTS + 1,),
+            ).fetchall()
+            if len(metadata) > _EXECUTION_FENCE_MAX_EVENTS:
+                raise AutonomyError("execution fence event-chain bounds exceeded")
+            total_bytes = 0
+            for expected_sequence, row in enumerate(metadata, start=1):
+                lengths = (
+                    row["prior_bytes"],
+                    row["hash_bytes"],
+                    row["json_bytes"],
+                )
+                if (
+                    str(row["sequence_type"]) != "integer"
+                    or int(row["sequence"]) != expected_sequence
+                    or str(row["prior_type"]) != "text"
+                    or str(row["hash_type"]) != "text"
+                    or str(row["json_type"]) != "text"
+                    or any(not isinstance(value, int) for value in lengths)
+                    or row["prior_bytes"] != 64
+                    or row["hash_bytes"] != 64
+                    or row["json_bytes"] > _EXECUTION_FENCE_MAX_EVENT_BYTES
+                ):
+                    raise AutonomyError("execution fence event-chain bounds exceeded")
+                total_bytes += sum(lengths)
+                if total_bytes > _EXECUTION_FENCE_MAX_EVENT_BYTES_TOTAL:
+                    raise AutonomyError("execution fence event-chain bounds exceeded")
+            events = connection.execute(
+                "SELECT sequence,prior_hash,event_hash,event_json "
+                "FROM autonomy_events_v1 ORDER BY sequence LIMIT ?",
+                (_EXECUTION_FENCE_MAX_EVENTS + 1,),
+            ).fetchall()
+            if len(events) != len(metadata):
+                raise AutonomyError("execution fence event-chain snapshot changed")
+            prior = "0" * 64
+            projected_state: tuple[str, int, str, str, str] | None = None
+            projected_receipt_token: tuple[str, str] | None = None
+            for expected_sequence, row in enumerate(events, start=1):
+                if int(row["sequence"]) != expected_sequence:
+                    raise AutonomyError("execution fence event-chain sequence is invalid")
+                prior_hash = row["prior_hash"]
+                event_hash = row["event_hash"]
+                event_json = row["event_json"]
+                if (
+                    not isinstance(prior_hash, str)
+                    or not isinstance(event_hash, str)
+                    or not isinstance(event_json, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", prior_hash) is None
+                    or re.fullmatch(r"[0-9a-f]{64}", event_hash) is None
+                    or prior_hash != prior
+                ):
+                    raise AutonomyError("execution fence event-chain hash is invalid")
+                try:
+                    document = json.loads(event_json)
+                except (json.JSONDecodeError, TypeError):
+                    raise AutonomyError("execution fence event-chain JSON is invalid") from None
+                if (
+                    not isinstance(document, Mapping)
+                    or document.get("prior_hash") != prior
+                    or _sha256(document) != event_hash
+                ):
+                    raise AutonomyError(
+                        "execution fence event-chain content hash is invalid"
+                    )
+                event_type = document.get("event_type")
+                if projected_state is None:
+                    initial_policy = document.get("policy_hash")
+                    initial_at = document.get("at_utc")
+                    if (
+                        event_type != "autonomy_initialized"
+                        or document.get("state")
+                        != AutonomyState.BOOTSTRAP_REQUIRED.value
+                        or not isinstance(initial_policy, str)
+                        or re.fullmatch(r"[0-9a-f]{64}", initial_policy) is None
+                        or not isinstance(initial_at, str)
+                    ):
+                        raise AutonomyError("execution fence initial event is invalid")
+                    projected_state = (
+                        AutonomyState.BOOTSTRAP_REQUIRED.value,
+                        0,
+                        initial_policy,
+                        initial_at,
+                        "INITIALIZED_FAIL_CLOSED",
+                    )
+                elif event_type == "autonomy_policy_migrated_fail_closed":
+                    if (
+                        projected_state[0] != AutonomyState.BOOTSTRAP_REQUIRED.value
+                        or projected_state[1] != 0
+                        or document.get("state") != projected_state[0]
+                        or document.get("revision") != 0
+                        or document.get("prior_policy_hash") != projected_state[2]
+                        or document.get("policy_hash") != POLICY_HASH
+                    ):
+                        raise AutonomyError("execution fence policy migration is invalid")
+                    projected_state = (
+                        projected_state[0],
+                        projected_state[1],
+                        POLICY_HASH,
+                        projected_state[3],
+                        projected_state[4],
+                    )
+                elif event_type == "one_time_bootstrap_acknowledged":
+                    event_receipt_id = document.get("receipt_id")
+                    event_receipt_sha256 = document.get("receipt_sha256")
+                    if (
+                        projected_receipt_token is not None
+                        or document.get("policy_hash") != projected_state[2]
+                        or not isinstance(event_receipt_id, str)
+                        or not isinstance(event_receipt_sha256, str)
+                        or re.fullmatch(
+                            r"bootstrap_[0-9a-f]{24}", event_receipt_id
+                        )
+                        is None
+                        or re.fullmatch(
+                            r"[0-9a-f]{64}", event_receipt_sha256
+                        )
+                        is None
+                        or event_receipt_id
+                        != "bootstrap_" + event_receipt_sha256[:24]
+                    ):
+                        raise AutonomyError("execution fence bootstrap event is invalid")
+                    projected_receipt_token = (
+                        event_receipt_id,
+                        event_receipt_sha256,
+                    )
+                elif event_type in {"machine_gate_transition", "safety_trip"}:
+                    target = document.get("target")
+                    reason = document.get("reason_code")
+                    at_utc = document.get("at_utc")
+                    try:
+                        target_state = AutonomyState(target)
+                    except (TypeError, ValueError):
+                        raise AutonomyError("execution fence transition target is invalid") from None
+                    if (
+                        document.get("source") != projected_state[0]
+                        or document.get("policy_hash") != projected_state[2]
+                        or not isinstance(reason, str)
+                        or _REASON.fullmatch(reason) is None
+                        or not isinstance(at_utc, str)
+                    ):
+                        raise AutonomyError("execution fence transition event is invalid")
+                    projected_state = (
+                        target_state.value,
+                        projected_state[1] + 1,
+                        projected_state[2],
+                        at_utc,
+                        reason,
+                    )
+                else:
+                    raise AutonomyError("execution fence event type is invalid")
+                prior = event_hash
+            if projected_state is None or projected_state[2] != POLICY_HASH:
+                raise AutonomyError("execution fence event projection is invalid")
+            last_sequence = 0 if not events else int(events[-1]["sequence"])
+            head_hash = "" if not events else events[-1]["event_hash"]
+            receipt_metadata = connection.execute(
+                "SELECT "
+                "typeof(receipt_id) AS id_type,"
+                "typeof(receipt_json) AS json_type,"
+                "typeof(receipt_sha256) AS hash_type,"
+                "LENGTH(CAST(receipt_id AS BLOB)) AS id_bytes,"
+                "LENGTH(CAST(receipt_json AS BLOB)) AS receipt_bytes,"
+                "LENGTH(CAST(receipt_sha256 AS BLOB)) AS hash_bytes "
+                "FROM autonomy_bootstrap_v1 WHERE singleton=1"
+            ).fetchone()
+            if receipt_metadata is None:
+                if require_bootstrap:
+                    raise AutonomyError("execution fence bootstrap authority is invalid")
+                receipt_token = ("", "")
+            elif (
+                str(receipt_metadata["id_type"]) != "text"
+                or str(receipt_metadata["json_type"]) != "text"
+                or str(receipt_metadata["hash_type"]) != "text"
+                or not all(
+                    isinstance(receipt_metadata[name], int)
+                    for name in ("id_bytes", "receipt_bytes", "hash_bytes")
+                )
+                or receipt_metadata["id_bytes"] != 34
+                or receipt_metadata["hash_bytes"] != 64
+                or receipt_metadata["receipt_bytes"]
+                > _EXECUTION_FENCE_MAX_EVENT_BYTES
+            ):
+                raise AutonomyError("execution fence bootstrap authority is invalid")
+            else:
+                receipt = connection.execute(
+                    "SELECT receipt_id,receipt_json,receipt_sha256 "
+                    "FROM autonomy_bootstrap_v1 WHERE singleton=1"
+                ).fetchone()
+                if (
+                    receipt is None
+                    or not isinstance(receipt["receipt_id"], str)
+                    or not isinstance(receipt["receipt_json"], str)
+                    or not isinstance(receipt["receipt_sha256"], str)
+                or re.fullmatch(r"bootstrap_[0-9a-f]{24}", receipt["receipt_id"])
+                is None
+                or re.fullmatch(r"[0-9a-f]{64}", receipt["receipt_sha256"])
+                is None
+                ):
+                    raise AutonomyError("execution fence bootstrap authority is invalid")
+                try:
+                    receipt_document = json.loads(receipt["receipt_json"])
+                except (json.JSONDecodeError, TypeError):
+                    raise AutonomyError(
+                        "execution fence bootstrap authority is invalid"
+                    ) from None
+                if (
+                    not isinstance(receipt_document, Mapping)
+                    or _sha256(receipt_document) != receipt["receipt_sha256"]
+                    or receipt["receipt_id"]
+                    != "bootstrap_" + receipt["receipt_sha256"][:24]
+                    or receipt_document.get("policy_hash") != POLICY_HASH
+                    or receipt_document.get("acknowledgement")
+                    != BOOTSTRAP_ACKNOWLEDGEMENT
+                    or receipt_document.get("paper_host") != PAPER_HOST
+                    or receipt_document.get("live_money_authority")
+                    != LIVE_MONEY_AUTHORITY
+                    or receipt_document.get("credential_rotation_confirmed") is not True
+                    or receipt_document.get("private_credentials_present") is not True
+                    or receipt_document.get("windows_automation_enabled") is not True
+                ):
+                    raise AutonomyError("execution fence bootstrap authority is invalid")
+                receipt_token = (
+                    receipt["receipt_id"],
+                    receipt["receipt_sha256"],
+                )
+            if receipt_token != (projected_receipt_token or ("", "")):
+                raise AutonomyError(
+                    "execution fence bootstrap event differs from durable receipt"
+                )
+            state_metadata = connection.execute(
+                "SELECT typeof(state) AS state_type,"
+                "typeof(revision) AS revision_type,"
+                "typeof(policy_hash) AS policy_type,"
+                "typeof(updated_at_utc) AS updated_type,"
+                "typeof(last_reason_code) AS reason_type,"
+                "LENGTH(CAST(state AS BLOB)) AS state_bytes,"
+                "LENGTH(CAST(policy_hash AS BLOB)) AS policy_bytes,"
+                "LENGTH(CAST(updated_at_utc AS BLOB)) AS updated_bytes,"
+                "LENGTH(CAST(last_reason_code AS BLOB)) AS reason_bytes "
+                "FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()
+            if state_metadata is None or any(
+                str(state_metadata[name]) != expected
+                for name, expected in (
+                    ("state_type", "text"),
+                    ("revision_type", "integer"),
+                    ("policy_type", "text"),
+                    ("updated_type", "text"),
+                    ("reason_type", "text"),
+                )
+            ):
+                raise AutonomyError(
+                    "execution fence policy state is unavailable or mismatched"
+                )
+            state_lengths = tuple(
+                state_metadata[name]
+                for name in (
+                    "state_bytes",
+                    "policy_bytes",
+                    "updated_bytes",
+                    "reason_bytes",
+                )
+            )
+            if (
+                any(not isinstance(value, int) for value in state_lengths)
+                or state_metadata["state_bytes"] > 64
+                or state_metadata["policy_bytes"] != 64
+                or state_metadata["updated_bytes"] > 64
+                or state_metadata["reason_bytes"] > 128
+            ):
+                raise AutonomyError("execution fence policy state bounds exceeded")
+            state_row = connection.execute(
+                "SELECT state,revision,policy_hash,updated_at_utc,last_reason_code "
+                "FROM autonomy_state_v1 WHERE singleton=1"
+            ).fetchone()
+            if state_row is None:
+                raise AutonomyError(
+                    "execution fence policy state is unavailable or mismatched"
+                )
+            state_token = (
+                state_row["state"],
+                int(state_row["revision"]),
+                state_row["policy_hash"],
+                state_row["updated_at_utc"],
+                state_row["last_reason_code"],
+            )
+            try:
+                AutonomyState(state_token[0])
+                updated_at = datetime.fromisoformat(state_token[3])
+            except (TypeError, ValueError):
+                raise AutonomyError("execution fence policy state is invalid") from None
+            if (
+                updated_at.tzinfo is None
+                or re.fullmatch(r"[0-9a-f]{64}", state_token[2]) is None
+                or _REASON.fullmatch(state_token[4]) is None
+                or state_token != projected_state
+            ):
+                raise AutonomyError("execution fence state differs from event ledger")
+            connection.execute("COMMIT")
+            transaction_started = False
+            return (
+                data_version,
+                (last_sequence, head_hash),
+                receipt_token,
+                state_token,
+            )
+        except BaseException:
+            if transaction_started:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+
+    def _verify_event_chain(self, connection: sqlite3.Connection) -> int:
         prior = "0" * 64
         count = 0
-        with self._connection() as connection:
-            rows = connection.execute(
-                "SELECT prior_hash,event_hash,event_json FROM autonomy_events_v1 ORDER BY sequence"
-            ).fetchall()
+        rows = connection.execute(
+            "SELECT prior_hash,event_hash,event_json FROM autonomy_events_v1 ORDER BY sequence"
+        ).fetchall()
         for row in rows:
             if str(row["prior_hash"]) != prior:
                 raise AutonomyError("autonomy event chain prior hash is invalid")
-            document = json.loads(str(row["event_json"]))
+            try:
+                document = json.loads(str(row["event_json"]))
+            except (json.JSONDecodeError, TypeError):
+                raise AutonomyError("autonomy event chain JSON is invalid") from None
+            if not isinstance(document, Mapping):
+                raise AutonomyError("autonomy event chain document is invalid")
             if document.get("prior_hash") != prior or _sha256(document) != str(
                 row["event_hash"]
             ):
@@ -891,16 +1480,28 @@ class AutonomyController:
             count += 1
         return count
 
-    def status(self) -> AutonomyStatus:
-        self.verify_event_chain()
+    def verify_event_chain(self) -> int:
         with self._connection() as connection:
-            row = connection.execute(
-                "SELECT state,revision,policy_hash,updated_at_utc,last_reason_code FROM autonomy_state_v1 WHERE singleton=1"
-            ).fetchone()
-            if row is None or str(row["policy_hash"]) != POLICY_HASH:
-                raise AutonomyError("autonomy policy state is unavailable or mismatched")
-            state = AutonomyState(str(row["state"]))
-            bootstrap = self._bootstrap_valid(connection)
+            return self._verify_event_chain(connection)
+
+    def status(self) -> AutonomyStatus:
+        connection = self._connect_execution_fence()
+        try:
+            snapshot = self._bounded_execution_event_snapshot(
+                connection,
+                require_bootstrap=False,
+            )
+            if int(connection.execute("PRAGMA data_version").fetchone()[0]) != snapshot[0]:
+                raise AutonomyError("autonomy status snapshot changed")
+            state_token = snapshot[3]
+            state = AutonomyState(state_token[0])
+            bootstrap = bool(snapshot[2][0])
+            try:
+                updated_at = datetime.fromisoformat(state_token[3])
+            except (TypeError, ValueError):
+                raise AutonomyError("autonomy state timestamp is invalid") from None
+        finally:
+            connection.close()
         order_capable = state in {
             AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
             AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
@@ -915,11 +1516,11 @@ class AutonomyController:
             adaptive_authority = "SHADOW_ONLY"
         return AutonomyStatus(
             state=state,
-            revision=int(row["revision"]),
+            revision=state_token[1],
             bootstrap_complete=bootstrap,
             policy_hash=POLICY_HASH,
-            last_transition_at_utc=datetime.fromisoformat(str(row["updated_at_utc"])),
-            last_reason_code=str(row["last_reason_code"]),
+            last_transition_at_utc=updated_at,
+            last_reason_code=state_token[4],
             deterministic_execution_policy=STRATEGY_ID,
             adaptive_model_authority=adaptive_authority,
             strategy_edge_claim=STRATEGY_EDGE_CLAIM,

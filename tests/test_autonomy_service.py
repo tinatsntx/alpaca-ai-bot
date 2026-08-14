@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,11 @@ from alpaca_bot.autonomy import (
 )
 from alpaca_bot.autonomy_runtime import TrustedPhaseResult
 from alpaca_bot.autonomy_service import (
+    PRIVATE_ACL_MAX_ENUMERATED_ENTRIES,
+    PRIVATE_ACL_DIRECTORY_RETRY_COUNT,
     PRIVATE_ACL_PRINCIPALS,
+    PRIVATE_ACL_QUERY_TIMEOUT_SECONDS,
+    PRIVATE_ACL_SCAN_DEADLINE_SECONDS,
     REQUIRED_TASK_NAMES,
     TASK_PATH,
     TASK_SET_ID,
@@ -32,6 +37,7 @@ from alpaca_bot.autonomy_service import (
     WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
     AutonomyService,
     AutonomyServiceError,
+    PrivateAclVerification,
     _verify_dynamic_cohort_capture_runtime_integrity,
     _validate_windows_task_payload,
     _watchdog_start_boundary_is_valid,
@@ -260,6 +266,7 @@ class AutonomyServiceTests(unittest.TestCase):
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB,
         ):
             source_amendments = tuple(
                 (
@@ -364,6 +371,51 @@ class AutonomyServiceTests(unittest.TestCase):
         byte_sha256 = hashlib.sha256(raw).hexdigest()
         replacement = original.with_name(
             f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PREFIX}"
+            f"{byte_sha256}.json"
+        )
+        original.unlink()
+        replacement.write_bytes(raw)
+        return replacement
+
+    def rewrite_dynamic_capture_source_successor_r7(
+        self,
+        repository_root: Path,
+        mutate: Callable[[dict[str, object]], None],
+    ) -> Path:
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        candidates = tuple(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB
+            )
+        )
+        self.assertEqual(1, len(candidates))
+        original = candidates[0]
+        document = json.loads(original.read_text(encoding="utf-8"))
+        mutate(document)
+        material = {
+            key: value for key, value in document.items() if key != "integrity"
+        }
+        content_sha256 = hashlib.sha256(
+            json.dumps(
+                material,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        document["integrity"]["content_sha256"] = content_sha256
+        document["integrity"]["content_address"] = f"sha256:{content_sha256}"
+        raw = (
+            json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)
+            + "\n"
+        ).encode("utf-8")
+        byte_sha256 = hashlib.sha256(raw).hexdigest()
+        replacement = original.with_name(
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX}"
             f"{byte_sha256}.json"
         )
         original.unlink()
@@ -578,6 +630,11 @@ class AutonomyServiceTests(unittest.TestCase):
             WINDOWS_JSON_QUERY_TIMEOUT_SECONDS,
             run.call_args.kwargs["timeout"],
         )
+        self.assertEqual(
+            "Invoke-Expression ([Console]::In.ReadToEnd())",
+            run.call_args.args[0][-1],
+        )
+        self.assertEqual("'{}' | ConvertFrom-Json", run.call_args.kwargs["input"])
 
     def test_windows_json_query_fails_closed_on_process_or_json_failure(self) -> None:
         failures = (
@@ -625,10 +682,15 @@ class AutonomyServiceTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell parser is required")
     def test_generated_windows_verifier_scripts_parse_without_querying_tasks(self) -> None:
         scripts: list[str] = []
+
+        def capture(script: str, **_kwargs: object) -> tuple[None, str]:
+            scripts.append(script)
+            return None, "WINDOWS_QUERY_FAILED"
+
         with patch.object(
             AutonomyService,
-            "_run_windows_json_query",
-            side_effect=lambda script: scripts.append(script),
+            "_run_windows_json_query_with_status",
+            side_effect=capture,
         ):
             self.assertFalse(
                 AutonomyService._verify_windows_task_set(
@@ -638,23 +700,16 @@ class AutonomyServiceTests(unittest.TestCase):
             self.assertFalse(AutonomyService._verify_windows_task_set_absent())
             self.assertFalse(self.service._verify_private_acl_contract())
         self.assertEqual(3, len(scripts))
-        self.assertIn("$baseTargets[0]", scripts[2])
-        self.assertIn("[Collections.Generic.HashSet[string]]", scripts[2])
-        self.assertIn("[Collections.Generic.Stack[IO.DirectoryInfo]]", scripts[2])
-        self.assertIn("$directory.EnumerateFileSystemInfos()", scripts[2])
-        self.assertIn("$seenPaths.Add($child.FullName)", scripts[2])
-        self.assertIn("AccessControlSections]::Access", scripts[2])
-        self.assertIn("AccessControlSections]::Owner", scripts[2])
+        self.assertIn("private static int ScanDirectory", scripts[2])
+        self.assertIn("directory.EnumerateFileSystemInfos()", scripts[2])
+        self.assertIn("state = ScanDirectory(", scripts[2])
+        self.assertIn("AccessControlSections.Access", scripts[2])
+        self.assertIn("AccessControlSections.Owner", scripts[2])
         self.assertIn("AreAccessRulesProtected", scripts[2])
-        self.assertIn("$ownerSid", scripts[2])
-        self.assertIn("$protectedTargets", scripts[2])
-        self.assertIn("$requiresProtection", scripts[2])
-        self.assertIn("[IO.Directory]::GetAccessControl", scripts[2])
-        self.assertIn("[IO.File]::GetAccessControl", scripts[2])
-        self.assertIn(
-            "$acl.GetOwner([Security.Principal.SecurityIdentifier])",
-            scripts[2],
-        )
+        self.assertIn("protectedTargets.Contains(target.FullPath)", scripts[2])
+        self.assertIn("GetKernelObjectSecurity", scripts[2])
+        self.assertIn("ReadSecurity(handle", scripts[2])
+        self.assertIn("acl.GetOwner(", scripts[2])
         self.assertNotIn("Get-Acl", scripts[2])
         self.assertNotIn("Get-ChildItem", scripts[2])
         self.assertNotIn("Test-Path", scripts[2])
@@ -695,34 +750,125 @@ class AutonomyServiceTests(unittest.TestCase):
         self,
     ) -> None:
         scripts: list[str] = []
+
+        def capture(script: str, **_kwargs: object) -> tuple[None, str]:
+            scripts.append(script)
+            return None, "WINDOWS_QUERY_FAILED"
+
         with patch.object(
             AutonomyService,
-            "_run_windows_json_query",
-            side_effect=lambda script: scripts.append(script),
+            "_run_windows_json_query_with_status",
+            side_effect=capture,
         ):
             self.assertFalse(self.service._verify_private_acl_contract())
 
         self.assertEqual(1, len(scripts))
         script = scripts[0]
-        self.assertIn("[Collections.Generic.HashSet[string]]", script)
-        self.assertIn("[Collections.Generic.Stack[IO.DirectoryInfo]]", script)
-        self.assertIn("$directory.EnumerateFileSystemInfos()", script)
-        self.assertIn("$seenPaths.Add($child.FullName)", script)
-        self.assertIn("[IO.Directory]::Exists($path)", script)
-        self.assertIn("[IO.File]::Exists($path)", script)
-        self.assertGreaterEqual(script.count("FileAttributes]::ReparsePoint"), 3)
-        self.assertIn("$protectedTargets.Add($item.FullName)", script)
-        self.assertIn("$protectedTargets.Contains($target.FullName)", script)
+        self.assertIn("private static int ScanDirectory", script)
+        self.assertIn("directory.EnumerateFileSystemInfos()", script)
+        self.assertIn("state = ScanDirectory(", script)
+        self.assertIn("CreateFile(", script)
+        self.assertIn("handle.IsInvalid", script)
+        self.assertGreaterEqual(script.count(".IsReparse"), 3)
+        self.assertIn("protectedTargets.Add(Path.GetFullPath", script)
+        self.assertIn("protectedTargets.Contains(target.FullPath)", script)
         self.assertIn("AreAccessRulesProtected", script)
-        self.assertIn("$allowed -notcontains $ownerSid", script)
-        self.assertIn("AccessControlType]::Allow", script)
-        self.assertIn("FileSystemRights]::FullControl", script)
-        self.assertIn("if(-not $seen.ContainsKey($sid))", script)
-        self.assertIn("AccessControlSections]::Access", script)
-        self.assertIn("AccessControlSections]::Owner", script)
+        self.assertIn("allowed.Contains(owner.Value)", script)
+        self.assertIn("AccessControlType.Allow", script)
+        self.assertIn("FileSystemRights.FullControl", script)
+        self.assertIn("observed.Contains(sid)", script)
+        self.assertIn("AccessControlSections.Access", script)
+        self.assertIn("AccessControlSections.Owner", script)
+        self.assertIn("FileFlagOpenReparsePoint", script)
+        self.assertIn("GetFileInformationByHandle", script)
+        self.assertIn("GetFinalPathNameByHandle", script)
+        self.assertIn("CanonicalFinalPath(handle)", script)
+        self.assertIn("IsExpectedContainedPath", script)
+        self.assertIn('value.StartsWith(@"\\\\?\\UNC\\"', script)
+        self.assertIn("length >= buffer.Capacity", script)
+        self.assertIn(
+            "if (finalPath == null)\n        {\n            return QueryFailed;",
+            script,
+        )
+        self.assertIn(
+            "!IsExpectedContainedPath(target.FullPath, finalPath, trustedRoot))\n"
+            "        {\n            return Mismatch;",
+            script,
+        )
+        self.assertIn("PrivateAclTarget before = CaptureFromHandle", script)
+        self.assertIn("PrivateAclTarget handleAfter = CaptureFromHandle", script)
+        self.assertIn("ReadControl", script)
+        self.assertIn("GetKernelObjectSecurity", script)
+        self.assertIn("FileShareRead | FileShareWrite,", script)
+        self.assertIn(
+            "ReadControl | FileReadAttributes | DeleteAccess",
+            script,
+        )
+        self.assertIn("private const int MaxDirectoryDepth = 128", script)
+        self.assertIn("PrivateAclTarget after = CaptureFromHandle", script)
+        self.assertIn("ValidateOpenHandle(", script)
+        self.assertIn("errorCode == 2 || errorCode == 3", script)
+        self.assertIn("errorCode = Marshal.GetLastWin32Error()", script)
+        self.assertIn("if (before.IsReparse)", script)
+        self.assertIn("if (state != Valid)", script)
+        self.assertIn(str(PRIVATE_ACL_MAX_ENUMERATED_ENTRIES), script)
+        self.assertIn(str(PRIVATE_ACL_SCAN_DEADLINE_SECONDS), script)
+        self.assertIn(str(PRIVATE_ACL_DIRECTORY_RETRY_COUNT), script)
+        self.assertNotIn("Parallel.For", script)
         self.assertNotIn("Get-ChildItem", script)
         self.assertNotIn("Get-Acl", script)
         self.assertNotIn("Test-Path", script)
+
+    def test_private_acl_verifier_distinguishes_mismatch_timeout_and_query_limit(
+        self,
+    ) -> None:
+        cases = (
+            (
+                ({
+                    "Status": "MISMATCH",
+                    "ReasonCode": "PRIVATE_ACL_CONTRACT_MISMATCH",
+                    "EnumeratedEntryCount": 140_941,
+                    "AclTargetCount": 140_945,
+                }, "WINDOWS_QUERY_SUCCEEDED"),
+                "PRIVATE_ACL_CONTRACT_MISMATCH",
+                140_941,
+            ),
+            (
+                ({
+                    "Status": "QUERY_LIMIT",
+                    "ReasonCode": "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
+                    "EnumeratedEntryCount": PRIVATE_ACL_MAX_ENUMERATED_ENTRIES + 1,
+                    "AclTargetCount": PRIVATE_ACL_MAX_ENUMERATED_ENTRIES,
+                }, "WINDOWS_QUERY_SUCCEEDED"),
+                "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
+                PRIVATE_ACL_MAX_ENUMERATED_ENTRIES + 1,
+            ),
+            (
+                (None, "WINDOWS_QUERY_TIMEOUT"),
+                "PRIVATE_ACL_QUERY_TIMEOUT",
+                0,
+            ),
+            (
+                (None, "WINDOWS_QUERY_FAILED"),
+                "PRIVATE_ACL_QUERY_FAILED",
+                0,
+            ),
+        )
+        for query_result, expected_reason, expected_count in cases:
+            with self.subTest(reason=expected_reason), patch.object(
+                AutonomyService,
+                "_run_windows_json_query_with_status",
+                return_value=query_result,
+            ) as query:
+                result = self.service._verify_private_acl_contract()
+
+            self.assertFalse(result)
+            self.assertEqual(expected_reason, result.reason_code)
+            self.assertEqual(expected_count, result.enumerated_entry_count)
+            self.assertEqual(
+                PRIVATE_ACL_QUERY_TIMEOUT_SECONDS,
+                query.call_args.kwargs["timeout_seconds"],
+            )
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL behavior is required")
     def test_private_acl_verifier_traverses_prelisted_nested_base_directory(
@@ -746,14 +892,37 @@ class AutonomyServiceTests(unittest.TestCase):
         nested_directory.mkdir()
         nested_file = nested_directory / "evidence.json"
         nested_file.write_text("{}\n", encoding="utf-8")
+        hardlink_file = nested_directory / "evidence-hardlink.json"
+        os.link(nested_file, hardlink_file)
+        unicode_file = nested_directory / "evidence-测试-é.json"
+        unicode_file.write_text("{}\n", encoding="utf-8")
+        long_name_file = nested_directory / (("long-path-" * 12) + ".json")
+        long_name_file.write_text("{}\n", encoding="utf-8")
+        vanishing_file = nested_directory / "atomic-temp.json"
+        vanishing_file.write_text("{}\n", encoding="utf-8")
+        mutable_directory = service.paths.autonomy_root / "mutable-empty"
+        mutable_directory.mkdir()
+        outside_persistent = state_root.parent / "acl-outside-persistent"
+        outside_persistent.mkdir()
+        persistent_marker = outside_persistent / "outside-marker.json"
+        persistent_marker.write_text("{}\n", encoding="utf-8")
+        outside_transient = state_root.parent / "acl-outside-transient"
+        outside_transient.mkdir()
+        outside_marker = outside_transient / "outside-marker.json"
+        outside_marker.write_text("{}\n", encoding="utf-8")
 
         scripts: list[str] = []
+
+        def capture(script: str, **_kwargs: object) -> tuple[None, str]:
+            scripts.append(script)
+            return None, "WINDOWS_QUERY_FAILED"
+
         with (
             patch.object(autonomy_service_module, "REPOSITORY_ROOT", repository_root),
             patch.object(
                 AutonomyService,
-                "_run_windows_json_query",
-                side_effect=lambda script: scripts.append(script),
+                "_run_windows_json_query_with_status",
+                side_effect=capture,
             ),
         ):
             self.assertFalse(service._verify_private_acl_contract())
@@ -765,8 +934,15 @@ class AutonomyServiceTests(unittest.TestCase):
             *sorted(state_root.rglob("*"), key=lambda path: str(path).lower()),
             dotenv_path,
         ]
+        acl_paths = [
+            *target_paths,
+            outside_persistent,
+            persistent_marker,
+            outside_transient,
+            outside_marker,
+        ]
         paths_json = json.dumps(
-            [str(path) for path in target_paths], separators=(",", ":")
+            [str(path) for path in acl_paths], separators=(",", ":")
         )
         prepare_acl_script = (
             "$ErrorActionPreference='Stop';"
@@ -814,10 +990,513 @@ class AutonomyServiceTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, prepared.returncode, prepared.stderr)
-        self.assertEqual(
-            {"Valid": True},
-            AutonomyService._run_windows_json_query(verifier_script),
+
+        reparse_mutator_source = r"""
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class ReparseMutation
+{
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareRead = 0x00000001;
+    private const uint FileShareWrite = 0x00000002;
+    private const uint FileShareDelete = 0x00000004;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
+    private const uint FsctlSetReparsePoint = 0x000900A4;
+    private const uint FsctlDeleteReparsePoint = 0x000900AC;
+    private const uint IoReparseTagMountPoint = 0xA0000003;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle device,
+        uint controlCode,
+        byte[] input,
+        uint inputLength,
+        IntPtr output,
+        uint outputLength,
+        out uint bytesReturned,
+        IntPtr overlapped);
+
+    private static int Invoke(string path, uint controlCode, byte[] input)
+    {
+        using (SafeFileHandle handle = CreateFile(
+            path,
+            GenericWrite,
+            FileShareRead | FileShareWrite | FileShareDelete,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+            IntPtr.Zero))
+        {
+            if (handle.IsInvalid)
+            {
+                return Marshal.GetLastWin32Error();
+            }
+            uint returned;
+            if (!DeviceIoControl(
+                    handle, controlCode, input, (uint)input.Length,
+                    IntPtr.Zero, 0, out returned, IntPtr.Zero))
+            {
+                return Marshal.GetLastWin32Error();
+            }
+            return 0;
+        }
+    }
+
+    public static int Set(string path, string target)
+    {
+        string substitute = @"\??\" + target;
+        byte[] substituteBytes = Encoding.Unicode.GetBytes(substitute);
+        byte[] printBytes = Encoding.Unicode.GetBytes(target);
+        byte[] pathBytes = new byte[
+            substituteBytes.Length + 2 + printBytes.Length + 2];
+        Buffer.BlockCopy(substituteBytes, 0, pathBytes, 0, substituteBytes.Length);
+        Buffer.BlockCopy(
+            printBytes, 0, pathBytes, substituteBytes.Length + 2,
+            printBytes.Length);
+        byte[] buffer = new byte[16 + pathBytes.Length];
+        Buffer.BlockCopy(
+            BitConverter.GetBytes(IoReparseTagMountPoint), 0, buffer, 0, 4);
+        Buffer.BlockCopy(
+            BitConverter.GetBytes((ushort)(8 + pathBytes.Length)),
+            0, buffer, 4, 2);
+        Buffer.BlockCopy(
+            BitConverter.GetBytes((ushort)substituteBytes.Length),
+            0, buffer, 10, 2);
+        Buffer.BlockCopy(
+            BitConverter.GetBytes((ushort)(substituteBytes.Length + 2)),
+            0, buffer, 12, 2);
+        Buffer.BlockCopy(
+            BitConverter.GetBytes((ushort)printBytes.Length),
+            0, buffer, 14, 2);
+        Buffer.BlockCopy(pathBytes, 0, buffer, 16, pathBytes.Length);
+        return Invoke(path, FsctlSetReparsePoint, buffer);
+    }
+
+    public static int Clear(string path)
+    {
+        byte[] buffer = new byte[8];
+        Buffer.BlockCopy(
+            BitConverter.GetBytes(IoReparseTagMountPoint), 0, buffer, 0, 4);
+        return Invoke(path, FsctlDeleteReparsePoint, buffer);
+    }
+}
+"""
+
+        def mutate_reparse(
+            operation: str,
+            path: Path,
+            target: Path | None = None,
+        ) -> Mapping[str, object]:
+            path_json = json.dumps(str(path)).replace("'", "''")
+            target_json = json.dumps(str(target or "")).replace("'", "''")
+            mutation_script = (
+                "$ErrorActionPreference='Stop';$source=@'\n"
+                f"{reparse_mutator_source}\n"
+                "'@;Add-Type -TypeDefinition $source -Language CSharp;"
+                f"$path=ConvertFrom-Json '{path_json}';"
+                f"$target=ConvertFrom-Json '{target_json}';"
+                f"$errorCode=[ReparseMutation]::{operation}($path"
+                + (",$target);" if operation == "Set" else ");")
+                + "[pscustomobject]@{Success=($errorCode -eq 0);"
+                "ErrorCode=$errorCode}|ConvertTo-Json -Compress"
+            )
+            result = AutonomyService._run_windows_json_query(mutation_script)
+            self.assertIsInstance(result, Mapping)
+            assert isinstance(result, Mapping)
+            return result
+
+        def wait_for_barrier(
+            signal: Path,
+            process: subprocess.Popen[str],
+            label: str,
+        ) -> None:
+            deadline = time.monotonic() + 30
+            while not signal.exists() and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if not signal.exists():
+                stdout, stderr = process.communicate(timeout=5)
+                raise AssertionError(
+                    f"{label} did not reach barrier: {stdout!r} {stderr!r}"
+                )
+
+        count_limited_script = verifier_script.replace(
+            f"::Verify($baseTargets,{PRIVATE_ACL_MAX_ENUMERATED_ENTRIES},",
+            "::Verify($baseTargets,1,",
+            1,
         )
+        count_limited_payload = AutonomyService._run_windows_json_query(
+            count_limited_script
+        )
+        self.assertIsInstance(count_limited_payload, Mapping)
+        assert isinstance(count_limited_payload, Mapping)
+        self.assertEqual("QUERY_LIMIT", count_limited_payload["Status"])
+        self.assertEqual(
+            "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
+            count_limited_payload["ReasonCode"],
+        )
+
+        persistent_signal = state_root.parent / "acl-persistent-ready"
+        persistent_release = state_root.parent / "acl-persistent-release"
+        persistent_barrier = (
+            "if (String.Equals(verified.FullPath, "
+            f"{json.dumps(str(mutable_directory))}, "
+            "StringComparison.OrdinalIgnoreCase)) {"
+            f"File.WriteAllText({json.dumps(str(persistent_signal))}, \"ready\");"
+            f"while (!File.Exists({json.dumps(str(persistent_release))})) "
+            "{ Thread.Sleep(10); }}"
+        )
+        persistent_script = verifier_script.replace(
+            "            try\n"
+            "            {\n"
+            "                DirectoryInfo directory =",
+            f"            {persistent_barrier}\n"
+            "            try\n"
+            "            {\n"
+            "                DirectoryInfo directory =",
+            1,
+        )
+        self.assertNotEqual(verifier_script, persistent_script)
+        persistent_script_file = state_root.parent / "acl-persistent-verifier.ps1"
+        persistent_script_file.write_text(persistent_script, encoding="utf-8")
+        persistent_process = subprocess.Popen(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(persistent_script_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        persistent_set = False
+        persistent_stdout = ""
+        persistent_stderr = ""
+        try:
+            wait_for_barrier(
+                persistent_signal, persistent_process, "persistent verifier"
+            )
+            persistent_result = mutate_reparse(
+                "Set", mutable_directory, outside_persistent
+            )
+            self.assertTrue(persistent_result["Success"], persistent_result)
+            persistent_set = True
+            persistent_release.write_text("release\n", encoding="utf-8")
+            persistent_stdout, persistent_stderr = persistent_process.communicate(
+                timeout=30
+            )
+        finally:
+            persistent_release.write_text("release\n", encoding="utf-8")
+            if persistent_process.poll() is None:
+                persistent_process.kill()
+                persistent_process.communicate(timeout=5)
+            if persistent_set:
+                persistent_clear = mutate_reparse("Clear", mutable_directory)
+                self.assertTrue(persistent_clear["Success"], persistent_clear)
+        self.assertEqual(0, persistent_process.returncode, persistent_stderr)
+        persistent_payload = json.loads(persistent_stdout)
+        self.assertEqual("MISMATCH", persistent_payload["Status"])
+        self.assertEqual(
+            "PRIVATE_ACL_CONTRACT_MISMATCH",
+            persistent_payload["ReasonCode"],
+        )
+
+        transient_set_signal = state_root.parent / "acl-transient-set-ready"
+        transient_set_release = state_root.parent / "acl-transient-set-release"
+        transient_clear_signal = state_root.parent / "acl-transient-clear-ready"
+        transient_clear_release = state_root.parent / "acl-transient-clear-release"
+        transient_set_barrier = (
+            "if (String.Equals(verified.FullPath, "
+            f"{json.dumps(str(mutable_directory))}, "
+            "StringComparison.OrdinalIgnoreCase)) {"
+            f"File.WriteAllText({json.dumps(str(transient_set_signal))}, \"ready\");"
+            f"while (!File.Exists({json.dumps(str(transient_set_release))})) "
+            "{ Thread.Sleep(10); }}"
+        )
+        redirected_expected = mutable_directory / outside_marker.name
+        transient_clear_barrier = (
+            "if (String.Equals(target.FullPath, "
+            f"{json.dumps(str(redirected_expected))}, "
+            "StringComparison.OrdinalIgnoreCase)) {"
+            f"File.WriteAllText({json.dumps(str(transient_clear_signal))}, \"ready\");"
+            f"while (!File.Exists({json.dumps(str(transient_clear_release))})) "
+            "{ Thread.Sleep(10); }}"
+        )
+        transient_script = verifier_script.replace(
+            "            try\n"
+            "            {\n"
+            "                DirectoryInfo directory =",
+            f"            {transient_set_barrier}\n"
+            "            try\n"
+            "            {\n"
+            "                DirectoryInfo directory =",
+            1,
+        ).replace(
+            "        string finalPath = CanonicalFinalPath(handle);",
+            f"        {transient_clear_barrier}\n"
+            "        string finalPath = CanonicalFinalPath(handle);",
+            1,
+        )
+        self.assertNotEqual(verifier_script, transient_script)
+        transient_script_file = state_root.parent / "acl-transient-verifier.ps1"
+        transient_script_file.write_text(transient_script, encoding="utf-8")
+        transient_process = subprocess.Popen(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(transient_script_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        transient_set = False
+        transient_stdout = ""
+        transient_stderr = ""
+        try:
+            wait_for_barrier(
+                transient_set_signal, transient_process, "transient set verifier"
+            )
+            transient_result = mutate_reparse(
+                "Set", mutable_directory, outside_transient
+            )
+            self.assertTrue(transient_result["Success"], transient_result)
+            transient_set = True
+            transient_set_release.write_text("release\n", encoding="utf-8")
+            wait_for_barrier(
+                transient_clear_signal,
+                transient_process,
+                "transient clear verifier",
+            )
+            transient_clear = mutate_reparse("Clear", mutable_directory)
+            self.assertTrue(transient_clear["Success"], transient_clear)
+            transient_set = False
+            transient_clear_release.write_text("release\n", encoding="utf-8")
+            transient_stdout, transient_stderr = transient_process.communicate(
+                timeout=30
+            )
+        finally:
+            transient_set_release.write_text("release\n", encoding="utf-8")
+            transient_clear_release.write_text("release\n", encoding="utf-8")
+            if transient_process.poll() is None:
+                transient_process.kill()
+                transient_process.communicate(timeout=5)
+            if transient_set:
+                transient_cleanup = mutate_reparse("Clear", mutable_directory)
+                self.assertTrue(transient_cleanup["Success"], transient_cleanup)
+        self.assertEqual(0, transient_process.returncode, transient_stderr)
+        transient_payload = json.loads(transient_stdout)
+        self.assertEqual("MISMATCH", transient_payload["Status"])
+        self.assertEqual(
+            "PRIVATE_ACL_CONTRACT_MISMATCH",
+            transient_payload["ReasonCode"],
+        )
+
+        vanish_signal = state_root.parent / "acl-vanish-ready"
+        vanish_release = state_root.parent / "acl-vanish-release"
+        vanish_barrier = (
+            "if (String.Equals(child.FullName, "
+            f"{json.dumps(str(vanishing_file))}, "
+            "StringComparison.OrdinalIgnoreCase)) {"
+            f"File.WriteAllText({json.dumps(str(vanish_signal))}, \"ready\");"
+            f"while (!File.Exists({json.dumps(str(vanish_release))})) "
+            "{ Thread.Sleep(10); }}"
+        )
+        vanish_script = verifier_script.replace(
+            "                        PrivateAclTarget childVerified;\n"
+            "                        int errorCode;",
+            f"                        {vanish_barrier}\n"
+            "                        PrivateAclTarget childVerified;\n"
+            "                        int errorCode;",
+            1,
+        )
+        self.assertNotEqual(verifier_script, vanish_script)
+        vanish_script_file = state_root.parent / "acl-vanish-verifier.ps1"
+        vanish_script_file.write_text(vanish_script, encoding="utf-8")
+        vanish_process = subprocess.Popen(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(vanish_script_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        vanish_deadline = time.monotonic() + 20
+        try:
+            while not vanish_signal.exists() and time.monotonic() < vanish_deadline:
+                if vanish_process.poll() is not None:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(vanish_signal.exists())
+            vanishing_file.unlink()
+        finally:
+            vanish_release.write_text("release\n", encoding="utf-8")
+        vanish_stdout, vanish_stderr = vanish_process.communicate(timeout=30)
+        self.assertEqual(0, vanish_process.returncode, vanish_stderr)
+        self.assertEqual("VALID", json.loads(vanish_stdout)["Status"])
+
+        lock_signal = state_root.parent / "acl-directory-lock-ready"
+        lock_release = state_root.parent / "acl-directory-lock-release"
+        lock_barrier = (
+            "if (String.Equals(verified.FullPath, "
+            f"{json.dumps(str(nested_directory))}, "
+            "StringComparison.OrdinalIgnoreCase)) {"
+            f"File.WriteAllText({json.dumps(str(lock_signal))}, \"ready\");"
+            f"while (!File.Exists({json.dumps(str(lock_release))})) "
+            "{ Thread.Sleep(10); }}"
+        )
+        lock_script = verifier_script.replace(
+            "            try\n"
+            "            {\n"
+            "                DirectoryInfo directory =",
+            f"            {lock_barrier}\n"
+            "            try\n"
+            "            {\n"
+            "                DirectoryInfo directory =",
+            1,
+        )
+        self.assertNotEqual(verifier_script, lock_script)
+        lock_script_file = state_root.parent / "acl-directory-lock-verifier.ps1"
+        lock_script_file.write_text(lock_script, encoding="utf-8")
+        lock_process = subprocess.Popen(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(lock_script_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        lock_deadline = time.monotonic() + 20
+        moved_directory = nested_directory.with_name("nested-moved")
+        outside_directory = state_root.parent / "outside-directory"
+        outside_directory.mkdir()
+        replacement_file = nested_directory / "replacement.json"
+        original_file = nested_directory / "original.json"
+        rename_blocked = False
+        junction_returncode: int | None = None
+        try:
+            while not lock_signal.exists() and time.monotonic() < lock_deadline:
+                if lock_process.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if not lock_signal.exists():
+                raise AssertionError("directory-lock verifier did not reach barrier")
+            try:
+                nested_directory.replace(moved_directory)
+            except OSError:
+                rename_blocked = True
+            junction_attempt = subprocess.run(
+                [
+                    str(powershell),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference='Stop';"
+                    f"New-Item -ItemType Junction -Path '{nested_directory}' "
+                    f"-Target '{outside_directory}' | Out-Null",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            junction_returncode = junction_attempt.returncode
+            nested_file.replace(original_file)
+            replacement_file.write_text("{}\n", encoding="utf-8")
+            replacement_file.replace(nested_file)
+        finally:
+            lock_release.write_text("release\n", encoding="utf-8")
+        lock_stdout, lock_stderr = lock_process.communicate(timeout=30)
+        self.assertEqual(0, lock_process.returncode, lock_stderr)
+        self.assertEqual("VALID", json.loads(lock_stdout)["Status"])
+        self.assertTrue(rename_blocked)
+        self.assertNotEqual(0, junction_returncode)
+        self.assertTrue(nested_file.exists())
+        self.assertTrue(original_file.exists())
+
+        valid_payload = AutonomyService._run_windows_json_query(verifier_script)
+        self.assertIsInstance(valid_payload, Mapping)
+        assert isinstance(valid_payload, Mapping)
+        self.assertEqual("VALID", valid_payload["Status"])
+        self.assertEqual(
+            "PRIVATE_ACL_CONTRACT_VALID", valid_payload["ReasonCode"]
+        )
+        self.assertEqual(len(target_paths), valid_payload["AclTargetCount"])
+
+        unprotect_base_script = (
+            "$ErrorActionPreference='Stop';"
+            f"$path='{service.paths.scheduler_database}';"
+            "$acl=[IO.File]::GetAccessControl($path);"
+            "$acl.SetAccessRuleProtection($false,$true);"
+            "[IO.File]::SetAccessControl($path,$acl)"
+        )
+        unprotected = subprocess.run(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                unprotect_base_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(0, unprotected.returncode, unprotected.stderr)
+        unprotected_payload = AutonomyService._run_windows_json_query(verifier_script)
+        self.assertIsInstance(unprotected_payload, Mapping)
+        assert isinstance(unprotected_payload, Mapping)
+        self.assertEqual("MISMATCH", unprotected_payload["Status"])
+        restore_base_script = (
+            "$ErrorActionPreference='Stop';"
+            f"$path='{service.paths.scheduler_database}';"
+            "$acl=[IO.File]::GetAccessControl($path);"
+            "$acl.SetAccessRuleProtection($true,$true);"
+            "[IO.File]::SetAccessControl($path,$acl)"
+        )
+        restored = subprocess.run(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                restore_base_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(0, restored.returncode, restored.stderr)
 
         bad_sid = "S-1-5-32-545"
         invalidate_script = (
@@ -845,9 +1524,12 @@ class AutonomyServiceTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, invalidated.returncode, invalidated.stderr)
+        invalid_payload = AutonomyService._run_windows_json_query(verifier_script)
+        self.assertIsInstance(invalid_payload, Mapping)
+        assert isinstance(invalid_payload, Mapping)
+        self.assertEqual("MISMATCH", invalid_payload["Status"])
         self.assertEqual(
-            {"Valid": False},
-            AutonomyService._run_windows_json_query(verifier_script),
+            "PRIVATE_ACL_CONTRACT_MISMATCH", invalid_payload["ReasonCode"]
         )
 
     def test_fresh_status_is_honestly_not_installed_and_content_addressed(self) -> None:
@@ -1031,6 +1713,22 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertEqual(
             "a445731ea2fc0d0ff3f160e13e7fafff07c66182210d5cba08511534bcd65b97",
             result["source_successor_predecessor_content_sha256"],
+        )
+        self.assertEqual(
+            "2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3",
+            result["source_successor_r7_manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            "182b2348f0041f7e7e6c70fdd74ffaae0d12829b079d1375374c09b9524d4944",
+            result["source_successor_r7_content_sha256"],
+        )
+        self.assertEqual(
+            "769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c",
+            result["source_successor_r7_predecessor_manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            "0794820647eb27f818ae3dd404336ced81917e03b90e3bf8913cb315ef7d0ea0",
+            result["source_successor_r7_predecessor_content_sha256"],
         )
         self.assertFalse(result["credentials_read"])
         self.assertEqual(0, result["broker_clients_created"])
@@ -1379,12 +2077,177 @@ class AutonomyServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(AutonomyServiceError, "integrity did not verify"):
             _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
 
+    def test_dynamic_capture_integrity_requires_exactly_one_r7_successor(
+        self,
+    ) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-ambiguous"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        original = next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB
+            )
+        )
+        duplicate = original.with_name(
+            f"{autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX}"
+            f"{'0' * 64}.json"
+        )
+        duplicate.write_bytes(original.read_bytes())
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_requires_r7_successor(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-missing"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB
+            )
+        ).unlink()
+        with self.assertRaisesRegex(AutonomyServiceError, "exactly one"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_r7_byte_tamper(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-byte"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        directory = (
+            repository_root
+            / autonomy_service_module.DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY
+        )
+        successor = next(
+            directory.glob(
+                autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB
+            )
+        )
+        successor.write_bytes(successor.read_bytes() + b"\n")
+        with self.assertRaisesRegex(AutonomyServiceError, "bound file integrity"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_wrong_r7_predecessor(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-predecessor"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+
+        def replace_predecessor(document: dict[str, object]) -> None:
+            predecessor = document["immutable_predecessor"]
+            assert isinstance(predecessor, dict)
+            predecessor["manifest_byte_sha256"] = "0" * 64
+
+        self.rewrite_dynamic_capture_source_successor_r7(
+            repository_root,
+            replace_predecessor,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "integrity did not verify"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_r7_bound_source_drift(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-source"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        source = repository_root / "alpaca_bot" / "dashboard.py"
+        source.write_bytes(source.read_bytes() + b"\n# tampered\n")
+        with self.assertRaisesRegex(AutonomyServiceError, "bound file integrity"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_coordinated_r7_service_reseal(
+        self,
+    ) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-reseal"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+        source = repository_root / "alpaca_bot" / "autonomy_service.py"
+        source.write_bytes(source.read_bytes() + b"\n# coordinated tamper\n")
+        source_raw = source.read_bytes()
+
+        def reseal_service_row(document: dict[str, object]) -> None:
+            replacements = document["replacements"]
+            assert isinstance(replacements, list)
+            row = next(
+                item
+                for item in replacements
+                if isinstance(item, dict)
+                and item.get("path") == "alpaca_bot/autonomy_service.py"
+            )
+            assert isinstance(row, dict)
+            row["effective_length_bytes"] = len(source_raw)
+            row["effective_sha256"] = hashlib.sha256(source_raw).hexdigest()
+
+        self.rewrite_dynamic_capture_source_successor_r7(
+            repository_root,
+            reseal_service_row,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "r7.*integrity"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_r7_row_substitution(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-row"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+
+        def substitute_row(document: dict[str, object]) -> None:
+            replacements = document["replacements"]
+            assert isinstance(replacements, list)
+            row = replacements[0]
+            assert isinstance(row, dict)
+            row["path"] = "alpaca_bot/static_guard.py"
+
+        self.rewrite_dynamic_capture_source_successor_r7(
+            repository_root,
+            substitute_row,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "r7.*integrity"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_r7_authority_change(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r7-authority"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+
+        def expand_authority(document: dict[str, object]) -> None:
+            authority = document["authority"]
+            assert isinstance(authority, dict)
+            authority["execution_authority_expanded"] = True
+
+        self.rewrite_dynamic_capture_source_successor_r7(
+            repository_root,
+            expand_authority,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "integrity did not verify"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
+    def test_dynamic_capture_integrity_rejects_coordinated_r6_reseal(self) -> None:
+        repository_root = Path(self.temporary.name) / "capture-integrity-r6-reseal"
+        self.build_dynamic_capture_integrity_fixture(repository_root)
+
+        def alter_non_authority_claim(document: dict[str, object]) -> None:
+            limitations = document["known_limitations"]
+            assert isinstance(limitations, list)
+            limitations.append("UNREVIEWED_COORDINATED_RESEAL")
+
+        self.rewrite_dynamic_capture_source_successor(
+            repository_root,
+            alter_non_authority_claim,
+        )
+        with self.assertRaisesRegex(AutonomyServiceError, "r7.*integrity"):
+            _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
+
     def test_session_advances_startup_and_launches_worker_in_one_invocation(self) -> None:
         self.install_and_acknowledge()
         self.enqueue_session_startup()
+        acl_scans = 0
+
+        def count_acl_scan() -> bool:
+            nonlocal acl_scans
+            acl_scans += 1
+            return True
+
+        self.service._private_acl_verifier = count_acl_scan
 
         result = self.service.run_phase("session", scheduled_for_utc=self.now)
 
+        self.assertEqual(1, acl_scans)
         self.assertEqual(3, self.runner.calls)
         self.assertEqual("TRUSTED_SESSION_NO_TRADE", result["result"]["status"])
         self.assertEqual(
@@ -1400,9 +2263,18 @@ class AutonomyServiceTests(unittest.TestCase):
         self.service.run_phase("session", scheduled_for_utc=self.now)
         calls_before_watchdog = self.runner.calls
         self.seed_active_session_worker()
+        acl_scans = 0
+
+        def count_acl_scan() -> bool:
+            nonlocal acl_scans
+            acl_scans += 1
+            return True
+
+        self.service._private_acl_verifier = count_acl_scan
 
         result = self.service.run_phase("watchdog", scheduled_for_utc=self.now)
 
+        self.assertEqual(1, acl_scans)
         self.assertEqual(calls_before_watchdog, self.runner.calls)
         self.assertTrue(result["reused"])
         self.assertEqual("running", result["job_status"])
@@ -1426,6 +2298,85 @@ class AutonomyServiceTests(unittest.TestCase):
                 "currently_authorized"
             ]
         )
+
+    def test_demoted_active_worker_is_recovery_pending_not_healthy(self) -> None:
+        self.install_and_acknowledge()
+        self.enqueue_session_startup()
+        self.service.run_phase("session", scheduled_for_utc=self.now)
+        self.seed_active_session_worker()
+        self.service.controller.trip_safety(
+            reason_code="TEST_DEMOTION",
+            facts={
+                "safety_failure_detected": True,
+                "trusted_phase_workflow_valid": False,
+            },
+        )
+        calls_before_watchdog = self.runner.calls
+
+        result = self.service.run_phase("watchdog", scheduled_for_utc=self.now)
+
+        self.assertEqual(calls_before_watchdog, self.runner.calls)
+        self.assertTrue(result["reused"])
+        self.assertEqual("running", result["job_status"])
+        self.assertEqual("SESSION_RECOVERY_PENDING", result["result"]["status"])
+        self.assertEqual(
+            "SESSION_WORKER_EXIT_REQUIRED_FOR_RECOVERY",
+            result["result"]["reason_code"],
+        )
+        self.assertTrue(result["result"]["recovery_required"])
+        self.assertEqual(0, result["orders_submitted"])
+        status = self.service.status()
+        self.assertFalse(status["full_autonomy"]["current_session_active"])
+        self.assertTrue(status["scheduler_executor_worker"]["active"])
+        self.assertEqual("DISABLED", status["paper_order_authority"])
+
+    def test_active_worker_acl_unknown_revokes_authority_without_claiming_drift(
+        self,
+    ) -> None:
+        for index, acl_reason in enumerate(
+            (
+                "PRIVATE_ACL_QUERY_TIMEOUT",
+                "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
+            )
+        ):
+            with self.subTest(acl_reason=acl_reason):
+                runner = FakeTrustedRunner(self.now)
+                self.runner = runner
+                self.service = AutonomyService(
+                    Path(self.temporary.name) / f"acl-unknown-{index}",
+                    now=lambda: self.now,
+                    phase_runner=runner,
+                    task_verifier=lambda _watchdog_start: True,
+                    task_absence_verifier=lambda: True,
+                    private_acl_verifier=lambda: True,
+                    dynamic_capture_integrity_verifier=lambda _repository_root: {},
+                )
+                self.install_and_acknowledge()
+                self.enqueue_session_startup()
+                self.service.run_phase("session", scheduled_for_utc=self.now)
+                self.seed_active_session_worker()
+                calls_before_watchdog = runner.calls
+                self.service._private_acl_verifier = (
+                    lambda reason=acl_reason: PrivateAclVerification(False, reason)
+                )
+
+                with self.assertRaisesRegex(AutonomyServiceError, acl_reason):
+                    self.service.run_phase("watchdog", scheduled_for_utc=self.now)
+
+                self.assertEqual(calls_before_watchdog, runner.calls)
+                controller = self.service.controller.status()
+                self.assertEqual(AutonomyState.NO_NEW_ENTRIES, controller.state)
+                self.assertEqual(
+                    "WINDOWS_RUNTIME_PRIVATE_ACL_UNVERIFIED",
+                    controller.last_reason_code,
+                )
+                status = self.service.status()
+                self.assertFalse(status["full_autonomy"]["current_session_active"])
+                self.assertEqual(
+                    "DISABLED_AUTOMATION_NOT_HEALTHY",
+                    status["paper_order_authority"],
+                )
+                self.assertNotIn("SESSION_WORKER_HEALTHY", json.dumps(status))
 
     def test_watchdog_recovery_is_registered_as_a_session_worker(self) -> None:
         self.install_and_acknowledge()
@@ -1566,6 +2517,34 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertEqual(AutonomyState.NO_NEW_ENTRIES, status.state)
         self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", status.last_reason_code)
 
+    def test_private_acl_timeout_blocks_invocation_without_claiming_drift(self) -> None:
+        self.install_and_acknowledge()
+        self.service.run_phase("premarket", scheduled_for_utc=self.now)
+        calls_before_timeout = self.runner.calls
+        self.service._private_acl_verifier = lambda: PrivateAclVerification(
+            False,
+            "PRIVATE_ACL_QUERY_TIMEOUT",
+        )
+
+        with self.assertRaisesRegex(
+            AutonomyServiceError,
+            "PRIVATE_ACL_QUERY_TIMEOUT",
+        ):
+            self.service.run_phase("session", scheduled_for_utc=self.now)
+
+        self.assertEqual(calls_before_timeout, self.runner.calls)
+        status = self.service.controller.status()
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, status.state)
+        self.assertEqual(
+            "WINDOWS_RUNTIME_PRIVATE_ACL_UNVERIFIED", status.last_reason_code
+        )
+        task_status = self.service.status()["task_installation"]
+        self.assertFalse(task_status["private_acl_contract_valid"])
+        self.assertEqual(
+            "PRIVATE_ACL_QUERY_TIMEOUT",
+            task_status["private_acl_reason_code"],
+        )
+
     def test_private_acl_drift_blocks_before_trusted_phase_and_trips_authority(self) -> None:
         self.install_and_acknowledge()
         self.service.run_phase("premarket", scheduled_for_utc=self.now)
@@ -1578,7 +2557,9 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertEqual(calls_before_drift, self.runner.calls)
         status = self.service.controller.status()
         self.assertEqual(AutonomyState.NO_NEW_ENTRIES, status.state)
-        self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", status.last_reason_code)
+        self.assertEqual(
+            "WINDOWS_RUNTIME_PRIVATE_ACL_MISMATCH", status.last_reason_code
+        )
 
     def test_active_fenced_session_worker_keeps_control_plane_observable(self) -> None:
         self.service.record_tasks_installed(self.installation_manifest())

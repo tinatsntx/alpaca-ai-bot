@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -19,10 +21,11 @@ from alpaca_bot.autonomy import (
     AutonomyController,
     AutonomyState,
 )
-from alpaca_bot.broker import FakeBroker
+from alpaca_bot.broker import BrokerSubmissionUnknown, FakeBroker
 from alpaca_bot.config import PAPER_TRADING_HOST, RuntimeConfig
 from alpaca_bot.data import Feed, MarketBar, MarketQuote
 from alpaca_bot.domain import (
+    BrokerOrder,
     OrderPurpose,
     OrderSide,
     OrderState,
@@ -234,6 +237,17 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.lease.release()
         self.store.close()
         self.temporary.cleanup()
+
+    def _install_fresh_recovery_lease(self) -> SQLiteLease:
+        successor = SQLiteLease(
+            self.store,
+            owner_id="autonomous-canary-test",
+            clock=self.clock,
+        )
+        self.assertTrue(successor.acquire())
+        self.lease = successor
+        self.executor.lease = successor
+        return successor
 
     @staticmethod
     def _strategy_bars(open_utc: datetime) -> tuple[MarketBar, ...]:
@@ -716,6 +730,547 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.assertEqual([], self.broker.cancel_history)
         self.assertEqual(1, len(self.broker.submission_history))
 
+    def test_controller_unavailable_ambiguity_refuses_cleanup_mutation(self) -> None:
+        candidate, _entry = self.start()
+        self.broker.inject_external_order(
+            client_order_id="external-controller-unavailable", symbol="QQQ"
+        )
+        self.controller.status = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            sqlite3.OperationalError("controller unavailable")
+        )
+
+        recovered = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovered.status)
+        self.assertIn("FAILURE_RECOVERY_OWNERSHIP_CONFLICT", recovered.reason_codes)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_controller_corrupt_state_never_authorizes_unowned_cleanup(self) -> None:
+        candidate, _entry = self.start()
+        self.broker.inject_external_order(
+            client_order_id="external-corrupt-controller", symbol="QQQ"
+        )
+        self.controller.status = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            json.JSONDecodeError("corrupt controller event", "{", 0)
+        )
+
+        recovered = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovered.status)
+        self.assertIn("FAILURE_RECOVERY_OWNERSHIP_CONFLICT", recovered.reason_codes)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_controller_unavailable_flat_stays_pending_without_transition(self) -> None:
+        original_status = self.controller.status
+        prior = original_status()
+        self.controller.status = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            sqlite3.OperationalError("controller unavailable")
+        )
+
+        recovered = self.canary.recover_failure(
+            run_id="canary-run-1",
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(),
+            arm_token=self.token,
+        )
+
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovered.status)
+        self.assertEqual(
+            ("CONTROLLER_UNAVAILABLE_VERIFIED_FLAT_RECOVERY_PENDING",),
+            recovered.reason_codes,
+        )
+        self.assertEqual(prior.revision, original_status().revision)
+        self.assertEqual(prior.state, original_status().state)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual([], self.broker.submission_history)
+
+    def test_controller_unavailable_cancels_only_exact_run_client_id(self) -> None:
+        candidate, entry = self.start()
+        self.controller.status = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            sqlite3.OperationalError("controller unavailable")
+        )
+
+        recovered = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, recovered.status)
+        self.assertEqual([entry.client_order_id], self.broker.cancel_history)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_controller_failure_at_owner_transition_still_exits_owned_fill(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_OWNER_TRANSITION_UNAVAILABLE",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_transition = self.controller.transition
+
+        def fail_owner_transition(target, **kwargs):
+            if AutonomyState(target) is AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED:
+                raise sqlite3.OperationalError("controller unavailable")
+            return original_transition(target, **kwargs)
+
+        self.controller.transition = fail_owner_transition  # type: ignore[method-assign]
+
+        recovered = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, recovered.status)
+        self.assertIn(
+            "CONTROLLER_UNAVAILABLE_OWNER_SCOPED_RECOVERY_EXIT_SUBMITTED",
+            recovered.reason_codes,
+        )
+        self.assertEqual(2, len(self.broker.submission_history))
+        exit_intent = self.store.get_intent(recovered.intent_id)
+        self.assertEqual(OrderSide.SELL, exit_intent.intent.side)
+        self.assertEqual(Decimal("0.1"), exit_intent.intent.quantity)
+
+    def test_controller_corrupt_state_still_exits_exact_owned_fill(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.status = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            ValueError("corrupt controller state")
+        )
+
+        recovered = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, recovered.status)
+        self.assertIn(
+            "CONTROLLER_UNAVAILABLE_OWNER_SCOPED_RECOVERY_EXIT_SUBMITTED",
+            recovered.reason_codes,
+        )
+        self.assertEqual(2, len(self.broker.submission_history))
+        exit_intent = self.store.get_intent(recovered.intent_id)
+        self.assertEqual(OrderSide.SELL, exit_intent.intent.side)
+        self.assertEqual(Decimal("0.1"), exit_intent.intent.quantity)
+
+    def test_restart_retries_only_expired_unconsumed_exact_owned_cancel(self) -> None:
+        entry_generation = self.lease._authority_acquisition_token()
+        candidate, entry = self.start()
+        self.controller.trip_safety(
+            reason_code="TEST_CANCEL_PROOF_LEASE_LOSS",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_guard = self.executor.broker._dispatch_guard
+        assert original_guard is not None
+
+        def lose_lease_before_cancel_consume(raw_proof, mutation_id, action):
+            if action == "cancel":
+                self.assertTrue(self.lease.release())
+                self.assertTrue(
+                    self.store.acquire_lease(
+                        "order_writer",
+                        "successor-before-cancel-consume",
+                        now_utc=self.clock(),
+                        ttl=timedelta(seconds=30),
+                    )
+                )
+            return original_guard(raw_proof, mutation_id, action)
+
+        self.executor.broker._dispatch_guard = lose_lease_before_cancel_consume
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        pending = self.store.get_intent_by_client_order_id(entry.client_order_id)
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(OrderState.CANCEL_PENDING, pending.state)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        self.assertEqual([], self.broker.cancel_history)
+
+        self.executor.broker._dispatch_guard = original_guard
+        self.clock.value += timedelta(seconds=41)
+        self._install_fresh_recovery_lease()
+        self.assertNotEqual(
+            entry_generation,
+            self.lease._authority_acquisition_token(),
+        )
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+
+        recovered = self.store.get_intent_by_client_order_id(entry.client_order_id)
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        self.assertEqual(OrderState.CANCELED, recovered.state)
+        self.assertEqual([entry.client_order_id], self.broker.cancel_history)
+        self.assertNotIn("FAILURE_RECOVERY_OWNERSHIP_CONFLICT", second.reason_codes)
+        self.assertEqual(1, second.broker_mutations)
+
+    def test_restart_retries_consumed_unknown_exact_owned_cancel_once(self) -> None:
+        candidate, entry = self.start()
+        self.controller.trip_safety(
+            reason_code="TEST_CONSUMED_CANCEL_UNKNOWN",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_cancel = self.executor.broker._delegate.cancel_order
+
+        def unknown_after_proof_consume(*_args, **_kwargs):
+            raise BrokerSubmissionUnknown("cancel response unknown")
+
+        self.executor.broker._delegate.cancel_order = (  # type: ignore[method-assign]
+            unknown_after_proof_consume
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        pending = self.store.get_intent_by_client_order_id(entry.client_order_id)
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(OrderState.CANCEL_PENDING, pending.state)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        self.assertEqual([], self.broker.cancel_history)
+        first_proof = self.store._latest_dispatch_proof_status(
+            pending.intent.intent_id,
+            action="cancel",
+        )
+        self.assertIsNotNone(first_proof)
+        assert first_proof is not None
+        self.assertIsNotNone(first_proof["consumed_at_utc"])
+        self.assertEqual(1, first_proof["consumed_count"])
+
+        self.executor.broker._delegate.cancel_order = original_cancel  # type: ignore[method-assign]
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        recovered = self.store.get_intent_by_client_order_id(entry.client_order_id)
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        self.assertEqual(OrderState.CANCELED, recovered.state)
+        self.assertEqual([entry.client_order_id], self.broker.cancel_history)
+        self.assertEqual(1, second.broker_mutations)
+        audit = self.store.audit_events("owned_order_cancel_retried")[-1]
+        self.assertTrue(audit.details["prior_dispatch_proof_consumed"])
+        self.assertEqual(1, audit.details["prior_consumed_proof_count"])
+
+    def test_two_cancel_lease_losses_reach_exact_owner_action_boundary(self) -> None:
+        candidate, entry = self.start()
+        self.controller.trip_safety(
+            reason_code="TEST_REPEATED_CANCEL_PROOF_LEASE_LOSS",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_guard = self.executor.broker._dispatch_guard
+        assert original_guard is not None
+        takeover = 0
+
+        def lose_each_cancel_lease(raw_proof, mutation_id, action):
+            nonlocal takeover
+            if action == "cancel":
+                takeover += 1
+                self.assertTrue(self.lease.release())
+                self.assertTrue(
+                    self.store.acquire_lease(
+                        "order_writer",
+                        f"successor-cancel-{takeover}",
+                        now_utc=self.clock(),
+                        ttl=timedelta(seconds=30),
+                    )
+                )
+            return original_guard(raw_proof, mutation_id, action)
+
+        self.executor.broker._dispatch_guard = lose_each_cancel_lease
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        self.assertEqual([], self.broker.cancel_history)
+
+        self.clock.value += timedelta(seconds=41)
+        self._install_fresh_recovery_lease()
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, second.status)
+        self.assertEqual([], self.broker.cancel_history)
+
+        self.executor.broker._dispatch_guard = original_guard
+        self.clock.value += timedelta(seconds=41)
+        self._install_fresh_recovery_lease()
+        third = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        pending = self.store.get_intent_by_client_order_id(entry.client_order_id)
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(OrderState.CANCEL_PENDING, pending.state)
+        proof = self.store._latest_dispatch_proof_status(
+            pending.intent.intent_id,
+            action="cancel",
+        )
+        self.assertIsNotNone(proof)
+        assert proof is not None
+        self.assertEqual(2, proof["proof_count"])
+        self.assertEqual(0, proof["consumed_count"])
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, third.status)
+        self.assertIn("OWNER_ACTION_REQUIRED_EXACT_CANCEL", third.reason_codes)
+        self.assertEqual(0, third.broker_mutations)
+        self.assertEqual([], self.broker.cancel_history)
+        self.assertEqual(
+            {
+                "action": "CANCEL_EXACT_PAPER_ORDER",
+                "paper_endpoint": PAPER_TRADING_HOST,
+                "account_scope": "dedicated_enrolled_paper_account",
+                "client_order_id": entry.client_order_id,
+                "broker_order_id": pending.broker_order_id,
+                "symbol": "SPY",
+                "side": OrderSide.BUY.value,
+                "instruction": "cancel_exact_paper_order_then_reconcile",
+            },
+            third.owner_action,
+        )
+        cap_lookup_count = len(self.broker.lookup_history)
+        fourth = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertIn("OWNER_ACTION_REQUIRED_EXACT_CANCEL", fourth.reason_codes)
+        self.assertGreater(len(self.broker.lookup_history), cap_lookup_count)
+        repeated_proof = self.store._latest_dispatch_proof_status(
+            pending.intent.intent_id,
+            action="cancel",
+        )
+        self.assertIsNotNone(repeated_proof)
+        assert repeated_proof is not None
+        self.assertEqual(2, repeated_proof["proof_count"])
+        self.assertEqual([], self.broker.cancel_history)
+
+        paper_order = self.broker._orders[entry.client_order_id]
+        self.broker._orders[entry.client_order_id] = replace(
+            paper_order,
+            state=OrderState.CANCELED,
+            updated_at_utc=self.clock(),
+        )
+        fifth = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        terminal = self.store.get_intent(pending.intent.intent_id)
+        self.assertIsNotNone(terminal)
+        assert terminal is not None
+        self.assertEqual(OrderState.CANCELED, terminal.state)
+        self.assertNotIn("OWNER_ACTION_REQUIRED_EXACT_CANCEL", fifth.reason_codes)
+        self.assertEqual([], self.broker.cancel_history)
+
+    def test_two_consumed_unknown_cancels_reach_read_only_exact_action_cap(self) -> None:
+        candidate, entry = self.start()
+        self.controller.trip_safety(
+            reason_code="TEST_REPEATED_CANCEL_UNKNOWN_CAP",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_cancel = self.executor.broker._delegate.cancel_order
+        calls = 0
+
+        def unknown_after_cancel_proof(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise BrokerSubmissionUnknown("cancel outcome unknown")
+
+        self.executor.broker._delegate.cancel_order = (  # type: ignore[method-assign]
+            unknown_after_cancel_proof
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, second.status)
+        self.assertEqual(0, first.broker_mutations)
+        self.assertEqual(0, second.broker_mutations)
+        pending = self.store.get_intent_by_client_order_id(entry.client_order_id)
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        proof = self.store._latest_dispatch_proof_status(
+            pending.intent.intent_id,
+            action="cancel",
+        )
+        self.assertIsNotNone(proof)
+        assert proof is not None
+        self.assertEqual(2, proof["proof_count"])
+        self.assertEqual(2, proof["consumed_count"])
+        lookup_count = len(self.broker.lookup_history)
+
+        third = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertIn("OWNER_ACTION_REQUIRED_EXACT_CANCEL", third.reason_codes)
+        self.assertIsNotNone(third.owner_action)
+        self.assertGreater(len(self.broker.lookup_history), lookup_count)
+        self.assertEqual(2, calls)
+        self.assertEqual([], self.broker.cancel_history)
+        final_proof = self.store._latest_dispatch_proof_status(
+            pending.intent.intent_id,
+            action="cancel",
+        )
+        self.assertIsNotNone(final_proof)
+        assert final_proof is not None
+        self.assertEqual(2, final_proof["proof_count"])
+        self.assertEqual(2, final_proof["consumed_count"])
+
+        exact_order = self.broker._orders.pop(entry.client_order_id)
+        absent = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertIn(
+            "OWNER_CANCEL_CAP_BROKER_TRUTH_UNCERTAIN",
+            absent.reason_codes,
+        )
+        self.broker._orders[entry.client_order_id] = replace(
+            exact_order,
+            symbol="QQQ",
+        )
+        mismatched = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertIn(
+            "OWNER_CANCEL_CAP_BROKER_TRUTH_UNCERTAIN",
+            mismatched.reason_codes,
+        )
+        self.broker._orders[entry.client_order_id] = exact_order
+        original_lookup = self.broker.get_order_by_client_order_id
+
+        def uncertain_lookup(_client_order_id):
+            raise BrokerSubmissionUnknown("lookup outcome unknown")
+
+        self.broker.get_order_by_client_order_id = uncertain_lookup  # type: ignore[method-assign]
+        uncertain = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertIn(
+            "OWNER_CANCEL_CAP_BROKER_TRUTH_UNCERTAIN",
+            uncertain.reason_codes,
+        )
+        self.broker.get_order_by_client_order_id = original_lookup  # type: ignore[method-assign]
+        unchanged_proof = self.store._latest_dispatch_proof_status(
+            pending.intent.intent_id,
+            action="cancel",
+        )
+        self.assertIsNotNone(unchanged_proof)
+        assert unchanged_proof is not None
+        self.assertEqual(2, unchanged_proof["proof_count"])
+        self.assertEqual(2, unchanged_proof["consumed_count"])
+        self.assertEqual([], self.broker.cancel_history)
+        self.executor.broker._delegate.cancel_order = original_cancel  # type: ignore[method-assign]
+
     def test_failure_recovery_restart_reuses_working_exit_without_duplicate(self) -> None:
         candidate, entry = self.start()
         self.broker.fill_order(
@@ -759,9 +1314,595 @@ class AutonomousCanaryTests(unittest.TestCase):
             arm_token=self.token,
             candidate=candidate,
         )
-        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, second.status)
+        self.assertEqual(
+            CanaryStatus.EXIT_SUBMITTED,
+            second.status,
+            (
+                second,
+                self.store.audit_events("emergency_cleanup_rejected"),
+                self.store.audit_events("dispatch_blocked"),
+                self.store.audit_events("pre_submit_blocked"),
+            ),
+        )
         self.assertIn("RECOVERY_EXIT_ALREADY_WORKING", second.reason_codes)
         self.assertEqual(first.intent_id, second.intent_id)
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_owner_exit_unknown_absent_retries_same_exact_intent_once(self) -> None:
+        entry_generation = self.lease._authority_acquisition_token()
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_UNKNOWN_ABSENT",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+        calls = 0
+
+        def unknown_after_exit_proof(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise BrokerSubmissionUnknown("exit response unknown")
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            unknown_after_exit_proof
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        self.assertIn("OWNER_SCOPED_RECOVERY_EXIT_OUTCOME_UNKNOWN", first.reason_codes)
+        self.assertEqual(0, first.broker_mutations)
+        exits = tuple(
+            item
+            for item in self.store.list_intents(run_id=candidate.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(exits))
+        self.assertEqual(OrderState.SUBMIT_UNKNOWN, exits[0].state)
+        self.assertEqual(1, exits[0].submission_attempts)
+
+        self.executor.broker._delegate.submit_order = original_submit  # type: ignore[method-assign]
+        self.clock.value += timedelta(seconds=20)
+        self._install_fresh_recovery_lease()
+        self.assertNotEqual(
+            entry_generation,
+            self.lease._authority_acquisition_token(),
+        )
+        self.broker._assets["SPY"] = replace(
+            self.broker._assets["SPY"],
+            observed_at_utc=self.clock(),
+        )
+        self.broker.configure_unknown_once(
+            exits[0].intent.client_order_id,
+            accepted_by_broker=True,
+        )
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        retried = self.store.get_intent(exits[0].intent.intent_id)
+        self.assertIsNotNone(retried)
+        assert retried is not None
+        self.assertEqual(OrderState.NEW, retried.state, second)
+        self.assertEqual(2, retried.submission_attempts)
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, second.status)
+        self.assertIn(
+            "RECOVERY_EXIT_RETRIED_AFTER_CONFIRMED_ABSENT",
+            second.reason_codes,
+        )
+        self.assertEqual(1, second.broker_mutations)
+        self.assertEqual(1, calls)
+        retry_authority = retried.approval_snapshot.get(
+            "emergency_cleanup_retry_authority"
+        )
+        self.assertIsInstance(retry_authority, dict)
+        self.assertEqual(2, retry_authority["submission_attempt"])
+        renewal = self.store.audit_events(
+            "emergency_cleanup_exit_retry_authority_renewed"
+        )
+        self.assertEqual(1, len(renewal))
+        self.assertEqual(2, renewal[0].details["submission_attempt"])
+        self.assertTrue(renewal[0].details["broker_order_confirmed_absent"])
+        self.assertEqual(0, renewal[0].details["broker_mutations"])
+        self.assertLess(
+            renewal[0].details["prior_deadline_at_utc"],
+            renewal[0].details["renewed_deadline_at_utc"],
+        )
+
+    def test_owner_exit_unknown_missing_submit_proof_refuses_retry(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_UNKNOWN_MISSING_PROOF",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+
+        def unknown_after_exit_proof(*_args, **_kwargs):
+            raise BrokerSubmissionUnknown("exit response unknown")
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            unknown_after_exit_proof
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        unknown_exit = next(
+            item
+            for item in self.store.list_intents(run_id=candidate.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        with self.store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM dispatch_proofs WHERE intent_id=? AND action='submit'",
+                (unknown_exit.intent.intent_id,),
+            )
+        self.executor.broker._delegate.submit_order = original_submit  # type: ignore[method-assign]
+
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        persisted = self.store.get_intent(unknown_exit.intent.intent_id)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(OrderState.SUBMIT_UNKNOWN, persisted.state)
+        self.assertEqual(1, persisted.submission_attempts)
+        self.assertIn(
+            "OWNER_SCOPED_EXIT_DISPATCH_PROOF_UNCERTAIN",
+            second.reason_codes,
+        )
+        self.assertEqual(0, second.broker_mutations)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_owner_exit_unknown_unconsumed_submit_proof_refuses_retry(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_UNKNOWN_UNCONSUMED_PROOF",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+
+        def unknown_after_exit_proof(*_args, **_kwargs):
+            raise BrokerSubmissionUnknown("exit response unknown")
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            unknown_after_exit_proof
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        unknown_exit = next(
+            item
+            for item in self.store.list_intents(run_id=candidate.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        with self.store._transaction() as connection:
+            connection.execute(
+                "UPDATE dispatch_proofs SET consumed_at_utc=NULL "
+                "WHERE intent_id=? AND action='submit'",
+                (unknown_exit.intent.intent_id,),
+            )
+        self.executor.broker._delegate.submit_order = original_submit  # type: ignore[method-assign]
+
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        persisted = self.store.get_intent(unknown_exit.intent.intent_id)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(OrderState.SUBMIT_UNKNOWN, persisted.state)
+        self.assertEqual(1, persisted.submission_attempts)
+        self.assertIn(
+            "OWNER_SCOPED_EXIT_DISPATCH_PROOF_UNCERTAIN",
+            second.reason_codes,
+        )
+        self.assertEqual(0, second.broker_mutations)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_owner_exit_accept_then_response_loss_counts_confirmed_mutation(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_ACCEPT_RESPONSE_LOSS",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+
+        def accept_then_lose_response(intent, *, dispatch_proof):
+            self.broker.configure_unknown_once(
+                intent.client_order_id,
+                accepted_by_broker=True,
+            )
+            return original_submit(intent, dispatch_proof=dispatch_proof)
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            accept_then_lose_response
+        )
+        recovered = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, recovered.status)
+        self.assertEqual(OrderState.NEW, recovered.order_state)
+        self.assertEqual(1, recovered.broker_mutations)
+        self.assertEqual(2, len(self.broker.submission_history))
+
+    def test_owner_exit_terminal_response_loss_is_pending_then_replaced(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_TERMINAL_RESPONSE_LOSS",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+
+        def accept_partial_cancel_then_lose(intent, *, dispatch_proof):
+            accepted = original_submit(intent, dispatch_proof=dispatch_proof)
+            self.broker._orders[intent.client_order_id] = replace(
+                accepted,
+                state=OrderState.CANCELED,
+                updated_at_utc=self.clock(),
+                filled_quantity=Decimal("0.05"),
+                average_fill_price=Decimal("100"),
+            )
+            self.broker._positions["SPY"] = Decimal("0.05")
+            raise BrokerSubmissionUnknown("accepted terminal response lost")
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            accept_partial_cancel_then_lose
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        self.assertIn(
+            "EXIT_TERMINAL_RECONCILED_PENDING_RECOVERY",
+            first.reason_codes,
+        )
+        self.assertEqual(Decimal("0.05"), first.owned_quantity)
+        self.assertEqual(1, first.broker_mutations)
+        self.executor.broker._delegate.submit_order = original_submit  # type: ignore[method-assign]
+
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, second.status)
+        replacement = self.store.get_intent(second.intent_id)
+        self.assertIsNotNone(replacement)
+        assert replacement is not None
+        self.assertEqual(Decimal("0.05"), replacement.intent.quantity)
+
+    def test_owner_exit_second_unknown_requires_exact_owner_action(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_UNKNOWN_CAP",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+        calls = 0
+
+        def always_unknown_after_exit_proof(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise BrokerSubmissionUnknown("exit response unknown")
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            always_unknown_after_exit_proof
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, second.status)
+        self.assertIn("OWNER_ACTION_REQUIRED_EXACT_EXIT", second.reason_codes)
+        third = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, third.status)
+        self.assertIn("OWNER_ACTION_REQUIRED_EXACT_EXIT", third.reason_codes)
+        exits = tuple(
+            item
+            for item in self.store.list_intents(run_id=candidate.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(
+            {
+                "action": "RESOLVE_EXACT_PAPER_EXIT",
+                "paper_endpoint": PAPER_TRADING_HOST,
+                "account_scope": "dedicated_enrolled_paper_account",
+                "client_order_id": exits[0].intent.client_order_id,
+                "broker_order_id": None,
+                "symbol": "SPY",
+                "side": OrderSide.SELL.value,
+                "quantity": Decimal("0.1"),
+                "instruction": "resolve_exact_paper_exit_then_reconcile",
+            },
+            third.owner_action,
+        )
+        self.assertEqual(1, len(exits))
+        self.assertEqual(OrderState.SUBMIT_UNKNOWN, exits[0].state)
+        self.assertEqual(2, exits[0].submission_attempts)
+        proof = self.store._latest_dispatch_proof_status(
+            exits[0].intent.intent_id,
+            action="submit",
+        )
+        self.assertIsNotNone(proof)
+        assert proof is not None
+        self.assertEqual(2, proof["proof_count"])
+        self.assertEqual(2, proof["consumed_count"])
+        self.assertEqual(2, calls)
+        self.assertEqual(0, second.broker_mutations)
+        self.assertEqual(0, third.broker_mutations)
+        self.clock.value += timedelta(seconds=20)
+        fourth = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertIn("OWNER_ACTION_REQUIRED_EXACT_EXIT", fourth.reason_codes)
+        final_proof = self.store._latest_dispatch_proof_status(
+            exits[0].intent.intent_id,
+            action="submit",
+        )
+        self.assertIsNotNone(final_proof)
+        assert final_proof is not None
+        self.assertEqual(2, final_proof["proof_count"])
+        self.assertEqual(2, final_proof["consumed_count"])
+        self.assertEqual(2, calls)
+        self.assertEqual(0, len(self.store.audit_events(
+            "emergency_cleanup_exit_retry_authority_renewed"
+        )))
+        self.executor.broker._delegate.submit_order = original_submit  # type: ignore[method-assign]
+
+    def test_owner_exit_unknown_canceled_partial_fill_records_delta_and_recovers(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_UNKNOWN_PARTIAL_CANCEL",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_submit = self.executor.broker._delegate.submit_order
+
+        def unknown_after_exit_proof(*_args, **_kwargs):
+            raise BrokerSubmissionUnknown("exit response unknown")
+
+        self.executor.broker._delegate.submit_order = (  # type: ignore[method-assign]
+            unknown_after_exit_proof
+        )
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        unknown_exit = next(
+            item
+            for item in self.store.list_intents(run_id=candidate.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.broker._orders[unknown_exit.intent.client_order_id] = BrokerOrder(
+            client_order_id=unknown_exit.intent.client_order_id,
+            broker_order_id="bo_partial_exit_1",
+            symbol=unknown_exit.intent.symbol,
+            side=unknown_exit.intent.side,
+            state=OrderState.CANCELED,
+            updated_at_utc=self.clock(),
+            quantity=unknown_exit.intent.quantity,
+            filled_quantity=Decimal("0.05"),
+            average_fill_price=Decimal("100"),
+            run_id=candidate.run_id,
+        )
+        self.broker._positions["SPY"] = Decimal("0.05")
+        self.executor.broker._delegate.submit_order = original_submit  # type: ignore[method-assign]
+
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        reconciled_exit = self.store.get_intent(unknown_exit.intent.intent_id)
+        self.assertIsNotNone(reconciled_exit)
+        assert reconciled_exit is not None
+        self.assertEqual(OrderState.CANCELED, reconciled_exit.state)
+        self.assertEqual(
+            Decimal("0.05"),
+            self.store.recorded_fill_quantity(unknown_exit.intent.client_order_id),
+        )
+        self.assertEqual(
+            Decimal("0.05"),
+            self.store.owned_quantity(candidate.run_id, candidate.symbol),
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, second.status)
+        replacement = self.store.get_intent(second.intent_id)
+        self.assertIsNotNone(replacement)
+        assert replacement is not None
+        self.assertEqual(Decimal("0.05"), replacement.intent.quantity)
+
+    def test_expired_unconsumed_owner_exit_is_retired_then_replaced(self) -> None:
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.1"),
+            fill_price=Decimal("100"),
+        )
+        self.controller.trip_safety(
+            reason_code="TEST_EXIT_PROOF_EXPIRES_BEFORE_CONSUME",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        original_guard = self.executor.broker._dispatch_guard
+        assert original_guard is not None
+        expired_once = False
+
+        def expire_first_exit_proof(raw_proof, mutation_id, action):
+            nonlocal expired_once
+            if action == "submit" and not expired_once:
+                expired_once = True
+                self.clock.value += timedelta(seconds=6)
+            return original_guard(raw_proof, mutation_id, action)
+
+        self.executor.broker._dispatch_guard = expire_first_exit_proof
+        first = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.BLOCKED_SAFE, first.status)
+        stranded = tuple(
+            item
+            for item in self.store.list_intents(run_id=candidate.run_id)
+            if item.intent.purpose is OrderPurpose.EXIT
+        )
+        self.assertEqual(1, len(stranded))
+        self.assertEqual(OrderState.SUBMITTING, stranded[0].state)
+        first_proof = self.store._latest_dispatch_proof_status(
+            stranded[0].intent.intent_id,
+            action="submit",
+        )
+        self.assertIsNotNone(first_proof)
+        assert first_proof is not None
+        self.assertIsNone(first_proof["consumed_at_utc"])
+        self.assertEqual(0, first.broker_mutations)
+
+        self.executor.broker._dispatch_guard = original_guard
+        self.broker._assets["SPY"] = replace(
+            self.broker._assets["SPY"],
+            observed_at_utc=self.clock(),
+        )
+        second = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        retired = self.store.get_intent(stranded[0].intent.intent_id)
+        self.assertIsNotNone(retired)
+        assert retired is not None
+        self.assertEqual(OrderState.REJECTED, retired.state)
+        self.assertEqual(
+            CanaryStatus.EXIT_SUBMITTED,
+            second.status,
+            (
+                second,
+                self.store.audit_events("emergency_cleanup_rejected"),
+                self.store.audit_events("dispatch_blocked"),
+                self.store.audit_events("pre_submit_blocked"),
+            ),
+        )
+        replacement = self.store.get_intent(second.intent_id)
+        self.assertIsNotNone(replacement)
+        assert replacement is not None
+        self.assertEqual(OrderPurpose.EXIT, replacement.intent.purpose)
+        self.assertEqual(OrderSide.SELL, replacement.intent.side)
+        self.assertEqual(Decimal("0.1"), replacement.intent.quantity)
+        self.assertEqual(1, second.broker_mutations)
         self.assertEqual(2, len(self.broker.submission_history))
 
     def test_endpoint_tamper_and_non_frozen_strategy_have_zero_writes(self) -> None:
@@ -1013,7 +2154,7 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.broker._assets["SPY"] = replace(
             self.broker._assets["SPY"], observed_at_utc=self.clock()
         )
-        self.assertTrue(self.lease.acquire())
+        self._install_fresh_recovery_lease()
         self.store.freeze("dispatch_risk_rejected")
         self.controller.trip_safety(
             reason_code="TEST_STALE_EXIT_RECOVERY",

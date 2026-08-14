@@ -180,6 +180,47 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(payload["account_id"].startswith("[REDACTED:"))
         self.assertEqual("owner_only", payload["cleanup"]["scope"])
 
+    def test_dangerous_controller_reason_is_distinct_from_phase_reason(self) -> None:
+        payload = DashboardState(
+            {
+                "autonomy": {
+                    "state": "NO_NEW_ENTRIES",
+                    "last_reason_code": "WINDOWS_RUNTIME_CONTRACT_FAILED",
+                    "phase_work": {
+                        "latest_receipt": {
+                            "phase": "watchdog",
+                            "reason_code": "SESSION_ENGINE_FAILED_CLOSED",
+                        }
+                    },
+                }
+            }
+        ).sanitized()
+
+        autonomy = payload["operator_view"]["autonomy"]
+        self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", autonomy["controller_reason"])
+        self.assertEqual("SESSION_ENGINE_FAILED_CLOSED", autonomy["latest_reason"])
+        rendered = render_dashboard(payload).decode("utf-8")
+        self.assertIn("Controller safety reason", rendered)
+        self.assertIn("WINDOWS_RUNTIME_CONTRACT_FAILED", rendered)
+        self.assertIn("Latest trusted reason", rendered)
+        self.assertIn("SESSION_ENGINE_FAILED_CLOSED", rendered)
+
+    def test_controller_reason_rejects_exception_text_and_provider_payloads(self) -> None:
+        payload = DashboardState(
+            {
+                "autonomy": {
+                    "state": "NO_NEW_ENTRIES",
+                    "last_reason_code": "ConnectionError: provider payload api_secret=never-display",
+                }
+            }
+        ).sanitized()
+
+        autonomy = payload["operator_view"]["autonomy"]
+        self.assertEqual("UNKNOWN", autonomy["controller_reason"])
+        rendered = render_dashboard(payload).decode("utf-8")
+        self.assertNotIn("provider payload", rendered)
+        self.assertNotIn("never-display", rendered)
+
     def test_live_snapshot_loader_refreshes_each_request(self) -> None:
         calls: list[int] = []
 

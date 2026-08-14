@@ -106,6 +106,16 @@ class ExecutionFixture(unittest.TestCase):
         self.lease.release()
         self.store.close()
 
+    def lease_authority(self) -> dict[str, object]:
+        return {
+            "required_lease_name": self.lease.name,
+            "required_lease_owner_id": self.lease.owner_id,
+            "required_lease_acquisition_token": (
+                self.lease._authority_acquisition_token()
+            ),
+            "clock": lambda: self.now,
+        }
+
     def candidate(self, **overrides: object) -> TradeCandidate:
         values: dict[str, object] = {
             "stable_id": "candidate-1",
@@ -676,6 +686,7 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
                 intent.intent_id,
                 action="submit",
                 now_utc=self.now,
+                **self.lease_authority(),
             )
 
     def test_dispatch_proof_is_state_bound_expiring_and_one_use(self) -> None:
@@ -691,12 +702,14 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
                 intent_id=intent.intent_id,
                 action="submit",
                 now_utc=self.now,
+                **self.lease_authority(),
             )
         )
         proof = self.store._issue_dispatch_proof(
             intent.intent_id,
             action="submit",
             now_utc=self.now,
+            **self.lease_authority(),
         )
         durable_dump = "\n".join(self.store._connection.iterdump())
         self.assertNotIn(proof, durable_dump)
@@ -706,6 +719,7 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
                 intent_id=intent.intent_id,
                 action="submit",
                 now_utc=self.now,
+                **self.lease_authority(),
             )
         )
         self.assertFalse(
@@ -714,12 +728,14 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
                 intent_id=intent.intent_id,
                 action="submit",
                 now_utc=self.now,
+                **self.lease_authority(),
             )
         )
         expired = self.store._issue_dispatch_proof(
             intent.intent_id,
             action="submit",
             now_utc=self.now,
+            **self.lease_authority(),
         )
         self.assertFalse(
             self.store._consume_dispatch_proof(
@@ -727,6 +743,7 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
                 intent_id=intent.intent_id,
                 action="submit",
                 now_utc=self.now + timedelta(seconds=5),
+                **self.lease_authority(),
             )
         )
 

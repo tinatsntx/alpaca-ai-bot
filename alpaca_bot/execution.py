@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 import hashlib
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, ContextManager, Mapping, Protocol
 
 from .broker import (
     BrokerError,
@@ -65,6 +65,7 @@ class InvalidOrderTransition(ExecutionError):
 
 
 _EMERGENCY_CLEANUP_TTL = timedelta(seconds=15)
+_MAX_AUTOMATIC_OWNER_CANCEL_PROOFS = 2
 _EMERGENCY_BYPASS_REASONS = frozenset(
     {
         RiskReason.CORE_FROZEN.value,
@@ -204,6 +205,8 @@ ORDER_TRANSITIONS: dict[OrderState, frozenset[OrderState]] = {
             OrderState.PARTIALLY_FILLED,
             OrderState.FILLED,
             OrderState.REJECTED,
+            OrderState.EXPIRED,
+            OrderState.DONE_FOR_DAY,
         }
     ),
     OrderState.CANCELED: frozenset(
@@ -513,6 +516,8 @@ class OrderExecutor:
         self.state_machine = OrderStateMachine(store)
         self.reconciler = reconciler
         self.clock = clock
+        self.broker.require_executor_authority_binding(store=store, lease=lease)
+        self.broker.bind_dispatch_guard(self._consume_final_dispatch_guard)
 
     def attach_reconciler(self, reconciler: IntentReconciler) -> None:
         self.reconciler = reconciler
@@ -568,9 +573,15 @@ class OrderExecutor:
         *,
         percentage_decision: PercentEquityRiskDecision,
         percentage_authority: Mapping[str, Any],
+        controller_revision: int,
+        entry_execution_fence: Callable[[], ContextManager[int]],
     ) -> tuple[RiskDecision, OrderIntent | None]:
         """Persist an exact V8-sized entry while retaining every non-size gate."""
 
+        # The controller fence must never wait on a separate CoreStore read.
+        # Exact lease ownership and the unfrozen state are revalidated inside
+        # the same fail-fast transaction that registers authority and intent.
+        _ = self.broker.trading_host
         if not isinstance(percentage_decision, PercentEquityRiskDecision):
             raise TypeError("percentage_decision must be a typed V8 decision")
         authority_id = percentage_authority.get("authority_id")
@@ -585,6 +596,7 @@ class OrderExecutor:
         }
         selected_policy = registered_policies.get(percentage_decision.policy_sha256)
         try:
+            controller_revision = percentage_authority.get("controller_revision")
             valid = bool(
                 selected_policy is not None
                 and percentage_decision.action is RiskEntryAction.APPROVED
@@ -621,6 +633,9 @@ class OrderExecutor:
                 == selected_policy.buying_power_reserve_factor
                 and Decimal(str(percentage_authority.get("leverage_cap")))
                 == selected_policy.leverage_cap
+                and isinstance(controller_revision, int)
+                and not isinstance(controller_revision, bool)
+                and controller_revision >= 0
             )
         except (ArithmeticError, KeyError, TypeError, ValueError):
             valid = False
@@ -628,11 +643,6 @@ class OrderExecutor:
             raise ExecutionError(
                 "percentage execution authority differs from its decision"
             )
-        registered = self.store.percentage_execution_authority(authority_id)
-        if registered is None or registered.get(
-            "authority_sha256"
-        ) != percentage_authority.get("authority_sha256"):
-            raise ExecutionError("percentage execution authority is not durable")
         reasons = self.risk_engine.percentage_execution_invariant_reasons(
             candidate,
             context,
@@ -731,16 +741,41 @@ class OrderExecutor:
                 "snapshot_sha256",
                 "request_sha256",
                 "decision_sha256",
+                "controller_revision",
             )
         }
-        self.store.persist_intent(
-            intent,
-            decision,
-            candidate,
-            approval_expires_at_utc=approval_expires_at_utc,
-            approval_snapshot=snapshot,
-            percentage_authority_id=authority_id,
-            now_utc=context.now_utc,
+        # Re-read the durable writer fence at the persistence sink. The first
+        # check protects authority evaluation; this second check prevents a
+        # lease loss during that work from creating an unfenced intent.
+        self._require_writer()
+        with entry_execution_fence() as fenced_revision:
+            if fenced_revision != controller_revision:
+                raise ExecutionError("percentage entry controller revision changed")
+            self.store.persist_intent(
+                intent,
+                decision,
+                candidate,
+                approval_expires_at_utc=approval_expires_at_utc,
+                approval_snapshot=snapshot,
+                percentage_authority_id=authority_id,
+                percentage_authority=percentage_authority,
+                required_lease_name=self.lease.name,
+                required_lease_owner_id=self.lease.owner_id,
+                required_lease_acquisition_token=self.lease._authority_acquisition_token(),
+                required_lease_clock=self.clock,
+                write_audit=False,
+                now_utc=context.now_utc,
+            )
+        self.store.append_audit(
+            "intent_persisted",
+            intent.run_id,
+            {
+                "intent_id": intent.intent_id,
+                "client_order_id": intent.client_order_id,
+                "symbol": intent.symbol,
+                "risk_decision_id": decision.decision_id,
+            },
+            occurred_at_utc=context.now_utc,
         )
         self.store.append_audit(
             "percentage_execution_intent_persisted",
@@ -781,6 +816,8 @@ class OrderExecutor:
         dispatch_context: RiskContext,
         arm_token: PaperArmToken | str,
         allow_retry_after_confirmed_absent: bool = False,
+        controller_revision: int | None = None,
+        entry_execution_fence: Callable[[], ContextManager[int]] | None = None,
     ) -> SubmissionResult:
         stored = self._require_owned_intent(intent_id)
         emergency_cleanup = bool(
@@ -793,6 +830,19 @@ class OrderExecutor:
             self._require_writer()
         reconciled = False
         active_context = dispatch_context
+        percentage_binding = stored.approval_snapshot.get(
+            "percentage_execution_authority"
+        )
+        protected_revision = (
+            percentage_binding.get("controller_revision")
+            if isinstance(percentage_binding, Mapping)
+            else None
+        )
+        protected_entry = (
+            stored.intent.purpose is OrderPurpose.ENTRY
+            and isinstance(protected_revision, int)
+            and not isinstance(protected_revision, bool)
+        )
 
         if stored.state is OrderState.SUBMIT_UNKNOWN:
             if self.reconciler is None:
@@ -805,6 +855,21 @@ class OrderExecutor:
             if not outcome.confirmed_absent or not allow_retry_after_confirmed_absent:
                 return SubmissionResult(stored, None, True)
             if emergency_cleanup:
+                retry_now = require_utc(self.clock(), "clock")
+                if stored.submission_attempts != 1:
+                    raise ExecutionError("owner exit automatic retry cap was reached")
+                if retry_now >= stored.approval_expires_at_utc:
+                    self.store._renew_emergency_exit_retry_authority(
+                        intent_id,
+                        required_lease_name=self.lease.name,
+                        required_lease_owner_id=self.lease.owner_id,
+                        required_lease_acquisition_token=(
+                            self.lease._authority_acquisition_token()
+                        ),
+                        observed_not_before_utc=retry_now,
+                        clock=self.clock,
+                    )
+                    stored = self._require_owned_intent(intent_id)
                 _, active_context = self._evaluate_emergency_cleanup_exit(
                     stored.candidate,
                     dispatch_context,
@@ -845,11 +910,12 @@ class OrderExecutor:
                 arm_token,
                 emergency_cleanup=emergency_cleanup,
             )
-            self.state_machine._begin_submission(
-                intent_id,
-                source="order_executor",
-                occurred_at_utc=require_utc(self.clock(), "clock"),
-            )
+            if not protected_entry:
+                self.state_machine._begin_submission(
+                    intent_id,
+                    source="order_executor",
+                    occurred_at_utc=require_utc(self.clock(), "clock"),
+                )
         else:
             # Idempotent callers get current durable truth; they cannot cause a
             # second submission from an accepted or terminal state.
@@ -864,12 +930,40 @@ class OrderExecutor:
             now_utc=proof_now,
             emergency_cleanup=emergency_cleanup,
         )
-        dispatch_proof = self.store._issue_dispatch_proof(
-            intent_id,
-            action="submit",
-            now_utc=proof_now,
-            valid_until_utc=dispatch_valid_until,
-        )
+        if protected_entry:
+            if (
+                controller_revision != protected_revision
+                or entry_execution_fence is None
+            ):
+                raise ExecutionError("autonomous entry dispatch fence is absent")
+            with entry_execution_fence() as fenced_revision:
+                if fenced_revision != protected_revision:
+                    raise ExecutionError("autonomous entry controller revision changed")
+                reservation_now = require_utc(self.clock(), "clock")
+                dispatch_proof = self.store._reserve_entry_submit_dispatch(
+                    intent_id,
+                    controller_revision=protected_revision,
+                    required_lease_name=self.lease.name,
+                    required_lease_owner_id=self.lease.owner_id,
+                    required_lease_acquisition_token=(
+                        self.lease._authority_acquisition_token()
+                    ),
+                    now_utc=reservation_now,
+                    clock=self.clock,
+                    valid_until_utc=dispatch_valid_until,
+                )
+            stored = self._require_owned_intent(intent_id)
+        else:
+            dispatch_proof = self.store._issue_dispatch_proof(
+                intent_id,
+                action="submit",
+                now_utc=proof_now,
+                required_lease_name=self.lease.name,
+                required_lease_owner_id=self.lease.owner_id,
+                required_lease_acquisition_token=self.lease._authority_acquisition_token(),
+                clock=self.clock,
+                valid_until_utc=dispatch_valid_until,
+            )
         try:
             broker_order = self.broker.submit_order(
                 stored.intent,
@@ -944,6 +1038,339 @@ class OrderExecutor:
             allow_retry_after_confirmed_absent=True,
         )
 
+    def retire_unsubmitted_revoked_entry(self, intent_id: str) -> StoredIntent:
+        """Retire a controller-revoked ENTRY only after exact broker absence."""
+
+        self._require_cleanup_writer()
+        stored = self._require_owned_intent(intent_id)
+        binding = stored.approval_snapshot.get("percentage_execution_authority")
+        if (
+            stored.intent.purpose is not OrderPurpose.ENTRY
+            or stored.state is not OrderState.PERSISTED
+            or stored.submission_attempts != 0
+            or stored.broker_order_id is not None
+            or not isinstance(binding, Mapping)
+            or not isinstance(binding.get("controller_revision"), int)
+            or isinstance(binding.get("controller_revision"), bool)
+        ):
+            raise ExecutionError("only an untouched persisted entry can be retired")
+        try:
+            broker_order = self.broker.get_order_by_client_order_id(
+                stored.intent.client_order_id
+            )
+        except BrokerError:
+            raise ExecutionError("revoked entry broker lookup is uncertain") from None
+        if broker_order is not None:
+            raise ExecutionError("revoked entry client ID exists at the broker")
+        now = require_utc(self.clock(), "clock")
+        self.state_machine.transition(
+            intent_id,
+            OrderState.REJECTED,
+            source="retire_controller_revoked_entry",
+            occurred_at_utc=now,
+            last_error_code="controller_revoked_before_dispatch",
+            outbox_status="blocked",
+        )
+        self.store.append_audit(
+            "controller_revoked_entry_retired",
+            stored.intent.run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "broker_order_confirmed_absent": True,
+                "submission_attempts": 0,
+                "broker_mutations": 0,
+            },
+            occurred_at_utc=now,
+        )
+        return self._require_owned_intent(intent_id)
+
+    def retire_unconsumed_entry_dispatch(self, intent_id: str) -> StoredIntent:
+        """Retire an expired reservation whose proof never reached a broker call."""
+
+        self._require_cleanup_writer()
+        stored = self._require_owned_intent(intent_id)
+        binding = stored.approval_snapshot.get("percentage_execution_authority")
+        if (
+            stored.intent.purpose is not OrderPurpose.ENTRY
+            or stored.state is not OrderState.SUBMITTING
+            or stored.submission_attempts != 1
+            or stored.broker_order_id is not None
+            or not isinstance(binding, Mapping)
+            or not isinstance(binding.get("controller_revision"), int)
+            or isinstance(binding.get("controller_revision"), bool)
+        ):
+            raise ExecutionError("entry dispatch is not safely retireable")
+        proof = self.store._latest_dispatch_proof_status(intent_id, action="submit")
+        now = require_utc(self.clock(), "clock")
+        if (
+            proof is None
+            or proof["proof_count"] != 1
+            or proof["consumed_at_utc"] is not None
+            or proof["expires_at_utc"] > now
+        ):
+            raise ExecutionError("entry dispatch proof is live or possibly consumed")
+        try:
+            broker_order = self.broker.get_order_by_client_order_id(
+                stored.intent.client_order_id
+            )
+        except BrokerError:
+            raise ExecutionError("reserved entry broker lookup is uncertain") from None
+        if broker_order is not None:
+            raise ExecutionError("reserved entry client ID exists at the broker")
+        self.state_machine.transition(
+            intent_id,
+            OrderState.REJECTED,
+            source="retire_unconsumed_entry_dispatch",
+            occurred_at_utc=now,
+            last_error_code="dispatch_proof_expired_unconsumed",
+            outbox_status="blocked",
+        )
+        self.store.append_audit(
+            "unconsumed_entry_dispatch_retired",
+            stored.intent.run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "broker_order_confirmed_absent": True,
+                "dispatch_proof_consumed": False,
+                "broker_mutations": 0,
+            },
+            occurred_at_utc=now,
+        )
+        return self._require_owned_intent(intent_id)
+
+    def retire_unconsumed_exit_dispatch(self, intent_id: str) -> StoredIntent:
+        """Retire an expired owner-exit reservation proven absent at the broker."""
+
+        self._require_cleanup_writer()
+        stored = self._require_owned_intent(intent_id)
+        if (
+            stored.intent.purpose is not OrderPurpose.EXIT
+            or stored.state is not OrderState.SUBMITTING
+            or stored.submission_attempts != 1
+            or stored.broker_order_id is not None
+            or stored.approval_snapshot.get("emergency_cleanup") is not True
+        ):
+            raise ExecutionError("exit dispatch is not safely retireable")
+        proof = self.store._latest_dispatch_proof_status(intent_id, action="submit")
+        now = require_utc(self.clock(), "clock")
+        if (
+            proof is None
+            or proof["proof_count"] != 1
+            or proof["consumed_at_utc"] is not None
+            or proof["expires_at_utc"] > now
+        ):
+            raise ExecutionError("exit dispatch proof is live or possibly consumed")
+        try:
+            broker_order = self.broker.get_order_by_client_order_id(
+                stored.intent.client_order_id
+            )
+        except BrokerError:
+            raise ExecutionError("reserved exit broker lookup is uncertain") from None
+        if broker_order is not None:
+            raise ExecutionError("reserved exit client ID exists at the broker")
+        self.state_machine.transition(
+            intent_id,
+            OrderState.REJECTED,
+            source="retire_unconsumed_exit_dispatch",
+            occurred_at_utc=now,
+            last_error_code="dispatch_proof_expired_unconsumed",
+            outbox_status="blocked",
+        )
+        self.store.append_audit(
+            "unconsumed_exit_dispatch_retired",
+            stored.intent.run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "broker_order_confirmed_absent": True,
+                "dispatch_proof_consumed": False,
+                "broker_mutations": 0,
+            },
+            occurred_at_utc=now,
+        )
+        return self._require_owned_intent(intent_id)
+
+    def retry_owned_cancel_dispatch(
+        self,
+        intent_id: str,
+        *,
+        run_id: str,
+    ) -> tuple[BrokerOrder, bool]:
+        """Resolve or retry one exact-owner cancel within a fixed proof cap.
+
+        Expired unconsumed proofs prove that their SDK boundary was not
+        reached.  A consumed proof is outcome-unknown, so every retry still
+        requires fresh exact broker identity and working-state truth.  After
+        the cap, recovery remains read-only and asks the owner to cancel the
+        exact paper order in the broker portal.
+        """
+
+        self._require_cleanup_writer()
+        stored = self._require_owned_intent(intent_id)
+        if (
+            stored.intent.run_id != run_id
+            or stored.state is not OrderState.CANCEL_PENDING
+            or stored.broker_order_id is None
+        ):
+            raise ExecutionError("owned cancel is not restart-retryable")
+        proof = self.store._latest_dispatch_proof_status(intent_id, action="cancel")
+        now = require_utc(self.clock(), "clock")
+        if (
+            proof is None
+            or proof["proof_count"] >= _MAX_AUTOMATIC_OWNER_CANCEL_PROOFS
+            or (
+                proof["consumed_at_utc"] is None
+                and proof["expires_at_utc"] > now
+            )
+        ):
+            raise ExecutionError("owned cancel proof is live or retry cap was reached")
+        try:
+            current = self.broker.get_order_by_client_order_id(
+                stored.intent.client_order_id
+            )
+        except BrokerError:
+            raise ExecutionError("owned cancel broker lookup is uncertain") from None
+        if current is None:
+            raise ExecutionError("owned cancel broker identity is not retryable")
+        if (
+            current.broker_order_id != stored.broker_order_id
+            or current.client_order_id != stored.intent.client_order_id
+            or current.symbol != stored.intent.symbol
+            or current.side is not stored.intent.side
+        ):
+            raise ExecutionError("owned cancel broker identity is not retryable")
+        if current.state in TERMINAL_ORDER_STATES:
+            self.state_machine.apply_broker_order(
+                intent_id,
+                current,
+                source="owner_cancel_restart_truth",
+            )
+            return current, False
+        if current.state not in {
+                OrderState.ACCEPTED,
+                OrderState.NEW,
+                OrderState.PARTIALLY_FILLED,
+                OrderState.REPLACED,
+                OrderState.SUSPENDED,
+            }:
+            raise ExecutionError("owned cancel broker identity is not retryable")
+        now = require_utc(self.clock(), "clock")
+        dispatch_proof = self.store._issue_dispatch_proof(
+            intent_id,
+            action="cancel",
+            now_utc=now,
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=self.lease._authority_acquisition_token(),
+            clock=self.clock,
+        )
+        try:
+            canceled = self.broker.cancel_order(
+                stored.intent.client_order_id,
+                dispatch_proof=dispatch_proof,
+            )
+        except BrokerError:
+            self.store.freeze("cancel_retry_outcome_unknown")
+            raise
+        self.state_machine.apply_broker_order(
+            intent_id,
+            canceled,
+            source="owner_cancel_restart_response",
+        )
+        self.store.append_audit(
+            "owned_order_cancel_retried",
+            run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "prior_dispatch_proof_consumed": (
+                    proof["consumed_at_utc"] is not None
+                ),
+                "prior_dispatch_proof_count": proof["proof_count"],
+                "prior_consumed_proof_count": proof["consumed_count"],
+                "recovery_basis": (
+                    "exact_live_after_unknown"
+                    if proof["consumed_at_utc"] is not None
+                    else "expired_unconsumed"
+                ),
+            },
+            occurred_at_utc=canceled.updated_at_utc,
+        )
+        return canceled, True
+
+    def resolve_owned_cancel_after_retry_cap(
+        self,
+        intent_id: str,
+        *,
+        run_id: str,
+    ) -> BrokerOrder:
+        """Read exact broker truth after automatic cancel authority is exhausted."""
+
+        self._require_cleanup_writer()
+        stored = self._require_owned_intent(intent_id)
+        if (
+            stored.intent.run_id != run_id
+            or stored.state is not OrderState.CANCEL_PENDING
+            or stored.broker_order_id is None
+        ):
+            raise ExecutionError("owned cancel is not cap-resolvable")
+        proof = self.store._latest_dispatch_proof_status(intent_id, action="cancel")
+        if (
+            proof is None
+            or proof["proof_count"] < _MAX_AUTOMATIC_OWNER_CANCEL_PROOFS
+        ):
+            raise ExecutionError("owned cancel automatic retry cap is not reached")
+        try:
+            current = self.broker.get_order_by_client_order_id(
+                stored.intent.client_order_id
+            )
+        except BrokerError:
+            raise ExecutionError("owned cancel broker lookup is uncertain") from None
+        if current is None:
+            raise ExecutionError("owned cancel broker identity is absent")
+        if (
+            current.broker_order_id != stored.broker_order_id
+            or current.client_order_id != stored.intent.client_order_id
+            or current.symbol != stored.intent.symbol
+            or current.side is not stored.intent.side
+        ):
+            raise ExecutionError("owned cancel broker identity differs")
+        if current.state in TERMINAL_ORDER_STATES:
+            self.state_machine.apply_broker_order(
+                intent_id,
+                current,
+                source="owner_cancel_cap_terminal_truth",
+            )
+            return current
+        if current.state not in {
+            OrderState.ACCEPTED,
+            OrderState.NEW,
+            OrderState.PARTIALLY_FILLED,
+            OrderState.REPLACED,
+            OrderState.SUSPENDED,
+        }:
+            raise ExecutionError("owned cancel broker state is uncertain")
+        self.store.append_audit(
+            "owner_action_required_exact_cancel",
+            run_id,
+            {
+                "intent_id": intent_id,
+                "client_order_id": stored.intent.client_order_id,
+                "broker_order_id": stored.broker_order_id,
+                "symbol": stored.intent.symbol,
+                "side": stored.intent.side.value,
+                "paper_endpoint": self.broker.trading_host,
+                "account_scope": "dedicated_enrolled_paper_account",
+                "instruction": "cancel_exact_paper_order_then_reconcile",
+                "automatic_cancel_proof_cap": _MAX_AUTOMATIC_OWNER_CANCEL_PROOFS,
+                "broker_mutations": 0,
+            },
+            occurred_at_utc=require_utc(self.clock(), "clock"),
+        )
+        return current
+
     def cancel_owned_order(
         self, client_order_id: str, *, run_id: str | None = None
     ) -> BrokerOrder:
@@ -983,6 +1410,10 @@ class OrderExecutor:
             stored.intent.intent_id,
             action="cancel",
             now_utc=self.clock(),
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=self.lease._authority_acquisition_token(),
+            clock=self.clock,
         )
         try:
             broker_order = self.broker.cancel_order(
@@ -1223,6 +1654,7 @@ class OrderExecutor:
         lease_held = self.store.lease_is_held(
             self.lease.name,
             self.lease.owner_id,
+            self.lease._authority_acquisition_token(),
             now_utc=now,
         )
         effective_context = replace(
@@ -1364,6 +1796,7 @@ class OrderExecutor:
                 and self.store.lease_is_held(
                     self.lease.name,
                     self.lease.owner_id,
+                    self.lease._authority_acquisition_token(),
                     now_utc=actual_now,
                 )
             ),
@@ -1468,6 +1901,7 @@ class OrderExecutor:
             "snapshot_sha256",
             "request_sha256",
             "decision_sha256",
+            "controller_revision",
         )
         try:
             valid = bool(
@@ -1605,6 +2039,7 @@ class OrderExecutor:
             stored.approval_expires_at_utc,
             context.run_deadline_at_utc,
             broker_clock.next_close_utc,
+            min(broker_clock.timestamp_utc, now) + max_age,
         ]
         if not emergency_cleanup and quote_time is not None:
             cutoffs.append(quote_time + max_age)
@@ -1829,6 +2264,38 @@ class OrderExecutor:
         # This accesses the guarded property and therefore performs a fresh
         # endpoint/override check before each write operation.
         _ = self.broker.trading_host
+
+    def require_entry_writer(self) -> None:
+        """Expose the exact writer check to the guarded entry composition root."""
+
+        self._require_writer()
+
+    def _consume_final_dispatch_guard(
+        self, raw_proof: str, mutation_id: str, action: str
+    ) -> bool:
+        """Consume the proof at the last local boundary before broker mutation."""
+
+        if action == "submit":
+            stored = self.store.get_intent(mutation_id)
+        elif action == "cancel":
+            stored = self.store.get_intent_by_client_order_id(mutation_id)
+        else:
+            return False
+        if stored is None:
+            return False
+        return self.store._consume_dispatch_proof(
+            raw_proof,
+            intent_id=stored.intent.intent_id,
+            action=action,
+            clock=self.clock,
+            required_lease_name=self.lease.name,
+            required_lease_owner_id=self.lease.owner_id,
+            required_lease_acquisition_token=self.lease._authority_acquisition_token(),
+            require_unfrozen_entry=(
+                action == "submit"
+                and stored.intent.purpose is OrderPurpose.ENTRY
+            ),
+        )
 
     def _require_cleanup_writer(self) -> None:
         """Require the sole writer without blocking exact risk reduction."""

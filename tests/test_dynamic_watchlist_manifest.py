@@ -11,6 +11,12 @@ from alpaca_bot.autonomy_runtime import (
     load_frozen_strategy_manifest_binding,
     load_production_runtime_v9_binding,
 )
+from alpaca_bot.dynamic_capture_r7_pins import (
+    DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256,
+    DYNAMIC_CAPTURE_R7_ARTIFACT_CONTENT_SHA256,
+    DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R7_REPLACEMENT_PINS,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +45,12 @@ CAPTURE_SOURCE_R6_BYTE_SHA256 = (
 CAPTURE_SOURCE_R6_CONTENT_SHA256 = (
     "0794820647eb27f818ae3dd404336ced81917e03b90e3bf8913cb315ef7d0ea0"
 )
+CAPTURE_SOURCE_R7_BYTE_SHA256 = (
+    "2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3"
+)
+CAPTURE_SOURCE_R7_CONTENT_SHA256 = (
+    "182b2348f0041f7e7e6c70fdd74ffaae0d12829b079d1375374c09b9524d4944"
+)
 CAPTURE_MANIFEST = (
     ROOT
     / "artifacts"
@@ -65,6 +77,9 @@ CAPTURE_SOURCE_SUCCESSOR = (
 )
 CAPTURE_SOURCE_R6_GLOB = (
     "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-*.json"
+)
+CAPTURE_SOURCE_R7_GLOB = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260814_r7-*.json"
 )
 
 
@@ -105,6 +120,22 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         )
         self.capture_source_r6 = json.loads(
             self.capture_source_r6_path.read_text(encoding="utf-8")
+        )
+        r7_matches = sorted(
+            (ROOT / "artifacts" / "research").glob(CAPTURE_SOURCE_R7_GLOB)
+        )
+        self.assertEqual(
+            1,
+            len(r7_matches),
+            "expected exactly one additive dynamic-cohort r7 successor",
+        )
+        self.capture_source_r7_path = r7_matches[0]
+        self.assertEqual(
+            CAPTURE_SOURCE_R7_BYTE_SHA256,
+            self.capture_source_r7_path.stem.rsplit("-", 1)[-1],
+        )
+        self.capture_source_r7 = json.loads(
+            self.capture_source_r7_path.read_text(encoding="utf-8")
         )
 
     def _apply_replacement_chain(
@@ -159,6 +190,9 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         r6_replacements = {
             item["path"]: item for item in self.capture_source_r6["replacements"]
         }
+        r7_replacements = {
+            item["path"]: item for item in self.capture_source_r7["replacements"]
+        }
         for binding in (*self.document["source_bindings"], *self.document["document_bindings"]):
             with self.subTest(path=binding["path"]):
                 raw = (ROOT / binding["path"]).read_bytes()
@@ -169,6 +203,7 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         replacements,
                         successor_replacements,
                         r6_replacements,
+                        r7_replacements,
                     ),
                 )
                 self.assertEqual(
@@ -206,6 +241,9 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         r6_replacements = {
             item["path"]: item for item in self.capture_source_r6["replacements"]
         }
+        r7_replacements = {
+            item["path"]: item for item in self.capture_source_r7["replacements"]
+        }
         for binding in self.capture_manifest["source_binding_amendment"][
             "implementation_bindings"
         ]:
@@ -217,6 +255,7 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         source_replacements,
                         successor_replacements,
                         r6_replacements,
+                        r7_replacements,
                     ),
                 )
                 self.assertEqual(
@@ -315,6 +354,9 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         r6_replacements = {
             item["path"]: item for item in self.capture_source_r6["replacements"]
         }
+        r7_replacements = {
+            item["path"]: item for item in self.capture_source_r7["replacements"]
+        }
         self.assertEqual(
             {
                 "alpaca_bot/autonomy_service.py",
@@ -327,30 +369,25 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         )
         for path, replacement in replacements.items():
             with self.subTest(path=path):
+                effective_replacement = replacement
+                for downstream in (r6_replacements, r7_replacements):
+                    downstream_replacement = downstream.get(path)
+                    if downstream_replacement is None:
+                        continue
+                    self.assertEqual(
+                        effective_replacement["effective_sha256"],
+                        downstream_replacement["prior_sha256"],
+                    )
+                    effective_replacement = downstream_replacement
                 raw_source = (ROOT / path).read_bytes()
-                r6_replacement = r6_replacements.get(path)
-                if r6_replacement is None:
-                    self.assertEqual(
-                        replacement["effective_length_bytes"],
-                        len(raw_source),
-                    )
-                    self.assertEqual(
-                        replacement["effective_sha256"],
-                        hashlib.sha256(raw_source).hexdigest(),
-                    )
-                else:
-                    self.assertEqual(
-                        replacement["effective_sha256"],
-                        r6_replacement["prior_sha256"],
-                    )
-                    self.assertEqual(
-                        r6_replacement["effective_length_bytes"],
-                        len(raw_source),
-                    )
-                    self.assertEqual(
-                        r6_replacement["effective_sha256"],
-                        hashlib.sha256(raw_source).hexdigest(),
-                    )
+                self.assertEqual(
+                    effective_replacement["effective_length_bytes"],
+                    len(raw_source),
+                )
+                self.assertEqual(
+                    effective_replacement["effective_sha256"],
+                    hashlib.sha256(raw_source).hexdigest(),
+                )
         authority = self.capture_source_successor["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])
         self.assertFalse(authority["risk_policy_changed"])
@@ -402,6 +439,9 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
             item["path"]: item
             for item in self.capture_source_successor["replacements"]
         }
+        r7_replacements = {
+            item["path"]: item for item in self.capture_source_r7["replacements"]
+        }
         for path, replacement in replacements.items():
             with self.subTest(path=path):
                 self.assertEqual(
@@ -409,12 +449,20 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                     replacement["prior_sha256"],
                 )
                 raw_source = (ROOT / path).read_bytes()
+                effective_replacement = replacement
+                r7_replacement = r7_replacements.get(path)
+                if r7_replacement is not None:
+                    self.assertEqual(
+                        replacement["effective_sha256"],
+                        r7_replacement["prior_sha256"],
+                    )
+                    effective_replacement = r7_replacement
                 self.assertEqual(
-                    replacement["effective_length_bytes"],
+                    effective_replacement["effective_length_bytes"],
                     len(raw_source),
                 )
                 self.assertEqual(
-                    replacement["effective_sha256"],
+                    effective_replacement["effective_sha256"],
                     hashlib.sha256(raw_source).hexdigest(),
                 )
         authority = self.capture_source_r6["authority"]
@@ -424,6 +472,126 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         self.assertFalse(authority["execution_authority_expanded"])
         self.assertEqual(0, authority["submissions"])
         self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual("STRUCTURALLY_FORBIDDEN", authority["live_money"])
+
+    def test_capture_source_r7_is_unique_content_addressed_and_fail_closed(
+        self,
+    ) -> None:
+        raw = self.capture_source_r7_path.read_bytes()
+        self.assertEqual(
+            CAPTURE_SOURCE_R7_BYTE_SHA256,
+            hashlib.sha256(raw).hexdigest(),
+        )
+        self.assertEqual(
+            self.capture_source_r7_path.relative_to(ROOT).as_posix(),
+            DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        )
+        self.assertEqual(
+            CAPTURE_SOURCE_R7_BYTE_SHA256,
+            DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256,
+        )
+        material = dict(self.capture_source_r7)
+        integrity = material.pop("integrity")
+        self.assertEqual(
+            CAPTURE_SOURCE_R7_CONTENT_SHA256,
+            hashlib.sha256(canonical(material)).hexdigest(),
+        )
+        self.assertEqual(
+            CAPTURE_SOURCE_R7_CONTENT_SHA256,
+            integrity["content_sha256"],
+        )
+        self.assertEqual(
+            CAPTURE_SOURCE_R7_CONTENT_SHA256,
+            DYNAMIC_CAPTURE_R7_ARTIFACT_CONTENT_SHA256,
+        )
+        self.assertEqual(
+            {
+                "path": self.capture_source_r6_path.relative_to(ROOT).as_posix(),
+                "manifest_byte_sha256": CAPTURE_SOURCE_R6_BYTE_SHA256,
+                "content_sha256": CAPTURE_SOURCE_R6_CONTENT_SHA256,
+            },
+            self.capture_source_r7["immutable_predecessor"],
+        )
+        for carried_key in (
+            "authority",
+            "percentage_risk_audit_mapping",
+            "private_material",
+            "known_limitations",
+            "status",
+        ):
+            self.assertEqual(
+                self.capture_source_r6[carried_key],
+                self.capture_source_r7[carried_key],
+            )
+        r5_replacements = {
+            item["path"]: item
+            for item in self.capture_source_successor["replacements"]
+        }
+        r6_replacements = {
+            item["path"]: item for item in self.capture_source_r6["replacements"]
+        }
+        replacements = {
+            item["path"]: item for item in self.capture_source_r7["replacements"]
+        }
+        pinned_replacements = {
+            pin.path: {
+                "binding_group": pin.binding_group,
+                "effective_length_bytes": pin.effective_length_bytes,
+                "effective_sha256": pin.effective_sha256,
+                "path": pin.path,
+                "prior_sha256": pin.prior_sha256,
+                "scope": pin.scope,
+            }
+            for pin in DYNAMIC_CAPTURE_R7_REPLACEMENT_PINS
+        }
+        self.assertEqual(replacements, pinned_replacements)
+        self.assertEqual(
+            {
+                "alpaca_bot/autonomy_service.py",
+                "alpaca_bot/dashboard.py",
+                "alpaca_bot/static_guard.py",
+            },
+            set(replacements),
+        )
+        parent_replacements = {
+            item["path"]: item
+            for item in self.capture_manifest["source_binding_amendment"][
+                "replacements_for_parent_source_bindings"
+            ]
+        }
+        expected_priors = {
+            "alpaca_bot/autonomy_service.py": r6_replacements[
+                "alpaca_bot/autonomy_service.py"
+            ]["effective_sha256"],
+            "alpaca_bot/dashboard.py": r5_replacements["alpaca_bot/dashboard.py"][
+                "effective_sha256"
+            ],
+            "alpaca_bot/static_guard.py": parent_replacements[
+                "alpaca_bot/static_guard.py"
+            ]["effective_sha256"],
+        }
+        for path, replacement in replacements.items():
+            with self.subTest(path=path):
+                raw_source = (ROOT / path).read_bytes()
+                self.assertEqual(expected_priors[path], replacement["prior_sha256"])
+                self.assertEqual(len(raw_source), replacement["effective_length_bytes"])
+                self.assertEqual(
+                    hashlib.sha256(raw_source).hexdigest(),
+                    replacement["effective_sha256"],
+                )
+                self.assertEqual(
+                    "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE",
+                    replacement["scope"],
+                )
+        authority = self.capture_source_r7["authority"]
+        self.assertFalse(authority["strategy_parameters_changed"])
+        self.assertFalse(authority["risk_policy_changed"])
+        self.assertFalse(authority["capture_parameters_changed"])
+        self.assertFalse(authority["execution_authority_expanded"])
+        self.assertEqual(0, authority["submissions"])
+        self.assertEqual("NO_TRADE", authority["adaptive_champion"])
+        self.assertEqual("NO_EDGE_CLAIM", authority["strategy_edge"])
+        self.assertEqual("DISABLED", authority["individual_stock_paper_orders"])
         self.assertEqual("STRUCTURALLY_FORBIDDEN", authority["live_money"])
 
     def test_percentage_risk_audit_mapping_requires_a_separate_successor(

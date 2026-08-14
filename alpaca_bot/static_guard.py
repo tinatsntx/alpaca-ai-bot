@@ -175,7 +175,10 @@ _PROTECTED_ORDER_CALLS = frozenset({"submit_order", "cancel_order"})
 _PROTECTED_DISPATCH_CALLS = {
     "_begin_submission": frozenset({"execution.py"}),
     "_issue_dispatch_proof": frozenset({"execution.py"}),
-    "_consume_dispatch_proof": frozenset({"broker.py"}),
+    # The concrete adapter consumes at the SDK boundary in broker.py. The
+    # executor consumes for endpoint-guarded fakes/alternate delegates that
+    # cannot own the concrete adapter's durable store and lease binding.
+    "_consume_dispatch_proof": frozenset({"broker.py", "execution.py"}),
     "_transition_to_submitting": frozenset({"execution.py"}),
     "_transition_intent": frozenset({"storage.py"}),
     "transition_intent": frozenset({"execution.py", "storage.py"}),

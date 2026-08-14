@@ -247,6 +247,16 @@ class StaticGuardTests(unittest.TestCase):
         codes = {item.code for item in scan_file(path)}
         self.assertIn("SG026", codes)
 
+    def test_final_dispatch_proof_consumers_are_exact_authority_layers(self) -> None:
+        for filename in ("broker.py", "execution.py"):
+            with self.subTest(filename=filename):
+                path = self._source(
+                    filename,
+                    "store._consume_dispatch_proof("
+                    "proof, intent_id=intent_id, action='submit', clock=clock)\n",
+                )
+                self.assertNotIn("SG026", {item.code for item in scan_file(path)})
+
     def test_discovered_tests_cannot_construct_real_mutation_transport(self) -> None:
         tests_root = Path(__file__).resolve().parent
         forbidden = {"create_armed_paper_broker", "_AlpacaPaperMutationBroker"}
