@@ -614,3 +614,75 @@ unchanged. The additive r18 successor truthfully seals every authorized bound
 source change and preserves immutable r17 ancestry. The research task remains
 uninstalled because the five real ETF sessions, controlled restart drill, and
 governed provider input producer are not yet proven.
+
+---
+
+# 2026-08-13/14 Nightly bounded-recovery release
+
+## Status and incident record
+
+**COMPLETE FOR CODE AND RELEASE VERIFICATION; NOT DEPLOYED.** No live checkout
+sync, task installation, dashboard restart, or manual Nightly retry has occurred.
+The next observation is the controlled, normally scheduled Nightly run; do not
+manually rerun it today.
+
+At 18:00:01 Central time on 2026-08-13, the exact `Nightly` task began. An
+incomplete four-symbol capture took the report-only path and its optional ladder
+evidence collector recursively scanned the growing runtime tree without a bound.
+It read more than 100,000 JSON evidence records and grew to approximately 17 GB
+private memory. Containment stopped that exact Nightly task and then terminated
+only its two identity-validated descendant Python processes. Memory recovered;
+Watchdog and BrainOperator were left untouched. No runtime evidence was deleted,
+edited, or backdated. The scheduler's legacy `running` row is therefore treated
+as stale operational evidence, not as an active research lease.
+
+## Delivered recovery
+
+- session and receipt evidence enumeration now stream deterministically with a
+  20,000-entry discovery limit, 10,000 artifact limit, 1 MiB per-file limit,
+  and 64 MiB aggregate limit;
+- links, reparse points, containment escapes, malformed receipts, and unreadable
+  evidence fail closed; there is no genesis fork or evidence rewrite;
+- the monitor uses a WAL-safe temporary SQLite snapshot and never mutates live
+  SQLite sidecars; it reports the exact Nightly timeline/outcome and preserves
+  truthful day-lane state;
+- only the explicit verified Nightly success outcomes can project green.
+  Unknown, blocked, or missing completed outcomes project red; known incomplete
+  outcomes project amber rather than pretending the night work completed;
+- additive Runtime V9 r19 then r20 source-binding successors seal this bounded
+  recovery without broker, order, risk, strategy, or universe authority changes.
+
+The implementation commits are `baf384d`, `9b98fad`, and `9dd6e20`. The r20
+artifact is
+`artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r20.json`:
+
+- byte SHA-256: `4e99437a67d03bf576e0d397626f361903131cba6dac2a5dd4be33d064751800`;
+- canonical content SHA-256:
+  `5fa44a4b4e8e6f1afa4b4b53e9edbc28592e3216bc776cd6c851c0bc94ebef23`.
+
+## Release evidence and boundaries
+
+The authoritative clean receipt is
+`runtime/verification/verify-release-20260814T022039Z-bdc7aee22146.json`,
+canonical content SHA-256
+`bdc7aee22146fb2fa4bc8da013bb243316c4a761047a9666a57af601554dfb14`. It is
+bound to clean implementation HEAD `9dd6e20f58dd16544290f42b818d786c7430cc0e`
+and records **13/13 PASSED** in 1,953.594 seconds. It includes 1,668 discovery
+tests (10 skipped), 1,670 offline-runner tests (10 skipped), and 1,670
+coverage-gate tests (10 skipped), plus the static, replay, dependency,
+preflight, lock, Ruff, Pyright, and whitespace gates.
+
+Receipt `verify-release-20260814T013744Z-a6ad9b383a29` is superseded. Its
+coverage failure `COV003` was resolved only by test additions (+17 statements,
+82.65% coverage); no threshold, source gate, or production safety rule changed.
+The required `.venv` was absent, so the receipt uses system Python 3.12.10 with
+the verified pinned Ruff 0.15.22 and Pyright 1.1.411. This is an environment
+deviation, not a relaxation.
+
+Paper-only and live-money-locked boundaries remain in force: zero broker clients,
+zero submitted orders, no new provider or broker-network authority, no risk
+expansion, and no strategy or universe expansion. A runtime tree beyond 10,000 evidence artifacts now safely
+returns `INSUFFICIENT_EVIDENCE`; future ladder learning needs an indexed,
+lineage-complete evidence view. Central-time host scheduling remains an explicit
+assumption. A controlled scheduled Nightly observation is still required before
+any live synchronization or task installation.
