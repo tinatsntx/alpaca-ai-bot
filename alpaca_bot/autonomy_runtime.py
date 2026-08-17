@@ -11073,6 +11073,20 @@ class ProductionPhaseRunner:
             ttl_seconds=1,
         )
 
+        def dispatch_quote_refresher(symbol: str) -> object:
+            """Re-read one decision-grade quote for the pre-submit price gate.
+
+            This reuses the existing fixed-origin GET-only market-data adapter
+            already composed for this session; it introduces no new network
+            client, endpoint, or feed, and it has no broker authority.
+            """
+
+            return market_data_rest.latest_quote(
+                symbol,
+                feed=Feed.IEX,
+                deadline_at_utc=self._now() + timedelta(seconds=2),
+            )
+
         def stack_factory(
             *,
             run_id: str,
@@ -11091,6 +11105,7 @@ class ProductionPhaseRunner:
                 candidate_authority=candidate_authority,
                 cleanup_only=recovery_required,
                 clock=self._now,
+                quote_refresher=dispatch_quote_refresher,
             )
 
         return _OwnedSessionEngine(
@@ -12039,6 +12054,7 @@ def compose_production_canary_stack(
     candidate_authority: object,
     cleanup_only: bool = False,
     clock: Callable[[], datetime] | None = None,
+    quote_refresher: Callable[[str], object] | None = None,
 ) -> ProductionCanaryStack:
     """Create the sole production canary stack through the existing adapter.
 
@@ -12326,6 +12342,7 @@ def compose_production_canary_stack(
             lease=lease,
             risk_engine=guard.risk,
             clock=selected_clock,
+            quote_refresher=quote_refresher,
         )
         reconciler = Reconciler(
             store=store,

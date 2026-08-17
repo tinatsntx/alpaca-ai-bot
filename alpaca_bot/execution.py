@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 from typing import Any, Callable, ContextManager, Mapping, Protocol
@@ -65,6 +65,13 @@ class InvalidOrderTransition(ExecutionError):
 
 
 _EMERGENCY_CLEANUP_TTL = timedelta(seconds=15)
+# A market entry carries no limit price, so a dispatch-time quote refresh may
+# only proceed while the fresh ask stays within this bounded distance of the
+# reference price the V8 decision sized against.  It is deliberately smaller
+# than the sizing headroom in ``percent_equity_risk``
+# (``EXECUTION_DRIFT_HEADROOM_FACTOR``), so every registered notional cap still
+# holds at the refreshed price without resizing an approved quantity.
+_DISPATCH_PRICE_DRIFT_TOLERANCE = Decimal("0.0025")
 _MAX_AUTOMATIC_OWNER_CANCEL_PROOFS = 2
 _EMERGENCY_BYPASS_REASONS = frozenset(
     {
@@ -504,6 +511,7 @@ class OrderExecutor:
         risk_engine: FixedRiskEngine,
         reconciler: IntentReconciler | None = None,
         clock: Callable[[], datetime] = utc_now,
+        quote_refresher: Callable[[str], object] | None = None,
     ) -> None:
         self.store = store
         self.broker = (
@@ -516,6 +524,10 @@ class OrderExecutor:
         self.state_machine = OrderStateMachine(store)
         self.reconciler = reconciler
         self.clock = clock
+        # Optional fixed-origin GET-only quote source used solely to re-read
+        # decision-grade price truth immediately before dispatch.  When absent
+        # the dispatch window keeps its original fail-closed behavior.
+        self.quote_refresher = quote_refresher
         self.broker.require_executor_authority_binding(store=store, lease=lease)
         self.broker.bind_dispatch_guard(self._consume_final_dispatch_guard)
 
@@ -903,7 +915,11 @@ class OrderExecutor:
                     intent_id=stored.intent.intent_id,
                 )
             else:
-                self._revalidate_dispatch(stored, dispatch_context, arm_token)
+                active_context = self._dispatch_context_with_fresh_quote(
+                    stored,
+                    dispatch_context,
+                )
+                self._revalidate_dispatch(stored, active_context, arm_token)
             broker_clock = self._pre_submit_broker_truth(
                 stored,
                 active_context,
@@ -1970,6 +1986,142 @@ class OrderExecutor:
             occurred_at_utc=occurred_at_utc,
         )
         raise ExecutionFrozen(reason)
+
+    def _dispatch_context_with_fresh_quote(
+        self,
+        stored: StoredIntent,
+        context: RiskContext,
+    ) -> RiskContext:
+        """Substitute freshly re-read price truth for an aged decision quote.
+
+        Every dispatch-time gate (risk revalidation, pre-submit broker truth,
+        and the final dispatch window) then evaluates the same current
+        observation instead of an aged one.  When the decision quote is still
+        fresh, or no refresher is configured, the context is returned
+        unchanged so existing behavior is byte-for-byte preserved.
+        """
+
+        now = require_utc(self.clock(), "clock")
+        max_age = self.risk_engine.config.max_quote_age
+        quote_time = context.quote_observed_at_utc
+        fresh_enough = (
+            quote_time is not None
+            and quote_time <= now
+            and now - quote_time < max_age
+        )
+        if fresh_enough or self.quote_refresher is None:
+            return context
+        refreshed = self._refreshed_dispatch_quote(stored, context, now_utc=now)
+        return replace(
+            context,
+            quote_bid=refreshed.bid,
+            quote_ask=refreshed.ask,
+            quote_observed_at_utc=refreshed.event_at,
+        )
+
+    def _refreshed_dispatch_quote(
+        self,
+        stored: StoredIntent,
+        context: RiskContext,
+        *,
+        now_utc: datetime,
+    ):
+        """Re-read decision-grade price truth immediately before dispatch.
+
+        The executor already re-reads account, clock, asset, order, and
+        position truth here; the decision quote was the one input judged
+        stale against an advancing clock while the executor's own pipeline
+        spent the freshness budget (observed 2026-08-17: a 5.453s-old quote
+        against a 5.000s bound, with zero broker mutations).  Re-reading it
+        removes that self-inflicted staleness without weakening any bound:
+        the fresh quote must satisfy the same freshness and spread limits,
+        and an entry is a market order, so the fresh ask must additionally
+        stay within a bounded drift of the price the position was sized
+        against.  That drift bound is strictly smaller than the sizing
+        headroom in ``percent_equity_risk``, so the registered notional caps
+        continue to hold without resizing.
+        """
+
+        refresher = self.quote_refresher
+        assert refresher is not None  # guarded by the caller
+        symbol = stored.intent.symbol
+        try:
+            refreshed = refresher(symbol)
+        except Exception:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_quote_refresh_failed",
+                {"symbol": symbol},
+                occurred_at_utc=now_utc,
+            )
+        max_age = self.risk_engine.config.max_quote_age
+        observed = getattr(refreshed, "event_at", None)
+        bid = getattr(refreshed, "bid", None)
+        ask = getattr(refreshed, "ask", None)
+        if (
+            getattr(refreshed, "symbol", None) != symbol
+            or not isinstance(observed, datetime)
+            or observed.tzinfo is None
+            or bid is None
+            or ask is None
+            or bid <= 0
+            or ask <= bid
+        ):
+            self._freeze_dispatch(
+                stored,
+                "dispatch_quote_refresh_invalid",
+                {"symbol": symbol},
+                occurred_at_utc=now_utc,
+            )
+        observed = observed.astimezone(timezone.utc)
+        if observed > now_utc or now_utc - observed >= max_age:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_risk_rejected",
+                {"reason_codes": ("quote_stale",)},
+                occurred_at_utc=now_utc,
+            )
+        spread_bps = ((ask - bid) / ((ask + bid) / Decimal("2"))) * Decimal("10000")
+        if spread_bps > self.risk_engine.config.max_spread_bps:
+            self._freeze_dispatch(
+                stored,
+                "dispatch_risk_rejected",
+                {"reason_codes": ("spread_too_wide",)},
+                occurred_at_utc=now_utc,
+            )
+        # A market entry has no limit price, so the fresh ask must stay within
+        # a bounded distance of the reference the risk decision was sized
+        # against.  Favorable movement is unbounded for a long entry.
+        reference = context.quote_ask
+        if reference is not None and ask > reference * (
+            Decimal("1") + _DISPATCH_PRICE_DRIFT_TOLERANCE
+        ):
+            self._freeze_dispatch(
+                stored,
+                "dispatch_quote_drift_exceeded",
+                {
+                    "symbol": symbol,
+                    "approved_reference": reference,
+                    "dispatch_ask": ask,
+                },
+                occurred_at_utc=now_utc,
+            )
+        self.store.append_audit(
+            "dispatch_quote_refreshed",
+            stored.intent.run_id,
+            {
+                "intent_id": stored.intent.intent_id,
+                "symbol": symbol,
+                "dispatch_quote_event_id": getattr(refreshed, "event_id", None),
+                "dispatch_quote_event_at_utc": observed,
+                "dispatch_bid": bid,
+                "dispatch_ask": ask,
+                "dispatch_spread_bps": spread_bps,
+                "approved_reference": reference,
+            },
+            occurred_at_utc=now_utc,
+        )
+        return refreshed
 
     def _require_final_dispatch_window(
         self,

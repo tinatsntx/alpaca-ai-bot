@@ -479,6 +479,140 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
             quote_observed_at_utc=self.now - timedelta(seconds=6),
         )
 
+    def _dispatch_quote(
+        self,
+        *,
+        bid: Decimal = Decimal("100.01"),
+        ask: Decimal = Decimal("100.02"),
+        event_at: datetime | None = None,
+    ):
+        from alpaca_bot.data import Feed as _Feed
+        from alpaca_bot.data import MarketQuote as _MarketQuote
+
+        observed = event_at or self.now
+        return _MarketQuote(
+            event_id="quote-dispatch-refresh",
+            symbol="SPY",
+            event_at=observed,
+            available_at=observed,
+            bid=bid,
+            ask=ask,
+            bid_size=Decimal("100"),
+            ask_size=Decimal("100"),
+            feed=_Feed.IEX,
+            sequence=99,
+        )
+
+    def _submit_with_stale_decision_quote(self, refresher):  # noqa: ANN001
+        """Persist, then dispatch with a decision quote already aged out."""
+
+        intent = self.persist()
+        self.executor.quote_refresher = refresher
+        stale = self.now - timedelta(seconds=6)
+        return self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(quote_observed_at_utc=stale),
+            arm_token=self.token,
+        )
+
+    def test_stale_decision_quote_refreshes_and_submits(self) -> None:
+        """Regression for 2026-08-17.
+
+        A fully risk-approved entry was rejected with quote_stale because the
+        executor's own pipeline spent the five-second freshness budget: the
+        decision quote was 5.453s old at the final gate. A fresh in-tolerance
+        quote must now let that approved entry reach the broker.
+        """
+
+        result = self._submit_with_stale_decision_quote(
+            lambda symbol: self._dispatch_quote()
+        )
+        self.assertIsNotNone(result.broker_order)
+        self.assertEqual(1, len(self.broker.submission_history))
+        self.assertFalse(self.store.is_frozen)
+        refreshed = self.store.audit_events("dispatch_quote_refreshed")
+        self.assertEqual(1, len(refreshed))
+        details = refreshed[0].details
+        self.assertEqual("SPY", details["symbol"])
+        self.assertEqual("quote-dispatch-refresh", details["dispatch_quote_event_id"])
+
+    def test_absent_refresher_keeps_stale_quote_fail_closed(self) -> None:
+        self.assertIsNone(self.executor.quote_refresher)
+        self.assert_dispatch_risk_rejected(
+            "quote_stale",
+            quote_observed_at_utc=self.now - timedelta(seconds=6),
+        )
+
+    def test_dispatch_quote_refresh_failure_blocks_submission(self) -> None:
+        def _raise(symbol: str):  # noqa: ANN202
+            raise TimeoutError("provider unavailable")
+
+        with self.assertRaises(ExecutionFrozen):
+            self._submit_with_stale_decision_quote(_raise)
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_quote_refresh_failed", self.store.freeze_reason)
+
+    def test_refreshed_quote_must_itself_be_fresh(self) -> None:
+        with self.assertRaises(ExecutionFrozen):
+            self._submit_with_stale_decision_quote(
+                lambda symbol: self._dispatch_quote(
+                    event_at=self.now - timedelta(seconds=7)
+                )
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+
+    def test_refreshed_quote_spread_bound_still_applies(self) -> None:
+        with self.assertRaises(ExecutionFrozen):
+            self._submit_with_stale_decision_quote(
+                lambda symbol: self._dispatch_quote(
+                    bid=Decimal("99.00"), ask=Decimal("100.02")
+                )
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+
+    def test_refreshed_quote_beyond_drift_tolerance_blocks(self) -> None:
+        # Approved reference ask is 100; 0.30% above it exceeds the 0.25% bound.
+        with self.assertRaises(ExecutionFrozen):
+            self._submit_with_stale_decision_quote(
+                lambda symbol: self._dispatch_quote(
+                    bid=Decimal("100.29"), ask=Decimal("100.30")
+                )
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_quote_drift_exceeded", self.store.freeze_reason)
+
+    def test_favorable_refreshed_quote_submits(self) -> None:
+        result = self._submit_with_stale_decision_quote(
+            lambda symbol: self._dispatch_quote(
+                bid=Decimal("99.50"), ask=Decimal("99.51")
+            )
+        )
+        self.assertIsNotNone(result.broker_order)
+        self.assertEqual(1, len(self.broker.submission_history))
+
+    def test_refreshed_quote_symbol_mismatch_blocks(self) -> None:
+        from alpaca_bot.data import Feed as _Feed
+        from alpaca_bot.data import MarketQuote as _MarketQuote
+
+        other = _MarketQuote(
+            event_id="quote-wrong-symbol",
+            symbol="QQQ",
+            event_at=self.now,
+            available_at=self.now,
+            bid=Decimal("100.01"),
+            ask=Decimal("100.02"),
+            bid_size=Decimal("100"),
+            ask_size=Decimal("100"),
+            feed=_Feed.IEX,
+            sequence=99,
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self._submit_with_stale_decision_quote(lambda symbol: other)
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_quote_refresh_invalid", self.store.freeze_reason)
+
     def test_dispatch_rechecks_arm_expiry_before_network_mutation(self) -> None:
         approval_context = self.context(
             run_deadline_at_utc=self.now + timedelta(minutes=20)
