@@ -7,6 +7,7 @@ from decimal import Decimal
 import json
 import inspect
 import textwrap
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -612,6 +613,68 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
             self._submit_with_stale_decision_quote(lambda symbol: other)
         self.assertEqual([], self.broker.submission_history)
         self.assertEqual("dispatch_quote_refresh_invalid", self.store.freeze_reason)
+
+    def test_pre_submit_truth_reads_run_concurrently(self) -> None:
+        """The five dispatch truth reads must overlap, not queue.
+
+        Each instrumented read holds until a second read is observed in
+        flight, so a regression to sequential reads leaves the recorded
+        peak at one and fails the final assertion.
+        """
+
+        intent = self.persist()
+        gate = threading.Event()
+        lock = threading.Lock()
+        inflight = {"current": 0, "peak": 0}
+
+        def instrumented(read):  # noqa: ANN001, ANN202
+            def call(*args):  # noqa: ANN002, ANN202
+                with lock:
+                    inflight["current"] += 1
+                    inflight["peak"] = max(inflight["peak"], inflight["current"])
+                    if inflight["current"] >= 2:
+                        gate.set()
+                try:
+                    gate.wait(timeout=5.0)
+                    return read(*args)
+                finally:
+                    with lock:
+                        inflight["current"] -= 1
+
+            return call
+
+        for name in (
+            "get_account",
+            "get_clock",
+            "get_asset",
+            "list_open_orders",
+            "list_positions",
+        ):
+            setattr(self.broker, name, instrumented(getattr(self.broker, name)))
+        result = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(),
+            arm_token=self.token,
+        )
+        self.assertIsNotNone(result.broker_order)
+        self.assertEqual(1, len(self.broker.submission_history))
+        self.assertGreaterEqual(inflight["peak"], 2)
+
+    def test_single_truth_read_failure_freezes_before_submission(self) -> None:
+        intent = self.persist()
+
+        def failing_positions():  # noqa: ANN202
+            raise BrokerError("positions endpoint unavailable")
+
+        self.broker.list_positions = failing_positions
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("pre_submit_broker_read_failed", self.store.freeze_reason)
 
     def test_dispatch_rechecks_arm_expiry_before_network_mutation(self) -> None:
         approval_context = self.context(

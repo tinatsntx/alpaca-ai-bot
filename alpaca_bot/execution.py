@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -2208,12 +2209,25 @@ class OrderExecutor:
         """Recheck time-sensitive broker and capability truth at dispatch."""
 
         read_started_at = require_utc(self.clock(), "clock")
+        # The five truth reads are independent GETs whose combined duration is
+        # charged against max_quote_age below; issue them together so the
+        # freshness budget is spent on market truth, not sequential transport.
         try:
-            account = self.broker.get_account()
-            broker_clock = self.broker.get_clock()
-            asset = self.broker.get_asset(stored.intent.symbol)
-            open_orders = self.broker.list_open_orders()
-            positions = self.broker.list_positions()
+            with ThreadPoolExecutor(
+                max_workers=5, thread_name_prefix="pre-submit-truth"
+            ) as reads:
+                account_read = reads.submit(self.broker.get_account)
+                clock_read = reads.submit(self.broker.get_clock)
+                asset_read = reads.submit(
+                    self.broker.get_asset, stored.intent.symbol
+                )
+                open_orders_read = reads.submit(self.broker.list_open_orders)
+                positions_read = reads.submit(self.broker.list_positions)
+                account = account_read.result()
+                broker_clock = clock_read.result()
+                asset = asset_read.result()
+                open_orders = open_orders_read.result()
+                positions = positions_read.result()
         except BrokerError:
             self.store.freeze("pre_submit_broker_read_failed", now_utc=read_started_at)
             raise ExecutionFrozen(
