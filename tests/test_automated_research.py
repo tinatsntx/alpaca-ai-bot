@@ -22,8 +22,11 @@ from alpaca_bot.automated_research import (
     FIXED_RESEARCH_UNIVERSE,
     FixtureInventory,
     MAX_CAPTURE_LOOKBACK_DAYS,
+    MINIMUM_RESEARCH_COHORT_SYMBOLS,
     PreparedResearchWorkflow,
     ResearchInputsUnavailable,
+    VerifiedFixture,
+    complete_session_fixture_inventory,
     discover_completed_iex_fixtures,
 )
 from alpaca_bot.evolution.real_data import (
@@ -233,9 +236,17 @@ class _MarketClosedProbeInvoker:
 
 
 class _CaptureInvoker:
-    def __init__(self, fixture_root: Path, *, fail_symbol: str | None = None) -> None:
+    def __init__(
+        self,
+        fixture_root: Path,
+        *,
+        fail_symbol: str | None = None,
+        fail_symbols: tuple[str, ...] = (),
+    ) -> None:
         self.fixture_root = fixture_root
-        self.fail_symbol = fail_symbol
+        self.fail_symbols = frozenset(
+            symbol for symbol in (fail_symbol, *fail_symbols) if symbol is not None
+        )
         self.calls: list[tuple[str, tuple[str, ...]]] = []
 
     def invoke(self, workflow: str, arguments: tuple[str, ...]) -> WorkflowInvocation:
@@ -270,7 +281,7 @@ class _CaptureInvoker:
             )
         if session_date != SESSION_DATE:
             raise AssertionError("unexpected historical session probe")
-        if symbol == self.fail_symbol:
+        if symbol in self.fail_symbols:
             return WorkflowInvocation(
                 1,
                 {
@@ -522,6 +533,27 @@ def _weekly_success_payload(
     }
 
 
+def _hand_fixture(
+    *,
+    symbol: str,
+    session_date: date = SESSION_DATE,
+    digest: str,
+) -> VerifiedFixture:
+    available = datetime(2026, 7, 3, 20, tzinfo=UTC)
+    return VerifiedFixture(
+        path=Path(f"{symbol.lower()}-{digest[:8]}.replay.json"),
+        fixture_sha256=digest,
+        manifest_path=Path(f"{symbol.lower()}-{digest[:8]}.manifest.json"),
+        manifest_sha256=f"{digest[::-1]}",
+        session_date=session_date,
+        symbol=symbol,
+        first_available_at_utc=available,
+        last_available_at_utc=available + timedelta(minutes=1),
+        event_count=1,
+        strategy_contract_sha256=automated_research._strategy_contract_sha256(),
+    )
+
+
 class AutomatedResearchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -531,6 +563,67 @@ class AutomatedResearchTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_complete_session_inventory_admits_three_of_four_cohort(self) -> None:
+        inventory = automated_research.fixture_inventory_from_verified(
+            (
+                _hand_fixture(symbol="SPY", digest="a" * 64),
+                _hand_fixture(symbol="QQQ", digest="b" * 64),
+                _hand_fixture(symbol="IWM", digest="c" * 64),
+            )
+        )
+        admitted = complete_session_fixture_inventory(
+            inventory, through_session_date=SESSION_DATE
+        )
+        self.assertEqual(3, len(admitted.fixtures))
+        self.assertEqual(
+            {"SPY", "QQQ", "IWM"}, {item.symbol for item in admitted.fixtures}
+        )
+
+    def test_complete_session_inventory_still_admits_full_four_symbol_block(
+        self,
+    ) -> None:
+        inventory = automated_research.fixture_inventory_from_verified(
+            tuple(
+                _hand_fixture(symbol=symbol, digest=f"{index:064x}")
+                for index, symbol in enumerate(FIXED_RESEARCH_UNIVERSE, start=1)
+            )
+        )
+        admitted = complete_session_fixture_inventory(
+            inventory, through_session_date=SESSION_DATE
+        )
+        self.assertEqual(4, len(admitted.fixtures))
+        self.assertEqual(
+            set(FIXED_RESEARCH_UNIVERSE), {item.symbol for item in admitted.fixtures}
+        )
+
+    def test_complete_session_inventory_rejects_two_symbol_block(self) -> None:
+        inventory = automated_research.fixture_inventory_from_verified(
+            (
+                _hand_fixture(symbol="SPY", digest="d" * 64),
+                _hand_fixture(symbol="QQQ", digest="e" * 64),
+            )
+        )
+        admitted = complete_session_fixture_inventory(
+            inventory, through_session_date=SESSION_DATE
+        )
+        self.assertEqual((), admitted.fixtures)
+
+    def test_complete_session_inventory_rejects_symbol_outside_universe(
+        self,
+    ) -> None:
+        inventory = automated_research.fixture_inventory_from_verified(
+            (
+                _hand_fixture(symbol="SPY", digest="1" * 64),
+                _hand_fixture(symbol="QQQ", digest="2" * 64),
+                _hand_fixture(symbol="IWM", digest="3" * 64),
+                _hand_fixture(symbol="TQQQ", digest="4" * 64),
+            )
+        )
+        admitted = complete_session_fixture_inventory(
+            inventory, through_session_date=SESSION_DATE
+        )
+        self.assertEqual((), admitted.fixtures)
 
     def test_discovers_four_content_addressed_fixtures_deterministically(self) -> None:
         _capture_all(self.fixtures)
@@ -701,6 +794,11 @@ class AutomatedResearchTests(unittest.TestCase):
         self.assertEqual([], capture_receipt["payload"]["missing_symbols"])
         self.assertTrue(capture_receipt["payload"]["target_complete"])
         self.assertEqual(
+            MINIMUM_RESEARCH_COHORT_SYMBOLS,
+            capture_receipt["payload"]["cohort_minimum_symbols"],
+        )
+        self.assertEqual(4, capture_receipt["payload"]["captured_symbol_count"])
+        self.assertEqual(
             ["VERIFIED_CONTENT_PRESENT"] * 4,
             [
                 item["verification_reason_code"]
@@ -718,15 +816,19 @@ class AutomatedResearchTests(unittest.TestCase):
                 invoker=failed_invoker,
                 now=lambda: CUTOFF,
             )
-            with self.assertRaises(ResearchInputsUnavailable) as caught:
-                failed.prepare("nightly", scheduled_for_utc=CUTOFF)
-            self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", caught.exception.reason_code)
-            self.assertEqual(("QQQ",), caught.exception.missing_symbols)
+            plan = failed.prepare("nightly", scheduled_for_utc=CUTOFF)
+            self.assertEqual(3, plan.fixture_count)
             self.assertEqual(5, len(failed_invoker.calls))
-            self.assertIsNotNone(caught.exception.evidence_path)
-            assert caught.exception.evidence_path is not None
+            self.assertIsNotNone(plan.capture_evidence_sha256)
+            assert plan.capture_evidence_sha256 is not None
             receipt = json.loads(
-                caught.exception.evidence_path.read_text(encoding="utf-8")
+                (
+                    failed_state
+                    / "research"
+                    / "automated-capture"
+                    / plan.capture_evidence_sha256[:2]
+                    / f"{plan.capture_evidence_sha256}.json"
+                ).read_text(encoding="utf-8")
             )
             symbol_results = receipt["payload"]["symbol_results"]
             self.assertEqual(
@@ -743,8 +845,45 @@ class AutomatedResearchTests(unittest.TestCase):
                 symbol_results[1]["verification_reason_code"],
             )
             self.assertEqual(["QQQ"], receipt["payload"]["missing_symbols"])
-            self.assertFalse(receipt["payload"]["target_complete"])
+            self.assertTrue(receipt["payload"]["target_complete"])
+            self.assertEqual(
+                MINIMUM_RESEARCH_COHORT_SYMBOLS,
+                receipt["payload"]["cohort_minimum_symbols"],
+            )
+            self.assertEqual(3, receipt["payload"]["captured_symbol_count"])
             self.assertNotIn("message", symbol_results[1])
+
+    def test_nightly_rejects_two_missing_cohort_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            failed_state = Path(directory)
+            failed_fixtures = failed_state / "research" / "fixtures"
+            failed_fixtures.mkdir(parents=True)
+            failed_invoker = _CaptureInvoker(
+                failed_fixtures, fail_symbols=("QQQ", "DIA")
+            )
+            failed = AutomatedResearchCoordinator(
+                state_root=failed_state,
+                invoker=failed_invoker,
+                now=lambda: CUTOFF,
+            )
+            with self.assertRaises(ResearchInputsUnavailable) as caught:
+                failed.prepare("nightly", scheduled_for_utc=CUTOFF)
+            self.assertEqual(
+                "FOUR_SYMBOL_CAPTURE_INCOMPLETE", caught.exception.reason_code
+            )
+            self.assertEqual(("QQQ", "DIA"), caught.exception.missing_symbols)
+            self.assertEqual(5, len(failed_invoker.calls))
+            assert caught.exception.evidence_path is not None
+            receipt = json.loads(
+                caught.exception.evidence_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(["QQQ", "DIA"], receipt["payload"]["missing_symbols"])
+            self.assertFalse(receipt["payload"]["target_complete"])
+            self.assertEqual(
+                MINIMUM_RESEARCH_COHORT_SYMBOLS,
+                receipt["payload"]["cohort_minimum_symbols"],
+            )
+            self.assertEqual(2, receipt["payload"]["captured_symbol_count"])
 
     def test_nightly_completes_at_most_one_compatible_historical_gap(self) -> None:
         _capture_all(self.fixtures)
@@ -878,7 +1017,11 @@ class AutomatedResearchTests(unittest.TestCase):
                         )
                     )
 
-                self.assertEqual(4, len(inventory.fixtures))
+                self.assertEqual(7, len(inventory.fixtures))
+                self.assertEqual(
+                    {SESSION_DATE, SESSION_DATE - timedelta(days=1)},
+                    {item.session_date for item in inventory.fixtures},
+                )
                 self.assertEqual(1, len(invoker.calls))
                 assert receipt_sha256 is not None
                 receipt = json.loads(

@@ -195,6 +195,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r19.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r20.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json",
+            "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260818_r22.json",
             "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
             "artifacts/coverage_baseline.json",
             "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json",

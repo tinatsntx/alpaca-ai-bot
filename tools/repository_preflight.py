@@ -75,12 +75,16 @@ PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH = (
 RUNTIME_R21_ARTIFACT_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json"
 )
+RUNTIME_R22_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260818_r22.json"
+)
 REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
     {
         "alpaca_bot/dynamic_capture_r7_pins.py",
         DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
         PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
         RUNTIME_R21_ARTIFACT_PATH,
+        RUNTIME_R22_ARTIFACT_PATH,
     }
 )
 REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
@@ -88,6 +92,7 @@ REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
         DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
         PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
         RUNTIME_R21_ARTIFACT_PATH,
+        RUNTIME_R22_ARTIFACT_PATH,
     }
 )
 REVIEWED_ARTIFACT_PATHS = frozenset(
@@ -132,6 +137,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r19.json",
         "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260813_r20.json",
         RUNTIME_R21_ARTIFACT_PATH,
+        RUNTIME_R22_ARTIFACT_PATH,
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",

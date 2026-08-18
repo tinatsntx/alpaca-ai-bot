@@ -84,6 +84,12 @@ UTC = timezone.utc
 NEW_YORK = ZoneInfo("America/New_York")
 CHICAGO = ZoneInfo("America/Chicago")
 FIXED_RESEARCH_UNIVERSE = ("SPY", "QQQ", "IWM", "DIA")
+# A session block is usable once this many cohort symbols captured cleanly.
+# DIA is too thinly traded on IEX to reconstruct every session inside the
+# fixed bar-gap bounds, and requiring all four meant one sparse symbol kept
+# the entire library empty and skipped every nightly evolution run.  Missing
+# symbols stay recorded in the capture evidence rather than being imputed.
+MINIMUM_RESEARCH_COHORT_SYMBOLS = 3
 CAPTURE_FEED = "iex"
 CAPTURE_SCENARIO = "base"
 CAPTURE_SEED = 17
@@ -1104,12 +1110,15 @@ def complete_session_fixture_inventory(
     for item in inventory.fixtures:
         if item.session_date <= through_session_date:
             by_session.setdefault(item.session_date, []).append(item)
-    complete_dates = {
-        session_date
-        for session_date, items in by_session.items()
-        if len(items) == len(expected_symbols)
-        and {item.symbol for item in items} == expected_symbols
-    }
+    complete_dates = set()
+    for session_date, items in by_session.items():
+        symbols = {item.symbol for item in items}
+        if (
+            len(items) == len(symbols)
+            and symbols <= expected_symbols
+            and len(symbols) >= MINIMUM_RESEARCH_COHORT_SYMBOLS
+        ):
+            complete_dates.add(session_date)
     return _fixture_inventory(
         tuple(
             item for item in inventory.fixtures if item.session_date in complete_dates
@@ -2753,7 +2762,10 @@ class AutomatedResearchCoordinator:
                 for symbol in FIXED_RESEARCH_UNIVERSE
                 if (target, symbol) not in refreshed_index
             )
-            complete = not missing_symbols
+            complete = (
+                len(FIXED_RESEARCH_UNIVERSE) - len(missing_symbols)
+                >= MINIMUM_RESEARCH_COHORT_SYMBOLS
+            )
             if complete:
                 eligible_inventory = complete_session_fixture_inventory(
                     refreshed,
@@ -2791,6 +2803,10 @@ class AutomatedResearchCoordinator:
                 "historical_catchup": catchup,
                 "missing_symbols": list(missing_symbols),
                 "target_complete": complete,
+                "cohort_minimum_symbols": MINIMUM_RESEARCH_COHORT_SYMBOLS,
+                "captured_symbol_count": (
+                    len(FIXED_RESEARCH_UNIVERSE) - len(missing_symbols)
+                ),
                 "capture_failure": capture_failure,
                 "integrity_failure_type": integrity_reason,
                 "verified_fixture_count": (
@@ -3184,6 +3200,7 @@ __all__ = [
     "CATCHUP_LOOKBACK_CALENDAR_DAYS",
     "CATCHUP_PROCESS_TIMEOUT_GRACE_SECONDS",
     "FIXED_RESEARCH_UNIVERSE",
+    "MINIMUM_RESEARCH_COHORT_SYMBOLS",
     "FixtureInventory",
     "MAX_ARGV_RESEARCH_FIXTURES",
     "MAX_CAPTURE_LOOKBACK_DAYS",

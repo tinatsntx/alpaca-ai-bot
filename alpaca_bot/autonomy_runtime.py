@@ -151,6 +151,9 @@ R20_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R21_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json"
 )
+R22_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260818_r22.json"
+)
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
 )
@@ -281,6 +284,14 @@ PINNED_R20_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R20_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "5fa44a4b4e8e6f1afa4b4b53e9edbc28592e3216bc776cd6c851c0bc94ebef23"
+)
+# r21 is now an immutable predecessor of r22. Pinning its artifact bytes here
+# is safe: r22, not this module, is the live head.
+PINNED_R21_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "b80aac63b083490bc62f064cdadd709f11e1d05fbf40e6da2c998cb3086af7e7"
+)
+PINNED_R21_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "3f82a61c718292d5454fc0c69e66538be6b67c731b958754655931ea84413edd"
 )
 PINNED_PAPER_EXECUTION_AUTHORITY_BYTE_SHA256 = (
     "3171f3636cd2e7bb74fb1acee9fd5888c9cc31c568bf1853646f7109bb2e6363"
@@ -807,6 +818,79 @@ PINNED_R21_NEW_VERIFICATION_COMPANION_BINDINGS = (
         35_366,
         "189c282e123196c97e34dd8a55d9f1a17c4ba22d262f638f4719dcc89861427b",
         "RUNTIME_R21_SUCCESSOR_BUILD_TESTS",
+    ),
+)
+PINNED_R22_REPLACEMENT_BINDINGS = (
+    (
+        "runtime_v9",
+        "file_bindings",
+        "alpaca_bot/autonomy_runtime.py",
+        542_386,
+        "340d63956fd1092c2b9e7df79cdffde690de746e9f1aa0ad561a734c7afd0022",
+        None,
+        None,
+        "HUMAN_AUTHORIZED_R22_LEARNING_COHORT_RUNTIME_BINDING_PAPER_ONLY",
+    ),
+)
+PINNED_R22_RESEARCH_COMPANION_BINDING = (
+    "alpaca_bot/automated_research.py",
+    129_709,
+    "8485e2487b7ad33d64caf943835bc2b2c90d354017521bc64213371dda973167",
+    130_615,
+    "6016fc44ccf7315f1781ba7b4a4597676239cc9ceb9a1dfbcfd668549d54bf7b",
+    "HUMAN_AUTHORIZED_R22_LEARNING_COHORT_COMPANION",
+)
+# Effective hashes for files that change after this constant block are filled
+# once those files are final. The r22 self-row for autonomy_runtime.py stays
+# unpinned here to avoid a hash cycle; the artifact carries current bytes.
+PINNED_R22_VERIFICATION_SUCCESSOR_BINDINGS: tuple[
+    tuple[str, int, str, int, str, str], ...
+] = (
+    (
+        "tests/test_autonomy_runtime.py",
+        247_257,
+        "4b6b53606a2ce3cb3b8d42c8d3cab267a8b0967bdbb03934864018748c3fb98d",
+        255_072,
+        "97233866be5f251d3fc65f11730ef34e4669a0e194300d773ef95a9dafb90668",
+        "RUNTIME_BINDING_AND_SIDE_EFFECT_ORDER",
+    ),
+    (
+        "tools/repository_preflight.py",
+        27_824,
+        "5bddb2fcf5e6e20fcca06d9c5196fcf8fde20758d72c0598b2c41217a612419f",
+        28_045,
+        "3c6eca87f7ba75a2d2aef5fc8ea180388724878fd2a5b2229b08e5a8be844399",
+        "TRACKED_RELEASE_PREFLIGHT",
+    ),
+    (
+        "tests/test_repository_preflight.py",
+        20_328,
+        "057e0f82425fc31dc5f7fc83e73e2a94d2771a7f90d6b0e09de7d7ddb9accee9",
+        20_421,
+        "67c2c7fad4db45f295736e939f21bb8c0bbfda78716647a7614e40e5ec723349",
+        "TRACKED_PREFLIGHT_TESTS",
+    ),
+)
+PINNED_R22_NEW_VERIFICATION_COMPANION_BINDINGS: tuple[
+    tuple[str, int, str, str], ...
+] = (
+    (
+        "tools/build_runtime_source_successor_r22.py",
+        13_063,
+        "b1e47e150c9868a2d0e07bde43e84822235188f14cc8aefd501d16b06d98948e",
+        "RUNTIME_R22_SUCCESSOR_BUILDER",
+    ),
+    (
+        "tests/test_build_runtime_source_successor_r22.py",
+        4_439,
+        "6ef3deef8b4496f214aee7d21ea3e3d0e77a902fb2914e1f2623a5a0e826f092",
+        "RUNTIME_R22_SUCCESSOR_BUILD_TESTS",
+    ),
+    (
+        "tests/test_automated_research.py",
+        63_980,
+        "0e1074473963293fa4419fa79014c7ec156803f7ba5a50056e239e5a7754ccfc",
+        "LEARNING_COHORT_MINIMUM_TESTS",
     ),
 )
 PHASE8_SEALED_FRAMEWORK_BINDINGS = (
@@ -6815,10 +6899,12 @@ def _load_r19_source_binding_amendment(
             "prior_length_bytes": r19_status["prior_length_bytes"],
             "prior_sha256": r19_status["prior_sha256"],
         }
+    threaded_companions = dict(successor_companion_bindings)
+    threaded_companions[status_relative] = predecessor_status
     previous = _load_r18_source_binding_amendment(
         repository_root=root,
         successor_replacements=predecessor_successors,
-        successor_companion_bindings={status_relative: predecessor_status},
+        successor_companion_bindings=threaded_companions,
         successor_new_source_bindings=successor_new_source_bindings,
     )
     if (
@@ -7195,10 +7281,12 @@ def _load_r20_source_binding_amendment(
         }
     predecessor_replacements = dict(successor_replacements)
     predecessor_replacements.update(r20_replacements)
+    threaded_companions = dict(successor_companion_bindings)
+    threaded_companions.update(observed_companions)
     previous = _load_r19_source_binding_amendment(
         repository_root=root,
         successor_replacements=predecessor_replacements,
-        successor_companion_bindings=observed_companions,
+        successor_companion_bindings=threaded_companions,
         successor_new_source_bindings=successor_new_source_bindings,
     )
     if (
@@ -7691,7 +7779,10 @@ def _load_dynamic_capture_r7_dependency(
 
 
 def _verify_r21_verification_companion_bindings(
-    *, repository_root: Path, rows: object
+    *,
+    repository_root: Path,
+    rows: object,
+    successor_verification_companions: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     standard_count = len(PINNED_R21_VERIFICATION_COMPANION_BINDINGS)
     expected_count = standard_count + len(
@@ -7738,11 +7829,23 @@ def _verify_r21_verification_companion_bindings(
             != "OFFLINE_MECHANICS_AND_FAIL_CLOSED_BEHAVIOR_ONLY"
         ):
             raise TrustedRuntimeError("r21 verification companion row differs")
+        downstream = (successor_verification_companions or {}).get(path)
+        current_length: object = length
+        current_digest: object = digest
+        if downstream is not None:
+            if downstream.get("prior_length_bytes") != length or downstream.get(
+                "prior_sha256"
+            ) != digest:
+                raise TrustedRuntimeError(
+                    "successor verification companion does not descend from r21"
+                )
+            current_length = downstream.get("effective_length_bytes")
+            current_digest = downstream.get("effective_sha256")
         _verify_current_bound_file(
             repository_root,
             relative=path,
-            expected_length=length,
-            expected_sha256=digest,
+            expected_length=current_length,
+            expected_sha256=current_digest,
             label="r21 verification companion",
         )
     for row, expected in zip(
@@ -7773,17 +7876,36 @@ def _verify_r21_verification_companion_bindings(
             != "NEW_OFFLINE_BUILDER_AND_FAIL_CLOSED_BEHAVIOR_ONLY"
         ):
             raise TrustedRuntimeError("r21 new verification companion differs")
+        downstream = (successor_verification_companions or {}).get(path)
+        current_length = length
+        current_digest = digest
+        if downstream is not None:
+            if downstream.get("prior_length_bytes") != length or downstream.get(
+                "prior_sha256"
+            ) != digest:
+                raise TrustedRuntimeError(
+                    "successor verification companion does not descend from r21"
+                )
+            current_length = downstream.get("effective_length_bytes")
+            current_digest = downstream.get("effective_sha256")
         _verify_current_bound_file(
             repository_root,
             relative=path,
-            expected_length=length,
-            expected_sha256=digest,
+            expected_length=current_length,
+            expected_sha256=current_digest,
             label="r21 new verification companion",
         )
 
 
-def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
-    """Verify additive r21 and its acyclic r20, paper-r1, and r7 DAG."""
+def _load_r21_source_binding_amendment(
+    *,
+    repository_root: Path,
+    successor_replacements: Mapping[tuple[str, str, str], Mapping[str, object]],
+    successor_companion_bindings: Mapping[str, Mapping[str, object]],
+    successor_new_source_bindings: Mapping[str, Mapping[str, object]],
+    successor_verification_companions: Mapping[str, Mapping[str, object]],
+) -> SourceBindingAmendment:
+    """Verify immutable r21 beneath its narrowly authorized r22 successor."""
 
     root = Path(repository_root).resolve()
     raw = _read_sealed_public_file(
@@ -8002,14 +8124,29 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
             )
         ):
             raise TrustedRuntimeError("r21 replacement row differs")
+        key = (parent, group, relative)
+        effective_row: Mapping[str, object] = row
+        downstream_replacement = successor_replacements.get(key)
+        if downstream_replacement is not None:
+            if downstream_replacement.get("prior_length_bytes") != row.get(
+                "effective_length_bytes"
+            ) or downstream_replacement.get("prior_sha256") != row.get(
+                "effective_sha256"
+            ):
+                raise TrustedRuntimeError("r22 replacement does not descend from r21")
+            effective_row = downstream_replacement
         _verify_current_bound_file(
             root,
             relative=relative,
-            expected_length=row.get("effective_length_bytes"),
-            expected_sha256=row.get("effective_sha256"),
+            expected_length=effective_row.get("effective_length_bytes"),
+            expected_sha256=effective_row.get("effective_sha256"),
             label="r21 replacement source",
         )
-        observed_replacements[(parent, group, relative)] = row
+        observed_replacements[key] = {
+            **effective_row,
+            "prior_length_bytes": row["prior_length_bytes"],
+            "prior_sha256": row["prior_sha256"],
+        }
 
     companions = document.get("companion_bindings")
     if (
@@ -8040,11 +8177,22 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
     ):
         raise TrustedRuntimeError("r21 status companion differs")
     status_row = cast(Mapping[str, object], companions[0])
+    status_path = str(status_row["path"])
+    effective_status: Mapping[str, object] = status_row
+    downstream_status = successor_companion_bindings.get(status_path)
+    if downstream_status is not None:
+        if downstream_status.get("prior_length_bytes") != status_row.get(
+            "effective_length_bytes"
+        ) or downstream_status.get("prior_sha256") != status_row.get(
+            "effective_sha256"
+        ):
+            raise TrustedRuntimeError("r22 companion does not descend from r21")
+        effective_status = downstream_status
     _verify_current_bound_file(
         root,
-        relative=str(status_row["path"]),
-        expected_length=status_row["effective_length_bytes"],
-        expected_sha256=status_row["effective_sha256"],
+        relative=status_path,
+        expected_length=effective_status.get("effective_length_bytes"),
+        expected_sha256=effective_status.get("effective_sha256"),
         label="r21 status companion",
     )
 
@@ -8081,11 +8229,28 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
     ):
         raise TrustedRuntimeError("r21 timestamp successor differs")
     timestamp_row = cast(Mapping[str, object], timestamp_rows[0])
+    timestamp_path = str(timestamp_row["path"])
+    effective_timestamp: Mapping[str, object] = timestamp_row
+    downstream_timestamp = successor_new_source_bindings.get(timestamp_path)
+    if downstream_timestamp is not None:
+        if downstream_timestamp.get("prior_length_bytes") != timestamp_row.get(
+            "effective_length_bytes"
+        ) or downstream_timestamp.get("prior_sha256") != timestamp_row.get(
+            "effective_sha256"
+        ):
+            raise TrustedRuntimeError(
+                "r22 timestamp successor does not descend from r21"
+            )
+        effective_timestamp = downstream_timestamp
     _verify_current_bound_file(
         root,
-        relative=str(timestamp_row["path"]),
-        expected_length=timestamp_row["effective_length_bytes"],
-        expected_sha256=timestamp_row["effective_sha256"],
+        relative=timestamp_path,
+        expected_length=effective_timestamp.get(
+            "effective_length_bytes", effective_timestamp.get("length_bytes")
+        ),
+        expected_sha256=effective_timestamp.get(
+            "effective_sha256", effective_timestamp.get("sha256")
+        ),
         label="r21 timestamp successor",
     )
     r18_raw = _read_sealed_public_file(
@@ -8124,12 +8289,21 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
     _verify_r21_verification_companion_bindings(
         repository_root=root,
         rows=document.get("verification_companion_bindings"),
+        successor_verification_companions=successor_verification_companions,
     )
+    threaded_companions = dict(successor_companion_bindings)
+    threaded_companions[status_path] = {
+        **effective_status,
+        "prior_length_bytes": status_row["prior_length_bytes"],
+        "prior_sha256": status_row["prior_sha256"],
+    }
+    threaded_new_sources = dict(successor_new_source_bindings)
+    threaded_new_sources[timestamp_path] = effective_timestamp
     previous = _load_r20_source_binding_amendment(
         repository_root=root,
         successor_replacements=observed_replacements,
-        successor_companion_bindings={str(status_row["path"]): status_row},
-        successor_new_source_bindings={str(timestamp_row["path"]): timestamp_row},
+        successor_companion_bindings=threaded_companions,
+        successor_new_source_bindings=threaded_new_sources,
     )
     if (
         previous.path
@@ -8156,6 +8330,378 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
         replacements=merged,
         path=root.joinpath(*PurePosixPath(R21_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
+def _verify_r22_verification_companion_bindings(
+    *, repository_root: Path, rows: object
+) -> dict[str, Mapping[str, object]]:
+    successor_count = len(PINNED_R22_VERIFICATION_SUCCESSOR_BINDINGS)
+    new_count = len(PINNED_R22_NEW_VERIFICATION_COMPANION_BINDINGS)
+    if not isinstance(rows, list) or len(rows) != successor_count + new_count:
+        raise TrustedRuntimeError("r22 verification companion set differs")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row, expected in zip(
+        rows[:successor_count],
+        PINNED_R22_VERIFICATION_SUCCESSOR_BINDINGS,
+        strict=True,
+    ):
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("r22 verification companion row is invalid")
+        path, prior_length, prior_sha256, length, digest, role = expected
+        if (
+            set(row)
+            != {
+                "path",
+                "prior_length_bytes",
+                "prior_sha256",
+                "effective_length_bytes",
+                "effective_sha256",
+                "verification_role",
+                "evidence_scope",
+            }
+            or (
+                row.get("path"),
+                row.get("prior_length_bytes"),
+                row.get("prior_sha256"),
+                row.get("effective_length_bytes"),
+                row.get("effective_sha256"),
+                row.get("verification_role"),
+            )
+            != (path, prior_length, prior_sha256, length, digest, role)
+            or row.get("evidence_scope")
+            != "OFFLINE_MECHANICS_AND_FAIL_CLOSED_BEHAVIOR_ONLY"
+        ):
+            raise TrustedRuntimeError("r22 verification companion row differs")
+        _verify_current_bound_file(
+            repository_root,
+            relative=path,
+            expected_length=length,
+            expected_sha256=digest,
+            label="r22 verification companion",
+        )
+        observed[path] = row
+    for row, expected in zip(
+        rows[successor_count:],
+        PINNED_R22_NEW_VERIFICATION_COMPANION_BINDINGS,
+        strict=True,
+    ):
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("r22 new verification companion is invalid")
+        path, length, digest, role = expected
+        if (
+            set(row)
+            != {
+                "path",
+                "length_bytes",
+                "sha256",
+                "verification_role",
+                "evidence_scope",
+            }
+            or (
+                row.get("path"),
+                row.get("length_bytes"),
+                row.get("sha256"),
+                row.get("verification_role"),
+            )
+            != expected
+            or row.get("evidence_scope")
+            != "NEW_OFFLINE_BUILDER_AND_FAIL_CLOSED_BEHAVIOR_ONLY"
+        ):
+            raise TrustedRuntimeError("r22 new verification companion differs")
+        _verify_current_bound_file(
+            repository_root,
+            relative=path,
+            expected_length=length,
+            expected_sha256=digest,
+            label="r22 new verification companion",
+        )
+        observed[path] = {
+            "path": path,
+            "prior_length_bytes": None,
+            "prior_sha256": None,
+            "effective_length_bytes": length,
+            "effective_sha256": digest,
+        }
+    return observed
+
+
+def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
+    """Verify additive r22 and its acyclic r21, paper-r1, and r7 DAG."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r22 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r22 source-binding amendment")
+    expected_keys = {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "immutable_parents",
+        "authority",
+        "learning_cohort_contract",
+        "paper_execution_authority_dependency",
+        "dynamic_capture_r7_dependency",
+        "companion_bindings",
+        "verification_companion_bindings",
+        "replacements",
+        "verification_scope",
+        "private_material",
+        "integrity",
+    }
+    if set(document) != expected_keys:
+        raise TrustedRuntimeError("r22 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document,
+        expected_content_sha256=None,
+        label="r22 source-binding amendment",
+    )
+    reason = document.get("reason")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v22"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260818-r22"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_LEARNING_COHORT_MINIMUM"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+    ):
+        raise TrustedRuntimeError("r22 source-binding amendment identity differs")
+
+    r21_raw = _read_sealed_public_file(
+        root,
+        R21_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r22 immutable r21 predecessor",
+    )
+    if len(r21_raw) != 15_290 or hashlib.sha256(r21_raw).hexdigest() != (
+        PINNED_R21_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+    ):
+        raise TrustedRuntimeError("r22 immutable r21 predecessor bytes changed")
+    r21_document = _parse_sealed_json(r21_raw, "r22 immutable r21 predecessor")
+    _verify_canonical_integrity(
+        r21_document,
+        expected_content_sha256=PINNED_R21_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        label="r22 immutable r21 predecessor",
+    )
+    if (
+        document.get("immutable_predecessor")
+        != {
+            "path": R21_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R21_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R21_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+        or document.get("immutable_parents") != r21_document.get("immutable_parents")
+        or document.get("authority") != r21_document.get("authority")
+    ):
+        raise TrustedRuntimeError("r22 immutable predecessor DAG differs")
+    authority = document.get("authority")
+    if (
+        not isinstance(authority, Mapping)
+        or authority.get("paper_endpoint") != PAPER_HOST
+        or authority.get("paper_only") is not True
+        or authority.get("live_money_execution") != LIVE_MONEY_AUTHORITY
+        or authority.get("no_trade_fallback") != "NO_TRADE"
+        or authority.get("strategy_parameters_changed") is not False
+        or authority.get("risk_policy_changed") is not False
+        or authority.get("execution_authority_expanded") is not False
+        or authority.get("production_symbol_universe_changed") is not False
+        or authority.get("runtime_git_authority") != "NONE"
+        or authority.get("runtime_source_authority") != "NONE"
+    ):
+        raise TrustedRuntimeError("r22 paper-only authority differs")
+    if document.get("learning_cohort_contract") != {
+        "repair_scope": "RESEARCH_CAPTURE_COHORT_MINIMUM_ONLY",
+        "fixed_research_universe_unchanged": True,
+        "minimum_research_cohort_symbols": 3,
+        "max_total_imputed_bars_unchanged": True,
+        "missing_symbols_recorded_in_capture_evidence": True,
+        "strategy_parameters_changed": False,
+        "risk_policy_changed": False,
+        "execution_authority_expanded": False,
+        "live_money_authority_added": False,
+        "broker_construction_changed": False,
+        "order_submission_changed": False,
+    }:
+        raise TrustedRuntimeError("r22 learning cohort contract differs")
+    if document.get("verification_scope") != {
+        "scope": "SOURCE_BINDING_AND_FULL_OFFLINE_RELEASE_BATTERY",
+        "verification_companion_git_root": {
+            "branch": "main",
+            "baseline_commit": "41e44998de8cfb92bf81cdd92005e369f03aad54",
+            "baseline_tree": "e10a8d1a141cd8f98beee545a057ad63629417ca",
+        },
+        "offline_network_free": True,
+        "credential_reads": 0,
+        "broker_clients_created": 0,
+        "order_mutations": 0,
+        "paper_execution_revalidated": False,
+        "strategy_edge_claimed": False,
+        "terminal_head_requires_reviewed_git_commit": True,
+    } or document.get("private_material") != {
+        "credential_values_included": False,
+        "private_files_read_or_hashed": False,
+        "raw_provider_payloads_included": False,
+        "excluded_paths": [".env", "x application.txt", "runtime/"],
+    }:
+        raise TrustedRuntimeError("r22 verification policy differs")
+
+    paper_dependency = _load_paper_execution_authority_dependency(repository_root=root)
+    dynamic_dependency = _load_dynamic_capture_r7_dependency(repository_root=root)
+    if document.get("paper_execution_authority_dependency") != paper_dependency:
+        raise TrustedRuntimeError("r22 paper authority dependency differs")
+    if document.get("dynamic_capture_r7_dependency") != dynamic_dependency:
+        raise TrustedRuntimeError("r22 dynamic r7 dependency differs")
+
+    replacements = document.get("replacements")
+    if not isinstance(replacements, list) or len(replacements) != len(
+        PINNED_R22_REPLACEMENT_BINDINGS
+    ):
+        raise TrustedRuntimeError("r22 replacement set differs")
+    observed_replacements: dict[tuple[str, str, str], Mapping[str, object]] = {}
+    for row, expected in zip(
+        replacements, PINNED_R22_REPLACEMENT_BINDINGS, strict=True
+    ):
+        if not isinstance(row, Mapping):
+            raise TrustedRuntimeError("r22 replacement row is invalid")
+        (
+            parent,
+            group,
+            relative,
+            prior_length,
+            prior_sha256,
+            effective_length,
+            effective_sha256,
+            scope,
+        ) = expected
+        if (
+            set(row)
+            != {
+                "parent_manifest",
+                "binding_group",
+                "path",
+                "prior_length_bytes",
+                "prior_sha256",
+                "effective_length_bytes",
+                "effective_sha256",
+                "scope",
+            }
+            or (
+                row.get("parent_manifest"),
+                row.get("binding_group"),
+                row.get("path"),
+                row.get("prior_length_bytes"),
+                row.get("prior_sha256"),
+                row.get("scope"),
+            )
+            != (parent, group, relative, prior_length, prior_sha256, scope)
+            or (
+                effective_length is not None
+                and (
+                    row.get("effective_length_bytes"),
+                    row.get("effective_sha256"),
+                )
+                != (effective_length, effective_sha256)
+            )
+        ):
+            raise TrustedRuntimeError("r22 replacement row differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("effective_length_bytes"),
+            expected_sha256=row.get("effective_sha256"),
+            label="r22 replacement source",
+        )
+        observed_replacements[(parent, group, relative)] = row
+
+    companions = document.get("companion_bindings")
+    if (
+        not isinstance(companions, list)
+        or len(companions) != 1
+        or not isinstance(companions[0], Mapping)
+        or set(companions[0])
+        != {
+            "path",
+            "prior_length_bytes",
+            "prior_sha256",
+            "effective_length_bytes",
+            "effective_sha256",
+            "scope",
+        }
+        or tuple(
+            companions[0].get(key)
+            for key in (
+                "path",
+                "prior_length_bytes",
+                "prior_sha256",
+                "effective_length_bytes",
+                "effective_sha256",
+                "scope",
+            )
+        )
+        != PINNED_R22_RESEARCH_COMPANION_BINDING
+    ):
+        raise TrustedRuntimeError("r22 research companion differs")
+    research_row = cast(Mapping[str, object], companions[0])
+    _verify_current_bound_file(
+        root,
+        relative=str(research_row["path"]),
+        expected_length=research_row["effective_length_bytes"],
+        expected_sha256=research_row["effective_sha256"],
+        label="r22 research companion",
+    )
+
+    successor_verification = _verify_r22_verification_companion_bindings(
+        repository_root=root,
+        rows=document.get("verification_companion_bindings"),
+    )
+    previous = _load_r21_source_binding_amendment(
+        repository_root=root,
+        successor_replacements=observed_replacements,
+        successor_companion_bindings={str(research_row["path"]): research_row},
+        successor_new_source_bindings={},
+        successor_verification_companions=successor_verification,
+    )
+    if (
+        previous.path
+        != root.joinpath(*PurePosixPath(R21_SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
+        or previous.manifest_byte_sha256
+        != PINNED_R21_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+        or previous.content_sha256 != PINNED_R21_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+    ):
+        raise TrustedRuntimeError("r22 immutable predecessor chain did not verify")
+    merged = dict(previous.replacements)
+    for key, row in observed_replacements.items():
+        ancestor = previous.replacements.get(key)
+        if ancestor is None:
+            raise TrustedRuntimeError("r22 replacement ancestor is unavailable")
+        merged[key] = {
+            **row,
+            "prior_length_bytes": ancestor["prior_length_bytes"],
+            "prior_sha256": ancestor["prior_sha256"],
+        }
+    if tuple(merged) != SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
+        raise TrustedRuntimeError("r22 merged replacement order is invalid")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=merged,
+        path=root.joinpath(*PurePosixPath(R22_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
     )
 
 
