@@ -2327,6 +2327,22 @@ class AutonomousPaperCanary:
         run_id: str,
         broker_mutations: int,
     ) -> CanaryResult:
+        # A dispatch-stage freeze only fenced one uncertain dispatch.  Owner-
+        # scoped recovery has since proven this run flat, so clear exactly that
+        # reason here as ``safe_disable_if_flat`` does.  Without it the freeze
+        # outlives the incident and every later session fails to arm, which is
+        # what stranded the 2026-08-17 dispatch freeze through 2026-08-18.
+        if self.store.freeze_reason == "dispatch_risk_rejected" and (
+            not self.store.owned_positions(run_id)
+            and all(
+                item.state in TERMINAL_ORDER_STATES
+                for item in self.store.list_intents(run_id=run_id)
+            )
+        ):
+            self.store.unfreeze_if_reason(
+                "dispatch_risk_rejected",
+                "verified_flat_owner_scoped_recovery_complete",
+            )
         try:
             status = self.controller.status()
             if status.state is not AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED:

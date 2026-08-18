@@ -709,6 +709,104 @@ class AutonomousCanaryTests(unittest.TestCase):
         self.assertEqual(AutonomyState.SAFE_DISABLED_STATE, self.controller.status().state)
         self.assertEqual({}, self.store.owned_positions(candidate.run_id))
 
+    def test_dispatch_freeze_clears_when_owner_scoped_recovery_verifies_flat(
+        self,
+    ) -> None:
+        """Regression for the 2026-08-17 freeze that stranded 2026-08-18.
+
+        Only the never-wired ``safe_disable_if_flat`` helper cleared a
+        ``dispatch_risk_rejected`` freeze, so the production recovery path left
+        it set forever.  Every later session then raised ArmError("execution is
+        frozen") before it could scan, and the bot could not trade at all until
+        the row was cleared by hand.
+        """
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.05"),
+            fill_price=Decimal("100"),
+            final=False,
+        )
+        self.store.freeze("dispatch_risk_rejected")
+        self.controller.trip_safety(
+            reason_code="TEST_DISPATCH_FREEZE_RECOVERY",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        recovery = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.EXIT_SUBMITTED, recovery.status)
+        # Still fenced while the owned exit is in flight.
+        self.assertTrue(self.store.is_frozen)
+
+        self.broker.fill_order(
+            recovery.client_order_id,
+            filled_quantity=Decimal("0.05"),
+            fill_price=Decimal("99.99"),
+        )
+        completed = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.SAFE_DISABLED, completed.status)
+        self.assertEqual(
+            AutonomyState.SAFE_DISABLED_STATE, self.controller.status().state
+        )
+        # Flat is proven, so the dispatch fence must be gone and a later
+        # session must be able to arm again.
+        self.assertFalse(self.store.is_frozen)
+        self.assertIsNone(self.store.freeze_reason)
+
+    def test_unrelated_freeze_reason_survives_owner_scoped_recovery(self) -> None:
+        """Only the dispatch fence clears; other freezes stay fail-closed."""
+
+        candidate, entry = self.start()
+        self.broker.fill_order(
+            entry.client_order_id,
+            filled_quantity=Decimal("0.05"),
+            fill_price=Decimal("100"),
+            final=False,
+        )
+        self.store.freeze("kill_switch_engaged")
+        self.controller.trip_safety(
+            reason_code="TEST_OTHER_FREEZE_RECOVERY",
+            facts={"safety_failure_detected": True, "new_entries_disabled": True},
+        )
+        recovery = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.broker.fill_order(
+            recovery.client_order_id,
+            filled_quantity=Decimal("0.05"),
+            fill_price=Decimal("99.99"),
+        )
+        completed = self.canary.recover_failure(
+            run_id=candidate.run_id,
+            expected_account_id=ACCOUNT_ID,
+            dedicated_account=True,
+            context=self.context(startup_flat=False, kill_switch_active=True),
+            arm_token=self.token,
+            candidate=candidate,
+        )
+        self.assertEqual(CanaryStatus.SAFE_DISABLED, completed.status)
+        self.assertTrue(self.store.is_frozen)
+        self.assertEqual("kill_switch_engaged", self.store.freeze_reason)
+
     def test_failure_recovery_blocks_unowned_conflict_without_cleanup_mutation(self) -> None:
         candidate, _ = self.start()
         self.broker.inject_external_order(client_order_id="external-recovery", symbol="QQQ")

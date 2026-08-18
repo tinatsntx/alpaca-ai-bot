@@ -283,10 +283,10 @@ PINNED_R20_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "5fa44a4b4e8e6f1afa4b4b53e9edbc28592e3216bc776cd6c851c0bc94ebef23"
 )
 PINNED_PAPER_EXECUTION_AUTHORITY_BYTE_SHA256 = (
-    "e79cacf755a345581eeacdcc17a1ab5b30b4c530024a8e3109070584732a5094"
+    "3171f3636cd2e7bb74fb1acee9fd5888c9cc31c568bf1853646f7109bb2e6363"
 )
 PINNED_PAPER_EXECUTION_AUTHORITY_CONTENT_SHA256 = (
-    "a6d2c7dd7e3922d498b1d201bc01fc43767e1556fee10a571abebee268dfc86e"
+    "a6dbf4367dc998a31ced6746f82f3e6fc610cf9960536b835a9779fbf1eff2fc"
 )
 PINNED_DYNAMIC_CAPTURE_R7_BYTE_SHA256 = (
     "2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3"
@@ -607,8 +607,8 @@ PINNED_PAPER_EXECUTION_SOURCE_BINDINGS = (
     ),
     (
         "alpaca_bot/autonomous_canary.py",
-        102_363,
-        "0dcd9850abb650014538510f2bd9745f58d393c4dd67afbd7b0a2e498bce907c",
+        103_203,
+        "66d7c4f0b8eee7a9cccccc01cade03908c772f55be55eca67b886908192ae76f",
         "OWNER_SCOPED_PAPER_LIFECYCLE",
     ),
     (
@@ -639,8 +639,8 @@ PINNED_PAPER_EXECUTION_VERIFICATION_BINDINGS = (
     ),
     (
         "tests/test_autonomous_canary.py",
-        97_551,
-        "a1e2ec8dc23f8eac4711bab7ef57e5f0f3307c73c58fd632fe34e4eb334321a5",
+        101_569,
+        "6cec9d5797cea61657b063c7c4fc3ac87d5e022babce309758ba58274700730f",
         "OWNER_SCOPED_LIFECYCLE_AND_RECOVERY",
     ),
     (
@@ -7347,7 +7347,7 @@ def _load_paper_execution_authority_dependency(
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
         label="paper execution authority r1",
     )
-    if len(raw) != 7_679 or not secrets.compare_digest(
+    if len(raw) != 7_680 or not secrets.compare_digest(
         hashlib.sha256(raw).hexdigest(),
         PINNED_PAPER_EXECUTION_AUTHORITY_BYTE_SHA256,
     ):
