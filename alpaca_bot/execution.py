@@ -2005,14 +2005,26 @@ class OrderExecutor:
         now = require_utc(self.clock(), "clock")
         max_age = self.risk_engine.config.max_quote_age
         quote_time = context.quote_observed_at_utc
+        # The risk gate measures staleness against ``context.now_utc``, not this
+        # executor's clock, and ``_revalidate_dispatch`` tolerates the two
+        # differing by up to ``max_quote_age``.  Judging freshness on this clock
+        # alone let a quote that reads fresh here be rejected as stale one call
+        # later, which silently disabled this whole refresh path on 2026-08-19.
+        # Decide on whichever basis is furthest ahead so that can never recur.
+        staleness_now = max(now, context.now_utc)
         fresh_enough = (
             quote_time is not None
-            and quote_time <= now
-            and now - quote_time < max_age
+            and quote_time <= staleness_now
+            and staleness_now - quote_time < max_age
         )
         if fresh_enough or self.quote_refresher is None:
             return context
-        refreshed = self._refreshed_dispatch_quote(stored, context, now_utc=now)
+        refreshed = self._refreshed_dispatch_quote(
+            stored,
+            context,
+            now_utc=now,
+            staleness_now_utc=staleness_now,
+        )
         return replace(
             context,
             quote_bid=refreshed.bid,
@@ -2026,6 +2038,7 @@ class OrderExecutor:
         context: RiskContext,
         *,
         now_utc: datetime,
+        staleness_now_utc: datetime,
     ):
         """Re-read decision-grade price truth immediately before dispatch.
 
@@ -2075,7 +2088,13 @@ class OrderExecutor:
                 occurred_at_utc=now_utc,
             )
         observed = observed.astimezone(timezone.utc)
-        if observed > now_utc or now_utc - observed >= max_age:
+        # Reject a future quote under the stricter basis and an aged one under
+        # the more advanced basis, so the replacement satisfies this gate and
+        # the downstream risk evaluation alike.
+        if (
+            observed > min(now_utc, staleness_now_utc)
+            or staleness_now_utc - observed >= max_age
+        ):
             self._freeze_dispatch(
                 stored,
                 "dispatch_risk_rejected",

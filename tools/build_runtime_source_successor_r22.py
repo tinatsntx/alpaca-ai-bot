@@ -20,9 +20,9 @@ import sys
 R21_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json"
 )
-R21_LENGTH = 15_290
-R21_BYTE_SHA256 = "b80aac63b083490bc62f064cdadd709f11e1d05fbf40e6da2c998cb3086af7e7"
-R21_CONTENT_SHA256 = "3f82a61c718292d5454fc0c69e66538be6b67c731b958754655931ea84413edd"
+R21_LENGTH = 15_291
+R21_BYTE_SHA256 = "32127372ce2890ce1719b4270ca2d5f050fec124c8fd13a6060aa9996ea5e618"
+R21_CONTENT_SHA256 = "328c9cbb4525379a7f96ea370d9523565ab072397024e125e4199e7931eaefce"
 R17_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260812_r17.json"
 )

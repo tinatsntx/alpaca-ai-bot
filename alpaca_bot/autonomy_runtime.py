@@ -288,16 +288,16 @@ PINNED_R20_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
 # r21 is now an immutable predecessor of r22. Pinning its artifact bytes here
 # is safe: r22, not this module, is the live head.
 PINNED_R21_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
-    "b80aac63b083490bc62f064cdadd709f11e1d05fbf40e6da2c998cb3086af7e7"
+    "32127372ce2890ce1719b4270ca2d5f050fec124c8fd13a6060aa9996ea5e618"
 )
 PINNED_R21_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
-    "3f82a61c718292d5454fc0c69e66538be6b67c731b958754655931ea84413edd"
+    "328c9cbb4525379a7f96ea370d9523565ab072397024e125e4199e7931eaefce"
 )
 PINNED_PAPER_EXECUTION_AUTHORITY_BYTE_SHA256 = (
-    "3171f3636cd2e7bb74fb1acee9fd5888c9cc31c568bf1853646f7109bb2e6363"
+    "35c33ce3634d4ee236d49945aecb3b4b77f3dd1a27209256b41fb65a302803aa"
 )
 PINNED_PAPER_EXECUTION_AUTHORITY_CONTENT_SHA256 = (
-    "a6dbf4367dc998a31ced6746f82f3e6fc610cf9960536b835a9779fbf1eff2fc"
+    "1a615ceb33ab0e17fac89f4e948a5c71b2f0dc2893cceab28f2efa931be59d54"
 )
 PINNED_DYNAMIC_CAPTURE_R7_BYTE_SHA256 = (
     "2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3"
@@ -630,8 +630,8 @@ PINNED_PAPER_EXECUTION_SOURCE_BINDINGS = (
     ),
     (
         "alpaca_bot/execution.py",
-        99_096,
-        "ec0befbd6da50b899244fcf560bedcca2039293688c353b67ae9725fb83bfa94",
+        100_046,
+        "359520e15eeaa29bb80c654651d502e85a81a55af23a67e42f0c762250626499",
         "DURABLE_INTENT_EXECUTOR",
     ),
     (
@@ -668,8 +668,8 @@ PINNED_PAPER_EXECUTION_VERIFICATION_BINDINGS = (
     ),
     (
         "tests/test_core_execution_reconciliation.py",
-        78_334,
-        "52177fc3566b7bce99beebd6eac0672da6f5e3a437922e39a6a2b70abc886195",
+        80_729,
+        "372ab88ab5e82294c7ab743bbcaea335aa5a71d61a56accba116dcfa7b8c7058",
         "EXECUTION_RECONCILIATION",
     ),
     (
@@ -877,7 +877,7 @@ PINNED_R22_NEW_VERIFICATION_COMPANION_BINDINGS: tuple[
     (
         "tools/build_runtime_source_successor_r22.py",
         13_063,
-        "b1e47e150c9868a2d0e07bde43e84822235188f14cc8aefd501d16b06d98948e",
+        "ab11abba821ad3314a2da6788ad595453d1a5405cdd91de927150be93abb946c",
         "RUNTIME_R22_SUCCESSOR_BUILDER",
     ),
     (
@@ -7435,7 +7435,7 @@ def _load_paper_execution_authority_dependency(
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
         label="paper execution authority r1",
     )
-    if len(raw) != 7_680 or not secrets.compare_digest(
+    if len(raw) != 7_681 or not secrets.compare_digest(
         hashlib.sha256(raw).hexdigest(),
         PINNED_PAPER_EXECUTION_AUTHORITY_BYTE_SHA256,
     ):
@@ -8489,7 +8489,7 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
         label="r22 immutable r21 predecessor",
     )
-    if len(r21_raw) != 15_290 or hashlib.sha256(r21_raw).hexdigest() != (
+    if len(r21_raw) != 15_291 or hashlib.sha256(r21_raw).hexdigest() != (
         PINNED_R21_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
     ):
         raise TrustedRuntimeError("r22 immutable r21 predecessor bytes changed")

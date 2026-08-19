@@ -614,6 +614,55 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
         self.assertEqual([], self.broker.submission_history)
         self.assertEqual("dispatch_quote_refresh_invalid", self.store.freeze_reason)
 
+    def test_context_clock_ahead_of_executor_clock_still_refreshes(self) -> None:
+        """Regression for 2026-08-19.
+
+        The risk gate measures quote age against ``context.now_utc`` while this
+        refresh gate measured it against the executor clock, and dispatch
+        tolerates the two differing.  A quote 4.9s old by the executor clock but
+        5.1s old by the context clock therefore read "fresh" here, skipped the
+        refresh entirely, and was then rejected as ``quote_stale`` one call
+        later -- which is exactly how a live SPY entry died with zero refresh
+        events ever recorded.
+        """
+
+        intent = self.persist()
+        self.executor.quote_refresher = lambda symbol: self._dispatch_quote()
+        result = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(
+                # Fresh by the executor clock, stale by the context clock.
+                now_utc=self.now + timedelta(milliseconds=200),
+                quote_observed_at_utc=self.now - timedelta(milliseconds=4900),
+            ),
+            arm_token=self.token,
+        )
+        self.assertIsNotNone(result.broker_order)
+        self.assertEqual(1, len(self.broker.submission_history))
+        self.assertFalse(self.store.is_frozen)
+        self.assertEqual(1, len(self.store.audit_events("dispatch_quote_refreshed")))
+
+    def test_refreshed_quote_stale_against_context_clock_blocks(self) -> None:
+        """The replacement quote must satisfy the downstream basis too."""
+
+        intent = self.persist()
+        # Refresher returns a quote that is fresh against the executor clock but
+        # already aged out against the further-ahead context clock.
+        self.executor.quote_refresher = lambda symbol: self._dispatch_quote(
+            event_at=self.now - timedelta(milliseconds=4800)
+        )
+        with self.assertRaises(ExecutionFrozen):
+            self.executor.submit_intent(
+                intent.intent_id,
+                dispatch_context=self.context(
+                    now_utc=self.now + timedelta(milliseconds=900),
+                    quote_observed_at_utc=self.now - timedelta(seconds=6),
+                ),
+                arm_token=self.token,
+            )
+        self.assertEqual([], self.broker.submission_history)
+        self.assertEqual("dispatch_risk_rejected", self.store.freeze_reason)
+
     def test_pre_submit_truth_reads_run_concurrently(self) -> None:
         """The five dispatch truth reads must overlap, not queue.
 
