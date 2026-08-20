@@ -1008,8 +1008,8 @@ PINNED_R23_VERIFICATION_SUCCESSOR_BINDINGS = (
         "tests/test_autonomy_runtime.py",
         255_072,
         "97233866be5f251d3fc65f11730ef34e4669a0e194300d773ef95a9dafb90668",
-        282_272,
-        "625a259eefca6fd0db7b84812e77d747526d5aabcbae4295cfc4064543b13cd4",
+        285_026,
+        "82a9c174cea79c8eee0edeeb7f6e26892d4d64a6a8339a5a47199f5cc3ae40a7",
         "R23_RUNTIME_BINDING_AND_SANITIZED_DIAGNOSTICS",
     ),
     (
@@ -11713,6 +11713,9 @@ class ProductionPhaseRunner:
             else self.work.claim_due(phases=due_phases, now_utc=now)
         )
         pending = self.work.next_due(phases=due_phases) if claim is None else None
+        pending = self._retire_stale_safe_disabled_recovery_work(
+            pending, due_phases=due_phases, state=state, now=now
+        )
         try:
             if (
                 phase == "watchdog"
@@ -12201,6 +12204,37 @@ class ProductionPhaseRunner:
             broker_clients_created=1,
             orders_submitted=0,
         )
+
+    def _retire_stale_safe_disabled_recovery_work(
+        self,
+        pending: Mapping[str, object] | None,
+        *,
+        due_phases: Sequence[str],
+        state: AutonomyState,
+        now: datetime,
+    ) -> Mapping[str, object] | None:
+        """Retire recovery appointments left behind by a completed recovery.
+
+        A safe-disabled recovery check persisted before recovery completed is
+        obsolete once the controller has left ``SAFE_DISABLED_STATE``; leaving
+        it DUE parks every later watchdog tick on DUE_WORK_NOT_READY until the
+        stale appointment matures, re-creating the very cooldown the
+        zero-mutation recovery removed (observed 2026-08-20T14:11Z, a stale
+        row scheduled for 2026-08-21T13:30Z blocking a re-armed runtime).
+        Only that exact work kind is retired, and never while the controller
+        is still safe-disabled.
+        """
+
+        for _ in range(4):
+            if (
+                pending is None
+                or state is AutonomyState.SAFE_DISABLED_STATE
+                or str(pending.get("work_kind")) != "GET_ONLY_FIXED_RISK_RECOVERY"
+            ):
+                return pending
+            self.work.complete_due(str(pending["job_id"]), now_utc=now)
+            pending = self.work.next_due(phases=due_phases)
+        return pending
 
     def _zero_mutation_fail_closed_recovery_verified(
         self,

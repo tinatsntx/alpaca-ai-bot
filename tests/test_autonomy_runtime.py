@@ -94,6 +94,7 @@ from alpaca_bot.autonomy_runtime import (
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
+    PhaseWorkStore,
     ProductionPhaseRunner,
     TrustedPhaseResult,
     TrustedRuntimeError,
@@ -6826,6 +6827,70 @@ class ZeroMutationFailClosedRecoveryTests(unittest.TestCase):
 
     def test_no_evidence_keeps_calendar_path(self) -> None:
         self.assertFalse(self._verify())
+
+
+class StaleRecoveryAppointmentTests(unittest.TestCase):
+    """Completed recoveries must retire their leftover future appointments.
+
+    Regression for 2026-08-20T14:11Z: after the zero-mutation recovery
+    re-armed the controller, a GET_ONLY_FIXED_RISK_RECOVERY row persisted
+    earlier that morning (scheduled 2026-08-21T13:30Z) kept every watchdog
+    tick on DUE_WORK_NOT_READY, blocking preflight for the whole day.
+    """
+
+    NOW = datetime(2026, 8, 20, 14, 20, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.work = PhaseWorkStore(Path(self.directory.name) / "phase_work.sqlite3")
+        self.runner = object.__new__(ProductionPhaseRunner)
+        self.runner.work = self.work
+
+    def _persist_recovery(self) -> None:
+        self.work.persist_due(
+            phase="watchdog",
+            work_kind="GET_ONLY_FIXED_RISK_RECOVERY",
+            scheduled_for_utc=self.NOW + timedelta(hours=23),
+            reason_code="NEXT_ELIGIBLE_CLEAN_SESSION_NOT_COMPLETE",
+            now_utc=self.NOW - timedelta(minutes=10),
+        )
+
+    def _retire(self, state: AutonomyState):
+        pending = self.work.next_due(phases=("watchdog",))
+        return self.runner._retire_stale_safe_disabled_recovery_work(
+            pending, due_phases=("watchdog",), state=state, now=self.NOW
+        )
+
+    def test_recovered_state_retires_the_stale_appointment(self) -> None:
+        self._persist_recovery()
+        remaining = self._retire(AutonomyState.READ_ONLY_PREFLIGHT)
+        self.assertIsNone(remaining)
+        self.assertIsNone(self.work.next_due(phases=("watchdog",)))
+
+    def test_safe_disabled_keeps_its_appointment(self) -> None:
+        self._persist_recovery()
+        remaining = self._retire(AutonomyState.SAFE_DISABLED_STATE)
+        self.assertIsNotNone(remaining)
+        self.assertEqual(
+            "GET_ONLY_FIXED_RISK_RECOVERY",
+            str(self.work.next_due(phases=("watchdog",))["work_kind"]),
+        )
+
+    def test_other_work_kinds_are_never_retired(self) -> None:
+        self.work.persist_due(
+            phase="watchdog",
+            work_kind="AUTONOMOUS_CANARY_SESSION",
+            scheduled_for_utc=self.NOW + timedelta(hours=1),
+            reason_code="OFFICIAL_SESSION_NOT_OPEN",
+            now_utc=self.NOW - timedelta(minutes=10),
+        )
+        remaining = self._retire(AutonomyState.READ_ONLY_PREFLIGHT)
+        self.assertIsNotNone(remaining)
+        self.assertEqual("AUTONOMOUS_CANARY_SESSION", str(remaining["work_kind"]))
+
+    def test_no_pending_work_is_a_no_op(self) -> None:
+        self.assertIsNone(self._retire(AutonomyState.READ_ONLY_PREFLIGHT))
 
 
 if __name__ == "__main__":
