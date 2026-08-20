@@ -1008,8 +1008,8 @@ PINNED_R23_VERIFICATION_SUCCESSOR_BINDINGS = (
         "tests/test_autonomy_runtime.py",
         255_072,
         "97233866be5f251d3fc65f11730ef34e4669a0e194300d773ef95a9dafb90668",
-        275_751,
-        "4e8d7a77c1a890c1bbfbcb9abed8056e983cf0f0f1d280331772bff18389f279",
+        282_272,
+        "625a259eefca6fd0db7b84812e77d747526d5aabcbae4295cfc4064543b13cd4",
         "R23_RUNTIME_BINDING_AND_SANITIZED_DIAGNOSTICS",
     ),
     (
@@ -12202,6 +12202,85 @@ class ProductionPhaseRunner:
             orders_submitted=0,
         )
 
+    def _zero_mutation_fail_closed_recovery_verified(
+        self,
+        store: object,
+        read_client: object,
+        *,
+        disabled_at: datetime,
+    ) -> bool:
+        """True only when durable plus live evidence prove the safe-disable was
+        a zero-broker-mutation software fail-closed on a now-flat account.
+
+        The clean-session cooldown enforces discipline after a genuine risk
+        event.  A dispatch-stage rejection that submitted nothing, mutated
+        nothing, and was owner-verified flat within seconds carries none of
+        that risk, and serving a full elapsed market session after one costs a
+        whole trading day for zero protective value (2026-08-17 and
+        2026-08-19 each did exactly this).  Every check is fail-closed: any
+        missing or ambiguous piece of evidence keeps the calendar path, and
+        the caller additionally requires ``drawdown_lock_active`` to be
+        explicitly ``False`` so genuine risk states never take this branch.
+        """
+
+        from .domain import TERMINAL_ORDER_STATES
+
+        window_start = disabled_at - timedelta(minutes=15)
+        window_end = disabled_at + timedelta(minutes=15)
+
+        def _windowed(events: tuple) -> list:
+            return [
+                event
+                for event in events
+                if window_start <= event.occurred_at_utc <= window_end
+            ]
+
+        try:
+            if store.is_frozen:
+                return False
+            blocked = _windowed(store.audit_events("dispatch_blocked"))
+            if not blocked or any(
+                event.details.get("reason") != "dispatch_risk_rejected"
+                for event in blocked
+            ):
+                return False
+            retired = _windowed(
+                store.audit_events("controller_revoked_entry_retired")
+            )
+            if not retired or any(
+                event.details.get("broker_order_confirmed_absent") is not True
+                or event.details.get("submission_attempts") != 0
+                or event.details.get("broker_mutations") != 0
+                for event in retired
+            ):
+                return False
+            unfrozen = [
+                event
+                for event in _windowed(store.audit_events("execution_unfrozen"))
+                if event.details.get("cleared_freeze_reason")
+                == "dispatch_risk_rejected"
+                and event.details.get("reason")
+                == "verified_flat_owner_scoped_recovery_complete"
+            ]
+            if not unfrozen:
+                return False
+            if any(
+                item.state not in TERMINAL_ORDER_STATES
+                for item in store.list_intents()
+            ):
+                return False
+            account = read_client.get_account()
+            if (
+                str(getattr(account, "status", "")).upper() != "ACTIVE"
+                or getattr(account, "trading_blocked", True)
+                or tuple(read_client.list_open_orders())
+                or tuple(read_client.list_positions())
+            ):
+                return False
+        except Exception:
+            return False
+        return True
+
     def _observe_safe_disabled_risk_recovery(self) -> Mapping[str, object]:
         """Run one GET-only, official-session recovery observation.
 
@@ -12224,11 +12303,12 @@ class ProductionPhaseRunner:
         now = self._now_utc()
         risk_store = CoreStore(self.state_root / "core.sqlite3")
         try:
+            recovery_read_client = AlpacaPaperPreflightClient(
+                api_key=api_key,
+                secret_key=secret_key,
+            )
             source = ProductionPaperRiskSnapshotSource(
-                read_client=AlpacaPaperPreflightClient(
-                    api_key=api_key,
-                    secret_key=secret_key,
-                ),
+                read_client=recovery_read_client,
                 store=risk_store,
                 state_root=self.state_root,
                 clock=self._now,
@@ -12239,6 +12319,21 @@ class ProductionPhaseRunner:
                 return {
                     "status": "SAFE_DISABLED_RESEARCH_ONLY",
                     "reason_code": "FIVE_PERCENT_DRAWDOWN_RESEARCH_ONLY",
+                    "paper_host": PAPER_HOST,
+                    "broker_write_authority": "NONE",
+                    "next_run_at_utc": None,
+                }
+
+            if before.get(
+                "drawdown_lock_active"
+            ) is False and self._zero_mutation_fail_closed_recovery_verified(
+                risk_store,
+                recovery_read_client,
+                disabled_at=self.controller.status().last_transition_at_utc,
+            ):
+                return {
+                    "status": "RECOVERY_COMPLETE",
+                    "reason_code": "ZERO_MUTATION_FAIL_CLOSED_VERIFIED_FLAT",
                     "paper_host": PAPER_HOST,
                     "broker_write_authority": "NONE",
                     "next_run_at_utc": None,

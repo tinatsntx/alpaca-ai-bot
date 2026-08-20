@@ -6650,5 +6650,183 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runner.status()
 
 
+class ZeroMutationFailClosedRecoveryTests(unittest.TestCase):
+    """The immediate-recovery branch must demand every piece of evidence.
+
+    Regression for 2026-08-20: a dispatch-stage quote_stale rejection that
+    submitted nothing and was owner-verified flat still cost the following
+    full trading day, because recovery treated it exactly like a genuine
+    risk event and waited for a complete elapsed market session.
+    """
+
+    DISABLED_AT = datetime(2026, 8, 19, 14, 38, 17, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        from alpaca_bot.storage import CoreStore
+
+        self.store = CoreStore(Path(self.directory.name) / "core.sqlite3")
+        self.addCleanup(self.store.close)
+
+    def _append_full_evidence(self) -> None:
+        moment = self.DISABLED_AT
+        self.store.append_audit(
+            "dispatch_blocked",
+            "run-zm",
+            {"intent_id": "intent-zm", "reason": "dispatch_risk_rejected"},
+            occurred_at_utc=moment - timedelta(seconds=5),
+        )
+        self.store.append_audit(
+            "controller_revoked_entry_retired",
+            "run-zm",
+            {
+                "broker_mutations": 0,
+                "broker_order_confirmed_absent": True,
+                "submission_attempts": 0,
+                "intent_id": "intent-zm",
+            },
+            occurred_at_utc=moment - timedelta(seconds=4),
+        )
+        self.store.append_audit(
+            "execution_unfrozen",
+            None,
+            {
+                "cleared_freeze_reason": "dispatch_risk_rejected",
+                "reason": "verified_flat_owner_scoped_recovery_complete",
+            },
+            occurred_at_utc=moment,
+        )
+
+    @staticmethod
+    def _flat_client(
+        *,
+        status: str = "ACTIVE",
+        trading_blocked: bool = False,
+        open_orders: tuple = (),
+        positions: tuple = (),
+    ) -> object:
+        account = SimpleNamespace(status=status, trading_blocked=trading_blocked)
+        return SimpleNamespace(
+            get_account=lambda: account,
+            list_open_orders=lambda: open_orders,
+            list_positions=lambda: positions,
+        )
+
+    def _verify(self, client: object | None = None) -> bool:
+        runner = object.__new__(ProductionPhaseRunner)
+        return runner._zero_mutation_fail_closed_recovery_verified(
+            self.store,
+            client or self._flat_client(),
+            disabled_at=self.DISABLED_AT,
+        )
+
+    def test_full_zero_mutation_evidence_recovers_immediately(self) -> None:
+        self._append_full_evidence()
+        self.assertTrue(self._verify())
+
+    def test_missing_unfreeze_evidence_keeps_calendar_path(self) -> None:
+        self._append_full_evidence()
+        with self.store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM audit_events WHERE event_type = 'execution_unfrozen'"
+            )
+        self.assertFalse(self._verify())
+
+    def test_any_submission_attempt_keeps_calendar_path(self) -> None:
+        moment = self.DISABLED_AT
+        self.store.append_audit(
+            "dispatch_blocked",
+            "run-zm",
+            {"intent_id": "intent-zm", "reason": "dispatch_risk_rejected"},
+            occurred_at_utc=moment - timedelta(seconds=5),
+        )
+        self.store.append_audit(
+            "controller_revoked_entry_retired",
+            "run-zm",
+            {
+                "broker_mutations": 0,
+                "broker_order_confirmed_absent": True,
+                "submission_attempts": 1,
+                "intent_id": "intent-zm",
+            },
+            occurred_at_utc=moment - timedelta(seconds=4),
+        )
+        self.store.append_audit(
+            "execution_unfrozen",
+            None,
+            {
+                "cleared_freeze_reason": "dispatch_risk_rejected",
+                "reason": "verified_flat_owner_scoped_recovery_complete",
+            },
+            occurred_at_utc=moment,
+        )
+        self.assertFalse(self._verify())
+
+    def test_nonzero_broker_mutations_keep_calendar_path(self) -> None:
+        moment = self.DISABLED_AT
+        self.store.append_audit(
+            "dispatch_blocked",
+            "run-zm",
+            {"intent_id": "intent-zm", "reason": "dispatch_risk_rejected"},
+            occurred_at_utc=moment - timedelta(seconds=5),
+        )
+        self.store.append_audit(
+            "controller_revoked_entry_retired",
+            "run-zm",
+            {
+                "broker_mutations": 1,
+                "broker_order_confirmed_absent": True,
+                "submission_attempts": 0,
+                "intent_id": "intent-zm",
+            },
+            occurred_at_utc=moment - timedelta(seconds=4),
+        )
+        self.store.append_audit(
+            "execution_unfrozen",
+            None,
+            {
+                "cleared_freeze_reason": "dispatch_risk_rejected",
+                "reason": "verified_flat_owner_scoped_recovery_complete",
+            },
+            occurred_at_utc=moment,
+        )
+        self.assertFalse(self._verify())
+
+    def test_other_freeze_reason_keeps_calendar_path(self) -> None:
+        moment = self.DISABLED_AT
+        self.store.append_audit(
+            "dispatch_blocked",
+            "run-zm",
+            {"intent_id": "intent-zm", "reason": "dispatch_ledger_invalid"},
+            occurred_at_utc=moment - timedelta(seconds=5),
+        )
+        self._append_full_evidence()
+        self.assertFalse(self._verify())
+
+    def test_open_order_keeps_calendar_path(self) -> None:
+        self._append_full_evidence()
+        client = self._flat_client(open_orders=(SimpleNamespace(),))
+        self.assertFalse(self._verify(client))
+
+    def test_open_position_keeps_calendar_path(self) -> None:
+        self._append_full_evidence()
+        client = self._flat_client(positions=(SimpleNamespace(),))
+        self.assertFalse(self._verify(client))
+
+    def test_blocked_account_keeps_calendar_path(self) -> None:
+        self._append_full_evidence()
+        client = self._flat_client(trading_blocked=True)
+        self.assertFalse(self._verify(client))
+
+    def test_frozen_store_keeps_calendar_path(self) -> None:
+        self._append_full_evidence()
+        self.store.freeze("dispatch_risk_rejected")
+        self.assertFalse(self._verify())
+
+    def test_no_evidence_keeps_calendar_path(self) -> None:
+        self.assertFalse(self._verify())
+
+
 if __name__ == "__main__":
     unittest.main()
