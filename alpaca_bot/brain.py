@@ -268,6 +268,15 @@ _FAILURE_SEEDS: tuple[dict[str, object], ...] = (
         "fix": "Phase 9 r14 narrows transient handling, records only sanitized exception class and one of four fixed step markers, retries at most three times inside the unchanged causal window, and lets programming faults reach the fail-closed outer lifecycle boundary.",
         "fix_reference": "phase-9 r14 classified-infrastructure repair",
     },
+    {
+        "stable_id": "DIA_IEX_SPARSITY_STRANDED_LEARNING_LOOP_20260818",
+        "reason_code": "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED",
+        "observed_period": "2026-07-27 through 2026-08-18 nightly research evidence",
+        "occurrence_count": "UNKNOWN_REPEATED_NIGHTLY",
+        "root_cause": "DIA's sparse IEX one-minute bars repeatedly exceeded the fixed 120-bar imputation bound. The all-four-symbol completeness rule therefore rejected otherwise clean SPY, QQQ, and IWM captures, leaving the verified fixture library empty and skipping nightly evolution.",
+        "fix": "Phase 11 amendment r22 retained DIA and every fixed gap bound but admitted duplicate-free session blocks with at least three fixed-universe symbols, recording missing symbols instead of inventing DIA bars.",
+        "fix_reference": "phase-11 r22 3-of-4 research capture cohort minimum",
+    },
 )
 
 _LESSON_SEEDS: tuple[dict[str, object], ...] = (
@@ -287,6 +296,7 @@ _PERFORMANCE_SEEDS: tuple[dict[str, object], ...] = (
 )
 
 _FAILURE_STATUS: Mapping[str, str] = {
+    "DIA_IEX_SPARSITY_STRANDED_LEARNING_LOOP_20260818": "MITIGATED",
     "IEX_ONE_MINUTE_BAR_GAPS_20260727": "OPEN",
     "IGNORED_AMENDMENT_ARTIFACT_TRAP": "RECURRED",
 }
@@ -353,6 +363,17 @@ class BrainStore:
         phase9_evidence_hashes = {
             phase9_evidence[0]: "9a912b7b112e2a64701c35d8ebd319f518e9ac762d6d17183242a73d4a4478c5"
         }
+        phase11_evidence = (
+            "docs/codex/PHASE_11_R22_LEARNING_COHORT_MINIMUM.md",
+            "docs/codex/reports/PHASE_11_REPORT.md",
+        )
+        phase11_evidence_hashes = {
+            phase11_evidence[0]: "216fdf6c9a987ea4ff276d68c143c93269d613189da8722c55867b644f759d9d",
+            phase11_evidence[1]: "100a604b79c5ef9d357e5aeca1b647c49decd9aaaefffb6c6b99a7471c06380c",
+        }
+        phase11_failure_ids = frozenset(
+            {"DIA_IEX_SPARSITY_STRANDED_LEARNING_LOOP_20260818"}
+        )
         phase9_failure_ids = frozenset(
             {
                 "IWM_SIGNED_BUY_CANDIDATE_LOST_20260806",
@@ -365,10 +386,16 @@ class BrainStore:
             stable_id = str(payload.pop("stable_id"))
             observed_period = str(payload.pop("observed_period"))
             phase9_record = stable_id in phase9_failure_ids
-            evidence = phase9_evidence if phase9_record else phase7_evidence
-            evidence_hashes = (
-                phase9_evidence_hashes if phase9_record else phase7_evidence_hashes
-            )
+            phase11_record = stable_id in phase11_failure_ids
+            if phase11_record:
+                evidence = phase11_evidence
+                evidence_hashes = phase11_evidence_hashes
+            elif phase9_record:
+                evidence = phase9_evidence
+                evidence_hashes = phase9_evidence_hashes
+            else:
+                evidence = phase7_evidence
+                evidence_hashes = phase7_evidence_hashes
             payload.update(
                 {
                     "first_seen": observed_period,
@@ -383,9 +410,13 @@ class BrainStore:
                 payload=payload,
                 source_evidence_links=evidence,
                 recorded_at_utc=(
-                    "2026-08-06T00:00:00Z"
-                    if phase9_record
-                    else "2026-08-04T00:00:00Z"
+                    "2026-08-18T18:00:00Z"
+                    if phase11_record
+                    else (
+                        "2026-08-06T00:00:00Z"
+                        if phase9_record
+                        else "2026-08-04T00:00:00Z"
+                    )
                 ),
                 source_kind="PROGRAM_HISTORY_SEED",
             )

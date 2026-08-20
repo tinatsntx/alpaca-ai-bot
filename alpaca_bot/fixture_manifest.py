@@ -110,7 +110,6 @@ def build_fixture_manifest_document(
     paths = [str(item["path"]) for item in entries]
     if len(paths) != len(set(paths)):
         raise FixtureManifestError("fixture manifest paths must be unique")
-    entries.sort(key=lambda item: str(item["path"]))
     unsigned = _unsigned(entries)
     return {
         "schema_version": SCHEMA_VERSION,

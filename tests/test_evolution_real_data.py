@@ -25,10 +25,20 @@ from alpaca_bot.historical_capture import (
 )
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.market_data_adapter import EventBatch
+from alpaca_bot.scalable_historical_capture import (
+    BAR_ORIGIN_IMPUTED,
+    BAR_ORIGIN_OBSERVED,
+    capture_scalable_fixture,
+)
 from tests.test_historical_capture import (
     SESSION_DATE,
+    _InjectedCalendar,
     _InjectedMarketData,
     _source_batches,
+)
+from tests.test_scalable_historical_capture import (
+    _ChunkedMarketData,
+    _without_bar_indices,
 )
 
 
@@ -130,6 +140,41 @@ def _capture_session(root: Path, session_date: date, symbol: str = "SPY"):
     )
 
 
+def _capture_gap_aware_session(root: Path):
+    bars, quotes = _source_batches(
+        received_at=datetime(2026, 7, 10, 12, tzinfo=UTC),
+        retrieval_marker="evolution-bar-origin-lineage",
+    )
+    market = _ChunkedMarketData(
+        _without_bar_indices(bars, {10}),
+        quotes,
+    )
+    return capture_scalable_fixture(
+        request=HistoricalCaptureRequest(
+            session_date=SESSION_DATE,
+            symbol="SPY",
+            feed="iex",
+            output_directory=root,
+            seed=17,
+            scenario="base",
+        ),
+        calendar_rest=_InjectedCalendar(),
+        market_data_rest=market,
+    )
+
+
+def _fixture_with_all_bar_origins(verified, root: Path, origin: str):
+    document = json.loads(verified.path.read_text(encoding="utf-8"))
+    for event in document["events"]:
+        if event["event_type"] == "bar":
+            event["payload"]["bar_origin"] = origin
+    raw = _canonical(document)
+    digest = hashlib.sha256(raw).hexdigest()
+    path = root / f"bar-origin-variant-{digest}.replay.json"
+    path.write_bytes(raw)
+    return replace(verified, path=path, fixture_sha256=digest)
+
+
 def _rewrite_pair(result, mutate_fixture) -> tuple[Path, Path]:
     fixture_path = Path(result.fixture_path)
     manifest_path = Path(result.manifest_path)
@@ -179,6 +224,35 @@ def _clone_pair_with_new_correlation(result) -> tuple[Path, Path]:
     return cloned_fixture, cloned_manifest
 
 
+def _inventory_with_manifest_mutation(
+    inventory: FixtureInventory,
+    root: Path,
+    mutate,
+) -> FixtureInventory:
+    adjusted = []
+    for item in inventory.fixtures:
+        document = json.loads(item.manifest_path.read_text(encoding="utf-8"))
+        mutate(document, item)
+        raw = _canonical(document)
+        digest = hashlib.sha256(raw).hexdigest()
+        path = root / (
+            f"adjusted-{item.session_date.isoformat()}-{item.symbol}-{digest}.json"
+        )
+        path.write_bytes(raw)
+        adjusted.append(
+            replace(
+                item,
+                manifest_path=path,
+                manifest_sha256=digest,
+            )
+        )
+    return FixtureInventory(
+        tuple(adjusted),
+        inventory.inventory_sha256,
+        inventory.strategy_contract_sha256,
+    )
+
+
 class HistoricalEvolutionAdapterTests(unittest.TestCase):
     def test_split_policy_is_registered_automatic_and_blocks_low_evidence(self) -> None:
         signature = inspect.signature(load_verified_historical_episodes)
@@ -194,6 +268,63 @@ class HistoricalEvolutionAdapterTests(unittest.TestCase):
             real_data._automatic_split_by_date(
                 FixtureInventory((), "a" * 64, "b" * 64)
             )
+
+    def test_verified_bar_origins_load_mixed_and_reject_invalid_sets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = _capture_gap_aware_session(root)
+            inventory = real_data.discover_completed_iex_fixtures(
+                root,
+                as_of_utc=datetime(2026, 7, 10, 12, tzinfo=UTC),
+            )
+            self.assertEqual((result.fixture_path,), inventory.fixture_paths)
+            self.assertEqual(1, len(inventory.fixtures))
+            verified = inventory.fixtures[0]
+
+            episode, source = real_data._episode_from_fixture(
+                verified,
+                split="train",
+            )
+            fixture = real_data.load_replay_fixture(verified.path)
+            self.assertEqual(210, len(episode.bars))
+            self.assertEqual(
+                {BAR_ORIGIN_OBSERVED, BAR_ORIGIN_IMPUTED},
+                {
+                    event.payload["bar_origin"]
+                    for event in fixture.events
+                    if event.event_type == "bar"
+                },
+            )
+            self.assertEqual(
+                "verified_observed_and_imputed",
+                source.bar_origin,
+            )
+
+            rejected = (
+                (
+                    BAR_ORIGIN_IMPUTED,
+                    "historical bar origins are mixed, unknown, or imputed-only",
+                ),
+                (
+                    "UNKNOWN_PROVIDER_BAR",
+                    "unknown historical bar origin is forbidden",
+                ),
+            )
+            for origin, error in rejected:
+                with self.subTest(origin=origin):
+                    variant = _fixture_with_all_bar_origins(
+                        verified,
+                        root,
+                        origin,
+                    )
+                    with self.assertRaisesRegex(
+                        HistoricalEvolutionDataError,
+                        error,
+                    ):
+                        real_data._episode_from_fixture(
+                            variant,
+                            split="train",
+                        )
 
     def test_verified_sessions_split_chronologically_and_preserve_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -408,25 +539,210 @@ class HistoricalEvolutionAdapterTests(unittest.TestCase):
                         as_of_utc=datetime(2026, 7, 11, tzinfo=UTC),
                     )
 
-    def test_incomplete_fixed_universe_date_block_is_rejected(self) -> None:
+    def test_three_of_four_date_blocks_train_split_and_seal_exact_lineage(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for day in range(1, 11):
+                for symbol in ("DIA", "IWM", "QQQ"):
+                    _capture_session(root, date(2026, 7, day), symbol)
+
+            loaded = load_verified_historical_episodes(
+                root,
+                as_of_utc=datetime(2026, 7, 20, tzinfo=UTC),
+            )
+
+        self.assertEqual(21, len(loaded.episodes))
+        self.assertEqual(15, sum(
+            episode.split == "train" for episode in loaded.episodes
+        ))
+        self.assertEqual(6, sum(
+            episode.split == "validation" for episode in loaded.episodes
+        ))
+        self.assertEqual(10, len(loaded.metadata.date_blocks))
+        self.assertTrue(all(
+            block.symbols == ("DIA", "IWM", "QQQ")
+            for block in loaded.metadata.date_blocks
+        ))
+        self.assertTrue(all(
+            len(block.fixture_sha256s)
+            == len(block.capture_manifest_sha256s)
+            == len(block.source_bar_record_hashes_sha256s)
+            == len(block.capture_implementation_sha256s)
+            == 3
+            for block in loaded.metadata.date_blocks
+        ))
+        self.assertEqual(3, len(loaded.sealed_holdout.episode_ids))
+        self.assertEqual(
+            3,
+            len(loaded.sealed_holdout.capture_implementation_sha256s),
+        )
+        self.assertTrue(all(
+            source.capture_implementation_sha256
+            in {
+                implementation
+                for block in loaded.metadata.date_blocks
+                for implementation in block.capture_implementation_sha256s
+            }
+            for source in loaded.metadata.sources
+        ))
+        self.assertEqual(
+            {
+                "schema_version": (
+                    "completed_historical_implementation_family_v1"
+                ),
+                "compatible_implementation_contract_sha256s": [
+                    (
+                        "904e320871b699d4168aa6795439b7df3d3848d0df9d06f0"
+                        "fe522cdd19adc379"
+                    ),
+                    (
+                        "a834eadca8c56f5b487530a05097011f2db0460f0013b4dc5"
+                        "200f93aeed0f4fb"
+                    ),
+                ],
+                "compatibility_reason": (
+                    "The two implementations differ only in "
+                    "market_data_adapter.py: commit 5132cd6 added a "
+                    "current-minute bar clamp that is a provable no-op for "
+                    "already-completed historical sessions."
+                ),
+            },
+            loaded.metadata.manifest_payload()[
+                "capture_implementation_compatibility"
+            ],
+        )
+
+    def test_two_symbol_fixed_universe_date_block_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for day in range(1, 11):
                 symbols = (
-                    ("DIA", "IWM", "QQQ")
+                    ("DIA", "IWM")
                     if day == 10
-                    else ("DIA", "IWM", "QQQ", "SPY")
+                    else ("DIA", "IWM", "QQQ")
                 )
                 for symbol in symbols:
                     _capture_session(root, date(2026, 7, day), symbol)
 
             with self.assertRaisesRegex(
                 HistoricalEvolutionDataError,
-                "incomplete fixed-universe date block",
+                "minimum complete date-block evidence",
             ):
                 load_verified_historical_episodes(
                     root,
                     as_of_utc=datetime(2026, 7, 20, tzinfo=UTC),
+                )
+
+    def test_outsider_and_duplicate_date_block_symbols_are_rejected(self) -> None:
+        for symbols in (
+            ("AAPL", "DIA", "IWM"),
+            ("DIA", "DIA", "IWM"),
+        ):
+            with self.subTest(symbols=symbols), self.assertRaisesRegex(
+                HistoricalEvolutionDataError,
+                "duplicate-free three-or-four-symbol subset",
+            ):
+                real_data.HistoricalDateBlock(
+                    session_date=date(2026, 7, 1),
+                    role="train",
+                    symbols=symbols,
+                    fixture_sha256s=("a" * 64,) * 3,
+                    capture_manifest_sha256s=("b" * 64,) * 3,
+                    source_bar_record_hashes_sha256s=("c" * 64,) * 3,
+                    calendar_contract_sha256="d" * 64,
+                    capture_implementation_sha256s=("e" * 64,) * 3,
+                )
+
+    def test_exact_implementation_family_and_date_specific_calendars_cohort(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for day in range(1, 12):
+                for symbol in ("DIA", "IWM", "QQQ"):
+                    _capture_session(root, date(2026, 7, day), symbol)
+            inventory = real_data.discover_completed_iex_fixtures(
+                root,
+                as_of_utc=datetime(2026, 8, 1, tzinfo=UTC),
+            )
+
+            def set_compatible_contract(document, item):
+                if item.session_date.day == 11:
+                    # Known historical singleton: recognized, never merged.
+                    raw_implementation = (
+                        "ce02c399f7c1ac9b0cad45e87817abbbf0eb45ccfa2c99205c12277c3728ef62"
+                    )
+                elif item.session_date.day <= 5:
+                    raw_implementation = (
+                        "fe7db7e69db8629c683eb6c51987927a0209d2bdcf688bc369768454bc09feb4"
+                    )
+                else:
+                    raw_implementation = (
+                        "e7157bce0eb5cb8a3519c4b234affc7274fb3c0842422f8f59b4a4f0bd3d176e"
+                    )
+                document["capture_transport"] = {
+                    "mode": "CHUNKED_INCREMENTAL_IEX_QUOTES_V1",
+                    "implementation_sha256": raw_implementation,
+                }
+                document["calendar"]["calendar_version"] = (
+                    f"exact-date-contract-{item.session_date.isoformat()}"
+                )
+
+            compatible = _inventory_with_manifest_mutation(
+                inventory,
+                root,
+                set_compatible_contract,
+            )
+            selected = real_data.select_compatible_complete_fixture_library(
+                compatible
+            )
+            split = real_data._automatic_split_by_date(selected)
+
+        blocks = split[7]
+        self.assertEqual(10, len(blocks))
+        self.assertEqual(
+            {
+                "fe7db7e69db8629c683eb6c51987927a0209d2bdcf688bc369768454bc09feb4",
+                "e7157bce0eb5cb8a3519c4b234affc7274fb3c0842422f8f59b4a4f0bd3d176e",
+            },
+            {
+                value
+                for block in blocks
+                for value in block.capture_implementation_sha256s
+            },
+        )
+        self.assertEqual(10, len({
+            block.calendar_contract_sha256 for block in blocks
+        }))
+
+    def test_unknown_capture_implementation_hash_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _capture_session(root, date(2026, 7, 1), "DIA")
+            inventory = real_data.discover_completed_iex_fixtures(
+                root,
+                as_of_utc=datetime(2026, 8, 1, tzinfo=UTC),
+            )
+
+            def set_unknown_contract(document, _item):
+                document["capture_transport"] = {
+                    "mode": "CHUNKED_INCREMENTAL_IEX_QUOTES_V1",
+                    "implementation_sha256": "f" * 64,
+                }
+
+            unknown = _inventory_with_manifest_mutation(
+                inventory,
+                root,
+                set_unknown_contract,
+            )
+            with self.assertRaisesRegex(
+                HistoricalEvolutionDataError,
+                "implementation contract hash is unknown",
+            ):
+                real_data.historical_contract_fingerprint(
+                    unknown.fixtures[0]
                 )
 
     def test_catchup_target_is_oldest_one_hole_with_exact_newest_fingerprint(

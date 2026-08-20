@@ -12,6 +12,8 @@ from alpaca_bot.meta_dataset import (
     FEATURE_SCHEMA,
     ImmutableDatasetConflict,
     MetaDatasetCausalityError,
+    NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING,
+    NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING,
     OutcomeImmatureError,
     build_meta_dataset,
 )
@@ -118,18 +120,25 @@ def set_symbol_and_fixed_universe(path: Path, symbol: str) -> Path:
     return path
 
 
-def move_meta_outcome_after_regular_close(path: Path, name: str) -> Path:
+def move_meta_outcome_after_regular_close(
+    path: Path,
+    name: str,
+    *,
+    day_offset: int = 0,
+) -> Path:
     document = json.loads(path.read_text(encoding="utf-8"))
     outcome = next(
         event
         for event in document["events"]
         if event["event_id"] == f"bar_outcome_{name}"
     )
-    outcome["available_at"] = "2026-07-20T20:01:02Z"
+    outcome["available_at"] = _shift_timestamp(
+        "2026-07-20T20:01:02Z", day_offset
+    )
     outcome["payload"].update(
         {
-            "start_at": "2026-07-20T20:00:00Z",
-            "end_at": "2026-07-20T20:01:00Z",
+            "start_at": _shift_timestamp("2026-07-20T20:00:00Z", day_offset),
+            "end_at": _shift_timestamp("2026-07-20T20:01:00Z", day_offset),
         }
     )
     for index in range(3):
@@ -138,7 +147,40 @@ def move_meta_outcome_after_regular_close(path: Path, name: str) -> Path:
             for event in document["events"]
             if event["event_id"] == f"heartbeat_exit_{index}_{name}"
         )
-        heartbeat["available_at"] = f"2026-07-20T20:01:0{index + 3}Z"
+        heartbeat["available_at"] = _shift_timestamp(
+            f"2026-07-20T20:01:0{index + 3}Z", day_offset
+        )
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def move_meta_outcome_before_label_horizon(
+    path: Path,
+    name: str,
+    *,
+    day_offset: int = 0,
+) -> Path:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    outcome = next(
+        event
+        for event in document["events"]
+        if event["event_id"] == f"bar_outcome_{name}"
+    )
+    outcome["available_at"] = _shift_timestamp(
+        "2026-07-20T15:01:00.500Z", day_offset
+    )
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def mark_meta_outcome_imputed(path: Path, name: str) -> Path:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    outcome = next(
+        event
+        for event in document["events"]
+        if event["event_id"] == f"bar_outcome_{name}"
+    )
+    outcome["payload"]["bar_origin"] = "IMPUTED_NO_PROVIDER_BAR"
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -234,6 +276,283 @@ class MetaDatasetTests(unittest.TestCase):
             with self.assertRaises(MetaDatasetCausalityError) as raised:
                 build_meta_dataset(
                     (fixture,),
+                    as_of_utc=AS_OF,
+                    output_path=output,
+                )
+
+            self.assertEqual(IMPUTED_OUTCOME_MARK_FORBIDDEN, str(raised.exception))
+            self.assertFalse(output.exists())
+
+    def test_time_exit_selects_later_source_bound_maturity_witness(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = mature_fixture(root, "bound_witness", outcome="winner")
+            document = json.loads(fixture.read_text(encoding="utf-8"))
+            outcome = next(
+                event
+                for event in document["events"]
+                if event["event_id"] == "bar_outcome_bound_witness"
+            )
+            outcome["available_at"] = "2026-07-20T15:02:02Z"
+            outcome["payload"].update(
+                {
+                    "start_at": "2026-07-20T15:01:00Z",
+                    "end_at": "2026-07-20T15:02:00Z",
+                    "high": "101.5",
+                    "low": "100.8",
+                    "close": "101.2",
+                }
+            )
+            document["events"].append(
+                {
+                    "event_id": "quote_staged_before_bound_witness",
+                    "event_type": "quote",
+                    "symbol": "SPY",
+                    "available_at": "2026-07-20T15:01:02Z",
+                    "sequence": 1,
+                    "payload": {
+                        "event_at": "2026-07-20T15:00:59.900Z",
+                        "bid": "101.00",
+                        "ask": "101.02",
+                    },
+                }
+            )
+            heartbeats = {
+                event["event_id"]: event
+                for event in document["events"]
+                if event["event_id"].startswith("heartbeat_exit_")
+            }
+            heartbeats["heartbeat_exit_0_bound_witness"]["available_at"] = (
+                "2026-07-20T15:02:03Z"
+            )
+            heartbeats["heartbeat_exit_1_bound_witness"]["available_at"] = (
+                "2026-07-20T15:03:03Z"
+            )
+            heartbeats["heartbeat_exit_2_bound_witness"]["available_at"] = (
+                "2026-07-20T15:03:04Z"
+            )
+            document["events"].append(
+                {
+                    "event_id": "bar_time_exit_due_mark",
+                    "event_type": "bar",
+                    "symbol": "SPY",
+                    "available_at": "2026-07-20T15:03:02Z",
+                    "sequence": 32,
+                    "payload": {
+                        "start_at": "2026-07-20T15:02:00Z",
+                        "end_at": "2026-07-20T15:03:00Z",
+                        "open": "101.2",
+                        "high": "101.4",
+                        "low": "101.0",
+                        "close": "101.3",
+                        "volume": "4000",
+                    },
+                }
+            )
+            document["events"].sort(
+                key=lambda event: datetime.fromisoformat(
+                    event["available_at"].replace("Z", "+00:00")
+                )
+            )
+            fixture.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+            result = build_meta_dataset(
+                (fixture,),
+                as_of_utc=AS_OF,
+                output_path=root / "bound-witness.jsonl",
+            )
+
+            self.assertEqual(1, len(result.observations))
+            self.assertEqual(
+                datetime(2026, 7, 20, 15, 3, 2, tzinfo=UTC),
+                result.observations[0].outcome_finalized_at_utc,
+            )
+
+    def test_mixed_valid_and_imputed_fixture_quarantines_without_labeling(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            valid = mature_fixture(root, "mixed_valid", outcome="winner")
+            imputed = mark_meta_outcome_imputed(
+                mature_fixture(
+                    root,
+                    "mixed_imputed",
+                    outcome="winner",
+                    day_offset=1,
+                ),
+                "mixed_imputed",
+            )
+
+            result = build_meta_dataset(
+                (valid, imputed),
+                as_of_utc=AS_OF,
+                output_path=root / "mixed.jsonl",
+            )
+
+            self.assertEqual(1, len(result.observations))
+            self.assertEqual("2026-07-20", result.observations[0].decided_at_utc.date().isoformat())
+            self.assertEqual((), result.no_candidate_fixture_sha256s)
+            self.assertEqual(1, len(result.rejected_fixtures))
+            rejection = result.rejected_fixtures[0]
+            self.assertEqual(result.fixture_sha256s[1], rejection.fixture_sha256)
+            self.assertEqual(
+                (IMPUTED_OUTCOME_MARK_FORBIDDEN,),
+                rejection.reason_codes,
+            )
+
+    def test_mixed_batch_quarantines_missing_maturity_witness(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            valid = mature_fixture(root, "witness_valid", outcome="winner")
+            missing_witness = move_meta_outcome_before_label_horizon(
+                mature_fixture(
+                    root,
+                    "missing_witness",
+                    outcome="winner",
+                    day_offset=1,
+                ),
+                "missing_witness",
+                day_offset=1,
+            )
+
+            result = build_meta_dataset(
+                (valid, missing_witness),
+                as_of_utc=AS_OF,
+                output_path=root / "missing-witness.jsonl",
+            )
+
+            self.assertEqual(1, len(result.observations))
+            self.assertEqual(1, len(result.rejected_fixtures))
+            self.assertEqual(
+                (NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING,),
+                result.rejected_fixtures[0].reason_codes,
+            )
+
+    def test_mixed_batch_quarantines_missing_outcome_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            valid = mature_fixture(root, "outcome_valid", outcome="winner")
+            missing_outcome = move_meta_outcome_after_regular_close(
+                mature_fixture(
+                    root,
+                    "missing_outcome",
+                    outcome="winner",
+                    day_offset=1,
+                ),
+                "missing_outcome",
+                day_offset=1,
+            )
+
+            result = build_meta_dataset(
+                (valid, missing_outcome),
+                as_of_utc=AS_OF,
+                output_path=root / "missing-outcome.jsonl",
+            )
+
+            self.assertEqual(1, len(result.observations))
+            self.assertEqual(1, len(result.rejected_fixtures))
+            self.assertEqual(
+                (NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING,),
+                result.rejected_fixtures[0].reason_codes,
+            )
+
+    def test_temporally_immature_fixture_aborts_mixed_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mature = mature_fixture(root, "mature_first", outcome="winner")
+            immature = mature_fixture(
+                root,
+                "temporally_immature",
+                outcome="winner",
+                day_offset=1,
+            )
+            output = root / "temporally-immature.jsonl"
+
+            with self.assertRaises(OutcomeImmatureError):
+                build_meta_dataset(
+                    (mature, immature),
+                    as_of_utc=datetime(2026, 7, 21, 15, 1, 1, tzinfo=UTC),
+                    output_path=output,
+                )
+
+            self.assertFalse(output.exists())
+
+    def test_current_session_missing_maturity_witness_aborts_mixed_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mature = mature_fixture(root, "witness_mature_first", outcome="winner")
+            immature = move_meta_outcome_before_label_horizon(
+                mature_fixture(
+                    root,
+                    "current_session_missing_witness",
+                    outcome="winner",
+                    day_offset=1,
+                ),
+                "current_session_missing_witness",
+                day_offset=1,
+            )
+            output = root / "current-session-missing-witness.jsonl"
+
+            with self.assertRaises(OutcomeImmatureError):
+                build_meta_dataset(
+                    (mature, immature),
+                    as_of_utc=datetime(2026, 7, 21, 15, 1, 6, tzinfo=UTC),
+                    output_path=output,
+                )
+
+            self.assertFalse(output.exists())
+
+    def test_current_session_missing_outcome_aborts_mixed_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mature = mature_fixture(root, "outcome_mature_first", outcome="winner")
+            immature = mature_fixture(
+                root,
+                "current_session_missing_outcome",
+                outcome="winner",
+                day_offset=1,
+            )
+            document = json.loads(immature.read_text(encoding="utf-8"))
+            document["events"] = [
+                event
+                for event in document["events"]
+                if event["event_id"] != "bar_outcome_current_session_missing_outcome"
+            ]
+            immature.write_text(
+                json.dumps(document, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            output = root / "current-session-missing-outcome.jsonl"
+
+            with self.assertRaises(OutcomeImmatureError):
+                build_meta_dataset(
+                    (mature, immature),
+                    as_of_utc=datetime(2026, 7, 21, 15, 1, 6, tzinfo=UTC),
+                    output_path=output,
+                )
+
+            self.assertFalse(output.exists())
+
+    def test_all_imputed_fixtures_abort_instead_of_writing_empty_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = mark_meta_outcome_imputed(
+                mature_fixture(root, "all_imputed_first", outcome="winner"),
+                "all_imputed_first",
+            )
+            second = mark_meta_outcome_imputed(
+                mature_fixture(
+                    root,
+                    "all_imputed_second",
+                    outcome="winner",
+                    day_offset=1,
+                ),
+                "all_imputed_second",
+            )
+            output = root / "all-imputed.jsonl"
+
+            with self.assertRaises(MetaDatasetCausalityError) as raised:
+                build_meta_dataset(
+                    (first, second),
                     as_of_utc=AS_OF,
                     output_path=output,
                 )
@@ -514,6 +833,43 @@ class MetaDatasetTests(unittest.TestCase):
             self.assertEqual(
                 ("QQQ", "SPY"),
                 tuple(item.symbol for item in result.observations),
+            )
+            self.assertEqual(2, len(result.fixture_sha256s))
+
+    def test_same_session_labels_sort_by_decision_time_not_fixture_symbol(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            qqq = set_symbol_and_fixed_universe(
+                mature_fixture(root, "later_same_day_qqq", outcome="winner"),
+                "QQQ",
+            )
+            document = json.loads(qqq.read_text(encoding="utf-8"))
+            quote = next(
+                event
+                for event in document["events"]
+                if event["event_id"] == "quote_decision"
+            )
+            quote["available_at"] = "2026-07-20T14:01:01.100Z"
+            quote["payload"]["event_at"] = "2026-07-20T14:01:01.050Z"
+            qqq.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+            spy = set_symbol_and_fixed_universe(
+                mature_fixture(root, "earlier_same_day_spy", outcome="winner"),
+                "SPY",
+            )
+
+            result = build_meta_dataset(
+                (qqq, spy),
+                as_of_utc=AS_OF,
+                output_path=root / "decision-time-order.jsonl",
+            )
+
+            self.assertEqual(
+                ("SPY", "QQQ"),
+                tuple(item.symbol for item in result.observations),
+            )
+            self.assertLess(
+                result.observations[0].decided_at_utc,
+                result.observations[1].decided_at_utc,
             )
             self.assertEqual(2, len(result.fixture_sha256s))
 

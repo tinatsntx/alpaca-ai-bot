@@ -35,7 +35,7 @@ from .fixture_manifest import load_fixture_manifest
 from .ladder_evidence import evaluate_and_record
 from .learning import AppendOnlyTrialRegistry, ResearchPlan, TrialSpec
 from .meta_dataset import FEATURE_SCHEMA as META_FEATURE_SCHEMA
-from .meta_dataset import build_meta_dataset
+from .meta_dataset import MetaDatasetResult, build_meta_dataset
 from .meta_trainer import (
     MetaTrainerConfig,
     load_observations_jsonl,
@@ -58,6 +58,14 @@ EXIT_BLOCKED = 3
 MAX_ENV_BYTES = 64 * 1024
 _ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_META_REJECTION_REASON_CODE_ORDER = (
+    "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",
+    "IMPUTED_ENTRY_MARK_FORBIDDEN",
+    "IMPUTED_OUTCOME_MARK_FORBIDDEN",
+    "NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING",
+    "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING",
+)
 _SCHEDULER_SNAPSHOT_DATABASE_MAX_BYTES = 64 * 1024 * 1024
 _SCHEDULER_SNAPSHOT_WAL_MAX_BYTES = 64 * 1024 * 1024
 _SCHEDULER_SNAPSHOT_TOTAL_MAX_BYTES = 128 * 1024 * 1024
@@ -1129,6 +1137,89 @@ def _replay_payload(fixture: Path, *, verify_determinism: bool) -> dict[str, obj
     }
 
 
+def _meta_dataset_partition(result: MetaDatasetResult) -> dict[str, object]:
+    """Return the exact, fail-closed fixture partition bound by dataset evidence."""
+
+    fixture_sha256s = tuple(result.fixture_sha256s)
+    if (
+        not fixture_sha256s
+        or any(_SHA256.fullmatch(item) is None for item in fixture_sha256s)
+        or len(set(fixture_sha256s)) != len(fixture_sha256s)
+    ):
+        raise RuntimeError("meta dataset fixture accounting is invalid")
+
+    no_candidates = tuple(result.no_candidate_fixture_sha256s)
+    if (
+        len(set(no_candidates)) != len(no_candidates)
+        or any(item not in fixture_sha256s for item in no_candidates)
+    ):
+        raise RuntimeError("meta dataset no-candidate accounting is invalid")
+
+    rejected_hashes: list[str] = []
+    rejected_records: list[dict[str, object]] = []
+    for rejection in result.rejected_fixtures:
+        fixture_sha256 = rejection.fixture_sha256
+        reason_codes = tuple(rejection.reason_codes)
+        canonical_reason_codes = tuple(
+            reason_code
+            for reason_code in _META_REJECTION_REASON_CODE_ORDER
+            if reason_code in reason_codes
+        )
+        if (
+            _SHA256.fullmatch(fixture_sha256) is None
+            or fixture_sha256 not in fixture_sha256s
+            or fixture_sha256 in rejected_hashes
+            or not reason_codes
+            or len(set(reason_codes)) != len(reason_codes)
+            or reason_codes != canonical_reason_codes
+        ):
+            raise RuntimeError("meta dataset rejection accounting is invalid")
+        rejected_hashes.append(fixture_sha256)
+        rejected_records.append(
+            {
+                "fixture_sha256": fixture_sha256,
+                "reason_codes": reason_codes,
+            }
+        )
+
+    no_candidate_set = set(no_candidates)
+    rejected_set = set(rejected_hashes)
+    if no_candidate_set & rejected_set:
+        raise RuntimeError("meta dataset fixture partitions overlap")
+    labeled_fixture_sha256s = tuple(
+        fixture_sha256
+        for fixture_sha256 in fixture_sha256s
+        if fixture_sha256 not in no_candidate_set
+        and fixture_sha256 not in rejected_set
+    )
+    if len(labeled_fixture_sha256s) != len(result.observations):
+        raise RuntimeError("meta dataset label accounting is incomplete")
+    if no_candidates != tuple(
+        item for item in fixture_sha256s if item in no_candidate_set
+    ) or tuple(rejected_hashes) != tuple(
+        item for item in fixture_sha256s if item in rejected_set
+    ):
+        raise RuntimeError("meta dataset fixture accounting order is unstable")
+    if (
+        len(labeled_fixture_sha256s)
+        + len(no_candidates)
+        + len(rejected_hashes)
+        != len(fixture_sha256s)
+    ):
+        raise RuntimeError("meta dataset fixture accounting is incomplete")
+
+    return {
+        "fixture_count": len(fixture_sha256s),
+        "fixture_sha256s": fixture_sha256s,
+        "labeled_fixture_sha256s": labeled_fixture_sha256s,
+        "no_candidate_session_count": len(no_candidates),
+        "no_candidate_fixture_sha256s": no_candidates,
+        "rejected_fixture_count": len(rejected_hashes),
+        "rejected_fixtures": tuple(rejected_records),
+        "fixture_partition_complete": True,
+    }
+
+
 def _execute_meta_dataset(
     *,
     state_root: Path,
@@ -1150,22 +1241,36 @@ def _execute_meta_dataset(
         if result.observations
         else "DATASET_FINALIZED_NO_ELIGIBLE_CANDIDATES"
     )
+    fixture_partition = _meta_dataset_partition(result)
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": dataset_status,
         "dataset_id": selected_id,
         "dataset_sha256": result.dataset_sha256,
         "dataset_path": str(result.output_path),
         "observation_count": len(result.observations),
-        "fixture_count": len(result.fixture_sha256s),
-        "no_candidate_session_count": len(result.no_candidate_fixture_sha256s),
-        "fixture_sha256s": result.fixture_sha256s,
         "feature_schema": result.feature_schema,
         "as_of_utc": as_of,
         "label_source": "immutable_market_data_mature_outcome",
         "paper_fills_used_as_labels": False,
         "provider_calls": 0,
         "orders_submitted": 0,
+        "fixture_count": fixture_partition["fixture_count"],
+        "fixture_sha256s": fixture_partition["fixture_sha256s"],
+        "labeled_fixture_sha256s": fixture_partition[
+            "labeled_fixture_sha256s"
+        ],
+        "no_candidate_session_count": fixture_partition[
+            "no_candidate_session_count"
+        ],
+        "no_candidate_fixture_sha256s": fixture_partition[
+            "no_candidate_fixture_sha256s"
+        ],
+        "rejected_fixture_count": fixture_partition["rejected_fixture_count"],
+        "rejected_fixtures": fixture_partition["rejected_fixtures"],
+        "fixture_partition_complete": fixture_partition[
+            "fixture_partition_complete"
+        ],
     }
     latest = _write_runtime_json(
         state_root,
@@ -1200,6 +1305,7 @@ def _run_scheduler_job(
                     ),
                     as_of=label_request["as_of"],
                 )
+                fixture_partition = _meta_dataset_partition(result)
                 return {
                     "status": (
                         "MATURE_MARKET_LABELS_FINALIZED_NO_MODEL_MUTATION"
@@ -1207,9 +1313,6 @@ def _run_scheduler_job(
                         else "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION"
                     ),
                     "labels_finalized": len(result.observations),
-                    "no_candidate_session_count": len(
-                        result.no_candidate_fixture_sha256s
-                    ),
                     "dataset_sha256": result.dataset_sha256,
                     "dataset_path": str(result.output_path),
                     "latest_dataset": str(latest),
@@ -1217,6 +1320,7 @@ def _run_scheduler_job(
                     "paper_fills_used_as_labels": False,
                     "provider_calls": 0,
                     "promotion_decisions": 0,
+                    **fixture_partition,
                 }
             return {
                 "status": "NO_MATURE_LABELS_NO_MUTATION",
@@ -1487,9 +1591,10 @@ def _command_build_meta_dataset(args: argparse.Namespace) -> int:
         dataset_id=args.dataset_id,
         as_of=_parse_utc(args.as_of),
     )
+    fixture_partition = _meta_dataset_partition(result)
     _emit(
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "status": (
                 "MATURE_MARKET_LABELS_FINALIZED"
                 if result.observations
@@ -1500,15 +1605,12 @@ def _command_build_meta_dataset(args: argparse.Namespace) -> int:
             "dataset_path": str(result.output_path),
             "latest_dataset": str(latest),
             "observation_count": len(result.observations),
-            "fixture_count": len(result.fixture_sha256s),
-            "no_candidate_session_count": len(
-                result.no_candidate_fixture_sha256s
-            ),
             "feature_schema": result.feature_schema,
             "label_source": "immutable_market_data_mature_outcome",
             "paper_fills_used_as_labels": False,
             "provider_calls": 0,
             "orders_submitted": 0,
+            **fixture_partition,
         }
     )
     return 0

@@ -42,11 +42,40 @@ _ONE_MINUTE = timedelta(minutes=1)
 NUMERIC_CONVERSION_CONTRACT = "decimal_to_ieee754_binary64_nearest_even_v1"
 HISTORICAL_SPLIT_POLICY_VERSION = "date_blocks_60_20_20_purge_embargo_v1"
 REQUIRED_SYMBOLS = ("DIA", "IWM", "QQQ", "SPY")
+MINIMUM_DATE_BLOCK_SYMBOLS = 3
 MINIMUM_COMPLETE_DATE_BLOCKS = 10
 MINIMUM_TRAIN_DATE_BLOCKS = 5
 MINIMUM_VALIDATION_DATE_BLOCKS = 2
 MINIMUM_HOLDOUT_DATE_BLOCKS = 1
-BarOrigin = Literal["legacy_observed", "observed"]
+COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256S = (
+    "904e320871b699d4168aa6795439b7df3d3848d0df9d06f0fe522cdd19adc379",
+    "a834eadca8c56f5b487530a05097011f2db0460f0013b4dc5200f93aeed0f4fb",
+)
+_COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256_SET = frozenset(
+    COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256S
+)
+_KNOWN_SINGLETON_IMPLEMENTATION_CONTRACT_SHA256S = (
+    "02162c9140458d2fcc266aa9c59381be7ebd7bc9754f992c70c8f816d694c991",
+    "028da6c1d4be228b1320df0448ae65dc65270e1abf77bcd79080b81ccf8c0761",
+    "5e600ecd53a1adcd30046f942311dcca3b2fd3261c0e8a8f1a2e0abefe83994f",
+    "6e6c660fcb81b48f6854f75171458f409c61178706eb1501aba5fc559bd99ba9",
+    "73dcd62a5b8e792c178643563861231545466219000ed1ee7c2300a6862027fa",
+    "a6ee84dfb91a18fca88e5be3004ae062a7fa1292c38238fbee0caabb10626a62",
+    "bcdcc97c3ca648059f2256fdedf2c119c403e3cb98d9cc47d90296ac182964bd",
+)
+_KNOWN_SINGLETON_IMPLEMENTATION_CONTRACT_SHA256_SET = frozenset(
+    _KNOWN_SINGLETON_IMPLEMENTATION_CONTRACT_SHA256S
+)
+_IMPLEMENTATION_COMPATIBILITY_REASON = (
+    "The two implementations differ only in market_data_adapter.py: "
+    "commit 5132cd6 added a current-minute bar clamp that is a provable "
+    "no-op for already-completed historical sessions."
+)
+BarOrigin = Literal[
+    "legacy_observed",
+    "observed",
+    "verified_observed_and_imputed",
+]
 PartitionRole = Literal["train", "purge", "validation", "embargo", "holdout"]
 
 
@@ -126,6 +155,8 @@ class HistoricalDateBlock:
     fixture_sha256s: tuple[str, ...]
     capture_manifest_sha256s: tuple[str, ...]
     source_bar_record_hashes_sha256s: tuple[str, ...]
+    calendar_contract_sha256: str
+    capture_implementation_sha256s: tuple[str, ...]
 
     def __post_init__(self) -> None:
         if self.role not in (
@@ -136,21 +167,31 @@ class HistoricalDateBlock:
             "holdout",
         ):
             raise HistoricalEvolutionDataError("date-block role is invalid")
-        if self.symbols != REQUIRED_SYMBOLS:
+        if (
+            self.symbols != tuple(sorted(self.symbols))
+            or len(self.symbols) < MINIMUM_DATE_BLOCK_SYMBOLS
+            or len(self.symbols) > len(REQUIRED_SYMBOLS)
+            or len(set(self.symbols)) != len(self.symbols)
+            or any(symbol not in REQUIRED_SYMBOLS for symbol in self.symbols)
+        ):
             raise HistoricalEvolutionDataError(
-                "date block must contain the exact fixed universe"
+                "date block must contain a duplicate-free three-or-four-symbol "
+                "subset of the fixed universe"
             )
         if (
-            len(self.fixture_sha256s) != len(REQUIRED_SYMBOLS)
-            or len(self.capture_manifest_sha256s) != len(REQUIRED_SYMBOLS)
+            len(self.fixture_sha256s) != len(self.symbols)
+            or len(self.capture_manifest_sha256s) != len(self.symbols)
             or len(self.source_bar_record_hashes_sha256s)
-            != len(REQUIRED_SYMBOLS)
+            != len(self.symbols)
+            or len(self.capture_implementation_sha256s) != len(self.symbols)
+            or _SHA256.fullmatch(self.calendar_contract_sha256) is None
             or any(
                 _SHA256.fullmatch(value) is None
                 for values in (
                     self.fixture_sha256s,
                     self.capture_manifest_sha256s,
                     self.source_bar_record_hashes_sha256s,
+                    self.capture_implementation_sha256s,
                 )
                 for value in values
             )
@@ -171,6 +212,10 @@ class HistoricalDateBlock:
             "source_bar_record_hashes_sha256s": list(
                 self.source_bar_record_hashes_sha256s
             ),
+            "calendar_contract_sha256": self.calendar_contract_sha256,
+            "capture_implementation_sha256s": list(
+                self.capture_implementation_sha256s
+            ),
         }
 
 
@@ -186,6 +231,7 @@ class HistoricalEpisodeSource:
     fixture_sha256: str
     capture_manifest_path: Path
     capture_manifest_sha256: str
+    capture_implementation_sha256: str
     source_bar_record_sha256s: tuple[str, ...]
     episode_sha256: str
     first_available_at_utc: datetime
@@ -199,6 +245,7 @@ class HistoricalEpisodeSource:
         if (
             _SHA256.fullmatch(self.fixture_sha256) is None
             or _SHA256.fullmatch(self.capture_manifest_sha256) is None
+            or _SHA256.fullmatch(self.capture_implementation_sha256) is None
             or _SHA256.fullmatch(self.episode_sha256) is None
         ):
             raise HistoricalEvolutionDataError("source artifact hash is invalid")
@@ -214,9 +261,13 @@ class HistoricalEpisodeSource:
             raise HistoricalEvolutionDataError(
                 "source bar hashes must be nonempty, valid, and unique"
             )
-        if self.bar_origin not in ("legacy_observed", "observed"):
+        if self.bar_origin not in (
+            "legacy_observed",
+            "observed",
+            "verified_observed_and_imputed",
+        ):
             raise HistoricalEvolutionDataError(
-                "historical evolution accepts observed bars only"
+                "historical evolution bar-origin lineage is invalid"
             )
         if type(self.sealed) is not bool or self.sealed != (self.split == "holdout"):
             raise HistoricalEvolutionDataError(
@@ -231,6 +282,9 @@ class HistoricalEpisodeSource:
             "symbol": self.symbol,
             "fixture_sha256": self.fixture_sha256,
             "capture_manifest_sha256": self.capture_manifest_sha256,
+            "capture_implementation_sha256": (
+                self.capture_implementation_sha256
+            ),
             "source_bar_record_sha256s": list(
                 self.source_bar_record_sha256s
             ),
@@ -265,6 +319,7 @@ class SealedHistoricalHoldout:
     episode_sha256s: tuple[str, ...]
     fixture_sha256s: tuple[str, ...]
     capture_manifest_sha256s: tuple[str, ...]
+    capture_implementation_sha256s: tuple[str, ...]
     commitment_sha256: str
     state: str = "SEALED_UNTIL_EXPERIMENT_CLOSE"
 
@@ -281,6 +336,7 @@ class SealedHistoricalHoldout:
             self.episode_sha256s,
             self.fixture_sha256s,
             self.capture_manifest_sha256s,
+            self.capture_implementation_sha256s,
         )
         if (
             not self.session_dates
@@ -288,6 +344,7 @@ class SealedHistoricalHoldout:
             or len(self.episode_ids) != len(self.episode_sha256s)
             or len(self.episode_ids) != len(self.fixture_sha256s)
             or len(self.episode_ids) != len(self.capture_manifest_sha256s)
+            or len(self.episode_ids) != len(self.capture_implementation_sha256s)
         ):
             raise HistoricalEvolutionDataError(
                 "sealed holdout commitment is incomplete"
@@ -298,6 +355,7 @@ class SealedHistoricalHoldout:
                 self.episode_sha256s,
                 self.fixture_sha256s,
                 self.capture_manifest_sha256s,
+                self.capture_implementation_sha256s,
             )
             for value in values
         ):
@@ -324,6 +382,9 @@ class SealedHistoricalHoldout:
             "fixture_sha256s": list(self.fixture_sha256s),
             "capture_manifest_sha256s": list(
                 self.capture_manifest_sha256s
+            ),
+            "capture_implementation_sha256s": list(
+                self.capture_implementation_sha256s
             ),
         }
 
@@ -470,7 +531,11 @@ class HistoricalEpisodeMetadata:
                     MINIMUM_VALIDATION_DATE_BLOCKS
                 ),
                 "minimum_holdout_date_blocks": MINIMUM_HOLDOUT_DATE_BLOCKS,
+                "minimum_symbols_per_date_block": MINIMUM_DATE_BLOCK_SYMBOLS,
             },
+            "capture_implementation_compatibility": (
+                _implementation_compatibility_payload()
+            ),
             "contract_fingerprints": self.contract_fingerprints.to_payload(),
             "date_blocks": [block.to_payload() for block in self.date_blocks],
             "train_session_dates": [
@@ -631,7 +696,7 @@ def _episode_from_fixture(
 
     bars: list[Bar] = []
     source_hashes: list[str] = []
-    origins: set[BarOrigin] = set()
+    origins: set[str] = set()
     expected_start = session.open_utc
     prior_available: datetime | None = None
     for index, event in enumerate(bar_events):
@@ -665,14 +730,16 @@ def _episode_from_fixture(
             )
         raw_origin = payload.get("bar_origin")
         if raw_origin is None:
-            origin: BarOrigin = "legacy_observed"
-        elif raw_origin == "observed":
-            origin = "observed"
+            event_origin = "legacy_observed"
+        elif raw_origin in ("observed", "OBSERVED_PROVIDER_BAR"):
+            event_origin = "observed"
+        elif raw_origin == "IMPUTED_NO_PROVIDER_BAR":
+            event_origin = "imputed"
         else:
             raise HistoricalEvolutionDataError(
-                "imputed or unknown historical bars are forbidden"
+                "unknown historical bar origin is forbidden"
             )
-        origins.add(origin)
+        origins.add(event_origin)
 
         volume_decimal = _decimal(
             payload.get("volume"),
@@ -733,11 +800,16 @@ def _episode_from_fixture(
         raise HistoricalEvolutionDataError(
             "historical source bar hashes are duplicated"
         )
-    if len(origins) != 1:
+    if origins == {"legacy_observed"}:
+        origin: BarOrigin = "legacy_observed"
+    elif origins == {"observed"}:
+        origin = "observed"
+    elif origins == {"observed", "imputed"}:
+        origin = "verified_observed_and_imputed"
+    else:
         raise HistoricalEvolutionDataError(
-            "legacy and scalable bar-origin contracts cannot be mixed"
+            "historical bar origins are mixed, unknown, or imputed-only"
         )
-    origin = next(iter(origins))
     episode_id = (
         f"hist-{verified.session_date.isoformat()}-"
         f"{verified.symbol.lower()}-{verified.fixture_sha256[:12]}"
@@ -752,6 +824,7 @@ def _episode_from_fixture(
         fixture_sha256=verified.fixture_sha256,
         capture_manifest_path=verified.manifest_path,
         capture_manifest_sha256=verified.manifest_sha256,
+        capture_implementation_sha256=_fixture_contract_details(verified)[1],
         source_bar_record_sha256s=tuple(source_hashes),
         episode_sha256=episode.episode_sha256,
         first_available_at_utc=verified.first_available_at_utc,
@@ -768,9 +841,19 @@ def _mapping(value: object, *, field: str) -> Mapping[str, object]:
     return value
 
 
-def _contract_fingerprints(
+def _implementation_compatibility_payload() -> dict[str, object]:
+    return {
+        "schema_version": "completed_historical_implementation_family_v1",
+        "compatible_implementation_contract_sha256s": list(
+            COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256S
+        ),
+        "compatibility_reason": _IMPLEMENTATION_COMPATIBILITY_REASON,
+    }
+
+
+def _fixture_contract_details(
     verified: VerifiedFixture,
-) -> HistoricalContractFingerprints:
+) -> tuple[HistoricalContractFingerprints, str]:
     raw = verified.manifest_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != verified.manifest_sha256:
         raise HistoricalEvolutionDataError(
@@ -800,18 +883,50 @@ def _contract_fingerprints(
             "mode": "legacy_historical_capture",
             "capture_schema_version": root.get("capture_schema_version"),
         }
+        exact_implementation_sha256 = content_sha256(implementation)
+        implementation_contract_sha256 = exact_implementation_sha256
     else:
         transport_mapping = _mapping(
             transport,
             field="capture implementation",
         )
-        implementation = {
+        exact_implementation_sha256 = transport_mapping.get(
+            "implementation_sha256"
+        )
+        if (
+            not isinstance(exact_implementation_sha256, str)
+            or _SHA256.fullmatch(exact_implementation_sha256) is None
+        ):
+            raise HistoricalEvolutionDataError(
+                "capture implementation hash is invalid"
+            )
+        exact_contract_material = {
             "mode": transport_mapping.get("mode"),
-            "implementation_sha256": transport_mapping.get(
-                "implementation_sha256"
-            ),
         }
-    return HistoricalContractFingerprints(
+        exact_contract_material["implementation_sha256"] = (
+            exact_implementation_sha256
+        )
+        exact_contract_sha256 = content_sha256(exact_contract_material)
+        if exact_contract_sha256 in _COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256_SET:
+            implementation_contract_sha256 = content_sha256(
+                {
+                    "mode": transport_mapping.get("mode"),
+                    "compatibility": _implementation_compatibility_payload(),
+                }
+            )
+        elif (
+            exact_contract_sha256
+            in _KNOWN_SINGLETON_IMPLEMENTATION_CONTRACT_SHA256_SET
+        ):
+            # Known older implementations remain isolated singleton cohorts.
+            # They are recognized for deterministic selection, never merged
+            # into the explicitly authorized two-member compatibility family.
+            implementation_contract_sha256 = exact_contract_sha256
+        else:
+            raise HistoricalEvolutionDataError(
+                "capture implementation contract hash is unknown"
+            )
+    fingerprints = HistoricalContractFingerprints(
         capture_contract_sha256=content_sha256(
             {
                 "schema_version": root.get("schema_version"),
@@ -834,7 +949,27 @@ def _contract_fingerprints(
                 "source": calendar.get("source"),
             }
         ),
-        implementation_contract_sha256=content_sha256(implementation),
+        implementation_contract_sha256=implementation_contract_sha256,
+    )
+    return fingerprints, exact_implementation_sha256
+
+
+def _contract_fingerprints(
+    verified: VerifiedFixture,
+) -> HistoricalContractFingerprints:
+    return _fixture_contract_details(verified)[0]
+
+
+def _cohort_contract_key(
+    fingerprints: HistoricalContractFingerprints,
+) -> tuple[str, str, str, str]:
+    """Cross-date identity; calendar exactness is enforced inside each date."""
+
+    return (
+        fingerprints.capture_contract_sha256,
+        fingerprints.availability_contract_sha256,
+        fingerprints.feature_contract_sha256,
+        fingerprints.implementation_contract_sha256,
     )
 
 
@@ -1014,26 +1149,74 @@ def _automatic_split_by_date(
     HistoricalContractFingerprints,
 ]:
     by_date: dict[date, list[VerifiedFixture]] = {}
-    fingerprints: set[HistoricalContractFingerprints] = set()
     for fixture in inventory.fixtures:
         by_date.setdefault(fixture.session_date, []).append(fixture)
-        fingerprints.add(_contract_fingerprints(fixture))
     session_dates = tuple(sorted(by_date))
     if len(session_dates) < MINIMUM_COMPLETE_DATE_BLOCKS:
         raise HistoricalEvolutionDataError(
             "RESEARCH_BLOCKED: minimum complete date-block evidence is unavailable"
         )
-    if len(fingerprints) != 1:
-        raise HistoricalEvolutionDataError(
-            "RESEARCH_BLOCKED: historical capture contracts are not homogeneous"
-        )
+    date_fingerprints: dict[date, HistoricalContractFingerprints] = {}
+    fixture_implementations: dict[tuple[date, str], str] = {}
     for session_date, fixtures in by_date.items():
         symbols = tuple(sorted(item.symbol for item in fixtures))
-        if symbols != REQUIRED_SYMBOLS or len(fixtures) != len(REQUIRED_SYMBOLS):
+        if (
+            len(fixtures) < MINIMUM_DATE_BLOCK_SYMBOLS
+            or len(fixtures) > len(REQUIRED_SYMBOLS)
+            or len(set(symbols)) != len(symbols)
+            or any(symbol not in REQUIRED_SYMBOLS for symbol in symbols)
+        ):
             raise HistoricalEvolutionDataError(
-                "RESEARCH_BLOCKED: incomplete fixed-universe date block "
+                "RESEARCH_BLOCKED: invalid fixed-universe date block "
                 f"{session_date.isoformat()}"
             )
+        fingerprints: set[HistoricalContractFingerprints] = set()
+        for fixture in fixtures:
+            fingerprints_for_fixture, exact_implementation = (
+                _fixture_contract_details(fixture)
+            )
+            fingerprints.add(fingerprints_for_fixture)
+            fixture_implementations[fixture.key] = exact_implementation
+        if len(fingerprints) != 1:
+            raise HistoricalEvolutionDataError(
+                "RESEARCH_BLOCKED: same-date historical capture contracts "
+                f"are not exact for {session_date.isoformat()}"
+            )
+        date_fingerprints[session_date] = next(iter(fingerprints))
+
+    cohort_keys = {
+        _cohort_contract_key(fingerprints)
+        for fingerprints in date_fingerprints.values()
+    }
+    if len(cohort_keys) != 1:
+        raise HistoricalEvolutionDataError(
+            "RESEARCH_BLOCKED: historical capture contracts are not compatible"
+        )
+    first_fingerprints = date_fingerprints[session_dates[0]]
+    cohort_fingerprints = HistoricalContractFingerprints(
+        capture_contract_sha256=first_fingerprints.capture_contract_sha256,
+        availability_contract_sha256=(
+            first_fingerprints.availability_contract_sha256
+        ),
+        feature_contract_sha256=first_fingerprints.feature_contract_sha256,
+        calendar_contract_sha256=content_sha256(
+            {
+                "schema_version": "calendar_exact_within_date_cohort_v1",
+                "calendar_contracts_by_session_date": [
+                    {
+                        "session_date": session_date.isoformat(),
+                        "calendar_contract_sha256": date_fingerprints[
+                            session_date
+                        ].calendar_contract_sha256,
+                    }
+                    for session_date in session_dates
+                ],
+            }
+        ),
+        implementation_contract_sha256=(
+            first_fingerprints.implementation_contract_sha256
+        ),
+    )
 
     train_end = len(session_dates) * 60 // 100
     validation_end = len(session_dates) * 80 // 100
@@ -1085,6 +1268,12 @@ def _automatic_split_by_date(
                     _bar_record_hash_sequence_digest(item)
                     for item in fixtures
                 ),
+                calendar_contract_sha256=date_fingerprints[
+                    session_date
+                ].calendar_contract_sha256,
+                capture_implementation_sha256s=tuple(
+                    fixture_implementations[item.key] for item in fixtures
+                ),
             )
         )
     return (
@@ -1096,7 +1285,7 @@ def _automatic_split_by_date(
         assignments,
         roles,
         tuple(date_blocks),
-        next(iter(fingerprints)),
+        cohort_fingerprints,
     )
 
 
@@ -1114,26 +1303,23 @@ def select_compatible_complete_fixture_library(
     by_date: dict[date, list[VerifiedFixture]] = {}
     for fixture in complete.fixtures:
         by_date.setdefault(fixture.session_date, []).append(fixture)
-    by_contract: dict[
-        HistoricalContractFingerprints,
-        list[VerifiedFixture],
-    ] = {}
-    contract_dates: dict[HistoricalContractFingerprints, set[date]] = {}
+    by_contract: dict[tuple[str, str, str, str], list[VerifiedFixture]] = {}
+    contract_dates: dict[tuple[str, str, str, str], set[date]] = {}
     for session_date, fixtures in by_date.items():
         fingerprints = {_contract_fingerprints(item) for item in fixtures}
         if len(fingerprints) != 1:
             continue
-        fingerprint = next(iter(fingerprints))
-        by_contract.setdefault(fingerprint, []).extend(fixtures)
-        contract_dates.setdefault(fingerprint, set()).add(session_date)
+        contract_key = _cohort_contract_key(next(iter(fingerprints)))
+        by_contract.setdefault(contract_key, []).extend(fixtures)
+        contract_dates.setdefault(contract_key, set()).add(session_date)
     if not by_contract:
         return fixture_inventory_from_verified(())
     selected = max(
         by_contract,
-        key=lambda fingerprint: (
-            len(contract_dates[fingerprint]),
-            max(contract_dates[fingerprint]),
-            content_sha256(fingerprint.to_payload()),
+        key=lambda contract_key: (
+            len(contract_dates[contract_key]),
+            max(contract_dates[contract_key]),
+            content_sha256({"cohort_contract_key": contract_key}),
         ),
     )
     return fixture_inventory_from_verified(tuple(by_contract[selected]))
@@ -1168,20 +1354,30 @@ def _sealed_holdout_from_inventory(
             ),
         )
     )
-    expected_count = len(holdout_dates) * len(REQUIRED_SYMBOLS)
-    if len(verified) != expected_count:
+    by_date: dict[date, list[VerifiedFixture]] = {}
+    for item in verified:
+        by_date.setdefault(item.session_date, []).append(item)
+    if tuple(sorted(by_date)) != holdout_dates:
         raise HistoricalEvolutionDataError(
-            "sealed holdout fixed-universe source set is incomplete"
+            "sealed holdout date-block source set is incomplete"
         )
-    expected_keys = tuple(
-        (session_date, symbol)
-        for session_date in holdout_dates
-        for symbol in REQUIRED_SYMBOLS
+    for session_date in holdout_dates:
+        items = by_date[session_date]
+        symbols = tuple(item.symbol for item in items)
+        if (
+            symbols != tuple(sorted(symbols))
+            or len(items) < MINIMUM_DATE_BLOCK_SYMBOLS
+            or len(items) > len(REQUIRED_SYMBOLS)
+            or len(set(symbols)) != len(symbols)
+            or any(symbol not in REQUIRED_SYMBOLS for symbol in symbols)
+        ):
+            raise HistoricalEvolutionDataError(
+                "sealed holdout source block is not a valid fixed-universe subset"
+            )
+
+    implementation_sha256s = tuple(
+        _fixture_contract_details(item)[1] for item in verified
     )
-    if tuple(item.key for item in verified) != expected_keys:
-        raise HistoricalEvolutionDataError(
-            "sealed holdout source order differs from the fixed universe"
-        )
 
     episode_ids = tuple(
         f"hist-{item.session_date.isoformat()}-"
@@ -1197,9 +1393,14 @@ def _sealed_holdout_from_inventory(
                 "symbol": item.symbol,
                 "fixture_sha256": item.fixture_sha256,
                 "capture_manifest_sha256": item.manifest_sha256,
+                "capture_implementation_sha256": implementation_sha256,
             }
         )
-        for episode_id, item in zip(episode_ids, verified)
+        for episode_id, item, implementation_sha256 in zip(
+            episode_ids,
+            verified,
+            implementation_sha256s,
+        )
     )
     payload = {
         "state": "SEALED_UNTIL_EXPERIMENT_CLOSE",
@@ -1212,6 +1413,7 @@ def _sealed_holdout_from_inventory(
         "capture_manifest_sha256s": [
             item.manifest_sha256 for item in verified
         ],
+        "capture_implementation_sha256s": list(implementation_sha256s),
     }
     return SealedHistoricalHoldout(
         inventory_sha256=inventory.inventory_sha256,
@@ -1223,6 +1425,7 @@ def _sealed_holdout_from_inventory(
         capture_manifest_sha256s=tuple(
             item.manifest_sha256 for item in verified
         ),
+        capture_implementation_sha256s=implementation_sha256s,
         commitment_sha256=content_sha256(payload),
     )
 
@@ -1249,8 +1452,10 @@ def load_verified_historical_episodes(
         raise HistoricalEvolutionDataError(
             "historical fixture/manifest verification failed"
         ) from exc
-    if library_only:
-        inventory = select_compatible_complete_fixture_library(inventory)
+    # Both standard and fallback scheduled paths must select one compatible
+    # complete library.  Standard inventories may retain older immutable
+    # singleton cohorts alongside the authorized multi-date family.
+    inventory = select_compatible_complete_fixture_library(inventory)
     if not inventory.fixtures:
         raise HistoricalEvolutionDataError(
             "no completed verified IEX fixture/manifest pairs are available"
@@ -1321,7 +1526,11 @@ def load_verified_historical_episodes(
             "minimum_train_date_blocks": MINIMUM_TRAIN_DATE_BLOCKS,
             "minimum_validation_date_blocks": MINIMUM_VALIDATION_DATE_BLOCKS,
             "minimum_holdout_date_blocks": MINIMUM_HOLDOUT_DATE_BLOCKS,
+            "minimum_symbols_per_date_block": MINIMUM_DATE_BLOCK_SYMBOLS,
         },
+        "capture_implementation_compatibility": (
+            _implementation_compatibility_payload()
+        ),
         "contract_fingerprints": contract_fingerprints.to_payload(),
         "date_blocks": [block.to_payload() for block in date_blocks],
         "train_session_dates": [value.isoformat() for value in train_dates],
@@ -1368,6 +1577,7 @@ def load_verified_historical_episodes(
 
 
 __all__ = [
+    "COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256S",
     "HISTORICAL_SPLIT_POLICY_VERSION",
     "HistoricalContractFingerprints",
     "HistoricalDateBlock",
@@ -1376,6 +1586,7 @@ __all__ = [
     "HistoricalEpisodeSource",
     "HistoricalEvolutionDataError",
     "HistoricalFixtureCatchupTarget",
+    "MINIMUM_DATE_BLOCK_SYMBOLS",
     "NUMERIC_CONVERSION_CONTRACT",
     "SealedHistoricalHoldout",
     "historical_contract_fingerprint",

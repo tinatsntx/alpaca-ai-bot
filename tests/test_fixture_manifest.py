@@ -37,17 +37,34 @@ class FixtureManifestTests(unittest.TestCase):
             loaded = load_fixture_manifest(manifest)
 
         self.assertEqual(241, len(loaded.entries))
-        expected_paths = tuple(
-            sorted(
-                (canonical_path(path) for path in fixtures),
-                key=lambda path: str(path),
-            )
-        )
+        expected_paths = tuple(canonical_path(path) for path in fixtures)
         observed_paths = tuple(canonical_path(path) for path in loaded.fixture_paths)
         self.assertEqual(
             expected_paths,
             observed_paths,
         )
+
+    def test_round_trip_preserves_caller_order_when_it_is_not_lexical(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            later_lexically = root / "z_first-in-canonical-order.replay.json"
+            earlier_lexically = root / "a_second-in-canonical-order.replay.json"
+            later_lexically.write_text('{"fixture":1}\n', encoding="utf-8")
+            earlier_lexically.write_text('{"fixture":2}\n', encoding="utf-8")
+            supplied = (later_lexically, earlier_lexically)
+
+            manifest = write_fixture_manifest(supplied, root / "manifest.json")
+            loaded = load_fixture_manifest(manifest)
+            reverse_manifest = write_fixture_manifest(
+                tuple(reversed(supplied)), root / "reverse-manifest.json"
+            )
+            reverse_loaded = load_fixture_manifest(reverse_manifest)
+
+        self.assertEqual(
+            tuple(canonical_path(path) for path in supplied),
+            tuple(canonical_path(path) for path in loaded.fixture_paths),
+        )
+        self.assertNotEqual(loaded.manifest_sha256, reverse_loaded.manifest_sha256)
 
     def test_one_tampered_entry_rejects_the_whole_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

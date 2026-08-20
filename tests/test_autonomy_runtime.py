@@ -23,6 +23,7 @@ from alpaca_bot.autonomy import (
     AutonomyState,
 )
 from alpaca_bot.automated_research import (
+    AutomatedResearchError,
     PreparedResearchWorkflow,
     ResearchInputsUnavailable,
     ResearchWorkflowOutcome,
@@ -89,6 +90,7 @@ from alpaca_bot.autonomy_runtime import (
     R20_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R21_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -96,6 +98,7 @@ from alpaca_bot.autonomy_runtime import (
     TrustedPhaseResult,
     TrustedRuntimeError,
     WorkflowInvocation,
+    WorkflowSubprocessDiagnostic,
     _OwnedSessionEngine,
     compose_production_canary_stack,
     _derive_canary_stage_evidence,
@@ -535,6 +538,159 @@ class FixedCliWorkflowInvokerTests(unittest.TestCase):
                 direct_command = direct_run.call_args.args[0]
                 self.assertEqual("alpaca_bot.cli", direct_command[2])
                 self.assertNotIn("alpaca_bot.research_worker", direct_command)
+
+    def test_owned_research_failure_retains_only_sanitized_bounded_diagnostics(
+        self,
+    ) -> None:
+        payload = {
+            "schema_version": 1,
+            "status": "FAILED_SAFE",
+            "error_type": "MetaDatasetCausalityError",
+            "message": "offline research worker failed closed",
+            "model_or_policy_mutated": False,
+            "active_model_or_policy_mutated": False,
+            "provider_calls": 0,
+            "provider_writes": 0,
+            "broker_clients_created": 0,
+            "orders_submitted": 0,
+            "provider_payload": "HOSTILE_PROVIDER_TEXT",
+            "credential": "SUPER_SECRET_VALUE",
+        }
+        completed = SimpleNamespace(
+            returncode=37,
+            stdout=(json.dumps(payload) + "\n").encode("utf-8"),
+            stderr=b"SUPER_SECRET_VALUE raw provider response\n",
+        )
+        invoker = AutonomyOwnedResearchWorkflowInvoker(
+            repository_root=self.repository,
+            state_root=self.state,
+        )
+        with (
+            patch(
+                "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding"
+            ),
+            patch(
+                "alpaca_bot.autonomy_runtime.subprocess.run",
+                return_value=completed,
+            ),
+        ):
+            result = invoker.invoke("nightly", ("--as-of", NOW.isoformat()))
+
+        self.assertEqual(37, result.return_code)
+        self.assertIsNotNone(result.subprocess_diagnostic)
+        diagnostic = result.subprocess_diagnostic
+        assert diagnostic is not None
+        evidence = diagnostic.to_mapping()
+        self.assertEqual(37, evidence["process_exit_code"])
+        self.assertIn("MetaDatasetCausalityError", evidence["stdout_excerpt"])
+        self.assertEqual(
+            "[SANITIZED_NON_MACHINE_OUTPUT_REDACTED]",
+            evidence["stderr_excerpt"],
+        )
+        serialized = json.dumps(evidence, sort_keys=True)
+        self.assertNotIn("SUPER_SECRET_VALUE", serialized)
+        self.assertNotIn("HOSTILE_PROVIDER_TEXT", serialized)
+        self.assertNotIn("--as-of", serialized)
+        self.assertFalse(evidence["secret_values_included"])
+        self.assertFalse(evidence["provider_response_payloads_included"])
+        self.assertFalse(evidence["credential_bearing_arguments_included"])
+
+    def test_owned_research_invalid_output_becomes_diagnosable_failure(self) -> None:
+        invoker = AutonomyOwnedResearchWorkflowInvoker(
+            repository_root=self.repository,
+            state_root=self.state,
+        )
+        completed = SimpleNamespace(
+            returncode=0,
+            stdout=b"not json SUPER_SECRET_VALUE",
+            stderr=b"provider payload",
+        )
+        with (
+            patch(
+                "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding"
+            ),
+            patch(
+                "alpaca_bot.autonomy_runtime.subprocess.run",
+                return_value=completed,
+            ),
+        ):
+            result = invoker.invoke("nightly", ("--as-of", NOW.isoformat()))
+
+        self.assertEqual(1, result.return_code)
+        self.assertEqual("WorkflowOutputFormatError", result.payload["error_type"])
+        diagnostic = result.subprocess_diagnostic
+        assert diagnostic is not None
+        self.assertEqual(0, diagnostic.process_exit_code)
+        self.assertEqual(
+            "[MACHINE_OUTPUT_INVALID_OR_OUT_OF_BOUNDS]",
+            diagnostic.stdout_excerpt,
+        )
+        self.assertNotIn("SUPER_SECRET_VALUE", json.dumps(diagnostic.to_mapping()))
+
+    def test_owned_research_diagnostic_redacts_values_inside_safe_keys(self) -> None:
+        payload = {
+            "schema_version": 1,
+            "status": "FAILED_SAFE",
+            "error_type": "SUPER_SECRET_VALUE",
+            "reason_code": "HOSTILE_PROVIDER_PAYLOAD",
+            "message": "C:\\private\\account-PA123456 raw exception message",
+            "model_or_policy_mutated": False,
+            "active_model_or_policy_mutated": True,
+            "provider_calls": 987654321,
+            "provider_writes": 0,
+            "broker_clients_created": 0,
+            "orders_submitted": 0,
+        }
+        completed = SimpleNamespace(
+            returncode=73,
+            stdout=(json.dumps(payload) + "\n").encode("utf-8"),
+            stderr=b"SUPER_SECRET_VALUE HOSTILE_PROVIDER_PAYLOAD PA123456",
+        )
+        invoker = AutonomyOwnedResearchWorkflowInvoker(
+            repository_root=self.repository,
+            state_root=self.state,
+        )
+        with (
+            patch(
+                "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding"
+            ),
+            patch(
+                "alpaca_bot.autonomy_runtime.subprocess.run",
+                return_value=completed,
+            ),
+        ):
+            result = invoker.invoke("nightly", ("--as-of", NOW.isoformat()))
+
+        diagnostic = result.subprocess_diagnostic
+        assert diagnostic is not None
+        evidence = diagnostic.to_mapping()
+        excerpt = json.loads(str(evidence["stdout_excerpt"]))
+        self.assertEqual(73, evidence["process_exit_code"])
+        self.assertEqual("FAILED_SAFE", excerpt["status"])
+        self.assertEqual(
+            "UNCLASSIFIED_WORKER_FAILURE",
+            excerpt["error_type"],
+        )
+        self.assertEqual(
+            "UNCLASSIFIED_WORKER_REASON",
+            excerpt["reason_code"],
+        )
+        self.assertEqual(
+            "offline research worker failed closed",
+            excerpt["message"],
+        )
+        self.assertNotIn("provider_calls", excerpt)
+        self.assertNotIn("active_model_or_policy_mutated", excerpt)
+        self.assertFalse(excerpt["model_or_policy_mutated"])
+        serialized = json.dumps(evidence, sort_keys=True)
+        for forbidden in (
+            "SUPER_SECRET_VALUE",
+            "HOSTILE_PROVIDER_PAYLOAD",
+            "PA123456",
+            "C:\\private",
+            "raw exception message",
+        ):
+            self.assertNotIn(forbidden, serialized)
 
     def test_workflow_command_length_is_bounded_before_process_creation(self) -> None:
         with patch("alpaca_bot.autonomy_runtime.subprocess.run") as run:
@@ -1635,6 +1791,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(R20_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R21_SOURCE_BINDING_AMENDMENT_MANIFEST),
             Path(R22_SOURCE_BINDING_AMENDMENT_MANIFEST),
+            Path(R23_SOURCE_BINDING_AMENDMENT_MANIFEST),
         )
         effective_amendment_paths = [
             Path(str(row["path"]))
@@ -1659,9 +1816,10 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         companion_paths = [
             Path(str(row["path"]))
             for amendment_path in amendment_paths
+            for key in ("companion_bindings", "companion_successor_bindings")
             for row in json.loads(
                 (self.repo / amendment_path).read_text(encoding="utf-8")
-            ).get("companion_bindings", [])
+            ).get(key, [])
         ]
         new_source_paths = [
             Path(str(row["path"]))
@@ -1676,6 +1834,27 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in json.loads(
                 (self.repo / amendment_path).read_text(encoding="utf-8")
             ).get("new_source_successor_bindings", [])
+        ]
+        direct_source_paths = [
+            Path(str(row["path"]))
+            for amendment_path in amendment_paths
+            for row in json.loads(
+                (self.repo / amendment_path).read_text(encoding="utf-8")
+            ).get("direct_source_bindings", [])
+        ]
+        documentation_binding_paths = [
+            Path(str(row["path"]))
+            for amendment_path in amendment_paths
+            for row in json.loads(
+                (self.repo / amendment_path).read_text(encoding="utf-8")
+            ).get("documentation_bindings", [])
+        ]
+        dynamic_successor_paths = [
+            Path(str(row["path"]))
+            for amendment_path in amendment_paths
+            for row in json.loads(
+                (self.repo / amendment_path).read_text(encoding="utf-8")
+            ).get("dynamic_capture_r7_successor_bindings", [])
         ]
         verification_companion_paths = [
             Path(str(row["path"]))
@@ -1728,6 +1907,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     *companion_paths,
                     *new_source_paths,
                     *new_source_successor_paths,
+                    *direct_source_paths,
+                    *documentation_binding_paths,
+                    *dynamic_successor_paths,
                     *verification_companion_paths,
                     *hypothesis_paths,
                     paper_manifest_relative,
@@ -3156,6 +3338,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
         )
         r20_replacements = {row["path"]: row for row in r20_document["replacements"]}
+        r23_document = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_replacements = {row["path"]: row for row in r23_document["replacements"]}
+        r23_framework = {
+            row["path"]: row
+            for row in r23_document["phase8_stage2_framework_successor_bindings"]
+        }
         for binding in document["phase8_stage2_framework_bindings"]:
             effective = r16_successors.get(binding["path"], binding)
             if effective is not binding:
@@ -3175,13 +3367,39 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             if head is not None:
                 self.assertEqual(effective["length_bytes"], head["prior_length_bytes"])
                 self.assertEqual(effective["sha256"], head["prior_sha256"])
+                successor = r23_replacements.get(binding["path"])
+                if successor is not None:
+                    self.assertEqual(
+                        head["effective_length_bytes"],
+                        successor["prior_length_bytes"],
+                    )
+                    self.assertEqual(
+                        head["effective_sha256"], successor["prior_sha256"]
+                    )
+                    head = successor
                 self.assertEqual(len(body), head["effective_length_bytes"])
                 self.assertEqual(
                     hashlib.sha256(body).hexdigest(), head["effective_sha256"]
                 )
             else:
-                self.assertEqual(len(body), effective["length_bytes"])
-                self.assertEqual(hashlib.sha256(body).hexdigest(), effective["sha256"])
+                successor = r23_framework.get(binding["path"])
+                if successor is not None:
+                    self.assertEqual(
+                        effective["length_bytes"], successor["prior_length_bytes"]
+                    )
+                    self.assertEqual(
+                        effective["sha256"], successor["prior_sha256"]
+                    )
+                    self.assertEqual(len(body), successor["effective_length_bytes"])
+                    self.assertEqual(
+                        hashlib.sha256(body).hexdigest(),
+                        successor["effective_sha256"],
+                    )
+                else:
+                    self.assertEqual(len(body), effective["length_bytes"])
+                    self.assertEqual(
+                        hashlib.sha256(body).hexdigest(), effective["sha256"]
+                    )
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r14_source_binding_seals_session_resilience_and_lf_predecessor(
@@ -3274,6 +3492,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
         )
         r22_replacements = {row["path"]: row for row in r22_document["replacements"]}
+        r23_document = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_replacements = {row["path"]: row for row in r23_document["replacements"]}
         for relative in (
             "alpaca_bot/autonomous_session.py",
             "tests/test_autonomous_session.py",
@@ -3361,6 +3585,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     effective["effective_sha256"], successor["prior_sha256"]
                 )
                 effective = successor
+            successor = r23_replacements.get(relative)
+            if successor is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    successor["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], successor["prior_sha256"]
+                )
+                effective = successor
             self.assertEqual(len(body), effective["effective_length_bytes"])
             self.assertEqual(
                 hashlib.sha256(body).hexdigest(),
@@ -3368,8 +3602,20 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
         framework = document["phase8_framework_successor_bindings"][0]
         brain_body = (self.repo / framework["path"]).read_bytes()
-        self.assertEqual(len(brain_body), framework["length_bytes"])
-        self.assertEqual(hashlib.sha256(brain_body).hexdigest(), framework["sha256"])
+        brain_successor = next(
+            row
+            for row in r23_document["phase8_stage2_framework_successor_bindings"]
+            if row["path"] == framework["path"]
+        )
+        self.assertEqual(
+            framework["length_bytes"], brain_successor["prior_length_bytes"]
+        )
+        self.assertEqual(framework["sha256"], brain_successor["prior_sha256"])
+        self.assertEqual(len(brain_body), brain_successor["effective_length_bytes"])
+        self.assertEqual(
+            hashlib.sha256(brain_body).hexdigest(),
+            brain_successor["effective_sha256"],
+        )
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r14_source_binding_rejects_resealed_tamper_and_broken_lineage(
@@ -3558,6 +3804,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
         )
         r22_replacements = {row["path"]: row for row in r22_document["replacements"]}
+        r23_document = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_replacements = {row["path"]: row for row in r23_document["replacements"]}
         for row in document["replacements"]:
             effective = r16_replacements.get(row["path"], row)
             if effective is not row:
@@ -3616,6 +3868,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 )
                 effective = downstream
             downstream = r22_replacements.get(row["path"])
+            if downstream is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    downstream["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], downstream["prior_sha256"]
+                )
+                effective = downstream
+            downstream = r23_replacements.get(row["path"])
             if downstream is not None:
                 self.assertEqual(
                     effective["effective_length_bytes"],
@@ -3842,6 +4104,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r22_companions = {
             row["path"]: row for row in r22_document["companion_bindings"]
         }
+        r23_document = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_successors = {
+            row["path"]: row
+            for group in (
+                "companion_successor_bindings",
+                "phase8_stage2_framework_successor_bindings",
+            )
+            for row in r23_document[group]
+        }
         for row in [*framework, *document["companion_bindings"]]:
             effective = r17_companions.get(row["path"], row)
             downstream = r19_companions.get(row["path"])
@@ -3883,6 +4158,21 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.assertEqual(
                     effective["effective_sha256"], downstream["prior_sha256"]
                 )
+                effective = downstream
+            downstream = r23_successors.get(row["path"])
+            if downstream is not None:
+                current_length = (
+                    effective["effective_length_bytes"]
+                    if "effective_length_bytes" in effective
+                    else effective["length_bytes"]
+                )
+                current_sha256 = (
+                    effective["effective_sha256"]
+                    if "effective_sha256" in effective
+                    else effective["sha256"]
+                )
+                self.assertEqual(current_length, downstream["prior_length_bytes"])
+                self.assertEqual(current_sha256, downstream["prior_sha256"])
                 effective = downstream
             body = (self.repo / row["path"]).read_bytes()
             length_key = (
@@ -3957,6 +4247,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runtime_row["effective_sha256"], r22_runtime_row["prior_sha256"]
         )
         runtime_row = r22_runtime_row
+        r23_runtime_row = next(
+            row
+            for row in r23_document["replacements"]
+            if row["path"] == "alpaca_bot/autonomy_runtime.py"
+        )
+        self.assertEqual(
+            runtime_row["effective_length_bytes"],
+            r23_runtime_row["prior_length_bytes"],
+        )
+        self.assertEqual(
+            runtime_row["effective_sha256"], r23_runtime_row["prior_sha256"]
+        )
+        runtime_row = r23_runtime_row
         runtime_body = (self.repo / runtime_row["path"]).read_bytes()
         self.assertEqual(len(runtime_body), runtime_row["effective_length_bytes"])
         self.assertEqual(
@@ -4150,6 +4453,15 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r22_companions = {
             row["path"]: row for row in r22_document["companion_bindings"]
         }
+        r23_document = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_companions = {
+            row["path"]: row
+            for row in r23_document["companion_successor_bindings"]
+        }
         for row in document["companion_bindings"]:
             effective = r19_companions.get(row["path"], row)
             if effective is not row:
@@ -4179,6 +4491,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 )
                 effective = successor
             successor = r22_companions.get(row["path"])
+            if successor is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    successor["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], successor["prior_sha256"]
+                )
+                effective = successor
+            successor = r23_companions.get(row["path"])
             if successor is not None:
                 self.assertEqual(
                     effective["effective_length_bytes"],
@@ -4264,6 +4586,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runtime_row["effective_sha256"], r22_runtime_row["prior_sha256"]
         )
         runtime_row = r22_runtime_row
+        r23_runtime_row = next(
+            row
+            for row in r23_document["replacements"]
+            if row["path"] == "alpaca_bot/autonomy_runtime.py"
+        )
+        self.assertEqual(
+            runtime_row["effective_length_bytes"],
+            r23_runtime_row["prior_length_bytes"],
+        )
+        self.assertEqual(
+            runtime_row["effective_sha256"], r23_runtime_row["prior_sha256"]
+        )
+        runtime_row = r23_runtime_row
         runtime_body = (self.repo / runtime_row["path"]).read_bytes()
         self.assertEqual(len(runtime_body), runtime_row["effective_length_bytes"])
         self.assertEqual(
@@ -4632,6 +4967,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
         )
         r22_replacements = {row["path"]: row for row in r22["replacements"]}
+        r23 = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_replacements = {row["path"]: row for row in r23["replacements"]}
         for row in r20["replacements"]:
             effective = r21_replacements.get(row["path"], row)
             if effective is not row:
@@ -4640,6 +4981,16 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 )
                 self.assertEqual(row["effective_sha256"], effective["prior_sha256"])
             successor = r22_replacements.get(row["path"])
+            if successor is not None:
+                self.assertEqual(
+                    effective["effective_length_bytes"],
+                    successor["prior_length_bytes"],
+                )
+                self.assertEqual(
+                    effective["effective_sha256"], successor["prior_sha256"]
+                )
+                effective = successor
+            successor = r23_replacements.get(row["path"])
             if successor is not None:
                 self.assertEqual(
                     effective["effective_length_bytes"],
@@ -4973,10 +5324,27 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 )
             ),
         )
-        body = (self.repo / "alpaca_bot/automated_research.py").read_bytes()
-        self.assertEqual(len(body), r22_research["effective_length_bytes"])
+        r23 = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        r23_research = next(
+            row
+            for row in r23["companion_successor_bindings"]
+            if row["path"] == "alpaca_bot/automated_research.py"
+        )
         self.assertEqual(
-            hashlib.sha256(body).hexdigest(), r22_research["effective_sha256"]
+            r22_research["effective_length_bytes"],
+            r23_research["prior_length_bytes"],
+        )
+        self.assertEqual(
+            r22_research["effective_sha256"], r23_research["prior_sha256"]
+        )
+        body = (self.repo / "alpaca_bot/automated_research.py").read_bytes()
+        self.assertEqual(len(body), r23_research["effective_length_bytes"])
+        self.assertEqual(
+            hashlib.sha256(body).hexdigest(), r23_research["effective_sha256"]
         )
         self.assertEqual(3, r22["learning_cohort_contract"]["minimum_research_cohort_symbols"])
         self.assertTrue(
@@ -5000,6 +5368,83 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r21["status"] = "TAMPERED"
         self.reseal_json(r21_path, r21)
         with self.assertRaisesRegex(TrustedRuntimeError, "r21 predecessor"):
+            load_production_runtime_v9_binding(repository_root=copied_root)
+
+    def test_r23_seals_exact_nightly_learning_contract_and_r22_predecessor(
+        self,
+    ) -> None:
+        from alpaca_bot.autonomy_runtime import (
+            PINNED_R22_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            PINNED_R23_COMPATIBLE_IMPLEMENTATION_HASHES,
+        )
+
+        r22_raw = (self.repo / R22_SOURCE_BINDING_AMENDMENT_MANIFEST).read_bytes()
+        self.assertEqual(
+            PINNED_R22_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            hashlib.sha256(r22_raw).hexdigest(),
+        )
+        r23 = json.loads(
+            (self.repo / R23_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            r23["immutable_predecessor"]["path"],
+        )
+        contract = r23["nightly_learning_repair_contract"]
+        self.assertEqual(3, contract["minimum_research_cohort_symbols"])
+        self.assertTrue(contract["two_symbol_cohort_rejected"])
+        self.assertEqual(
+            [28, 29, 6, 63],
+            [
+                contract["fixture_accounting"]["labeled_fixture_count"],
+                contract["fixture_accounting"]["no_candidate_fixture_count"],
+                contract["fixture_accounting"]["explicit_rejection_count"],
+                contract["fixture_accounting"]["partition_sum_required"],
+            ],
+        )
+        self.assertTrue(contract["genuinely_imputed_outcome_never_labeled"])
+        self.assertTrue(contract["temporal_immaturity_rejected"])
+        self.assertTrue(contract["all_invalid_input_rejected"])
+        self.assertEqual(
+            list(PINNED_R23_COMPATIBLE_IMPLEMENTATION_HASHES),
+            contract["compatibility_family"]["allowed_implementation_sha256s"],
+        )
+        self.assertEqual(
+            "EXACT_ENUMERATED_ALLOWLIST_ONLY",
+            contract["compatibility_family"]["membership"],
+        )
+        self.assertEqual(
+            "verified_observed_and_imputed",
+            contract["historical_bar_origin_admission"]["accepted_origin"],
+        )
+        self.assertTrue(
+            contract["historical_bar_origin_admission"][
+                "reconstructed_bars_never_relabelled_observed"
+            ]
+        )
+        self.assertFalse(contract["diagnostics"]["secret_values_included"])
+        self.assertFalse(contract["diagnostics"]["provider_payloads_included"])
+        load_frozen_strategy_manifest_binding(repository_root=self.repo)
+
+    def test_r23_rejects_direct_source_and_resealed_compatibility_tamper(
+        self,
+    ) -> None:
+        copied_root = self.copy_source_binding_repository("r23-source-tamper")
+        source = copied_root / "alpaca_bot/meta_dataset.py"
+        source.write_bytes(source.read_bytes() + b"\n")
+        with self.assertRaisesRegex(TrustedRuntimeError, "r23|integrity"):
+            load_production_runtime_v9_binding(repository_root=copied_root)
+
+        copied_root = self.copy_source_binding_repository("r23-family-tamper")
+        r23_path = copied_root / R23_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r23 = json.loads(r23_path.read_text(encoding="utf-8"))
+        r23["nightly_learning_repair_contract"]["compatibility_family"][
+            "allowed_implementation_sha256s"
+        ].append("f" * 64)
+        self.reseal_json(r23_path, r23)
+        with self.assertRaisesRegex(TrustedRuntimeError, "r23.*contract"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r21_rejects_current_source_and_resealed_row_tamper(self) -> None:
@@ -6095,6 +6540,63 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(4, invoker.calls[0][1].count("--fixture"))
         self.assertEqual("NO_EDGE_CLAIM", result.receipt["strategy_edge_claim"])
         self.assertFalse(result.receipt["automatic_strategy_promotion"])
+        self.assertNotIn("workflow_subprocess_diagnostic", result.receipt)
+
+    def test_nightly_failure_diagnostic_is_persisted_in_hashed_receipt(self) -> None:
+        diagnostic = WorkflowSubprocessDiagnostic(
+            outcome="EXITED",
+            process_exit_code=37,
+            stdout_bytes=126,
+            stderr_bytes=29,
+            stdout_excerpt=(
+                '{"error_type":"MetaDatasetCausalityError",'
+                '"message":"offline research worker failed closed",'
+                '"status":"FAILED_SAFE"}'
+            ),
+            stderr_excerpt="[SANITIZED_NON_MACHINE_OUTPUT_REDACTED]",
+            stdout_truncated_or_redacted=True,
+            stderr_truncated_or_redacted=True,
+        )
+        invoker = FakeInvoker(
+            WorkflowInvocation(
+                37,
+                {
+                    "status": "FAILED_SAFE",
+                    "error_type": "MetaDatasetCausalityError",
+                    "message": "offline research worker failed closed",
+                },
+                diagnostic,
+            )
+        )
+        automated = FakeAutomatedResearch(fixture_count=63)
+        automated.verify_outcome = MagicMock(
+            side_effect=AutomatedResearchError("nightly CLI workflow failed")
+        )
+        with patch(
+            "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding"
+        ):
+            runner = self.runner(invoker, automated_research=automated)
+
+        with patch(
+            "alpaca_bot.autonomy_runtime.load_production_runtime_v9_binding"
+        ):
+            result = runner.run_phase(
+                "nightly",
+                state=AutonomyState.DETERMINISTIC_CANARY_READY,
+                scheduled_for_utc=NOW,
+            )
+
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertEqual("NIGHTLY_WORKFLOW_EVIDENCE_REJECTED", result.reason_code)
+        persisted = runner.status()["latest_receipts_by_phase"]["nightly"]
+        process = persisted["workflow_subprocess_diagnostic"]
+        self.assertEqual(37, process["process_exit_code"])
+        self.assertIn("MetaDatasetCausalityError", process["stdout_excerpt"])
+        self.assertEqual(result.receipt["receipt_sha256"], persisted["receipt_sha256"])
+        serialized = json.dumps(persisted, sort_keys=True)
+        self.assertNotIn("--fixture", serialized)
+        self.assertFalse(process["secret_values_included"])
+        self.assertFalse(process["provider_response_payloads_included"])
 
     def test_weekly_invokes_governance_but_cannot_self_attest_training_output(
         self,

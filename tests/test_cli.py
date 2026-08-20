@@ -572,6 +572,173 @@ class CliTests(unittest.TestCase):
         self.assertFalse(first["result"]["paper_fills_used_as_labels"])
         self.assertFalse(first["model_or_policy_mutated"])
 
+    def test_meta_dataset_results_bind_mixed_batch_rejection_partition(self) -> None:
+        from tests.test_meta_dataset import (
+            mark_meta_outcome_imputed,
+            mature_fixture,
+        )
+
+        fixture_root = Path(self.temp.name)
+        valid = mature_fixture(
+            fixture_root, "cli_partition_valid", outcome="winner"
+        )
+        imputed = mark_meta_outcome_imputed(
+            mature_fixture(
+                fixture_root,
+                "cli_partition_imputed",
+                outcome="winner",
+                day_offset=1,
+            ),
+            "cli_partition_imputed",
+        )
+        fixture_arguments = (
+            "--fixture",
+            str(valid),
+            "--fixture",
+            str(imputed),
+        )
+
+        code, payload = self.run_cli(
+            "build-meta-dataset",
+            *fixture_arguments,
+            "--dataset-id",
+            "dataset_cli_partition",
+            "--as-of",
+            "2026-09-01T12:00:00Z",
+        )
+
+        self.assertEqual(0, code)
+        self.assertEqual(2, payload["schema_version"])
+        self.assertEqual(2, payload["fixture_count"])
+        self.assertEqual(1, payload["observation_count"])
+        self.assertEqual(1, len(payload["labeled_fixture_sha256s"]))
+        self.assertEqual(0, payload["no_candidate_session_count"])
+        self.assertEqual([], payload["no_candidate_fixture_sha256s"])
+        self.assertEqual(1, payload["rejected_fixture_count"])
+        self.assertEqual(
+            ["IMPUTED_OUTCOME_MARK_FORBIDDEN"],
+            payload["rejected_fixtures"][0]["reason_codes"],
+        )
+        self.assertTrue(payload["fixture_partition_complete"])
+        labeled = set(payload["labeled_fixture_sha256s"])
+        rejected = {
+            item["fixture_sha256"] for item in payload["rejected_fixtures"]
+        }
+        self.assertFalse(labeled & rejected)
+        self.assertEqual(set(payload["fixture_sha256s"]), labeled | rejected)
+        self.assertEqual(
+            1,
+            len(
+                tuple(
+                    line
+                    for line in Path(payload["dataset_path"])
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line
+                )
+            ),
+        )
+        latest = json.loads(
+            Path(payload["latest_dataset"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            {
+                "schema_version",
+                "status",
+                "dataset_id",
+                "dataset_sha256",
+                "dataset_path",
+                "observation_count",
+                "fixture_count",
+                "fixture_sha256s",
+                "labeled_fixture_sha256s",
+                "no_candidate_session_count",
+                "no_candidate_fixture_sha256s",
+                "rejected_fixture_count",
+                "rejected_fixtures",
+                "fixture_partition_complete",
+                "feature_schema",
+                "as_of_utc",
+                "label_source",
+                "paper_fills_used_as_labels",
+                "provider_calls",
+                "orders_submitted",
+            },
+            set(latest),
+        )
+        for key in (
+            "fixture_count",
+            "fixture_sha256s",
+            "labeled_fixture_sha256s",
+            "no_candidate_session_count",
+            "no_candidate_fixture_sha256s",
+            "rejected_fixture_count",
+            "rejected_fixtures",
+            "fixture_partition_complete",
+        ):
+            self.assertEqual(payload[key], latest[key])
+
+        nightly_code, nightly = self.run_cli(
+            "nightly",
+            "--as-of",
+            "2026-09-01T23:00:00Z",
+            *fixture_arguments,
+        )
+        self.assertEqual(0, nightly_code)
+        result = nightly["result"]
+        self.assertEqual(1, result["labels_finalized"])
+        self.assertEqual(1, result["rejected_fixture_count"])
+        self.assertEqual(
+            payload["rejected_fixtures"], result["rejected_fixtures"]
+        )
+        self.assertTrue(result["fixture_partition_complete"])
+        self.assertFalse(
+            set(result["labeled_fixture_sha256s"])
+            & {
+                item["fixture_sha256"] for item in result["rejected_fixtures"]
+            }
+        )
+
+    def test_meta_dataset_partition_rejects_unknown_or_unordered_reasons(self) -> None:
+        from alpaca_bot.meta_dataset import (
+            MetaDatasetFixtureRejection,
+            MetaDatasetResult,
+        )
+
+        fixture_sha256 = "a" * 64
+
+        def result_with_reasons(reason_codes: tuple[str, ...]) -> MetaDatasetResult:
+            return MetaDatasetResult(
+                observations=(),
+                output_path=Path(self.temp.name) / "unused.jsonl",
+                dataset_sha256="b" * 64,
+                fixture_sha256s=(fixture_sha256,),
+                rejected_fixtures=(
+                    MetaDatasetFixtureRejection(
+                        fixture_sha256=fixture_sha256,
+                        reason_codes=reason_codes,
+                    ),
+                ),
+            )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "meta dataset rejection accounting is invalid"
+        ):
+            cli._meta_dataset_partition(
+                result_with_reasons(("UNKNOWN_FUTURE_REASON",))
+            )
+        with self.assertRaisesRegex(
+            RuntimeError, "meta dataset rejection accounting is invalid"
+        ):
+            cli._meta_dataset_partition(
+                result_with_reasons(
+                    (
+                        "IMPUTED_OUTCOME_MARK_FORBIDDEN",
+                        "IMPUTED_ENTRY_MARK_FORBIDDEN",
+                    )
+                )
+            )
+
     def test_dashboard_snapshot_is_read_only(self) -> None:
         code, payload = self.run_cli("dashboard", "--snapshot-only")
         self.assertEqual(0, code)

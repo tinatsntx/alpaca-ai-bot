@@ -114,8 +114,41 @@ MAX_EVALUATION_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_TERMINAL_CATCHUP_EXCLUSION_RECORDS = 1_024
 MAX_TERMINAL_CATCHUP_EXCLUSION_BYTES = 16 * 1024
 AUTOMATED_RESEARCH_SCHEMA = 1
+DATASET_POINTER_SCHEMA_VERSION = 2
 RUNTIME_EDGE_CLAIM = "NO_EDGE_CLAIM"
 AUTONOMY_RESEARCH_WORKER_AUTHORITY = "OUTER_AUTONOMY_RESEARCH_LEASE_ONLY"
+DATASET_REJECTION_REASON_CODE_ORDER = (
+    "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",
+    "IMPUTED_ENTRY_MARK_FORBIDDEN",
+    "IMPUTED_OUTCOME_MARK_FORBIDDEN",
+    "NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING",
+    "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING",
+)
+DATASET_REJECTION_REASON_CODES = frozenset(DATASET_REJECTION_REASON_CODE_ORDER)
+_DATASET_POINTER_KEYS = frozenset(
+    {
+        "schema_version",
+        "status",
+        "dataset_id",
+        "dataset_sha256",
+        "dataset_path",
+        "observation_count",
+        "fixture_count",
+        "fixture_partition_complete",
+        "no_candidate_session_count",
+        "no_candidate_fixture_sha256s",
+        "rejected_fixture_count",
+        "rejected_fixtures",
+        "fixture_sha256s",
+        "labeled_fixture_sha256s",
+        "feature_schema",
+        "as_of_utc",
+        "label_source",
+        "paper_fills_used_as_labels",
+        "provider_calls",
+        "orders_submitted",
+    }
+)
 TERMINAL_CATCHUP_FAILURE_REASON_CODES = frozenset(
     {
         "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID",
@@ -1765,12 +1798,22 @@ def discover_completed_iex_fixtures(
 
 
 @dataclass(frozen=True, slots=True)
+class DatasetFixtureRejection:
+    fixture_sha256: str
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DatasetEvidence:
     dataset_id: str
     path: Path
     dataset_sha256: str
     feature_schema: tuple[str, ...]
     observation_count: int
+    fixture_count: int
+    labeled_fixture_sha256s: tuple[str, ...]
+    no_candidate_fixture_sha256s: tuple[str, ...]
+    rejected_fixtures: tuple[DatasetFixtureRejection, ...]
     as_of_utc: datetime
 
 
@@ -1858,6 +1901,90 @@ def _dataset_id(inventory: FixtureInventory, as_of_utc: datetime) -> str:
     )
 
 
+def _dataset_fixture_sha256s(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise AutomatedResearchError(f"{name} must be an array")
+    result = tuple(value)
+    if any(not isinstance(item, str) or _SHA256.fullmatch(item) is None for item in result):
+        raise AutomatedResearchError(f"{name} must contain full lowercase SHA-256 values")
+    if len(set(result)) != len(result):
+        raise AutomatedResearchError(f"{name} must not contain duplicates")
+    return result
+
+
+def _dataset_rejections(value: object, name: str) -> tuple[DatasetFixtureRejection, ...]:
+    if not isinstance(value, list):
+        raise AutomatedResearchError(f"{name} must be an array")
+    result: list[DatasetFixtureRejection] = []
+    for index, item in enumerate(value):
+        record = _mapping(item, f"{name}[{index}]")
+        if set(record) != {"fixture_sha256", "reason_codes"}:
+            raise AutomatedResearchError(
+                f"{name}[{index}] schema is not exact"
+            )
+        fixture_sha256 = record.get("fixture_sha256")
+        reason_codes = record.get("reason_codes")
+        if (
+            not isinstance(fixture_sha256, str)
+            or _SHA256.fullmatch(fixture_sha256) is None
+            or not isinstance(reason_codes, list)
+            or not reason_codes
+            or any(
+                not isinstance(reason, str)
+                or reason not in DATASET_REJECTION_REASON_CODES
+                for reason in reason_codes
+            )
+            or len(set(reason_codes)) != len(reason_codes)
+            or reason_codes
+            != sorted(
+                reason_codes,
+                key=DATASET_REJECTION_REASON_CODE_ORDER.index,
+            )
+        ):
+            raise AutomatedResearchError(
+                f"{name}[{index}] identity or reason code is invalid"
+            )
+        result.append(
+            DatasetFixtureRejection(
+                fixture_sha256=fixture_sha256,
+                reason_codes=tuple(reason_codes),
+            )
+        )
+    if len({item.fixture_sha256 for item in result}) != len(result):
+        raise AutomatedResearchError(f"{name} must not contain duplicate fixtures")
+    return tuple(result)
+
+
+def _validate_dataset_fixture_partition(
+    *,
+    fixture_sha256s: tuple[str, ...],
+    labeled_fixture_sha256s: tuple[str, ...],
+    no_candidate_fixture_sha256s: tuple[str, ...],
+    rejected_fixtures: tuple[DatasetFixtureRejection, ...],
+    name: str,
+) -> None:
+    positions = {fixture_sha256: index for index, fixture_sha256 in enumerate(fixture_sha256s)}
+    rejected_sha256s = tuple(item.fixture_sha256 for item in rejected_fixtures)
+    partitioned = (
+        *labeled_fixture_sha256s,
+        *no_candidate_fixture_sha256s,
+        *rejected_sha256s,
+    )
+    if any(fixture_sha256 not in positions for fixture_sha256 in partitioned):
+        raise AutomatedResearchError(f"{name} contains an unknown fixture")
+    if len(set(partitioned)) != len(partitioned):
+        raise AutomatedResearchError(f"{name} fixture buckets are not disjoint")
+    for bucket in (
+        labeled_fixture_sha256s,
+        no_candidate_fixture_sha256s,
+        rejected_sha256s,
+    ):
+        if tuple(sorted(bucket, key=positions.__getitem__)) != bucket:
+            raise AutomatedResearchError(f"{name} fixture bucket is out of input order")
+    if set(partitioned) != set(fixture_sha256s):
+        raise AutomatedResearchError(f"{name} fixture accounting is incomplete")
+
+
 def _load_exact_dataset(
     *,
     state_root: Path,
@@ -1878,6 +2005,8 @@ def _load_exact_dataset(
     pointer = _strict_json(raw, "latest dataset pointer")
     if raw != _canonical_bytes(pointer):
         raise AutomatedResearchError("latest dataset pointer is not canonical")
+    if set(pointer) != _DATASET_POINTER_KEYS:
+        raise AutomatedResearchError("latest dataset pointer schema is not exact")
     as_of = _parse_utc(pointer.get("as_of_utc"), "dataset as_of_utc")
     if as_of > scheduled_for_utc:
         raise AutomatedResearchError(
@@ -1888,8 +2017,30 @@ def _load_exact_dataset(
     dataset_sha256 = pointer.get("dataset_sha256")
     fixture_sha256s = pointer.get("fixture_sha256s")
     feature_schema = pointer.get("feature_schema")
-    observation_count = pointer.get("observation_count")
-    no_candidate_count = pointer.get("no_candidate_session_count")
+    observation_count = _nonnegative_integer(
+        pointer.get("observation_count"), "dataset observation count"
+    )
+    fixture_count = _nonnegative_integer(
+        pointer.get("fixture_count"), "dataset fixture count"
+    )
+    no_candidate_count = _nonnegative_integer(
+        pointer.get("no_candidate_session_count"),
+        "dataset no-candidate fixture count",
+    )
+    rejected_count = _nonnegative_integer(
+        pointer.get("rejected_fixture_count"), "dataset rejected fixture count"
+    )
+    no_candidate_sha256s = _dataset_fixture_sha256s(
+        pointer.get("no_candidate_fixture_sha256s"),
+        "dataset no-candidate fixture SHA-256s",
+    )
+    labeled_sha256s = _dataset_fixture_sha256s(
+        pointer.get("labeled_fixture_sha256s"),
+        "dataset labeled fixture SHA-256s",
+    )
+    rejected_fixtures = _dataset_rejections(
+        pointer.get("rejected_fixtures"), "dataset rejected fixtures"
+    )
     if (
         dataset_id != expected_id
         or fixture_sha256s != inventory.fixture_sha256s
@@ -1902,13 +2053,22 @@ def _load_exact_dataset(
         or not isinstance(feature_schema, (list, tuple))
         or not feature_schema
         or any(not isinstance(item, str) or not item for item in feature_schema)
-        or isinstance(observation_count, bool)
-        or not isinstance(observation_count, int)
-        or observation_count < 0
-        or isinstance(no_candidate_count, bool)
-        or not isinstance(no_candidate_count, int)
-        or no_candidate_count < 0
-        or observation_count + no_candidate_count != len(inventory.fixtures)
+        or fixture_count != len(inventory.fixtures)
+        or no_candidate_count != len(no_candidate_sha256s)
+        or rejected_count != len(rejected_fixtures)
+        or rejected_count > 0
+        and observation_count == 0
+        or observation_count != len(labeled_sha256s)
+        or pointer.get("schema_version") != DATASET_POINTER_SCHEMA_VERSION
+        or pointer.get("fixture_partition_complete") is not True
+        or pointer.get("status")
+        != (
+            "MATURE_MARKET_LABELS_FINALIZED"
+            if observation_count > 0
+            else "DATASET_FINALIZED_NO_ELIGIBLE_CANDIDATES"
+        )
+        or pointer.get("label_source")
+        != "immutable_market_data_mature_outcome"
         or pointer.get("paper_fills_used_as_labels") is not False
         or pointer.get("provider_calls") != 0
         or pointer.get("orders_submitted") != 0
@@ -1916,6 +2076,13 @@ def _load_exact_dataset(
         raise AutomatedResearchError(
             "latest dataset does not bind the exact fixture set"
         )
+    _validate_dataset_fixture_partition(
+        fixture_sha256s=inventory.fixture_sha256s,
+        labeled_fixture_sha256s=labeled_sha256s,
+        no_candidate_fixture_sha256s=no_candidate_sha256s,
+        rejected_fixtures=rejected_fixtures,
+        name="latest dataset",
+    )
     if require_observations and observation_count == 0:
         raise ResearchInputsUnavailable("WEEKLY_DATASET_HAS_NO_MATURE_OBSERVATIONS")
     dataset_root = meta_root / "datasets"
@@ -1947,6 +2114,10 @@ def _load_exact_dataset(
         dataset_sha256=dataset_sha256,
         feature_schema=tuple(str(item) for item in feature_schema),
         observation_count=observation_count,
+        fixture_count=fixture_count,
+        labeled_fixture_sha256s=labeled_sha256s,
+        no_candidate_fixture_sha256s=no_candidate_sha256s,
+        rejected_fixtures=rejected_fixtures,
         as_of_utc=as_of,
     )
 
@@ -3046,8 +3217,48 @@ class AutomatedResearchCoordinator:
             no_candidates = _integer(
                 result.get("no_candidate_session_count"), "no-candidate sessions"
             )
-            if labels + no_candidates != plan.fixture_count:
+            rejected_count = _integer(
+                result.get("rejected_fixture_count"), "rejected fixtures"
+            )
+            worker_fixture_count = _integer(
+                result.get("fixture_count"), "worker fixture count"
+            )
+            worker_no_candidate_sha256s = _dataset_fixture_sha256s(
+                result.get("no_candidate_fixture_sha256s"),
+                "worker no-candidate fixture SHA-256s",
+            )
+            worker_fixture_sha256s = _dataset_fixture_sha256s(
+                result.get("fixture_sha256s"), "worker fixture SHA-256s"
+            )
+            worker_labeled_sha256s = _dataset_fixture_sha256s(
+                result.get("labeled_fixture_sha256s"),
+                "worker labeled fixture SHA-256s",
+            )
+            worker_rejected_fixtures = _dataset_rejections(
+                result.get("rejected_fixtures"), "worker rejected fixtures"
+            )
+            if (
+                labels < 0
+                or no_candidates < 0
+                or rejected_count < 0
+                or worker_fixture_count != plan.fixture_count
+                or worker_fixture_sha256s != plan.fixture_sha256s
+                or result.get("fixture_partition_complete") is not True
+                or labels != len(worker_labeled_sha256s)
+                or no_candidates != len(worker_no_candidate_sha256s)
+                or rejected_count != len(worker_rejected_fixtures)
+                or rejected_count > 0
+                and labels == 0
+                or labels + no_candidates + rejected_count != plan.fixture_count
+            ):
                 raise ResearchInputsUnavailable("NIGHTLY_FIXTURE_ACCOUNTING_INCOMPLETE")
+            _validate_dataset_fixture_partition(
+                fixture_sha256s=plan.fixture_sha256s,
+                labeled_fixture_sha256s=worker_labeled_sha256s,
+                no_candidate_fixture_sha256s=worker_no_candidate_sha256s,
+                rejected_fixtures=worker_rejected_fixtures,
+                name="nightly worker result",
+            )
             discovered = discover_completed_iex_fixtures(
                 self.fixture_root,
                 as_of_utc=evidence_cutoff,
@@ -3083,13 +3294,37 @@ class AutomatedResearchCoordinator:
             )
             if dataset.dataset_id != plan.dataset_id:
                 raise AutomatedResearchError("nightly finalized a different dataset")
+            if (
+                dataset.fixture_count != worker_fixture_count
+                or dataset.observation_count != labels
+                or dataset.labeled_fixture_sha256s != worker_labeled_sha256s
+                or dataset.no_candidate_fixture_sha256s
+                != worker_no_candidate_sha256s
+                or dataset.rejected_fixtures != worker_rejected_fixtures
+                or result.get("dataset_sha256") != dataset.dataset_sha256
+            ):
+                raise AutomatedResearchError(
+                    "nightly worker and dataset fixture accounting differ"
+                )
             self._append_ladder_report_only(
                 scheduled
             )
             evidence = {
                 "workflow_input_sha256": plan.input_sha256,
                 "dataset_sha256": dataset.dataset_sha256,
+                "fixture_count": dataset.fixture_count,
                 "fixture_sha256s": plan.fixture_sha256s,
+                "labeled_fixture_sha256s": dataset.labeled_fixture_sha256s,
+                "no_candidate_fixture_sha256s": (
+                    dataset.no_candidate_fixture_sha256s
+                ),
+                "rejected_fixtures": tuple(
+                    {
+                        "fixture_sha256": rejection.fixture_sha256,
+                        "reason_codes": rejection.reason_codes,
+                    }
+                    for rejection in dataset.rejected_fixtures
+                ),
                 "strategy_edge": RUNTIME_EDGE_CLAIM,
                 "automatic_promotion": False,
             }

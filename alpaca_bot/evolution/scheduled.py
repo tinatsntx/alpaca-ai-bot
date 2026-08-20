@@ -1038,8 +1038,8 @@ def run_scheduled_evolution(
             "missing_symbols": list(normalized_missing),
             "capture_evidence_sha256": normalized_evidence,
             "library_complete_session_count": len(dataset.metadata.date_blocks),
-            "library_fixture_count": (
-                len(dataset.metadata.date_blocks) * len(_FIXED_SYMBOLS)
+            "library_fixture_count": sum(
+                len(block.symbols) for block in dataset.metadata.date_blocks
             ),
             "source_episode_set_sha256": (
                 campaign.source_episode_set_sha256

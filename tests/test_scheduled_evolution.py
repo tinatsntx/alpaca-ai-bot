@@ -113,15 +113,15 @@ class ScheduledEvolutionTests(unittest.TestCase):
             fixtures = root / "research" / "fixtures"
             fixtures.mkdir(parents=True)
             for day in range(1, 11):
-                for symbol in ("DIA", "IWM", "QQQ", "SPY"):
+                for symbol in ("DIA", "IWM", "QQQ"):
                     _capture_session(fixtures, date(2026, 7, day), symbol)
             for symbol in ("QQQ", "IWM"):
                 _capture_session(fixtures, date(2026, 7, 11), symbol)
 
             with patch.object(scheduled, "_CAMPAIGN_LIMITS", SMALL_LIMITS):
-                weekly = run_scheduled_evolution(
+                standard = run_scheduled_evolution(
                     state_root=root,
-                    phase="weekly",
+                    phase="nightly",
                     scheduled_for_utc=WEEKLY_AT,
                 )
                 result = run_scheduled_evolution(
@@ -133,11 +133,12 @@ class ScheduledEvolutionTests(unittest.TestCase):
                     capture_evidence_sha256="a" * 64,
                 )
 
-        self.assertEqual("SKIPPED_SAFE", weekly["status"])
+        self.assertEqual("CAMPAIGN_COMPLETED", standard["status"])
         self.assertEqual(
-            "VERIFIED_REAL_FIXTURES_INSUFFICIENT_OR_INVALID",
-            weekly["reason_code"],
+            "NIGHTLY_EVOLUTION_COMPLETED",
+            standard["reason_code"],
         )
+        self.assertEqual(30, standard["library_fixture_count"])
         self.assertEqual("CAMPAIGN_COMPLETED", result["status"])
         self.assertEqual(
             "NIGHTLY_LIBRARY_ONLY_EVOLUTION_COMPLETED",
@@ -151,7 +152,7 @@ class ScheduledEvolutionTests(unittest.TestCase):
         self.assertEqual(["SPY", "DIA"], result["missing_symbols"])
         self.assertEqual("a" * 64, result["capture_evidence_sha256"])
         self.assertEqual(10, result["library_complete_session_count"])
-        self.assertEqual(40, result["library_fixture_count"])
+        self.assertEqual(30, result["library_fixture_count"])
         self.assertEqual("FORBIDDEN_NIGHTLY", result["holdout_access_state"])
         self.assertFalse(result["holdout_access"])
 

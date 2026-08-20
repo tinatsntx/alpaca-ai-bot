@@ -28,10 +28,12 @@ from .cli import (
     _execute_meta_dataset,
     _execute_meta_training,
     _execute_offline_research,
+    _meta_dataset_partition,
     _parse_utc,
     _validate_identifier,
 )
 from .automated_research import AUTONOMY_RESEARCH_WORKER_AUTHORITY
+from .fixture_manifest import load_fixture_manifest
 
 
 SCHEMA_VERSION = 1
@@ -317,7 +319,7 @@ def execute_nightly(
             else "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION"
         ),
         "labels_finalized": len(result.observations),
-        "no_candidate_session_count": len(result.no_candidate_fixture_sha256s),
+        **_meta_dataset_partition(result),
         "dataset_sha256": result.dataset_sha256,
         "dataset_path": str(result.output_path),
         "latest_dataset": str(latest),
@@ -430,18 +432,25 @@ def execute_weekly(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Autonomy-owned offline research worker")
+    parser = argparse.ArgumentParser(
+        description="Autonomy-owned offline research worker",
+        exit_on_error=False,
+    )
     parser.add_argument("--state-root", required=True)
     subparsers = parser.add_subparsers(dest="workflow", required=True)
 
-    nightly = subparsers.add_parser("nightly")
+    nightly = subparsers.add_parser("nightly", exit_on_error=False)
     nightly.add_argument("--as-of", required=True)
-    nightly.add_argument("--fixture", action="append", required=True)
+    nightly_fixtures = nightly.add_mutually_exclusive_group(required=True)
+    nightly_fixtures.add_argument("--fixture", action="append")
+    nightly_fixtures.add_argument("--fixture-manifest")
     nightly.add_argument("--dataset-id", required=True)
 
-    weekly = subparsers.add_parser("weekly")
+    weekly = subparsers.add_parser("weekly", exit_on_error=False)
     weekly.add_argument("--as-of", required=True)
-    weekly.add_argument("--fixture", action="append", required=True)
+    weekly_fixtures = weekly.add_mutually_exclusive_group(required=True)
+    weekly_fixtures.add_argument("--fixture", action="append")
+    weekly_fixtures.add_argument("--fixture-manifest")
     weekly.add_argument("--cycle-id", required=True)
     weekly.add_argument("--trial-id", required=True)
     weekly.add_argument("--test-start", required=True)
@@ -454,12 +463,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _fixture_paths(args: argparse.Namespace) -> tuple[Path, ...]:
+    manifest_path = args.fixture_manifest
+    if manifest_path is not None:
+        return load_fixture_manifest(Path(manifest_path)).fixture_paths
+    return tuple(Path(value).resolve() for value in args.fixture)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
     try:
+        args = build_parser().parse_args(argv)
         state_root = Path(args.state_root).resolve()
         as_of = _parse_utc(args.as_of)
-        fixtures = tuple(Path(value).resolve() for value in args.fixture)
+        fixtures = _fixture_paths(args)
         if args.workflow == "nightly":
             payload = execute_nightly(
                 state_root=state_root,

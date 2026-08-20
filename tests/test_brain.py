@@ -28,12 +28,12 @@ class BrainTests(unittest.TestCase):
         repeated = self.store.seed_program_history()
 
         self.assertEqual(
-            {"failure_ledger": 18, "lessons": 8, "strategy_performance": 2},
+            {"failure_ledger": 19, "lessons": 8, "strategy_performance": 2},
             counts,
         )
         self.assertEqual(counts, repeated)
         self.assertEqual(
-            18, len(tuple((self.state_root / "brain" / "failure_ledger").glob("*.json")))
+            19, len(tuple((self.state_root / "brain" / "failure_ledger").glob("*.json")))
         )
         self.assertEqual(
             8, len(tuple((self.state_root / "brain" / "lessons").glob("*.json")))
@@ -55,6 +55,10 @@ class BrainTests(unittest.TestCase):
         self.assertIn("IWM_SIGNED_BUY_CANDIDATE_LOST_20260806", snapshot.wiki_markdown)
         self.assertIn("SYMBOL_EXPIRY_TERMINALIZED_SESSION_20260806", snapshot.wiki_markdown)
         self.assertIn("SILENT_EXECUTOR_STACK_EXCEPTION_20260806", snapshot.wiki_markdown)
+        self.assertIn(
+            "DIA_IEX_SPARSITY_STRANDED_LEARNING_LOOP_20260818",
+            snapshot.wiki_markdown,
+        )
         failure_records = [
             json.loads(path.read_text(encoding="utf-8"))
             for path in (self.state_root / "brain" / "failure_ledger").glob(
@@ -96,6 +100,37 @@ class BrainTests(unittest.TestCase):
                 "docs/codex/PHASE_9_SESSION_RESILIENCE.md",
                 record["payload"]["source_document_sha256s"],
             )
+        phase11_path = (
+            self.state_root
+            / "brain"
+            / "failure_ledger"
+            / "e12e5251e4f241fb23112a0773f3a357fb447b349a7d8ad5b15641ad3402994c.json"
+        )
+        self.assertEqual(1464, phase11_path.stat().st_size)
+        phase11_record = json.loads(phase11_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED",
+            phase11_record["payload"]["reason_code"],
+        )
+        self.assertEqual(
+            "UNKNOWN_REPEATED_NIGHTLY",
+            phase11_record["payload"]["occurrence_count"],
+        )
+        self.assertEqual("MITIGATED", phase11_record["payload"]["current_status"])
+        self.assertEqual(
+            [
+                "docs/codex/PHASE_11_R22_LEARNING_COHORT_MINIMUM.md",
+                "docs/codex/reports/PHASE_11_REPORT.md",
+            ],
+            phase11_record["source_evidence_links"],
+        )
+        self.assertEqual(
+            {
+                "docs/codex/PHASE_11_R22_LEARNING_COHORT_MINIMUM.md": "216fdf6c9a987ea4ff276d68c143c93269d613189da8722c55867b644f759d9d",
+                "docs/codex/reports/PHASE_11_REPORT.md": "100a604b79c5ef9d357e5aeca1b647c49decd9aaaefffb6c6b99a7471c06380c",
+            },
+            phase11_record["payload"]["source_document_sha256s"],
+        )
         performance_records = [
             json.loads(path.read_text(encoding="utf-8"))
             for path in (self.state_root / "brain" / "strategy_performance").glob(
@@ -202,7 +237,7 @@ class BrainTests(unittest.TestCase):
             {
                 "brain": {
                     "status": "VERIFIED",
-                    "failure_count": 18,
+                    "failure_count": 19,
                     "performance_count": 2,
                     "lesson_count": 8,
                     "wiki_markdown": "# Brain\n<script>alert(1)</script>",

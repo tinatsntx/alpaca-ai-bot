@@ -458,14 +458,19 @@ def _prepare_weekly_plan(
     dataset_path.write_bytes(rows)
     dataset_sha = hashlib.sha256(rows).hexdigest()
     pointer = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "MATURE_MARKET_LABELS_FINALIZED",
         "dataset_id": nightly.dataset_id,
         "dataset_sha256": dataset_sha,
         "dataset_path": str(dataset_path),
         "observation_count": 4,
         "fixture_count": 4,
+        "fixture_partition_complete": True,
+        "labeled_fixture_sha256s": list(nightly.fixture_sha256s),
         "no_candidate_session_count": 0,
+        "no_candidate_fixture_sha256s": [],
+        "rejected_fixture_count": 0,
+        "rejected_fixtures": [],
         "fixture_sha256s": list(nightly.fixture_sha256s),
         "feature_schema": list(FEATURE_SCHEMA),
         "as_of_utc": CUTOFF.isoformat(),
@@ -563,6 +568,76 @@ class AutomatedResearchTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_sixty_three_fixture_partition_accounts_for_all_nightly_inputs(
+        self,
+    ) -> None:
+        fixture_sha256s = tuple(f"{index:064x}" for index in range(63))
+        labels = fixture_sha256s[:28]
+        no_candidates = fixture_sha256s[28:57]
+        rejections = tuple(
+            automated_research.DatasetFixtureRejection(
+                fixture_sha256=fixture_sha256,
+                reason_codes=("IMPUTED_OUTCOME_MARK_FORBIDDEN",),
+            )
+            for fixture_sha256 in fixture_sha256s[57:]
+        )
+
+        automated_research._validate_dataset_fixture_partition(
+            fixture_sha256s=fixture_sha256s,
+            labeled_fixture_sha256s=labels,
+            no_candidate_fixture_sha256s=no_candidates,
+            rejected_fixtures=rejections,
+            name="realistic nightly fixture partition",
+        )
+        self.assertEqual(63, len(labels) + len(no_candidates) + len(rejections))
+        self.assertEqual((28, 29, 6), (len(labels), len(no_candidates), len(rejections)))
+
+        with self.assertRaisesRegex(
+            AutomatedResearchError, "fixture accounting is incomplete"
+        ):
+            automated_research._validate_dataset_fixture_partition(
+                fixture_sha256s=fixture_sha256s,
+                labeled_fixture_sha256s=labels[:-1],
+                no_candidate_fixture_sha256s=no_candidates,
+                rejected_fixtures=rejections,
+                name="realistic nightly fixture partition",
+            )
+
+    def test_nightly_plan_transports_all_sixty_three_verified_fixtures(self) -> None:
+        fixtures = tuple(
+            _hand_fixture(
+                symbol=symbol,
+                session_date=SESSION_DATE + timedelta(days=date_index),
+                digest=f"{date_index * 3 + symbol_index + 1:064x}",
+            )
+            for date_index in range(21)
+            for symbol_index, symbol in enumerate(("SPY", "QQQ", "IWM"))
+        )
+        inventory = automated_research.fixture_inventory_from_verified(fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_MarketClosedProbeInvoker(),
+            now=lambda: CUTOFF,
+        )
+        with patch.object(
+            coordinator,
+            "_acquire_latest_prior_session",
+            return_value=(inventory, "c" * 64, CUTOFF),
+        ):
+            plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual(63, plan.fixture_count)
+        self.assertEqual(inventory.fixture_paths, plan.fixture_paths)
+        self.assertEqual(inventory.fixture_sha256s, plan.fixture_sha256s)
+        self.assertEqual(63, plan.arguments.count("--fixture"))
+        self.assertNotIn("--fixture-manifest", plan.arguments)
+        transported = tuple(
+            Path(plan.arguments[index + 1])
+            for index, value in enumerate(plan.arguments)
+            if value == "--fixture"
+        )
+        self.assertEqual(inventory.fixture_paths, transported)
 
     def test_complete_session_inventory_admits_three_of_four_cohort(self) -> None:
         inventory = automated_research.fixture_inventory_from_verified(
@@ -1575,14 +1650,19 @@ class AutomatedResearchTests(unittest.TestCase):
         dataset_path.write_bytes(b"")
         dataset_sha256 = hashlib.sha256(b"").hexdigest()
         pointer = {
-            "schema_version": 1,
-            "status": "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION",
+            "schema_version": 2,
+            "status": "DATASET_FINALIZED_NO_ELIGIBLE_CANDIDATES",
             "dataset_id": plan.dataset_id,
             "dataset_sha256": dataset_sha256,
             "dataset_path": str(dataset_path),
             "observation_count": 0,
             "fixture_count": 4,
+            "fixture_partition_complete": True,
+            "labeled_fixture_sha256s": [],
             "no_candidate_session_count": 4,
+            "no_candidate_fixture_sha256s": list(plan.fixture_sha256s),
+            "rejected_fixture_count": 0,
+            "rejected_fixtures": [],
             "fixture_sha256s": list(plan.fixture_sha256s),
             "feature_schema": list(FEATURE_SCHEMA),
             "as_of_utc": CUTOFF.isoformat(),
@@ -1605,7 +1685,15 @@ class AutomatedResearchTests(unittest.TestCase):
                 "provider_calls": 0,
                 "promotion_decisions": 0,
                 "labels_finalized": 0,
+                "fixture_count": 4,
+                "fixture_partition_complete": True,
+                "fixture_sha256s": list(plan.fixture_sha256s),
+                "labeled_fixture_sha256s": [],
                 "no_candidate_session_count": 4,
+                "no_candidate_fixture_sha256s": list(plan.fixture_sha256s),
+                "rejected_fixture_count": 0,
+                "rejected_fixtures": [],
+                "dataset_sha256": dataset_sha256,
             },
         }
         outcome = coordinator.verify_outcome(
@@ -1641,6 +1729,171 @@ class AutomatedResearchTests(unittest.TestCase):
                         plan,
                         return_code=0,
                         payload=tampered,
+                        scheduled_for_utc=CUTOFF,
+                    )
+
+    def test_nightly_verifies_mixed_rejections_and_rejects_bucket_tampering(
+        self,
+    ) -> None:
+        _capture_all(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_MarketClosedProbeInvoker(),
+            now=lambda: CUTOFF,
+        )
+        plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+        assert plan.dataset_id is not None
+        fixture_sha256s = plan.fixture_sha256s
+        dataset_root = self.state / "meta-training" / "datasets"
+        dataset_root.mkdir(parents=True)
+        dataset_path = dataset_root / f"{plan.dataset_id}.jsonl"
+        rows = _canonical({"observation_id": "one-valid-label"})
+        dataset_path.write_bytes(rows)
+        dataset_sha256 = hashlib.sha256(rows).hexdigest()
+        rejected_fixtures = [
+            {
+                "fixture_sha256": fixture_sha256s[2],
+                "reason_codes": ["IMPUTED_OUTCOME_MARK_FORBIDDEN"],
+            },
+            {
+                "fixture_sha256": fixture_sha256s[3],
+                "reason_codes": [
+                    "NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING"
+                ],
+            },
+        ]
+        pointer = {
+            "schema_version": 2,
+            "status": "MATURE_MARKET_LABELS_FINALIZED",
+            "dataset_id": plan.dataset_id,
+            "dataset_sha256": dataset_sha256,
+            "dataset_path": str(dataset_path),
+            "observation_count": 1,
+            "fixture_count": 4,
+            "fixture_partition_complete": True,
+            "labeled_fixture_sha256s": [fixture_sha256s[0]],
+            "no_candidate_session_count": 1,
+            "no_candidate_fixture_sha256s": [fixture_sha256s[1]],
+            "rejected_fixture_count": 2,
+            "rejected_fixtures": rejected_fixtures,
+            "fixture_sha256s": list(fixture_sha256s),
+            "feature_schema": list(FEATURE_SCHEMA),
+            "as_of_utc": CUTOFF.isoformat(),
+            "label_source": "immutable_market_data_mature_outcome",
+            "paper_fills_used_as_labels": False,
+            "provider_calls": 0,
+            "orders_submitted": 0,
+        }
+        pointer_path = self.state / "meta-training" / "latest_dataset.json"
+        pointer_path.write_bytes(_canonical(pointer))
+        payload = {
+            "model_or_policy_mutated": False,
+            "active_model_or_policy_mutated": False,
+            "worker_authority": AUTONOMY_RESEARCH_WORKER_AUTHORITY,
+            "provider_calls": 0,
+            "provider_writes": 0,
+            "broker_clients_created": 0,
+            "orders_submitted": 0,
+            "result": {
+                "provider_calls": 0,
+                "promotion_decisions": 0,
+                "labels_finalized": 1,
+                "fixture_count": 4,
+                "fixture_partition_complete": True,
+                "fixture_sha256s": list(fixture_sha256s),
+                "labeled_fixture_sha256s": [fixture_sha256s[0]],
+                "no_candidate_session_count": 1,
+                "no_candidate_fixture_sha256s": [fixture_sha256s[1]],
+                "rejected_fixture_count": 2,
+                "rejected_fixtures": rejected_fixtures,
+                "dataset_sha256": dataset_sha256,
+            },
+        }
+
+        outcome = coordinator.verify_outcome(
+            plan,
+            return_code=0,
+            payload=payload,
+            scheduled_for_utc=CUTOFF,
+        )
+        self.assertEqual(
+            "NIGHTLY_VERIFIED_LABEL_EVIDENCE_COMPLETED", outcome.reason_code
+        )
+
+        reason_changed_pointer = deepcopy(pointer)
+        reason_changed_pointer["rejected_fixtures"][0]["reason_codes"] = [
+            "IMPUTED_ENTRY_MARK_FORBIDDEN"
+        ]
+        reason_changed_payload = deepcopy(payload)
+        reason_changed_payload["result"]["rejected_fixtures"][0][
+            "reason_codes"
+        ] = ["IMPUTED_ENTRY_MARK_FORBIDDEN"]
+        pointer_path.write_bytes(_canonical(reason_changed_pointer))
+        reason_changed_outcome = coordinator.verify_outcome(
+            plan,
+            return_code=0,
+            payload=reason_changed_payload,
+            scheduled_for_utc=CUTOFF,
+        )
+        self.assertEqual(dataset_sha256, reason_changed_outcome.dataset_sha256)
+        self.assertNotEqual(
+            outcome.evidence_sha256, reason_changed_outcome.evidence_sha256
+        )
+        pointer_path.write_bytes(_canonical(pointer))
+
+        worker_mutations = []
+        unknown_hash = deepcopy(payload)
+        unknown_hash["result"]["rejected_fixtures"][0]["fixture_sha256"] = "f" * 64
+        worker_mutations.append(unknown_hash)
+        unknown_reason = deepcopy(payload)
+        unknown_reason["result"]["rejected_fixtures"][0]["reason_codes"] = [
+            "UNREVIEWED_REASON"
+        ]
+        worker_mutations.append(unknown_reason)
+        overlapping = deepcopy(payload)
+        overlapping["result"]["no_candidate_fixture_sha256s"] = [
+            fixture_sha256s[2]
+        ]
+        worker_mutations.append(overlapping)
+        out_of_order = deepcopy(payload)
+        out_of_order["result"]["rejected_fixtures"] = list(
+            reversed(out_of_order["result"]["rejected_fixtures"])
+        )
+        worker_mutations.append(out_of_order)
+        wrong_total = deepcopy(payload)
+        wrong_total["result"]["rejected_fixture_count"] = 1
+        worker_mutations.append(wrong_total)
+        for tampered in worker_mutations:
+            with self.subTest(tampered=tampered["result"]):
+                with self.assertRaises(AutomatedResearchError):
+                    coordinator.verify_outcome(
+                        plan,
+                        return_code=0,
+                        payload=tampered,
+                        scheduled_for_utc=CUTOFF,
+                    )
+
+        pointer_mutations = []
+        extra_key = deepcopy(pointer)
+        extra_key["unexpected"] = False
+        pointer_mutations.append(extra_key)
+        mismatched_buckets = deepcopy(pointer)
+        mismatched_buckets["no_candidate_fixture_sha256s"] = [fixture_sha256s[2]]
+        mismatched_buckets["rejected_fixtures"][0]["fixture_sha256"] = (
+            fixture_sha256s[1]
+        )
+        pointer_mutations.append(mismatched_buckets)
+        bad_reason = deepcopy(pointer)
+        bad_reason["rejected_fixtures"][0]["reason_codes"] = ["UNKNOWN"]
+        pointer_mutations.append(bad_reason)
+        for tampered_pointer in pointer_mutations:
+            with self.subTest(pointer=tampered_pointer):
+                pointer_path.write_bytes(_canonical(tampered_pointer))
+                with self.assertRaises(AutomatedResearchError):
+                    coordinator.verify_outcome(
+                        plan,
+                        return_code=0,
+                        payload=payload,
                         scheduled_for_utc=CUTOFF,
                     )
 

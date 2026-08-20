@@ -58,6 +58,12 @@ from .strategy_evaluation import (
 
 
 SCHEMA_VERSION = "meta-dataset-v2"
+NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING = (
+    "NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING"
+)
+NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING = (
+    "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING"
+)
 FEATURE_SCHEMA: tuple[str, ...] = (
     "breakout_distance_bps",
     "minutes_from_open",
@@ -88,12 +94,21 @@ class ImmutableDatasetConflict(MetaDatasetError):
 
 
 @dataclass(frozen=True, slots=True)
+class MetaDatasetFixtureRejection:
+    """Immutable accounting for one fixture forbidden from producing a label."""
+
+    fixture_sha256: str
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class MetaDatasetResult:
     observations: tuple[MetaObservation, ...]
     output_path: Path
     dataset_sha256: str
     fixture_sha256s: tuple[str, ...]
     no_candidate_fixture_sha256s: tuple[str, ...] = ()
+    rejected_fixtures: tuple[MetaDatasetFixtureRejection, ...] = ()
     feature_schema: tuple[str, ...] = FEATURE_SCHEMA
     schema_version: str = SCHEMA_VERSION
 
@@ -136,6 +151,27 @@ class _FeatureSnapshot:
     anchor_event_sha256: str
     strategy_config_sha256: str
     opportunity_sha256: str
+
+
+class _NonLabelableFixtureError(MetaDatasetCausalityError):
+    """Internal signal for fixed evidence-quality rejections."""
+
+    def __init__(
+        self,
+        reason_codes: tuple[str, ...],
+        message: str | None = None,
+    ) -> None:
+        if not reason_codes:
+            raise ValueError("a non-labelable fixture requires a reason code")
+        self.reason_codes = reason_codes
+        super().__init__(message or reason_codes[0])
+
+
+class _NonLabelableOutcomeError(
+    _NonLabelableFixtureError,
+    OutcomeImmatureError,
+):
+    """Completed-session structural rejection retaining legacy error typing."""
 
 
 def _decimal(value: object, name: str, *, positive: bool = False) -> Decimal:
@@ -414,6 +450,14 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
     if candidate.exit_at_utc > as_of:
         raise OutcomeImmatureError("candidate outcome horizon has not matured at as_of")
 
+    try:
+        session_date = date.fromisoformat(loaded.events[0].session_id)
+    except (IndexError, ValueError) as exc:
+        raise MetaDatasetCausalityError(
+            "fixture session identity is not an official calendar date"
+        ) from exc
+    session = loaded.engine.strategy.calendar.require_session(session_date)
+
     executions: dict[str, ReplayExecution] = {}
     for execution in replay.executions:
         if execution.candidate_id in executions:
@@ -427,22 +471,30 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
         executions,
         frozenset(intent.candidate_id for intent in replay.intents),
     )
-    if {
-        IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
-        IMPUTED_ENTRY_MARK_FORBIDDEN,
-        IMPUTED_OUTCOME_MARK_FORBIDDEN,
-    }.intersection(trade.reason_codes):
-        raise MetaDatasetCausalityError(
-            IMPUTED_OUTCOME_MARK_FORBIDDEN
+    non_labelable_reasons = tuple(
+        reason
+        for reason in (
+            IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
+            IMPUTED_ENTRY_MARK_FORBIDDEN,
+            IMPUTED_OUTCOME_MARK_FORBIDDEN,
         )
+        if reason in trade.reason_codes
+    )
+    if non_labelable_reasons:
+        raise _NonLabelableFixtureError(non_labelable_reasons)
     if (
         trade.net_return_proxy is None
         or trade.exited_at_utc is None
         or trade.exit_reason is None
     ):
         if REGULAR_SESSION_OUTCOME_UNAVAILABLE in trade.reason_codes:
-            raise OutcomeImmatureError(
-                "candidate has no regular-session outcome evidence"
+            if as_of < session.close_utc:
+                raise OutcomeImmatureError(
+                    "candidate has no mature regular-session outcome evidence at as_of"
+                )
+            raise _NonLabelableOutcomeError(
+                (NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING,),
+                "candidate has no regular-session outcome evidence",
             )
         if "LABEL_HORIZON_NOT_MATURE" in trade.reason_codes:
             raise OutcomeImmatureError("candidate label horizon is not mature")
@@ -450,13 +502,6 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
             "base execution did not produce a closed market-data outcome"
         )
 
-    try:
-        session_date = date.fromisoformat(loaded.events[0].session_id)
-    except (IndexError, ValueError) as exc:
-        raise MetaDatasetCausalityError(
-            "fixture session identity is not an official calendar date"
-        ) from exc
-    session = loaded.engine.strategy.calendar.require_session(session_date)
     maturity_events = []
     for event in loaded.events:
         if (
@@ -476,17 +521,29 @@ def _observation(loaded: LoadedReplay, as_of: datetime) -> MetaObservation | Non
         if observed_at < session.close_utc:
             maturity_events.append(event)
     if not maturity_events:
-        raise OutcomeImmatureError(
-            "fixture has no regular-session market-data event at or after the label horizon"
+        if as_of < session.close_utc:
+            raise OutcomeImmatureError(
+                "candidate maturity witness is not available at as_of"
+            )
+        raise _NonLabelableOutcomeError(
+            (NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING,),
+            "fixture has no regular-session market-data event at or after the label horizon",
         )
-    maturity_witness = maturity_events[0]
-    if (
-        trade.exit_reason == "time_exit"
-        and maturity_witness.checksum not in trade.source_event_hashes
-    ):
-        raise MetaDatasetCausalityError(
-            "time-exit economics do not bind the market-data maturity witness"
+    if trade.exit_reason == "time_exit":
+        maturity_witness = next(
+            (
+                event
+                for event in maturity_events
+                if event.checksum in trade.source_event_hashes
+            ),
+            None,
         )
+        if maturity_witness is None:
+            raise MetaDatasetCausalityError(
+                "time-exit economics do not bind the market-data maturity witness"
+            )
+    else:
+        maturity_witness = maturity_events[0]
     finalized_at = max(maturity_witness.available_at, trade.exited_at_utc)
     if finalized_at > as_of:
         raise OutcomeImmatureError("candidate outcome is not finalized at as_of")
@@ -597,7 +654,9 @@ def build_meta_dataset(
     Input order is evidence: fixtures must be chronological by official
     session and symbol, with one unique symbol/session opportunity and
     immutable file hash each. Any immature opportunity rejects the whole
-    dataset; it is never silently omitted.
+    dataset; it is never silently omitted. A fixture carrying a fixed
+    non-labelable evidence reason is accounted as rejected only when another
+    fixture supplies a valid label; an all-rejected batch fails closed.
     """
 
     as_of = require_utc(as_of_utc, "as_of_utc")
@@ -630,13 +689,32 @@ def build_meta_dataset(
             "fixtures must be supplied in chronological symbol/session order"
         )
 
-    built = tuple(
-        (loaded.fixture_sha256, _observation(loaded, as_of))
-        for loaded in loaded_sessions
-    )
+    built: list[tuple[str, MetaObservation | None]] = []
+    rejections: list[MetaDatasetFixtureRejection] = []
+    first_rejection: _NonLabelableFixtureError | None = None
+    for loaded in loaded_sessions:
+        try:
+            observation = _observation(loaded, as_of)
+        except _NonLabelableFixtureError as exc:
+            if first_rejection is None:
+                first_rejection = exc
+            rejections.append(
+                MetaDatasetFixtureRejection(
+                    fixture_sha256=loaded.fixture_sha256,
+                    reason_codes=exc.reason_codes,
+                )
+            )
+            continue
+        built.append((loaded.fixture_sha256, observation))
     observations = tuple(
         observation for _, observation in built if observation is not None
     )
+    if rejections and not observations:
+        if first_rejection is None:
+            raise MetaDatasetCausalityError(
+                "rejected fixture accounting lacks its fixed reason code"
+            )
+        raise first_rejection
     no_candidate_hashes = tuple(
         fixture_hash for fixture_hash, observation in built if observation is None
     )
@@ -650,8 +728,6 @@ def build_meta_dataset(
             ),
         )
     )
-    if observations != ordered:
-        raise MetaDatasetCausalityError("observation order differs from fixture order")
     observation_ids = tuple(item.observation_id for item in ordered)
     candidate_ids = tuple(item.candidate_id for item in ordered)
     if len(set(observation_ids)) != len(observation_ids):
@@ -667,6 +743,7 @@ def build_meta_dataset(
         dataset_sha256=hashlib.sha256(encoded).hexdigest(),
         fixture_sha256s=fixture_hashes,
         no_candidate_fixture_sha256s=no_candidate_hashes,
+        rejected_fixtures=tuple(rejections),
     )
 
 
@@ -675,7 +752,10 @@ __all__ = [
     "ImmutableDatasetConflict",
     "MetaDatasetCausalityError",
     "MetaDatasetError",
+    "MetaDatasetFixtureRejection",
     "MetaDatasetResult",
+    "NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING",
+    "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING",
     "OutcomeImmatureError",
     "SCHEMA_VERSION",
     "build_meta_dataset",
