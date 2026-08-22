@@ -93,6 +93,7 @@ python tools\build_fixture_manifest.py --fixture-root runtime\research\fixtures 
 python tools\coverage_gate.py
 python tools\soak_report.py --state-root runtime --output runtime\autonomy\soak-evidence.json
 python tools\runtime_path_audit.py --state-root runtime
+python tools\backfill_history.py --state-root runtime --start-date 2026-03-02 --end-date 2026-08-19 --dry-run
 ```
 
 Fixture shadow is an offline counterfactual and reports `historical_replay`; it is not presented as live-data shadow. `research` preregisters one bounded trial, appends the attempt before its result, evaluates every declared execution-cost scenario using later immutable market observations, and writes content-addressed reports under the ignored runtime state. Repeat `--fixture` to supply multiple sessions. An optional `--sentiment-decisions` file must use the strict causal overlay schema; omitting it runs the price-only control. Paper fills are never alpha labels.
@@ -131,6 +132,18 @@ repeat without `--dry-run` persists its immutable receipt. Soak and clock-skew e
 from a real retained runtime tree, and fixture manifests reject any altered input. The dashboard's
 Advancement evidence section reports verified receipt summaries, clock-skew observation age and
 breaches, and soak-report freshness without changing the GREEN/AMBER/RED lamp.
+
+`tools\backfill_history.py` is an operator-run batch driver for the existing frozen capture
+transport: it reads the official calendar once, skips every `(date, symbol)` pair that already
+verifies, and delegates each remaining capture to `alpaca_bot.scalable_historical_capture`
+(IEX-only, GET-only, `base`/`17`/`900`, rotation-gated) oldest-first with a pacing pause and an
+append-only receipt JSONL under `runtime/research/backfill/`. It constructs no broker client,
+submits no order, and never modifies or deletes existing fixtures; a failed fixture-tree
+verification, an unusable child report, or exhaustion of the fixed fixture-directory entry bound
+(1,024 files, about 511 symbol-sessions ever) stops it fail-closed. Review the `--dry-run` plan
+first; captured history is reconstruction evidence only and never an edge, autonomy, or
+promotion claim. Filling toward the entry bound eventually makes Nightly capture fail safe on
+the same fixed bound; relieving that bound is a separate reviewed operator decision.
 
 The broker-neutral research scheduler mechanics can also be exercised safely:
 

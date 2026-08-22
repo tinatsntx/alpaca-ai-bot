@@ -57,4 +57,5 @@ include = [
   "tools/apply_draft.py",
   "tools/verify_release.py",
   "tools/build_cohort_successor.py",
+  "tools/backfill_history.py",
 ]
