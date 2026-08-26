@@ -39,6 +39,60 @@ def _private_staging_directory() -> tempfile.TemporaryDirectory[str]:
 
 
 class LinuxSystemdMigrationTests(unittest.TestCase):
+    def test_ci_reproves_complete_pyvenv_ancestor_chain_before_sealing(
+        self,
+    ) -> None:
+        workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        trust_root_normalization = """\
+      - name: Normalize fixed Linux trust root
+        run: |
+          sudo test -d /opt
+          sudo test ! -L /opt
+          sudo chown root:root /opt
+          sudo chmod 0755 /opt
+          test "$(sudo stat -c '%u:%g:%a:%F' /opt)" = '0:0:755:directory'"""
+        source_root_creation = """\
+          sudo test ! -e /opt/aab4
+          sudo test ! -L /opt/aab4
+          sudo install -d -o root -g root -m 0755 /opt/aab4"""
+        source_root_normalization = """\
+          sudo test -d /opt/aab4
+          sudo test ! -L /opt/aab4
+          sudo chmod 0755 /opt/aab4
+          sudo test -d /opt/aab4/.venv
+          sudo test ! -L /opt/aab4/.venv
+          sudo test -f /opt/aab4/.venv/pyvenv.cfg
+          sudo test ! -L /opt/aab4/.venv/pyvenv.cfg
+          test "$(sudo stat -c '%h' /opt/aab4/.venv/pyvenv.cfg)" = '1'
+          sudo chmod 0755 /opt/aab4/.venv
+          sudo chmod 0644 /opt/aab4/.venv/pyvenv.cfg
+          test "$(sudo stat -c '%u:%g:%a:%F' /opt/aab4)" = '0:0:755:directory'
+          test "$(sudo stat -c '%u:%g:%a:%F' /opt/aab4/.venv)" = '0:0:755:directory'
+          test "$(sudo stat -c '%u:%g:%a:%h:%F' /opt/aab4/.venv/pyvenv.cfg)" = '0:0:644:1:regular file'"""
+        preseal_proof = """\
+          for trusted_directory in / /opt /opt/aab4 /opt/aab4/.venv; do
+            sudo test -d "$trusted_directory"
+            sudo test ! -L "$trusted_directory"
+            trusted_metadata="$(sudo stat -c '%u:%g:%a:%F' "$trusted_directory")"
+            IFS=: read -r trusted_uid trusted_gid trusted_mode trusted_type <<<"$trusted_metadata"
+            test "$trusted_uid" = '0'
+            test "$trusted_gid" = '0'
+            test "$trusted_type" = 'directory'
+            test $((8#$trusted_mode & 07022)) -eq 0
+          done
+          test "$(sudo stat -c '%u:%g:%a:%h:%F' /opt/aab4/.venv/pyvenv.cfg)" = '0:0:644:1:regular file'
+          sudo /usr/local/sbin/aab4-seal-runtime"""
+        self.assertIn(trust_root_normalization, workflow)
+        self.assertLess(
+            workflow.index(trust_root_normalization),
+            workflow.index("- name: Install pinned offline test tools"),
+        )
+        self.assertIn(source_root_creation, workflow)
+        self.assertIn(source_root_normalization, workflow)
+        self.assertIn(preseal_proof, workflow)
+
     def test_rendered_contract_has_exact_services_timers_and_hardening(self) -> None:
         units = linux_systemd.render_units(_config())
         self.assertEqual(
