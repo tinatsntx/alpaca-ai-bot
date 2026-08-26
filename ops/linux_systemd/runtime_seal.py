@@ -19,6 +19,7 @@ import tempfile
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from types import CodeType, MappingProxyType
 from typing import Iterable, Mapping, Sequence
 
 
@@ -50,6 +51,12 @@ _NATIVE_CLOSURE_FAILURE = "RUNTIME_SEAL_NATIVE_CLOSURE_FAILED"
 _LOADER_INPUT_FAILURE = "RUNTIME_SEAL_LOADER_INPUTS_FAILED"
 _FINALIZATION_FAILURE = "RUNTIME_SEAL_FINALIZATION_FAILED"
 _UNCLASSIFIED_FAILURE = "RUNTIME_SEAL_FAILURE_UNCLASSIFIED"
+_CLI_PATH_FAILURE = "RUNTIME_SEAL_CLI_PATH_INVALID"
+_SOURCE_MANIFEST_PATH_FAILURE = "RUNTIME_SEAL_SOURCE_MANIFEST_PATH_INVALID"
+_RECEIPT_PATH_FAILURE = "RUNTIME_SEAL_RECEIPT_PATH_INVALID"
+_ABSOLUTE_FAILURE_REASON_CODES = frozenset(
+    {_CLI_PATH_FAILURE, _SOURCE_MANIFEST_PATH_FAILURE, _RECEIPT_PATH_FAILURE}
+)
 _ALLOWED_FAILURE_REASON_CODES = frozenset(
     {
         _ARGUMENT_FAILURE,
@@ -64,32 +71,10 @@ _ALLOWED_FAILURE_REASON_CODES = frozenset(
         _LOADER_INPUT_FAILURE,
         _FINALIZATION_FAILURE,
         _UNCLASSIFIED_FAILURE,
+        *_ABSOLUTE_FAILURE_REASON_CODES,
     }
 )
-_FAILURE_REASON_BY_FUNCTION = {
-    "_require_root": _EXECUTION_IDENTITY_FAILURE,
-    "_absolute": _ARGUMENT_FAILURE,
-    "_read_installation_receipt": _INSTALLATION_RECEIPT_FAILURE,
-    "_parse_source_manifest": _SOURCE_MANIFEST_FAILURE,
-    "_require_exact_source_trees": _SOURCE_TREE_FAILURE,
-    "_trusted_directory": _FILE_IDENTITY_FAILURE,
-    "_trusted_ancestors": _FILE_IDENTITY_FAILURE,
-    "_trusted_file_metadata": _FILE_IDENTITY_FAILURE,
-    "_hash_file": _FILE_IDENTITY_FAILURE,
-    "_read_trusted_link": _RUNTIME_TREE_FAILURE,
-    "_resolve_with_links": _RUNTIME_TREE_FAILURE,
-    "_manifest_record": _RUNTIME_TREE_FAILURE,
-    "_iter_exact_tree": _RUNTIME_TREE_FAILURE,
-    "_run_tool": _OPERATING_SYSTEM_TOOL_FAILURE,
-    "_is_elf": _NATIVE_CLOSURE_FAILURE,
-    "_elf_details": _NATIVE_CLOSURE_FAILURE,
-    "_ldconfig_map": _NATIVE_CLOSURE_FAILURE,
-    "_native_closure": _NATIVE_CLOSURE_FAILURE,
-    "_loader_inputs": _LOADER_INPUT_FAILURE,
-    "_atomic_root_file": _FINALIZATION_FAILURE,
-    "_seal_receipt": _FINALIZATION_FAILURE,
-    "seal_runtime": _UNCLASSIFIED_FAILURE,
-}
+_FAILURE_REASON_BY_CODE: Mapping[CodeType, str]
 _TOOL_ENV = {
     "PATH": "/usr/bin:/bin",
     "LC_ALL": "C",
@@ -151,16 +136,16 @@ class _RuntimeSealArgumentParser(argparse.ArgumentParser):
 
 
 def _failure_reason_code(error: Exception) -> str:
-    if isinstance(error, _RuntimeSealArgumentError):
-        return _ARGUMENT_FAILURE
     traceback = error.__traceback__
     reason_code = _UNCLASSIFIED_FAILURE
+    trusted_globals = globals()
     while traceback is not None:
         frame = traceback.tb_frame
-        if frame.f_globals.get("__name__") == __name__:
-            mapped = _FAILURE_REASON_BY_FUNCTION.get(frame.f_code.co_name)
-            if mapped is not None:
-                reason_code = mapped
+        if frame.f_globals is trusted_globals:
+            for trusted_code, mapped in _FAILURE_REASON_BY_CODE.items():
+                if frame.f_code is trusted_code:
+                    reason_code = mapped
+                    break
         traceback = traceback.tb_next
     return reason_code
 
@@ -221,6 +206,18 @@ def _absolute(path: str, name: str) -> Path:
     if str(value) != path or " " in path:
         raise RuntimeSealError(f"noncanonical {name}")
     return value
+
+
+def _absolute_cli(path: str, name: str) -> Path:
+    return _absolute(path, name)
+
+
+def _absolute_source_manifest(path: str, name: str) -> Path:
+    return _absolute(path, name)
+
+
+def _absolute_receipt(path: str, name: str) -> Path:
+    return _absolute(path, name)
 
 
 def _trusted_directory(path: Path, *, exact_mode: int | None = None) -> os.stat_result:
@@ -393,7 +390,7 @@ def _parse_source_manifest(
         match = _SOURCE_LINE.fullmatch(line)
         if match is None:
             raise RuntimeSealError("source manifest line differs")
-        target = _absolute(match.group(2), "source manifest target")
+        target = _absolute_source_manifest(match.group(2), "source manifest target")
         if target in parsed:
             raise RuntimeSealError("source manifest contains a duplicate")
         parsed[target] = match.group(1)
@@ -406,7 +403,7 @@ def _parse_source_manifest(
     if not isinstance(entries, list):
         raise RuntimeSealError("installation source inventory entries differ")
     expected: dict[Path, str] = {}
-    repository = _absolute(repository_value, "repository root")
+    repository = _absolute_receipt(repository_value, "repository root")
     for entry in entries:
         if not isinstance(entry, dict):
             raise RuntimeSealError("installation source inventory entry differs")
@@ -735,11 +732,21 @@ def seal_runtime(
     _require_root()
     receipt, installation_digest = _read_installation_receipt(installation_receipt)
     source_entries, source_digest = _parse_source_manifest(source_manifest, receipt=receipt)
-    repository = _absolute(str(receipt.get("repository_root")), "repository root")
-    dependency_root = _absolute(str(receipt.get("dependency_site_packages")), "dependency root")
-    stdlib_root = _absolute(str(receipt.get("stdlib_root")), "stdlib root")
-    python = _absolute(str(receipt.get("python_path")), "virtualenv interpreter")
-    os_interpreter = _absolute(str(receipt.get("os_interpreter_path")), "OS interpreter")
+    repository = _absolute_receipt(
+        str(receipt.get("repository_root")), "repository root"
+    )
+    dependency_root = _absolute_receipt(
+        str(receipt.get("dependency_site_packages")), "dependency root"
+    )
+    stdlib_root = _absolute_receipt(
+        str(receipt.get("stdlib_root")), "stdlib root"
+    )
+    python = _absolute_receipt(
+        str(receipt.get("python_path")), "virtualenv interpreter"
+    )
+    os_interpreter = _absolute_receipt(
+        str(receipt.get("os_interpreter_path")), "OS interpreter"
+    )
     if python != repository / ".venv" / "bin" / "python":
         raise RuntimeSealError("virtualenv interpreter identity differs")
     python_metadata = _trusted_file_metadata(python, allow_symlink=True)
@@ -912,6 +919,36 @@ def seal_runtime(
     }
 
 
+_FAILURE_REASON_BY_CODE = MappingProxyType(
+    {
+        _RuntimeSealArgumentParser.error.__code__: _ARGUMENT_FAILURE,
+        _require_root.__code__: _EXECUTION_IDENTITY_FAILURE,
+        _absolute_cli.__code__: _CLI_PATH_FAILURE,
+        _absolute_source_manifest.__code__: _SOURCE_MANIFEST_PATH_FAILURE,
+        _absolute_receipt.__code__: _RECEIPT_PATH_FAILURE,
+        _read_installation_receipt.__code__: _INSTALLATION_RECEIPT_FAILURE,
+        _parse_source_manifest.__code__: _SOURCE_MANIFEST_FAILURE,
+        _require_exact_source_trees.__code__: _SOURCE_TREE_FAILURE,
+        _trusted_directory.__code__: _FILE_IDENTITY_FAILURE,
+        _trusted_ancestors.__code__: _FILE_IDENTITY_FAILURE,
+        _trusted_file_metadata.__code__: _FILE_IDENTITY_FAILURE,
+        _hash_file.__code__: _FILE_IDENTITY_FAILURE,
+        _read_trusted_link.__code__: _RUNTIME_TREE_FAILURE,
+        _resolve_with_links.__code__: _RUNTIME_TREE_FAILURE,
+        _manifest_record.__code__: _RUNTIME_TREE_FAILURE,
+        _iter_exact_tree.__code__: _RUNTIME_TREE_FAILURE,
+        _run_tool.__code__: _OPERATING_SYSTEM_TOOL_FAILURE,
+        _is_elf.__code__: _NATIVE_CLOSURE_FAILURE,
+        _elf_details.__code__: _NATIVE_CLOSURE_FAILURE,
+        _ldconfig_map.__code__: _NATIVE_CLOSURE_FAILURE,
+        _native_closure.__code__: _NATIVE_CLOSURE_FAILURE,
+        _loader_inputs.__code__: _LOADER_INPUT_FAILURE,
+        _atomic_root_file.__code__: _FINALIZATION_FAILURE,
+        _seal_receipt.__code__: _FINALIZATION_FAILURE,
+    }
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _RuntimeSealArgumentParser(add_help=False)
     parser.add_argument("--installation-receipt", required=True)
@@ -932,17 +969,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         result = seal_runtime(
-            installation_receipt=_absolute(args.installation_receipt, "installation receipt"),
-            source_manifest=_absolute(args.source_manifest, "source manifest"),
-            output_manifest=_absolute(args.output_manifest, "output manifest"),
-            output_receipt=_absolute(args.output_receipt, "output receipt"),
-            output_native_graph=_absolute(args.output_native_graph, "output native graph"),
-            wrapper_path=_absolute(args.wrapper_path, "wrapper path"),
-            seal_program_path=_absolute(args.seal_program_path, "seal program path"),
-            verify_program_path=_absolute(args.verify_program_path, "verify program path"),
-            verify_source_path=_absolute(args.verify_source_path, "verify source path"),
-            readelf_path=_absolute(args.readelf_path, "readelf path"),
-            ldconfig_path=_absolute(args.ldconfig_path, "ldconfig path"),
+            installation_receipt=_absolute_cli(
+                args.installation_receipt, "installation receipt"
+            ),
+            source_manifest=_absolute_cli(args.source_manifest, "source manifest"),
+            output_manifest=_absolute_cli(args.output_manifest, "output manifest"),
+            output_receipt=_absolute_cli(args.output_receipt, "output receipt"),
+            output_native_graph=_absolute_cli(
+                args.output_native_graph, "output native graph"
+            ),
+            wrapper_path=_absolute_cli(args.wrapper_path, "wrapper path"),
+            seal_program_path=_absolute_cli(
+                args.seal_program_path, "seal program path"
+            ),
+            verify_program_path=_absolute_cli(
+                args.verify_program_path, "verify program path"
+            ),
+            verify_source_path=_absolute_cli(
+                args.verify_source_path, "verify source path"
+            ),
+            readelf_path=_absolute_cli(args.readelf_path, "readelf path"),
+            ldconfig_path=_absolute_cli(args.ldconfig_path, "ldconfig path"),
         )
     except (RuntimeSealError, OSError, ValueError) as exc:
         _emit_failure(_failure_reason_code(exc))
