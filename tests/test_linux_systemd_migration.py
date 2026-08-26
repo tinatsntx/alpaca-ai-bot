@@ -661,17 +661,17 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         )
         setattr(spoofed_error, "reason_code", "RUNTIME_SEAL_SOURCE_TREE_FAILED")
 
-        def _verify_interpreter_identity(
+        def _verify_virtualenv_link_identity(
             error: Exception = spoofed_error, **kwargs: object
         ) -> None:
             del kwargs
             raise error
 
         forged_stage_frame = FunctionType(
-            _verify_interpreter_identity.__code__,
+            _verify_virtualenv_link_identity.__code__,
             {"__name__": runtime_seal.__name__},
-            "_verify_interpreter_identity",
-            _verify_interpreter_identity.__defaults__,
+            "_verify_virtualenv_link_identity",
+            _verify_virtualenv_link_identity.__defaults__,
         )
 
         def foreign_argument_failure(**kwargs: object) -> None:
@@ -732,7 +732,9 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
                 "RUNTIME_SEAL_INSTALLATION_RECEIPT_FAILED",
                 "RUNTIME_SEAL_SOURCE_MANIFEST_FAILED",
                 "RUNTIME_SEAL_SOURCE_TREE_FAILED",
-                "RUNTIME_SEAL_INTERPRETER_IDENTITY_FAILED",
+                "RUNTIME_SEAL_VIRTUALENV_LINK_IDENTITY_FAILED",
+                "RUNTIME_SEAL_OS_INTERPRETER_TARGET_IDENTITY_FAILED",
+                "RUNTIME_SEAL_PYVENV_CONFIG_IDENTITY_FAILED",
                 "RUNTIME_SEAL_SOURCE_IDENTITY_FAILED",
                 "RUNTIME_SEAL_DEPENDENCY_TREE_IDENTITY_FAILED",
                 "RUNTIME_SEAL_STDLIB_TREE_IDENTITY_FAILED",
@@ -835,15 +837,36 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         python = root / ".venv" / "bin" / "python"
         os_interpreter = root / "python3.12"
 
-        def interpreter_stage() -> None:
+        def virtualenv_link_stage() -> None:
             with patch.object(
                 runtime_seal,
                 "_trusted_file_metadata",
                 side_effect=runtime_seal.RuntimeSealError(canary),
             ):
-                runtime_seal._verify_interpreter_identity(
+                runtime_seal._verify_virtualenv_link_identity(
                     root, python, os_interpreter
                 )
+
+        def os_interpreter_target_stage() -> None:
+            with (
+                patch.object(Path, "resolve", return_value=os_interpreter),
+                patch.object(
+                    runtime_seal,
+                    "_resolve_with_links",
+                    side_effect=runtime_seal.RuntimeSealError(canary),
+                ),
+            ):
+                runtime_seal._verify_os_interpreter_target_identity(
+                    python, os_interpreter
+                )
+
+        def pyvenv_config_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_trusted_file_metadata",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._verify_pyvenv_config_identity(root)
 
         def source_stage() -> None:
             with (
@@ -933,7 +956,18 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             runtime_seal._seal_receipt({"secret": canary})
 
         stages: tuple[tuple[Callable[[], None], str], ...] = (
-            (interpreter_stage, "RUNTIME_SEAL_INTERPRETER_IDENTITY_FAILED"),
+            (
+                virtualenv_link_stage,
+                "RUNTIME_SEAL_VIRTUALENV_LINK_IDENTITY_FAILED",
+            ),
+            (
+                os_interpreter_target_stage,
+                "RUNTIME_SEAL_OS_INTERPRETER_TARGET_IDENTITY_FAILED",
+            ),
+            (
+                pyvenv_config_stage,
+                "RUNTIME_SEAL_PYVENV_CONFIG_IDENTITY_FAILED",
+            ),
             (source_stage, "RUNTIME_SEAL_SOURCE_IDENTITY_FAILED"),
             (dependency_stage, "RUNTIME_SEAL_DEPENDENCY_TREE_IDENTITY_FAILED"),
             (stdlib_stage, "RUNTIME_SEAL_STDLIB_TREE_IDENTITY_FAILED"),
@@ -977,6 +1011,7 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
                 )
 
         generic_codes = {
+            runtime_seal._verify_interpreter_identity.__code__,
             runtime_seal._trusted_directory.__code__,
             runtime_seal._trusted_ancestors.__code__,
             runtime_seal._trusted_file_metadata.__code__,

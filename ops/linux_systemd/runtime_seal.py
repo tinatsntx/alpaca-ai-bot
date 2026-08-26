@@ -44,7 +44,13 @@ _EXECUTION_IDENTITY_FAILURE = "RUNTIME_SEAL_EXECUTION_IDENTITY_FAILED"
 _INSTALLATION_RECEIPT_FAILURE = "RUNTIME_SEAL_INSTALLATION_RECEIPT_FAILED"
 _SOURCE_MANIFEST_FAILURE = "RUNTIME_SEAL_SOURCE_MANIFEST_FAILED"
 _SOURCE_TREE_FAILURE = "RUNTIME_SEAL_SOURCE_TREE_FAILED"
-_INTERPRETER_IDENTITY_FAILURE = "RUNTIME_SEAL_INTERPRETER_IDENTITY_FAILED"
+_VIRTUALENV_LINK_IDENTITY_FAILURE = (
+    "RUNTIME_SEAL_VIRTUALENV_LINK_IDENTITY_FAILED"
+)
+_OS_INTERPRETER_TARGET_IDENTITY_FAILURE = (
+    "RUNTIME_SEAL_OS_INTERPRETER_TARGET_IDENTITY_FAILED"
+)
+_PYVENV_CONFIG_IDENTITY_FAILURE = "RUNTIME_SEAL_PYVENV_CONFIG_IDENTITY_FAILED"
 _SOURCE_IDENTITY_FAILURE = "RUNTIME_SEAL_SOURCE_IDENTITY_FAILED"
 _DEPENDENCY_TREE_FAILURE = "RUNTIME_SEAL_DEPENDENCY_TREE_IDENTITY_FAILED"
 _STDLIB_TREE_FAILURE = "RUNTIME_SEAL_STDLIB_TREE_IDENTITY_FAILED"
@@ -68,7 +74,9 @@ _ALLOWED_FAILURE_REASON_CODES = frozenset(
         _INSTALLATION_RECEIPT_FAILURE,
         _SOURCE_MANIFEST_FAILURE,
         _SOURCE_TREE_FAILURE,
-        _INTERPRETER_IDENTITY_FAILURE,
+        _VIRTUALENV_LINK_IDENTITY_FAILURE,
+        _OS_INTERPRETER_TARGET_IDENTITY_FAILURE,
+        _PYVENV_CONFIG_IDENTITY_FAILURE,
         _SOURCE_IDENTITY_FAILURE,
         _DEPENDENCY_TREE_FAILURE,
         _STDLIB_TREE_FAILURE,
@@ -723,9 +731,9 @@ def _seal_receipt(values: Mapping[str, str]) -> bytes:
     return body + f"content_sha256={hashlib.sha256(body).hexdigest()}\n".encode("ascii")
 
 
-def _verify_interpreter_identity(
+def _verify_virtualenv_link_identity(
     repository: Path, python: Path, os_interpreter: Path
-) -> tuple[Path, set[Path], Path]:
+) -> None:
     if python != repository / ".venv" / "bin" / "python":
         raise RuntimeSealError("virtualenv interpreter identity differs")
     python_metadata = _trusted_file_metadata(python, allow_symlink=True)
@@ -734,12 +742,32 @@ def _verify_interpreter_identity(
     link_target = os.readlink(python)
     if not Path(link_target).is_absolute() or Path(link_target) != os_interpreter:
         raise RuntimeSealError("virtualenv interpreter link is not the fixed OS target")
+
+
+def _verify_os_interpreter_target_identity(
+    python: Path, os_interpreter: Path
+) -> tuple[Path, set[Path]]:
     if python.resolve(strict=True) != os_interpreter.resolve(strict=True):
         raise RuntimeSealError("virtualenv interpreter target differs")
     interpreter_target, interpreter_links = _resolve_with_links(os_interpreter)
     _trusted_file_metadata(interpreter_target)
+    return interpreter_target, interpreter_links
+
+
+def _verify_pyvenv_config_identity(repository: Path) -> Path:
     pyvenv_config = repository / ".venv" / "pyvenv.cfg"
     _trusted_file_metadata(pyvenv_config)
+    return pyvenv_config
+
+
+def _verify_interpreter_identity(
+    repository: Path, python: Path, os_interpreter: Path
+) -> tuple[Path, set[Path], Path]:
+    _verify_virtualenv_link_identity(repository, python, os_interpreter)
+    interpreter_target, interpreter_links = _verify_os_interpreter_target_identity(
+        python, os_interpreter
+    )
+    pyvenv_config = _verify_pyvenv_config_identity(repository)
     return interpreter_target, interpreter_links, pyvenv_config
 
 
@@ -999,7 +1027,11 @@ _FAILURE_REASON_BY_CODE = MappingProxyType(
         _read_installation_receipt.__code__: _INSTALLATION_RECEIPT_FAILURE,
         _parse_source_manifest.__code__: _SOURCE_MANIFEST_FAILURE,
         _require_exact_source_trees.__code__: _SOURCE_TREE_FAILURE,
-        _verify_interpreter_identity.__code__: _INTERPRETER_IDENTITY_FAILURE,
+        _verify_virtualenv_link_identity.__code__: _VIRTUALENV_LINK_IDENTITY_FAILURE,
+        _verify_os_interpreter_target_identity.__code__: (
+            _OS_INTERPRETER_TARGET_IDENTITY_FAILURE
+        ),
+        _verify_pyvenv_config_identity.__code__: _PYVENV_CONFIG_IDENTITY_FAILURE,
         _verify_source_identity.__code__: _SOURCE_IDENTITY_FAILURE,
         _dependency_runtime_tree.__code__: _DEPENDENCY_TREE_FAILURE,
         _stdlib_runtime_tree.__code__: _STDLIB_TREE_FAILURE,
