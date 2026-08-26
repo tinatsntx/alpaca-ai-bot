@@ -1073,7 +1073,7 @@ def verify_runtime_seal_installation(config: LinuxSystemdConfig) -> dict[str, ob
     manifest_paths: list[Path] = []
     for line in lines:
         match = re.fullmatch(
-            r"([0-9a-f]{64})  ([fdl]) ([0-7]{4}) ([0-9]+) ([0-9]+) ([0-9]+) (/[^\x00\r\n ]+)",
+            r"([0-9a-f]{64})  ([fdl]) ([0-7]{4}) ([0-9]+) ([0-9]+) ([0-9]+) (/|/[^\x00\r\n ]+)",
             line,
         )
         if match is None:

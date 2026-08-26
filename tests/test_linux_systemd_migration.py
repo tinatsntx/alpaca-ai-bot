@@ -357,6 +357,22 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertEqual(len(expected), len(set(expected.values())))
         self.assertNotIn("LINUX_SYSTEMD_RUNTIME_MANIFEST_RECHECK_FAILED", source)
 
+    def test_runtime_manifest_line_grammar_accepts_the_sealed_root_record(
+        self,
+    ) -> None:
+        path_pattern = r"(/|/[^\x00\r\n ]+)"
+        line_pattern = (
+            r"([0-9a-f]{64})  ([fdl]) ([0-7]{4}) ([0-9]+) "
+            r"([0-9]+) ([0-9]+) " + path_pattern
+        )
+        root_line = f"{'0' * 64}  d 0755 0 0 1 /"
+        nonroot_line = f"{'0' * 64}  f 0644 0 0 1 /opt/aab4/file"
+        self.assertIsNotNone(re.fullmatch(line_pattern, root_line))
+        self.assertIsNotNone(re.fullmatch(line_pattern, nonroot_line))
+        self.assertIn(path_pattern, (
+            REPOSITORY_ROOT / "ops" / "linux_systemd" / "linux_systemd.py"
+        ).read_text(encoding="utf-8"))
+
     def test_verify_installed_reason_cannot_be_spoofed_by_patched_caller(
         self,
     ) -> None:
