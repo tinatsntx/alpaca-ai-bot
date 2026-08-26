@@ -44,8 +44,12 @@ _EXECUTION_IDENTITY_FAILURE = "RUNTIME_SEAL_EXECUTION_IDENTITY_FAILED"
 _INSTALLATION_RECEIPT_FAILURE = "RUNTIME_SEAL_INSTALLATION_RECEIPT_FAILED"
 _SOURCE_MANIFEST_FAILURE = "RUNTIME_SEAL_SOURCE_MANIFEST_FAILED"
 _SOURCE_TREE_FAILURE = "RUNTIME_SEAL_SOURCE_TREE_FAILED"
-_FILE_IDENTITY_FAILURE = "RUNTIME_SEAL_FILE_IDENTITY_FAILED"
-_RUNTIME_TREE_FAILURE = "RUNTIME_SEAL_RUNTIME_TREE_FAILED"
+_INTERPRETER_IDENTITY_FAILURE = "RUNTIME_SEAL_INTERPRETER_IDENTITY_FAILED"
+_SOURCE_IDENTITY_FAILURE = "RUNTIME_SEAL_SOURCE_IDENTITY_FAILED"
+_DEPENDENCY_TREE_FAILURE = "RUNTIME_SEAL_DEPENDENCY_TREE_IDENTITY_FAILED"
+_STDLIB_TREE_FAILURE = "RUNTIME_SEAL_STDLIB_TREE_IDENTITY_FAILED"
+_RUNTIME_LINK_TARGET_FAILURE = "RUNTIME_SEAL_RUNTIME_LINK_TARGET_IDENTITY_FAILED"
+_LAUNCHER_IDENTITY_FAILURE = "RUNTIME_SEAL_LAUNCHER_IDENTITY_FAILED"
 _OPERATING_SYSTEM_TOOL_FAILURE = "RUNTIME_SEAL_OPERATING_SYSTEM_TOOL_FAILED"
 _NATIVE_CLOSURE_FAILURE = "RUNTIME_SEAL_NATIVE_CLOSURE_FAILED"
 _LOADER_INPUT_FAILURE = "RUNTIME_SEAL_LOADER_INPUTS_FAILED"
@@ -64,8 +68,12 @@ _ALLOWED_FAILURE_REASON_CODES = frozenset(
         _INSTALLATION_RECEIPT_FAILURE,
         _SOURCE_MANIFEST_FAILURE,
         _SOURCE_TREE_FAILURE,
-        _FILE_IDENTITY_FAILURE,
-        _RUNTIME_TREE_FAILURE,
+        _INTERPRETER_IDENTITY_FAILURE,
+        _SOURCE_IDENTITY_FAILURE,
+        _DEPENDENCY_TREE_FAILURE,
+        _STDLIB_TREE_FAILURE,
+        _RUNTIME_LINK_TARGET_FAILURE,
+        _LAUNCHER_IDENTITY_FAILURE,
         _OPERATING_SYSTEM_TOOL_FAILURE,
         _NATIVE_CLOSURE_FAILURE,
         _LOADER_INPUT_FAILURE,
@@ -715,6 +723,106 @@ def _seal_receipt(values: Mapping[str, str]) -> bytes:
     return body + f"content_sha256={hashlib.sha256(body).hexdigest()}\n".encode("ascii")
 
 
+def _verify_interpreter_identity(
+    repository: Path, python: Path, os_interpreter: Path
+) -> tuple[Path, set[Path], Path]:
+    if python != repository / ".venv" / "bin" / "python":
+        raise RuntimeSealError("virtualenv interpreter identity differs")
+    python_metadata = _trusted_file_metadata(python, allow_symlink=True)
+    if not stat.S_ISLNK(python_metadata.st_mode):
+        raise RuntimeSealError("virtualenv interpreter must be an exact root-owned link")
+    link_target = os.readlink(python)
+    if not Path(link_target).is_absolute() or Path(link_target) != os_interpreter:
+        raise RuntimeSealError("virtualenv interpreter link is not the fixed OS target")
+    if python.resolve(strict=True) != os_interpreter.resolve(strict=True):
+        raise RuntimeSealError("virtualenv interpreter target differs")
+    interpreter_target, interpreter_links = _resolve_with_links(os_interpreter)
+    _trusted_file_metadata(interpreter_target)
+    pyvenv_config = repository / ".venv" / "pyvenv.cfg"
+    _trusted_file_metadata(pyvenv_config)
+    return interpreter_target, interpreter_links, pyvenv_config
+
+
+def _verify_source_identity(
+    repository: Path, source_entries: Mapping[Path, str]
+) -> tuple[int, dict[str, tuple[int, int]]]:
+    repository_python_count, source_tree_counts = _require_exact_source_trees(
+        repository, set(source_entries)
+    )
+    for source, expected in source_entries.items():
+        if _hash_file(source) != expected:
+            raise RuntimeSealError("source file hash differs")
+    return repository_python_count, source_tree_counts
+
+
+def _dependency_runtime_tree(
+    dependency_root: Path,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    return _iter_exact_tree(dependency_root, allow_links=True)
+
+
+def _stdlib_runtime_tree(
+    stdlib_root: Path,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    return _iter_exact_tree(stdlib_root, allow_links=True)
+
+
+def _verify_runtime_link_targets(
+    links: Iterable[Path],
+) -> tuple[set[Path], set[Path]]:
+    tree_link_hops: set[Path] = set()
+    tree_link_targets: set[Path] = set()
+    for link in links:
+        target, hops = _resolve_with_links(link)
+        _trusted_file_metadata(target)
+        tree_link_hops.update(hops)
+        tree_link_targets.add(target)
+    return tree_link_hops, tree_link_targets
+
+
+def _verify_launcher_identity(
+    launchers: tuple[Path, ...],
+    launcher_modes: Mapping[Path, frozenset[int]],
+    *,
+    receipt: Mapping[str, object],
+) -> dict[Path, str]:
+    launcher_hashes = {
+        path: _hash_file(path, exact_modes=launcher_modes[path]) for path in launchers
+    }
+    wrapper_path, seal_program_path, verify_program_path, verify_source_path = launchers
+    if launcher_hashes[seal_program_path] != receipt.get("runtime_seal_program_sha256"):
+        raise RuntimeSealError("installed runtime seal program differs")
+    if launcher_hashes[verify_source_path] != receipt.get("runtime_verify_source_sha256"):
+        raise RuntimeSealError("installed native verifier source differs")
+    if launcher_hashes[wrapper_path] != receipt.get("runtime_sealer_sha256"):
+        raise RuntimeSealError("installed runtime sealer wrapper differs")
+    if not _is_elf(verify_program_path):
+        raise RuntimeSealError("native runtime verifier is not an ELF executable")
+    return launcher_hashes
+
+
+def _verify_static_runtime_verifier(
+    verify_program_path: Path, *, readelf_path: Path
+) -> None:
+    program_headers = _run_tool((str(readelf_path), "-l", str(verify_program_path)))
+    dynamic = _run_tool((str(readelf_path), "-d", str(verify_program_path)))
+    if "Requesting program interpreter" in program_headers or "(NEEDED)" in dynamic:
+        raise RuntimeSealError("native runtime verifier is not statically linked")
+
+
+def _verify_loader_inputs(
+) -> tuple[list[Path], list[Path], list[Path]]:
+    loader_inputs = _loader_inputs()
+    config_files, config_directories, config_links = _iter_exact_tree(
+        Path("/etc/ld.so.conf.d")
+    )
+    if config_links:
+        raise RuntimeSealError("dynamic-loader configuration contains a link")
+    if set(loader_inputs[2:]) != set(config_files):
+        raise RuntimeSealError("dynamic-loader configuration inventory differs")
+    return loader_inputs, config_files, config_directories
+
+
 def seal_runtime(
     *,
     installation_receipt: Path,
@@ -747,40 +855,19 @@ def seal_runtime(
     os_interpreter = _absolute_receipt(
         str(receipt.get("os_interpreter_path")), "OS interpreter"
     )
-    if python != repository / ".venv" / "bin" / "python":
-        raise RuntimeSealError("virtualenv interpreter identity differs")
-    python_metadata = _trusted_file_metadata(python, allow_symlink=True)
-    if not stat.S_ISLNK(python_metadata.st_mode):
-        raise RuntimeSealError("virtualenv interpreter must be an exact root-owned link")
-    link_target = os.readlink(python)
-    if not Path(link_target).is_absolute() or Path(link_target) != os_interpreter:
-        raise RuntimeSealError("virtualenv interpreter link is not the fixed OS target")
-    if python.resolve(strict=True) != os_interpreter.resolve(strict=True):
-        raise RuntimeSealError("virtualenv interpreter target differs")
-    interpreter_target, interpreter_links = _resolve_with_links(os_interpreter)
-    _trusted_file_metadata(interpreter_target)
-    pyvenv_config = repository / ".venv" / "pyvenv.cfg"
-    _trusted_file_metadata(pyvenv_config)
-    repository_python_count, source_tree_counts = _require_exact_source_trees(
-        repository, set(source_entries)
+    interpreter_target, interpreter_links, pyvenv_config = _verify_interpreter_identity(
+        repository, python, os_interpreter
     )
-    for source, expected in source_entries.items():
-        if _hash_file(source) != expected:
-            raise RuntimeSealError("source file hash differs")
-
-    dependency_files, dependency_directories, dependency_links = _iter_exact_tree(
-        dependency_root, allow_links=True
+    repository_python_count, source_tree_counts = _verify_source_identity(
+        repository, source_entries
     )
-    stdlib_files, stdlib_directories, stdlib_links = _iter_exact_tree(
-        stdlib_root, allow_links=True
+    dependency_files, dependency_directories, dependency_links = (
+        _dependency_runtime_tree(dependency_root)
     )
-    tree_link_hops: set[Path] = set()
-    tree_link_targets: set[Path] = set()
-    for link in (*dependency_links, *stdlib_links):
-        target, hops = _resolve_with_links(link)
-        _trusted_file_metadata(target)
-        tree_link_hops.update(hops)
-        tree_link_targets.add(target)
+    stdlib_files, stdlib_directories, stdlib_links = _stdlib_runtime_tree(stdlib_root)
+    tree_link_hops, tree_link_targets = _verify_runtime_link_targets(
+        (*dependency_links, *stdlib_links)
+    )
     launchers = (wrapper_path, seal_program_path, verify_program_path, verify_source_path)
     launcher_modes = {
         wrapper_path: frozenset({0o555}),
@@ -788,24 +875,12 @@ def seal_runtime(
         verify_program_path: frozenset({0o555}),
         verify_source_path: frozenset({0o444}),
     }
-    launcher_hashes = {
-        path: _hash_file(path, exact_modes=launcher_modes[path]) for path in launchers
-    }
-    expected_program = receipt.get("runtime_seal_program_sha256")
-    expected_verifier_source = receipt.get("runtime_verify_source_sha256")
-    expected_wrapper = receipt.get("runtime_sealer_sha256")
-    if launcher_hashes[seal_program_path] != expected_program:
-        raise RuntimeSealError("installed runtime seal program differs")
-    if launcher_hashes[verify_source_path] != expected_verifier_source:
-        raise RuntimeSealError("installed native verifier source differs")
-    if launcher_hashes[wrapper_path] != expected_wrapper:
-        raise RuntimeSealError("installed runtime sealer wrapper differs")
-    if not _is_elf(verify_program_path):
-        raise RuntimeSealError("native runtime verifier is not an ELF executable")
-    verifier_program_headers = _run_tool((str(readelf_path), "-l", str(verify_program_path)))
-    verifier_dynamic = _run_tool((str(readelf_path), "-d", str(verify_program_path)))
-    if "Requesting program interpreter" in verifier_program_headers or "(NEEDED)" in verifier_dynamic:
-        raise RuntimeSealError("native runtime verifier is not statically linked")
+    launcher_hashes = _verify_launcher_identity(
+        launchers, launcher_modes, receipt=receipt
+    )
+    _verify_static_runtime_verifier(
+        verify_program_path, readelf_path=readelf_path
+    )
 
     seeds = (
         set(dependency_files)
@@ -821,14 +896,9 @@ def seal_runtime(
     )
     native_links.update(interpreter_links)
     native_links.add(python)
-    loader_inputs = _loader_inputs()
-    loader_config_files, loader_config_directories, loader_config_links = _iter_exact_tree(
-        Path("/etc/ld.so.conf.d")
+    loader_inputs, loader_config_files, loader_config_directories = (
+        _verify_loader_inputs()
     )
-    if loader_config_links:
-        raise RuntimeSealError("dynamic-loader configuration contains a link")
-    if set(loader_inputs[2:]) != set(loader_config_files):
-        raise RuntimeSealError("dynamic-loader configuration inventory differs")
     native_graph_payload = _canonical_json(
         {"schema_version": 1, "entries": native_graph}
     ) + b"\n"
@@ -929,20 +999,16 @@ _FAILURE_REASON_BY_CODE = MappingProxyType(
         _read_installation_receipt.__code__: _INSTALLATION_RECEIPT_FAILURE,
         _parse_source_manifest.__code__: _SOURCE_MANIFEST_FAILURE,
         _require_exact_source_trees.__code__: _SOURCE_TREE_FAILURE,
-        _trusted_directory.__code__: _FILE_IDENTITY_FAILURE,
-        _trusted_ancestors.__code__: _FILE_IDENTITY_FAILURE,
-        _trusted_file_metadata.__code__: _FILE_IDENTITY_FAILURE,
-        _hash_file.__code__: _FILE_IDENTITY_FAILURE,
-        _read_trusted_link.__code__: _RUNTIME_TREE_FAILURE,
-        _resolve_with_links.__code__: _RUNTIME_TREE_FAILURE,
-        _manifest_record.__code__: _RUNTIME_TREE_FAILURE,
-        _iter_exact_tree.__code__: _RUNTIME_TREE_FAILURE,
-        _run_tool.__code__: _OPERATING_SYSTEM_TOOL_FAILURE,
-        _is_elf.__code__: _NATIVE_CLOSURE_FAILURE,
-        _elf_details.__code__: _NATIVE_CLOSURE_FAILURE,
-        _ldconfig_map.__code__: _NATIVE_CLOSURE_FAILURE,
+        _verify_interpreter_identity.__code__: _INTERPRETER_IDENTITY_FAILURE,
+        _verify_source_identity.__code__: _SOURCE_IDENTITY_FAILURE,
+        _dependency_runtime_tree.__code__: _DEPENDENCY_TREE_FAILURE,
+        _stdlib_runtime_tree.__code__: _STDLIB_TREE_FAILURE,
+        _verify_runtime_link_targets.__code__: _RUNTIME_LINK_TARGET_FAILURE,
+        _verify_launcher_identity.__code__: _LAUNCHER_IDENTITY_FAILURE,
+        _verify_static_runtime_verifier.__code__: _OPERATING_SYSTEM_TOOL_FAILURE,
         _native_closure.__code__: _NATIVE_CLOSURE_FAILURE,
-        _loader_inputs.__code__: _LOADER_INPUT_FAILURE,
+        _verify_loader_inputs.__code__: _LOADER_INPUT_FAILURE,
+        _manifest_record.__code__: _FINALIZATION_FAILURE,
         _atomic_root_file.__code__: _FINALIZATION_FAILURE,
         _seal_receipt.__code__: _FINALIZATION_FAILURE,
     }

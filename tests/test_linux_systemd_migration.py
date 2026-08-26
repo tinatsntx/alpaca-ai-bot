@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 from types import FunctionType
-from typing import Any, cast
+from typing import Any, Callable, cast
 from unittest.mock import patch
 
 from ops.linux_systemd import linux_systemd, run_phase
@@ -661,17 +661,17 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         )
         setattr(spoofed_error, "reason_code", "RUNTIME_SEAL_SOURCE_TREE_FAILED")
 
-        def _absolute_receipt(
+        def _verify_interpreter_identity(
             error: Exception = spoofed_error, **kwargs: object
         ) -> None:
             del kwargs
             raise error
 
-        forged_globals_path = FunctionType(
-            _absolute_receipt.__code__,
+        forged_stage_frame = FunctionType(
+            _verify_interpreter_identity.__code__,
             {"__name__": runtime_seal.__name__},
-            "_absolute_receipt",
-            _absolute_receipt.__defaults__,
+            "_verify_interpreter_identity",
+            _verify_interpreter_identity.__defaults__,
         )
 
         def foreign_argument_failure(**kwargs: object) -> None:
@@ -696,7 +696,7 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             )
             for item in (f"--{name}", str(fixed_root / name))
         ]
-        for side_effect in (forged_globals_path, foreign_argument_failure):
+        for side_effect in (forged_stage_frame, foreign_argument_failure):
             with self.subTest(side_effect=side_effect.__name__):
                 stdout = io.StringIO()
                 stderr = io.StringIO()
@@ -732,8 +732,12 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
                 "RUNTIME_SEAL_INSTALLATION_RECEIPT_FAILED",
                 "RUNTIME_SEAL_SOURCE_MANIFEST_FAILED",
                 "RUNTIME_SEAL_SOURCE_TREE_FAILED",
-                "RUNTIME_SEAL_FILE_IDENTITY_FAILED",
-                "RUNTIME_SEAL_RUNTIME_TREE_FAILED",
+                "RUNTIME_SEAL_INTERPRETER_IDENTITY_FAILED",
+                "RUNTIME_SEAL_SOURCE_IDENTITY_FAILED",
+                "RUNTIME_SEAL_DEPENDENCY_TREE_IDENTITY_FAILED",
+                "RUNTIME_SEAL_STDLIB_TREE_IDENTITY_FAILED",
+                "RUNTIME_SEAL_RUNTIME_LINK_TARGET_IDENTITY_FAILED",
+                "RUNTIME_SEAL_LAUNCHER_IDENTITY_FAILED",
                 "RUNTIME_SEAL_OPERATING_SYSTEM_TOOL_FAILED",
                 "RUNTIME_SEAL_NATIVE_CLOSURE_FAILED",
                 "RUNTIME_SEAL_LOADER_INPUTS_FAILED",
@@ -821,6 +825,173 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertEqual(
             "RUNTIME_SEAL_FAILURE_UNCLASSIFIED",
             reason_code,
+        )
+
+    def test_runtime_sealer_identity_stages_are_distinct_and_secret_safe(self) -> None:
+        from ops.linux_systemd import runtime_seal
+
+        canary = "ALPACA_" + "SECRET_KEY=must-not-escape"
+        root = Path(Path.cwd().anchor) / "aab4-stage-test"
+        python = root / ".venv" / "bin" / "python"
+        os_interpreter = root / "python3.12"
+
+        def interpreter_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_trusted_file_metadata",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._verify_interpreter_identity(
+                    root, python, os_interpreter
+                )
+
+        def source_stage() -> None:
+            with (
+                patch.object(
+                    runtime_seal,
+                    "_require_exact_source_trees",
+                    return_value=(0, {}),
+                ),
+                patch.object(
+                    runtime_seal,
+                    "_hash_file",
+                    side_effect=runtime_seal.RuntimeSealError(canary),
+                ),
+            ):
+                runtime_seal._verify_source_identity(
+                    root, {root / "source.py": "0" * 64}
+                )
+
+        def dependency_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_iter_exact_tree",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._dependency_runtime_tree(root)
+
+        def stdlib_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_iter_exact_tree",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._stdlib_runtime_tree(root)
+
+        def link_target_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_resolve_with_links",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._verify_runtime_link_targets((root / "link",))
+
+        def launcher_stage() -> None:
+            launchers = tuple(root / name for name in ("wrapper", "seal", "verify", "source"))
+            modes = {path: frozenset({0o444}) for path in launchers}
+            with patch.object(
+                runtime_seal,
+                "_hash_file",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._verify_launcher_identity(
+                    launchers, modes, receipt={}
+                )
+
+        def operating_system_tool_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_run_tool",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._verify_static_runtime_verifier(
+                    root / "verify", readelf_path=root / "readelf"
+                )
+
+        def native_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_ldconfig_map",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._native_closure(
+                    (),
+                    readelf_path=root / "readelf",
+                    ldconfig_path=root / "ldconfig",
+                    sealed_search_roots=(root,),
+                )
+
+        def loader_stage() -> None:
+            with patch.object(
+                runtime_seal,
+                "_loader_inputs",
+                side_effect=runtime_seal.RuntimeSealError(canary),
+            ):
+                runtime_seal._verify_loader_inputs()
+
+        def final_stage() -> None:
+            runtime_seal._seal_receipt({"secret": canary})
+
+        stages: tuple[tuple[Callable[[], None], str], ...] = (
+            (interpreter_stage, "RUNTIME_SEAL_INTERPRETER_IDENTITY_FAILED"),
+            (source_stage, "RUNTIME_SEAL_SOURCE_IDENTITY_FAILED"),
+            (dependency_stage, "RUNTIME_SEAL_DEPENDENCY_TREE_IDENTITY_FAILED"),
+            (stdlib_stage, "RUNTIME_SEAL_STDLIB_TREE_IDENTITY_FAILED"),
+            (
+                link_target_stage,
+                "RUNTIME_SEAL_RUNTIME_LINK_TARGET_IDENTITY_FAILED",
+            ),
+            (launcher_stage, "RUNTIME_SEAL_LAUNCHER_IDENTITY_FAILED"),
+            (
+                operating_system_tool_stage,
+                "RUNTIME_SEAL_OPERATING_SYSTEM_TOOL_FAILED",
+            ),
+            (native_stage, "RUNTIME_SEAL_NATIVE_CLOSURE_FAILED"),
+            (loader_stage, "RUNTIME_SEAL_LOADER_INPUTS_FAILED"),
+            (final_stage, "RUNTIME_SEAL_FINALIZATION_FAILED"),
+        )
+        for stage, expected_reason in stages:
+            with self.subTest(stage=stage.__name__):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                try:
+                    stage()
+                except runtime_seal.RuntimeSealError as error:
+                    with (
+                        contextlib.redirect_stdout(stdout),
+                        contextlib.redirect_stderr(stderr),
+                    ):
+                        runtime_seal._emit_failure(
+                            runtime_seal._failure_reason_code(error)
+                        )
+                else:
+                    self.fail("identity stage accepted the injected failure")
+                self.assertEqual("", stdout.getvalue())
+                self.assertNotIn(canary, stderr.getvalue())
+                self.assertEqual(
+                    {
+                        "event": "RUNTIME_SEAL_FAILED",
+                        "reason_code": expected_reason,
+                    },
+                    json.loads(stderr.getvalue()),
+                )
+
+        generic_codes = {
+            runtime_seal._trusted_directory.__code__,
+            runtime_seal._trusted_ancestors.__code__,
+            runtime_seal._trusted_file_metadata.__code__,
+            runtime_seal._hash_file.__code__,
+            runtime_seal._read_trusted_link.__code__,
+            runtime_seal._resolve_with_links.__code__,
+            runtime_seal._iter_exact_tree.__code__,
+            runtime_seal._run_tool.__code__,
+            runtime_seal._is_elf.__code__,
+            runtime_seal._elf_details.__code__,
+            runtime_seal._ldconfig_map.__code__,
+            runtime_seal._loader_inputs.__code__,
+        }
+        self.assertTrue(
+            generic_codes.isdisjoint(runtime_seal._FAILURE_REASON_BY_CODE)
         )
 
     def test_runtime_sealer_parser_and_wrapper_emit_only_fixed_reason_codes(self) -> None:
