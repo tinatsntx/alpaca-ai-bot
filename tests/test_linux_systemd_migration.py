@@ -327,6 +327,36 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             json.loads(output.getvalue()),
         )
 
+    def test_runtime_manifest_mismatches_have_distinct_fixed_reason_codes(
+        self,
+    ) -> None:
+        expected = {
+            "final runtime manifest count differs": (
+                "LINUX_SYSTEMD_RUNTIME_MANIFEST_COUNT_RECHECK_FAILED"
+            ),
+            "final runtime manifest line differs": (
+                "LINUX_SYSTEMD_RUNTIME_MANIFEST_LINE_RECHECK_FAILED"
+            ),
+            "final runtime target metadata differs": (
+                "LINUX_SYSTEMD_RUNTIME_TARGET_METADATA_RECHECK_FAILED"
+            ),
+            "final runtime target hash differs": (
+                "LINUX_SYSTEMD_RUNTIME_TARGET_HASH_RECHECK_FAILED"
+            ),
+            "final runtime manifest ordering differs": (
+                "LINUX_SYSTEMD_RUNTIME_MANIFEST_ORDERING_RECHECK_FAILED"
+            ),
+        }
+        source = (
+            REPOSITORY_ROOT / "ops" / "linux_systemd" / "linux_systemd.py"
+        ).read_text(encoding="utf-8")
+        for message, reason_code in expected.items():
+            with self.subTest(message=message):
+                self.assertIn(f'"{message}":', source)
+                self.assertIn(f'"{reason_code}"', source)
+        self.assertEqual(len(expected), len(set(expected.values())))
+        self.assertNotIn("LINUX_SYSTEMD_RUNTIME_MANIFEST_RECHECK_FAILED", source)
+
     def test_verify_installed_reason_cannot_be_spoofed_by_patched_caller(
         self,
     ) -> None:

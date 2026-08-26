@@ -75,7 +75,21 @@ _VERIFY_INSTALLED_SOURCE_REBUILD = "LINUX_SYSTEMD_SOURCE_MANIFEST_REBUILD_FAILED
 _VERIFY_INSTALLED_SEALER_SOURCE = "LINUX_SYSTEMD_SEALER_SOURCE_REBUILD_FAILED"
 _VERIFY_INSTALLED_VERIFIER_SOURCE = "LINUX_SYSTEMD_VERIFIER_SOURCE_REBUILD_FAILED"
 _VERIFY_INSTALLED_STATIC_VERIFIER = "LINUX_SYSTEMD_STATIC_VERIFIER_RECHECK_FAILED"
-_VERIFY_INSTALLED_RUNTIME_MANIFEST = "LINUX_SYSTEMD_RUNTIME_MANIFEST_RECHECK_FAILED"
+_VERIFY_INSTALLED_RUNTIME_MANIFEST_COUNT = (
+    "LINUX_SYSTEMD_RUNTIME_MANIFEST_COUNT_RECHECK_FAILED"
+)
+_VERIFY_INSTALLED_RUNTIME_MANIFEST_LINE = (
+    "LINUX_SYSTEMD_RUNTIME_MANIFEST_LINE_RECHECK_FAILED"
+)
+_VERIFY_INSTALLED_RUNTIME_TARGET_METADATA = (
+    "LINUX_SYSTEMD_RUNTIME_TARGET_METADATA_RECHECK_FAILED"
+)
+_VERIFY_INSTALLED_RUNTIME_TARGET_HASH = (
+    "LINUX_SYSTEMD_RUNTIME_TARGET_HASH_RECHECK_FAILED"
+)
+_VERIFY_INSTALLED_RUNTIME_MANIFEST_ORDERING = (
+    "LINUX_SYSTEMD_RUNTIME_MANIFEST_ORDERING_RECHECK_FAILED"
+)
 _VERIFY_INSTALLED_ROOT_IDENTITY = "LINUX_SYSTEMD_RUNTIME_ROOT_IDENTITY_FAILED"
 _VERIFY_INSTALLED_TREE_COUNTS = "LINUX_SYSTEMD_RUNTIME_TREE_COUNTS_FAILED"
 _VERIFY_INSTALLED_INTERPRETER = "LINUX_SYSTEMD_RUNTIME_INTERPRETER_RECHECK_FAILED"
@@ -1222,17 +1236,22 @@ def _verify_installed_failure_reason_code(error: LinuxSystemdError) -> str:
         "source manifest count differs": _VERIFY_INSTALLED_SUMMARY_COUNTS,
         "native graph/file count differs": _VERIFY_INSTALLED_SUMMARY_COUNTS,
         "dynamic-loader input count differs": _VERIFY_INSTALLED_SUMMARY_COUNTS,
+        "final runtime manifest count differs": (
+            _VERIFY_INSTALLED_RUNTIME_MANIFEST_COUNT
+        ),
+        "final runtime manifest line differs": (
+            _VERIFY_INSTALLED_RUNTIME_MANIFEST_LINE
+        ),
+        "final runtime target metadata differs": (
+            _VERIFY_INSTALLED_RUNTIME_TARGET_METADATA
+        ),
+        "final runtime target hash differs": _VERIFY_INSTALLED_RUNTIME_TARGET_HASH,
+        "final runtime manifest ordering differs": (
+            _VERIFY_INSTALLED_RUNTIME_MANIFEST_ORDERING
+        ),
     }
     if message in exact_reasons:
         return exact_reasons[message]
-    if message in {
-        "final runtime manifest count differs",
-        "final runtime manifest line differs",
-        "final runtime target metadata differs",
-        "final runtime target hash differs",
-        "final runtime manifest ordering differs",
-    }:
-        return _VERIFY_INSTALLED_RUNTIME_MANIFEST
     if (
         message.startswith("sealed ")
         and message.endswith(" tree count differs")
