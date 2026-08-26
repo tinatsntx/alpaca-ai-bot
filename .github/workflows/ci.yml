@@ -90,6 +90,15 @@ jobs:
           sudo ln -s /usr/bin/python3.12 /opt/aab4/.venv/bin/python
           sudo chown -R root:root /opt/aab4
           sudo chmod -R go-w /opt/aab4
+          sudo test -d /opt/aab4/.venv
+          sudo test ! -L /opt/aab4/.venv
+          sudo test -f /opt/aab4/.venv/pyvenv.cfg
+          sudo test ! -L /opt/aab4/.venv/pyvenv.cfg
+          test "$(sudo stat -c '%h' /opt/aab4/.venv/pyvenv.cfg)" = '1'
+          sudo chmod 0755 /opt/aab4/.venv
+          sudo chmod 0644 /opt/aab4/.venv/pyvenv.cfg
+          test "$(sudo stat -c '%u:%g:%a:%F' /opt/aab4/.venv)" = '0:0:755:directory'
+          test "$(sudo stat -c '%u:%g:%a:%h:%F' /opt/aab4/.venv/pyvenv.cfg)" = '0:0:644:1:regular file'
           sudo install -d -o aab4 -g aab4 -m 0700 /var/lib/aab4
           sudo install -d -o root -g root -m 0755 /etc/aab4
           sudo install -o root -g aab4 -m 0640 /dev/null /etc/aab4/paper.env
