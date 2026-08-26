@@ -20,7 +20,8 @@ single-writer state.
 | Runtime | Docker / Python 3.12 | Isolates the bot from the Windows task and socket runtime. |
 | Source root | `/opt/aab4` | Root-owned, non-writable application source. |
 | Image identity | `/etc/aab4-render-image` | Root-owned `0444` marker keeps Render gates active even if a child removes mutable environment metadata, without contaminating the shared `/opt/aab4` systemd checkout profile. |
-| State root | `/var/lib/aab4` | Render persistent disk mount, owned by the unprivileged service user. |
+| Disk root | `/var/lib/aab4` | Render-managed persistent disk mount, fixed at `root:1000` mode `2775`. |
+| State root | `/var/lib/aab4/private` | Worker-owned private child, fixed at `aab4:aab4` mode `0700`. |
 | Disk | `alpaca-paper-state`, 1 GB | Durable autonomy receipts, leases, and reconciliation state. |
 | Credentials | Render secret file `paper.env` at `/etc/secrets/paper.env` | Private paper credentials stay outside Git, the image, and the disk. |
 | Repository credential path | `/opt/aab4/.env` | Root-created symlink to the secret file; preserves the fixed application interface. |
@@ -99,7 +100,7 @@ module have been committed to `main`.
 The secret is injected by Render at `/etc/secrets/paper.env` at runtime. The
 image's `/opt/aab4/.env` symlink must resolve to exactly that path. Do not
 commit `.env`, create an image layer containing credentials, or copy the
-secret to `/var/lib/aab4`.
+secret to `/var/lib/aab4` or its private state child.
 
 ## Bootstrap and cutover boundary
 
@@ -136,7 +137,8 @@ printing the secret or broker payloads. Confirm all of the following:
 - It runs one instance from the expected Git commit, with the 1 GB disk mounted
   at `/var/lib/aab4` and manual deployment still selected.
 - The worker runs as `aab4`, source under `/opt/aab4` is not writable by that
-  user, and state is confined to `/var/lib/aab4`.
+  user, and application state is confined to `/var/lib/aab4/private` beneath
+  the Render-managed disk root.
 - `/opt/aab4/.env` is the exact secret-file symlink, no private file appears
   in the image build context, and logs contain no secrets.
 - The application reports paper-only, preserves fixed paper routing, and

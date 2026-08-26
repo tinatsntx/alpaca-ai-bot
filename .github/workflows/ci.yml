@@ -35,15 +35,15 @@ jobs:
       - name: Prove container, disk, secret-file, and sealed-source boundary
         shell: bash
         run: |
-          state="$RUNNER_TEMP/aab4-render-state"
+          disk="$RUNNER_TEMP/aab4-render-disk"
           credentials_file="$RUNNER_TEMP/aab4-render-paper.env"
-          sudo install -d -o 10001 -g 10001 -m 0700 "$state"
+          sudo install -d -o 0 -g 1000 -m 2775 "$disk"
           printf 'ALPACA_API_KEY=paper-test-key\nALPACA_SECRET_KEY=paper-test-secret\nAAB4_CREDENTIALS_ROTATED=true\n' > "$credentials_file"
           sudo chown root:1000 "$credentials_file"
           sudo chmod 0440 "$credentials_file"
           docker run --rm --network none --cap-drop ALL \
             --security-opt no-new-privileges:true --group-add 1000 \
-            --mount "type=bind,src=$state,dst=/var/lib/aab4" \
+            --mount "type=bind,src=$disk,dst=/var/lib/aab4" \
             --mount "type=bind,src=$credentials_file,dst=/etc/secrets/paper.env,readonly" \
             --env RENDER=true --env RENDER_SERVICE_TYPE=worker \
             --env RENDER_SERVICE_NAME=alpaca-paper-worker \
@@ -56,6 +56,9 @@ jobs:
             --env IS_PULL_REQUEST=false \
             aab4-render-ci:verified \
             python -I -B /opt/aab4/ops/render_worker/isolated_launcher.py --probe
+          test "$(stat --format='%u:%g:%a' "$disk")" = "0:1000:2775"
+          test -d "$disk/private" && test ! -L "$disk/private"
+          test "$(stat --format='%u:%g:%a' "$disk/private")" = "10001:10001:700"
 
   linux-systemd-contract:
     # This is intentionally mandatory: the local Windows checkout may not have

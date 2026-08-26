@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 _REPOSITORY = Path("/opt/aab4")
-_STATE = Path("/var/lib/aab4")
+_STATE = Path("/var/lib/aab4/private")
 _PHASES = frozenset(
     {"bootstrap", "premarket", "session", "session-end", "nightly", "weekly", "watchdog"}
 )
@@ -51,6 +51,9 @@ def main() -> int:
     args = parser.parse_args()
     _preimport_boundary()
     if args.phase is None:
+        from alpaca_bot.render_host_contract import prepare_render_state_root
+
+        prepare_render_state_root(_STATE)
         if (
             args.scheduled_for_utc is not None
             or args.probe

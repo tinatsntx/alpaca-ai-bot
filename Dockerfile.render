@@ -15,7 +15,7 @@ RUN set -eux; \
     groupadd --gid 10001 aab4; \
     useradd --uid 10001 --gid aab4 --groups 1000 --create-home --home-dir /home/aab4 --shell /bin/sh aab4; \
     install --directory --owner=aab4 --group=aab4 --mode=0700 /home/aab4/.ssh; \
-    install --directory --owner=aab4 --group=aab4 --mode=0700 /var/lib/aab4
+    install --directory --owner=root --group=root --mode=0755 /var/lib/aab4
 
 WORKDIR /opt/aab4
 
@@ -26,7 +26,9 @@ RUN python -m pip install --no-compile --only-binary=:all: --require-hashes \
 
 # Copy only the Docker context after dependencies so an application source edit
 # does not invalidate the dependency layer.  The source must remain immutable
-# to the worker account; durable state belongs only under /var/lib/aab4.
+# to the worker account. The inert root-owned 0755 mountpoint deliberately
+# differs from Render's live root:1000 mode 2775 disk; durable state belongs
+# only under /var/lib/aab4/private after that mounted-disk proof succeeds.
 COPY --chown=root:root . /opt/aab4
 RUN set -eux; \
     python /opt/aab4/tools/build_render_dependency_manifest.py \

@@ -21,11 +21,13 @@ from .linux_host_contract import LinuxSourceClosureError, linux_source_paths
 
 
 RENDER_REPOSITORY_ROOT = Path("/opt/aab4")
-RENDER_STATE_ROOT = Path("/var/lib/aab4")
+RENDER_DISK_ROOT = Path("/var/lib/aab4")
+RENDER_STATE_ROOT = RENDER_DISK_ROOT / "private"
 RENDER_SECRET_PATH = Path("/etc/secrets/paper.env")
 RENDER_IMAGE_MARKER = Path("/etc/aab4-render-image")
 RENDER_SERVICE_NAME = "alpaca-paper-worker"
 RENDER_REPOSITORY_SLUG = "tinatsntx/alpaca-ai-bot"
+RENDER_DISK_GROUP_ID = 1000
 RENDER_SECRET_GROUP_ID = 1000
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 _CUTOVER_EPOCH_RE = re.compile(r"[0-9a-f]{32}")
@@ -198,27 +200,124 @@ def _decode_mount_path(value: str) -> str:
     )
 
 
-def validate_render_state_mount(mountinfo_text: str, state_root: PurePath) -> None:
-    """Require one exact read-write mount for the persistent state directory."""
+def validate_render_state_mount(mountinfo_text: str, disk_root: PurePath) -> None:
+    """Require one exact read-write mount for the persistent disk root."""
 
     matches: list[list[str]] = []
     for raw in mountinfo_text.splitlines():
         fields = raw.split()
-        if len(fields) >= 10 and _decode_mount_path(fields[4]) == str(state_root):
+        if len(fields) >= 10 and _decode_mount_path(fields[4]) == str(disk_root):
             matches.append(fields)
     if len(matches) != 1 or "rw" not in matches[0][5].split(","):
         raise RenderHostContractError("Render persistent state mount differs")
 
 
+def _require_render_disk_metadata(metadata: os.stat_result) -> None:
+    """Require Render's exact platform-owned disk metadata."""
+
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or stat.S_ISLNK(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_gid != RENDER_DISK_GROUP_ID
+        or stat.S_IMODE(metadata.st_mode) != 0o2775
+    ):
+        raise RenderHostContractError("Render persistent disk ownership or mode differs")
+
+
+def _require_render_disk_root(disk_root: Path = RENDER_DISK_ROOT) -> os.stat_result:
+    """Prove Render's fixed platform-owned, group-writable disk mount root."""
+
+    if disk_root != RENDER_DISK_ROOT:
+        raise RenderHostContractError("Render disk root differs")
+    try:
+        metadata = disk_root.lstat()
+    except OSError as exc:
+        raise RenderHostContractError("Render persistent disk root is unavailable") from exc
+    _require_render_disk_metadata(metadata)
+    return metadata
+
+
 def prepare_render_state_root(state_root: Path = RENDER_STATE_ROOT) -> None:
-    """Create/chmod only the fixed mounted state root before full verification."""
+    """Create the private worker-owned state child inside Render's disk mount."""
 
     if state_root != RENDER_STATE_ROOT:
         raise RenderHostContractError("Render state root differs")
-    state_root.mkdir(mode=0o700, parents=False, exist_ok=True)
-    if state_root.is_symlink() or not state_root.is_dir():
-        raise RenderHostContractError("Render state root is unsafe")
-    state_root.chmod(0o700)
+    disk_metadata = _require_render_disk_root(state_root.parent)
+    effective_uid = int(getattr(os, "geteuid")())
+    effective_gid = int(getattr(os, "getegid")())
+    open_flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_DIRECTORY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
+    )
+    try:
+        disk_fd = os.open(state_root.parent, open_flags)
+    except OSError as exc:
+        raise RenderHostContractError("Render persistent disk root is unavailable") from exc
+    created = False
+    try:
+        try:
+            opened_disk_metadata = os.fstat(disk_fd)
+            _require_render_disk_metadata(opened_disk_metadata)
+        except OSError as exc:
+            raise RenderHostContractError(
+                "Render persistent disk root is unavailable"
+            ) from exc
+        if (
+            opened_disk_metadata.st_dev != disk_metadata.st_dev
+            or opened_disk_metadata.st_ino != disk_metadata.st_ino
+        ):
+            raise RenderHostContractError("Render persistent disk identity changed")
+        try:
+            os.mkdir(state_root.name, mode=0o700, dir_fd=disk_fd)
+            created = True
+        except FileExistsError:
+            pass
+        try:
+            state_fd = os.open(state_root.name, open_flags, dir_fd=disk_fd)
+        except OSError as exc:
+            raise RenderHostContractError("Render private state root is unavailable") from exc
+        try:
+            metadata = os.fstat(state_fd)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)
+                or metadata.st_uid != effective_uid
+                or (
+                    metadata.st_gid != effective_gid
+                    and not (created and metadata.st_gid == RENDER_DISK_GROUP_ID)
+                )
+                or (not created and stat.S_IMODE(metadata.st_mode) != 0o700)
+            ):
+                raise RenderHostContractError("Render state root is unsafe")
+            try:
+                if created and metadata.st_gid != effective_gid:
+                    getattr(os, "fchown")(state_fd, effective_uid, effective_gid)
+                if created:
+                    getattr(os, "fchmod")(state_fd, 0o700)
+                metadata = os.fstat(state_fd)
+            except OSError as exc:
+                raise RenderHostContractError(
+                    "Render private state ownership could not be fixed"
+                ) from exc
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)
+                or metadata.st_uid != effective_uid
+                or metadata.st_gid != effective_gid
+                or stat.S_IMODE(metadata.st_mode) != 0o700
+            ):
+                raise RenderHostContractError(
+                    "Render private state ownership or mode differs"
+                )
+        finally:
+            os.close(state_fd)
+    except OSError as exc:
+        raise RenderHostContractError("Render private state root is unavailable") from exc
+    finally:
+        os.close(disk_fd)
 
 
 def _require_root_owned_readonly(path: Path, *, directory: bool) -> None:
@@ -416,6 +515,7 @@ def require_render_runtime_contract(
     if repository_root != RENDER_REPOSITORY_ROOT or state_root != RENDER_STATE_ROOT:
         raise RenderHostContractError("Render fixed path identity differs")
     try:
+        disk_metadata = _require_render_disk_root(state_root.parent)
         state_metadata = state_root.lstat()
         status_text = (proc_root / "self" / "status").read_text(encoding="utf-8")
         mountinfo_text = (proc_root / "self" / "mountinfo").read_text(encoding="utf-8")
@@ -437,7 +537,9 @@ def require_render_runtime_contract(
         or stat.S_IMODE(state_metadata.st_mode) != 0o700
     ):
         raise RenderHostContractError("Render state ownership or mode differs")
-    validate_render_state_mount(mountinfo_text, state_root)
+    if disk_metadata.st_nlink < 2:
+        raise RenderHostContractError("Render persistent disk root topology differs")
+    validate_render_state_mount(mountinfo_text, state_root.parent)
     _require_render_image_marker()
     _require_source_image(repository_root)
     _require_dependency_image()
@@ -507,6 +609,8 @@ def require_render_paper_secret_contents(path: Path = RENDER_SECRET_PATH) -> Non
 __all__ = [
     "RENDER_REPOSITORY_ROOT",
     "RENDER_IMAGE_MARKER",
+    "RENDER_DISK_GROUP_ID",
+    "RENDER_DISK_ROOT",
     "RENDER_SECRET_PATH",
     "RENDER_SERVICE_NAME",
     "RENDER_STATE_ROOT",

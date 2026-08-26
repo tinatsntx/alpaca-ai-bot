@@ -7,27 +7,33 @@ import io
 import json
 import os
 import signal
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import alpaca_bot.autonomy_service as autonomy_service_module
 import alpaca_bot.broker as broker_module
 import alpaca_bot.cli as cli_module
 import alpaca_bot.render_host_contract as render_host_contract_module
 import alpaca_bot.render_worker as render_worker_module
+import ops.render_worker.isolated_launcher as render_launcher_module
 from alpaca_bot.autonomy import AutonomyState
 from alpaca_bot.autonomy_runtime import ProductionPhaseRunner
 from alpaca_bot.autonomy_service import AutonomyService, AutonomyServiceError
 from alpaca_bot.config import ConfigurationError
 from alpaca_bot.render_host_contract import (
+    RENDER_DISK_GROUP_ID,
+    RENDER_DISK_ROOT,
     RENDER_SECRET_GROUP_ID,
     RENDER_SERVICE_NAME,
+    RENDER_STATE_ROOT,
     RenderHostContractError,
     _require_dependency_image,
+    prepare_render_state_root,
     validate_render_environment,
     validate_render_process_status,
     validate_render_state_mount,
@@ -139,8 +145,8 @@ class RenderHostEnvironmentTests(unittest.TestCase):
 
     def test_state_mount_requires_one_exact_read_write_mount(self) -> None:
         mount = "36 25 0:32 / /var/lib/aab4 rw,nosuid,nodev - ext4 /dev/vdb rw"
-        state_root = PurePosixPath("/var/lib/aab4")
-        validate_render_state_mount(mount, state_root)
+        disk_root = PurePosixPath(RENDER_DISK_ROOT.as_posix())
+        validate_render_state_mount(mount, disk_root)
         for invalid in (
             mount.replace(" rw,nosuid", " ro,nosuid"),
             mount.replace("/var/lib/aab4", "/var/lib/not-aab4"),
@@ -148,7 +154,168 @@ class RenderHostEnvironmentTests(unittest.TestCase):
         ):
             with self.subTest(mountinfo=invalid):
                 with self.assertRaises(RenderHostContractError):
-                    validate_render_state_mount(invalid, state_root)
+                    validate_render_state_mount(invalid, disk_root)
+
+    def test_new_private_state_child_is_normalized_after_setgid_inheritance(self) -> None:
+        state_root = Mock()
+        state_root.name = "private"
+        state_root.parent = Mock()
+        disk = Mock(
+            st_mode=stat.S_IFDIR | 0o2775,
+            st_uid=0,
+            st_gid=RENDER_DISK_GROUP_ID,
+            st_dev=7,
+            st_ino=11,
+        )
+        inherited = Mock(
+            st_mode=stat.S_IFDIR | 0o2700,
+            st_uid=10001,
+            st_gid=RENDER_DISK_GROUP_ID,
+        )
+        secured = Mock(
+            st_mode=stat.S_IFDIR | 0o700,
+            st_uid=10001,
+            st_gid=10001,
+        )
+        with (
+            patch.object(render_host_contract_module, "RENDER_STATE_ROOT", state_root),
+            patch.object(render_host_contract_module, "_require_render_disk_root", return_value=disk),
+            patch.object(render_host_contract_module.os, "geteuid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "getegid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "open", side_effect=(31, 32)),
+            patch.object(render_host_contract_module.os, "fstat", side_effect=(disk, inherited, secured)),
+            patch.object(render_host_contract_module.os, "mkdir") as mkdir,
+            patch.object(render_host_contract_module.os, "fchown", create=True) as fchown,
+            patch.object(render_host_contract_module.os, "fchmod", create=True) as fchmod,
+            patch.object(render_host_contract_module.os, "close") as close,
+        ):
+            prepare_render_state_root(state_root)
+        mkdir.assert_called_once_with("private", mode=0o700, dir_fd=31)
+        fchown.assert_called_once_with(32, 10001, 10001)
+        fchmod.assert_called_once_with(32, 0o700)
+        self.assertEqual([call(32), call(31)], close.call_args_list)
+
+    def test_existing_unsafe_private_state_child_fails_without_repair(self) -> None:
+        state_root = Mock()
+        state_root.name = "private"
+        state_root.parent = Mock()
+        disk = Mock(
+            st_mode=stat.S_IFDIR | 0o2775,
+            st_uid=0,
+            st_gid=RENDER_DISK_GROUP_ID,
+            st_dev=7,
+            st_ino=11,
+        )
+        unsafe = Mock(
+            st_mode=stat.S_IFDIR | 0o750,
+            st_uid=10001,
+            st_gid=10001,
+        )
+        with (
+            patch.object(render_host_contract_module, "RENDER_STATE_ROOT", state_root),
+            patch.object(render_host_contract_module, "_require_render_disk_root", return_value=disk),
+            patch.object(render_host_contract_module.os, "geteuid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "getegid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "open", side_effect=(31, 32)),
+            patch.object(render_host_contract_module.os, "fstat", side_effect=(disk, unsafe)),
+            patch.object(render_host_contract_module.os, "mkdir", side_effect=FileExistsError),
+            patch.object(render_host_contract_module.os, "fchown", create=True) as fchown,
+            patch.object(render_host_contract_module.os, "fchmod", create=True) as fchmod,
+            patch.object(render_host_contract_module.os, "close"),
+        ):
+            with self.assertRaisesRegex(RenderHostContractError, "state root is unsafe"):
+                prepare_render_state_root(state_root)
+        fchown.assert_not_called()
+        fchmod.assert_not_called()
+
+    def test_existing_exact_private_state_child_is_left_unchanged(self) -> None:
+        state_root = Mock()
+        state_root.name = "private"
+        state_root.parent = Mock()
+        disk = Mock(
+            st_mode=stat.S_IFDIR | 0o2775,
+            st_uid=0,
+            st_gid=RENDER_DISK_GROUP_ID,
+            st_dev=7,
+            st_ino=11,
+        )
+        exact = Mock(
+            st_mode=stat.S_IFDIR | 0o700,
+            st_uid=10001,
+            st_gid=10001,
+        )
+        with (
+            patch.object(render_host_contract_module, "RENDER_STATE_ROOT", state_root),
+            patch.object(render_host_contract_module, "_require_render_disk_root", return_value=disk),
+            patch.object(render_host_contract_module.os, "geteuid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "getegid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "open", side_effect=(31, 32)),
+            patch.object(render_host_contract_module.os, "fstat", side_effect=(disk, exact, exact)),
+            patch.object(render_host_contract_module.os, "mkdir", side_effect=FileExistsError),
+            patch.object(render_host_contract_module.os, "fchown", create=True) as fchown,
+            patch.object(render_host_contract_module.os, "fchmod", create=True) as fchmod,
+            patch.object(render_host_contract_module.os, "close"),
+        ):
+            prepare_render_state_root(state_root)
+        fchown.assert_not_called()
+        fchmod.assert_not_called()
+
+    def test_private_state_final_fd_proof_rejects_type_swap(self) -> None:
+        state_root = Mock()
+        state_root.name = "private"
+        state_root.parent = Mock()
+        disk = Mock(
+            st_mode=stat.S_IFDIR | 0o2775,
+            st_uid=0,
+            st_gid=RENDER_DISK_GROUP_ID,
+            st_dev=7,
+            st_ino=11,
+        )
+        inherited = Mock(
+            st_mode=stat.S_IFDIR | 0o2700,
+            st_uid=10001,
+            st_gid=RENDER_DISK_GROUP_ID,
+        )
+        swapped = Mock(st_mode=stat.S_IFLNK | 0o700, st_uid=10001, st_gid=10001)
+        with (
+            patch.object(render_host_contract_module, "RENDER_STATE_ROOT", state_root),
+            patch.object(render_host_contract_module, "_require_render_disk_root", return_value=disk),
+            patch.object(render_host_contract_module.os, "geteuid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "getegid", return_value=10001, create=True),
+            patch.object(render_host_contract_module.os, "open", side_effect=(31, 32)),
+            patch.object(render_host_contract_module.os, "fstat", side_effect=(disk, inherited, swapped)),
+            patch.object(render_host_contract_module.os, "mkdir"),
+            patch.object(render_host_contract_module.os, "fchown", create=True),
+            patch.object(render_host_contract_module.os, "fchmod", create=True),
+            patch.object(render_host_contract_module.os, "close"),
+        ):
+            with self.assertRaisesRegex(RenderHostContractError, "ownership or mode differs"):
+                prepare_render_state_root(state_root)
+
+    def test_disk_root_requires_exact_platform_metadata(self) -> None:
+        disk_root = Mock()
+        exact = Mock(
+            st_mode=stat.S_IFDIR | 0o2775,
+            st_uid=0,
+            st_gid=RENDER_DISK_GROUP_ID,
+            st_nlink=3,
+        )
+        with patch.object(render_host_contract_module, "RENDER_DISK_ROOT", disk_root):
+            disk_root.lstat.return_value = exact
+            self.assertIs(
+                exact,
+                render_host_contract_module._require_render_disk_root(disk_root),
+            )
+            for changed in (
+                Mock(st_mode=stat.S_IFLNK | 0o777, st_uid=0, st_gid=RENDER_DISK_GROUP_ID),
+                Mock(st_mode=stat.S_IFDIR | 0o2775, st_uid=10001, st_gid=RENDER_DISK_GROUP_ID),
+                Mock(st_mode=stat.S_IFDIR | 0o2775, st_uid=0, st_gid=10001),
+                Mock(st_mode=stat.S_IFDIR | 0o775, st_uid=0, st_gid=RENDER_DISK_GROUP_ID),
+            ):
+                with self.subTest(metadata=changed):
+                    disk_root.lstat.return_value = changed
+                    with self.assertRaises(RenderHostContractError):
+                        render_host_contract_module._require_render_disk_root(disk_root)
 
     def test_root_owned_image_marker_detects_render_when_environment_is_removed(
         self,
@@ -287,6 +454,76 @@ class RenderPackageTests(unittest.TestCase):
         self.assertIn("bootstrap requires an explicit owner command", launcher)
         self.assertIn("nested_render_child_active", launcher)
         self.assertIn("write_render_shutdown_receipt", launcher)
+        self.assertEqual("/var/lib/aab4/private", RENDER_STATE_ROOT.as_posix())
+        self.assertIn('_STATE = Path("/var/lib/aab4/private")', launcher)
+        self.assertIn("prepare_render_state_root(_STATE)", launcher)
+
+    def test_launcher_preparation_failure_precedes_probe_contract_and_secret(self) -> None:
+        with (
+            patch.object(render_launcher_module, "_preimport_boundary"),
+            patch.object(
+                render_host_contract_module,
+                "prepare_render_state_root",
+                side_effect=RenderHostContractError("simulated unsafe disk"),
+            ) as prepare,
+            patch.object(render_host_contract_module, "require_render_runtime_contract") as contract,
+            patch.object(render_host_contract_module, "require_render_paper_secret_contents") as secret,
+            patch.object(
+                render_launcher_module.sys,
+                "argv",
+                ["isolated_launcher.py", "--probe"],
+            ),
+        ):
+            with self.assertRaisesRegex(RenderHostContractError, "unsafe disk"):
+                render_launcher_module.main()
+        prepare.assert_called_once_with(render_launcher_module._STATE)
+        contract.assert_not_called()
+        secret.assert_not_called()
+
+    def test_launcher_phase_child_verifies_without_preparing_state(self) -> None:
+        with (
+            patch.object(render_launcher_module, "_preimport_boundary"),
+            patch.object(render_host_contract_module, "prepare_render_state_root") as prepare,
+            patch.object(render_host_contract_module, "require_render_runtime_contract") as contract,
+            patch.object(render_host_contract_module, "require_render_paper_secret_contents") as secret,
+            patch.object(render_worker_module, "require_bootstrap_approval") as approval,
+            patch.object(autonomy_service_module, "main", return_value=0) as autonomy_main,
+            patch("alpaca_bot.render_shutdown.render_shutdown_requested", return_value=False),
+            patch.object(render_launcher_module.signal, "signal"),
+            patch.object(
+                render_launcher_module.sys,
+                "argv",
+                [
+                    "isolated_launcher.py",
+                    "--phase",
+                    "watchdog",
+                    "--scheduled-for-utc",
+                    "2026-08-26T14:00:00+00:00",
+                ],
+            ),
+        ):
+            self.assertEqual(0, render_launcher_module.main())
+        prepare.assert_not_called()
+        contract.assert_called_once_with(render_launcher_module._STATE)
+        secret.assert_called_once_with()
+        approval.assert_called_once_with()
+        autonomy_main.assert_called_once()
+
+    def test_state_preparation_failure_precedes_contract_or_secret_access(self) -> None:
+        with (
+            patch.object(
+                render_worker_module,
+                "prepare_render_state_root",
+                side_effect=RenderHostContractError("simulated disk mismatch"),
+            ) as prepare,
+            patch.object(render_worker_module, "require_render_runtime_contract") as contract,
+            patch.object(render_worker_module, "require_render_paper_secret_contents") as secret,
+        ):
+            with self.assertRaisesRegex(RenderHostContractError, "disk mismatch"):
+                render_worker_module.run_worker()
+        prepare.assert_called_once_with()
+        contract.assert_not_called()
+        secret.assert_not_called()
 
     def test_read_only_enrollment_is_explicit_and_precedes_bootstrap(self) -> None:
         binding = Mock(account_hash="a" * 64, safe_suffix="1234")
@@ -507,6 +744,13 @@ class RenderPackageTests(unittest.TestCase):
         self.assertIn("useradd --uid 10001", dockerfile)
         self.assertIn("USER aab4", dockerfile)
         self.assertIn("COPY --chown=root:root . /opt/aab4", dockerfile)
+        self.assertIn(
+            "install --directory --owner=root --group=root --mode=0755 /var/lib/aab4",
+            dockerfile,
+        )
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('sudo install -d -o 0 -g 1000 -m 2775 "$disk"', workflow)
+        self.assertIn('"$disk/private")" = "10001:10001:700"', workflow)
         self.assertIn("chmod 0444 /etc/aab4-render-image", dockerfile)
         self.assertIn("--require-hashes", dockerfile)
         self.assertIn(
@@ -570,7 +814,7 @@ class RenderAutonomySelectionTests(unittest.TestCase):
             result = autonomy_service_module.main(
                 [
                     "--state-root",
-                    "/var/lib/aab4",
+                    "/var/lib/aab4/private",
                     "acknowledge-bootstrap",
                     "--acknowledgement",
                     "ignored",
@@ -585,7 +829,7 @@ class RenderAutonomySelectionTests(unittest.TestCase):
             result = cli_module.main(
                 [
                     "--state-root",
-                    "/var/lib/aab4",
+                    "/var/lib/aab4/private",
                     "enroll-paper-account",
                     "--read-only",
                 ]
