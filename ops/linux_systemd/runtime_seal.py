@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 from collections import deque
 from dataclasses import dataclass
@@ -36,6 +37,59 @@ _MAX_TOOL_OUTPUT_BYTES = 4 * 1024 * 1024
 _TOOL_TIMEOUT_SECONDS = 15
 _RECEIPT_TYPE = "AAB4_LINUX_SYSTEMD_INSTALLATION_V1"
 _SEAL_SCHEMA = "AAB4_RUNTIME_SEAL_V1"
+_FAILURE_EVENT = "RUNTIME_SEAL_FAILED"
+_ARGUMENT_FAILURE = "RUNTIME_SEAL_ARGUMENTS_INVALID"
+_EXECUTION_IDENTITY_FAILURE = "RUNTIME_SEAL_EXECUTION_IDENTITY_FAILED"
+_INSTALLATION_RECEIPT_FAILURE = "RUNTIME_SEAL_INSTALLATION_RECEIPT_FAILED"
+_SOURCE_MANIFEST_FAILURE = "RUNTIME_SEAL_SOURCE_MANIFEST_FAILED"
+_SOURCE_TREE_FAILURE = "RUNTIME_SEAL_SOURCE_TREE_FAILED"
+_FILE_IDENTITY_FAILURE = "RUNTIME_SEAL_FILE_IDENTITY_FAILED"
+_RUNTIME_TREE_FAILURE = "RUNTIME_SEAL_RUNTIME_TREE_FAILED"
+_OPERATING_SYSTEM_TOOL_FAILURE = "RUNTIME_SEAL_OPERATING_SYSTEM_TOOL_FAILED"
+_NATIVE_CLOSURE_FAILURE = "RUNTIME_SEAL_NATIVE_CLOSURE_FAILED"
+_LOADER_INPUT_FAILURE = "RUNTIME_SEAL_LOADER_INPUTS_FAILED"
+_FINALIZATION_FAILURE = "RUNTIME_SEAL_FINALIZATION_FAILED"
+_UNCLASSIFIED_FAILURE = "RUNTIME_SEAL_FAILURE_UNCLASSIFIED"
+_ALLOWED_FAILURE_REASON_CODES = frozenset(
+    {
+        _ARGUMENT_FAILURE,
+        _EXECUTION_IDENTITY_FAILURE,
+        _INSTALLATION_RECEIPT_FAILURE,
+        _SOURCE_MANIFEST_FAILURE,
+        _SOURCE_TREE_FAILURE,
+        _FILE_IDENTITY_FAILURE,
+        _RUNTIME_TREE_FAILURE,
+        _OPERATING_SYSTEM_TOOL_FAILURE,
+        _NATIVE_CLOSURE_FAILURE,
+        _LOADER_INPUT_FAILURE,
+        _FINALIZATION_FAILURE,
+        _UNCLASSIFIED_FAILURE,
+    }
+)
+_FAILURE_REASON_BY_FUNCTION = {
+    "_require_root": _EXECUTION_IDENTITY_FAILURE,
+    "_absolute": _ARGUMENT_FAILURE,
+    "_read_installation_receipt": _INSTALLATION_RECEIPT_FAILURE,
+    "_parse_source_manifest": _SOURCE_MANIFEST_FAILURE,
+    "_require_exact_source_trees": _SOURCE_TREE_FAILURE,
+    "_trusted_directory": _FILE_IDENTITY_FAILURE,
+    "_trusted_ancestors": _FILE_IDENTITY_FAILURE,
+    "_trusted_file_metadata": _FILE_IDENTITY_FAILURE,
+    "_hash_file": _FILE_IDENTITY_FAILURE,
+    "_read_trusted_link": _RUNTIME_TREE_FAILURE,
+    "_resolve_with_links": _RUNTIME_TREE_FAILURE,
+    "_manifest_record": _RUNTIME_TREE_FAILURE,
+    "_iter_exact_tree": _RUNTIME_TREE_FAILURE,
+    "_run_tool": _OPERATING_SYSTEM_TOOL_FAILURE,
+    "_is_elf": _NATIVE_CLOSURE_FAILURE,
+    "_elf_details": _NATIVE_CLOSURE_FAILURE,
+    "_ldconfig_map": _NATIVE_CLOSURE_FAILURE,
+    "_native_closure": _NATIVE_CLOSURE_FAILURE,
+    "_loader_inputs": _LOADER_INPUT_FAILURE,
+    "_atomic_root_file": _FINALIZATION_FAILURE,
+    "_seal_receipt": _FINALIZATION_FAILURE,
+    "seal_runtime": _UNCLASSIFIED_FAILURE,
+}
 _TOOL_ENV = {
     "PATH": "/usr/bin:/bin",
     "LC_ALL": "C",
@@ -82,6 +136,45 @@ _RECEIPT_FIELDS = (
 
 class RuntimeSealError(RuntimeError):
     """The deployment image cannot be sealed without weakening trust."""
+
+
+class _RuntimeSealArgumentError(ValueError):
+    """The fixed root-only wrapper supplied an invalid argument set."""
+
+
+class _RuntimeSealArgumentParser(argparse.ArgumentParser):
+    """Reject arguments without argparse echoing attacker-controlled text."""
+
+    def error(self, message: str) -> None:
+        del message
+        raise _RuntimeSealArgumentError("invalid runtime seal arguments")
+
+
+def _failure_reason_code(error: Exception) -> str:
+    if isinstance(error, _RuntimeSealArgumentError):
+        return _ARGUMENT_FAILURE
+    traceback = error.__traceback__
+    reason_code = _UNCLASSIFIED_FAILURE
+    while traceback is not None:
+        frame = traceback.tb_frame
+        if frame.f_globals.get("__name__") == __name__:
+            mapped = _FAILURE_REASON_BY_FUNCTION.get(frame.f_code.co_name)
+            if mapped is not None:
+                reason_code = mapped
+        traceback = traceback.tb_next
+    return reason_code
+
+
+def _emit_failure(reason_code: str) -> None:
+    if reason_code not in _ALLOWED_FAILURE_REASON_CODES:
+        reason_code = _UNCLASSIFIED_FAILURE
+    payload = {"event": _FAILURE_EVENT, "reason_code": reason_code}
+    try:
+        sys.stderr.write(_canonical_json(payload).decode("ascii") + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        # Sealing still fails closed when its diagnostic sink is unavailable.
+        pass
 
 
 @dataclass(frozen=True)
@@ -820,7 +913,7 @@ def seal_runtime(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = _RuntimeSealArgumentParser(add_help=False)
     parser.add_argument("--installation-receipt", required=True)
     parser.add_argument("--source-manifest", required=True)
     parser.add_argument("--output-manifest", required=True)
@@ -836,8 +929,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
     try:
+        args = build_parser().parse_args(argv)
         result = seal_runtime(
             installation_receipt=_absolute(args.installation_receipt, "installation receipt"),
             source_manifest=_absolute(args.source_manifest, "source manifest"),
@@ -851,7 +944,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             readelf_path=_absolute(args.readelf_path, "readelf path"),
             ldconfig_path=_absolute(args.ldconfig_path, "ldconfig path"),
         )
-    except (RuntimeSealError, OSError, ValueError):
+    except (RuntimeSealError, OSError, ValueError) as exc:
+        _emit_failure(_failure_reason_code(exc))
         return 2
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return 0

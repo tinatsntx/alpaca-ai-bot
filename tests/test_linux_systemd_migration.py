@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import json
+import contextlib
 import hashlib
+import io
+import json
 import os
 import re
 import stat
@@ -608,6 +610,139 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertIn("allow_links=True", program)
         self.assertIn("tree_link_targets", program)
         self.assertNotIn("ldd", program)
+
+    def test_runtime_sealer_failure_diagnostics_are_fixed_and_secret_safe(self) -> None:
+        from ops.linux_systemd import runtime_seal
+
+        canary = "ALPACA_" + "SECRET_KEY=must-not-escape"
+
+        def secret_bearing_leaf() -> None:
+            raise runtime_seal.RuntimeSealError(canary)
+
+        def _require_exact_source_trees(**kwargs: object) -> None:
+            del kwargs
+            secret_bearing_leaf()
+
+        fixed_root = Path(Path.cwd().anchor) / "aab4-sealer-test"
+        arguments = [
+            item
+            for name in (
+                "installation-receipt",
+                "source-manifest",
+                "output-manifest",
+                "output-receipt",
+                "output-native-graph",
+                "wrapper-path",
+                "seal-program-path",
+                "verify-program-path",
+                "verify-source-path",
+                "readelf-path",
+                "ldconfig-path",
+            )
+            for item in (f"--{name}", str(fixed_root / name))
+        ]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                runtime_seal,
+                "seal_runtime",
+                side_effect=_require_exact_source_trees,
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(2, runtime_seal.main(arguments))
+        self.assertEqual("", stdout.getvalue())
+        diagnostic = stderr.getvalue()
+        self.assertNotIn(canary, diagnostic)
+        self.assertEqual(1, diagnostic.count("\n"))
+        payload = json.loads(diagnostic)
+        self.assertEqual({"event", "reason_code"}, set(payload))
+        self.assertEqual("RUNTIME_SEAL_FAILED", payload["event"])
+        self.assertEqual("RUNTIME_SEAL_FAILURE_UNCLASSIFIED", payload["reason_code"])
+        self.assertNotEqual("RUNTIME_SEAL_SOURCE_TREE_FAILED", payload["reason_code"])
+        self.assertIn(
+            payload["reason_code"], runtime_seal._ALLOWED_FAILURE_REASON_CODES
+        )
+        self.assertRegex(payload["reason_code"], r"\ARUNTIME_SEAL_[A-Z_]+\Z")
+        self.assertTrue(
+            {
+                "RUNTIME_SEAL_INSTALLATION_RECEIPT_FAILED",
+                "RUNTIME_SEAL_SOURCE_MANIFEST_FAILED",
+                "RUNTIME_SEAL_SOURCE_TREE_FAILED",
+                "RUNTIME_SEAL_FILE_IDENTITY_FAILED",
+                "RUNTIME_SEAL_RUNTIME_TREE_FAILED",
+                "RUNTIME_SEAL_OPERATING_SYSTEM_TOOL_FAILED",
+                "RUNTIME_SEAL_NATIVE_CLOSURE_FAILED",
+                "RUNTIME_SEAL_LOADER_INPUTS_FAILED",
+                "RUNTIME_SEAL_FINALIZATION_FAILED",
+            }.issubset(set(runtime_seal._FAILURE_REASON_BY_FUNCTION.values()))
+        )
+
+        arguments[1] = canary
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(2, runtime_seal.main(arguments))
+        self.assertEqual("", stdout.getvalue())
+        diagnostic = stderr.getvalue()
+        self.assertNotIn(canary, diagnostic)
+        self.assertEqual(1, diagnostic.count("\n"))
+        payload = json.loads(diagnostic)
+        self.assertEqual(
+            {
+                "event": "RUNTIME_SEAL_FAILED",
+                "reason_code": "RUNTIME_SEAL_ARGUMENTS_INVALID",
+            },
+            payload,
+        )
+        self.assertIn(
+            payload["reason_code"], runtime_seal._ALLOWED_FAILURE_REASON_CODES
+        )
+
+    def test_runtime_sealer_parser_and_wrapper_emit_only_fixed_reason_codes(self) -> None:
+        from ops.linux_systemd import runtime_seal
+
+        canary = "--unknown=ALPACA_" + "SECRET_KEY=must-not-escape"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(2, runtime_seal.main([canary]))
+        self.assertEqual("", stdout.getvalue())
+        self.assertNotIn(canary, stderr.getvalue())
+        self.assertEqual(
+            {
+                "event": "RUNTIME_SEAL_FAILED",
+                "reason_code": "RUNTIME_SEAL_ARGUMENTS_INVALID",
+            },
+            json.loads(stderr.getvalue()),
+        )
+
+        wrapper = linux_systemd.render_runtime_sealer(_config()).decode("utf-8")
+        wrapper_codes = set(
+            re.findall(r"fail '(RUNTIME_SEAL_WRAPPER_[A-Z_]+)'", wrapper)
+        )
+        self.assertEqual(
+            {
+                "RUNTIME_SEAL_WRAPPER_ROOT_REQUIRED",
+                "RUNTIME_SEAL_WRAPPER_OS_INTERPRETER_IDENTITY_FAILED",
+                "RUNTIME_SEAL_WRAPPER_PROGRAM_IDENTITY_FAILED",
+                "RUNTIME_SEAL_WRAPPER_OS_INTERPRETER_METADATA_FAILED",
+                "RUNTIME_SEAL_WRAPPER_PROGRAM_METADATA_FAILED",
+                "RUNTIME_SEAL_WRAPPER_PROGRAM_DIGEST_FAILED",
+            },
+            wrapper_codes,
+        )
+        self.assertIn('"event\\\":\\\"RUNTIME_SEAL_FAILED', wrapper)
+        self.assertIn(" >&2", wrapper)
+        self.assertNotIn("|| exit 2", wrapper)
 
     def test_isolated_loader_replaces_ambient_paths_and_has_no_repo_insertion(
         self,
