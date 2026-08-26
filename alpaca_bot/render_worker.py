@@ -334,9 +334,58 @@ class PhaseProcess:
         process.wait(timeout=1)
 
 
+class PhaseArbiter:
+    """Prevent the worker's session and watchdog threads from racing one lane."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        return self._lock.acquire(blocking=False)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
 def _emit(event: str, **fields: object) -> None:
     payload = {"event": event, **fields, "child_output": "REDACTED"}
     print(json.dumps(payload, sort_keys=True, separators=(",", ":")), flush=True)
+
+
+def _run_serialized_phase(
+    item: ScheduledPhase,
+    process: PhaseProcess,
+    *,
+    ledger: ScheduleLedger,
+    stop: threading.Event,
+    arbiter: PhaseArbiter,
+) -> bool:
+    """Launch one phase only when this worker's shared executor lane is idle."""
+
+    if stop.is_set() or not arbiter.try_acquire():
+        return False
+    try:
+        now = datetime.now(UTC)
+        if stop.is_set() or not ledger.claim(item, now=now):
+            return False
+        result = process.run(item, stop)
+        status = (
+            "interrupted"
+            if stop.is_set()
+            else ("completed" if result == 0 else "failed")
+        )
+        ledger.finish(item, status=status, now=datetime.now(UTC))
+        _emit(
+            "AAB4_RENDER_PHASE_COMPLETED",
+            phase=item.phase,
+            exit_code=result,
+            status=status.upper(),
+        )
+        if result != 0 and not stop.is_set():
+            raise RenderWorkerError(f"Render {item.phase} phase failed safely")
+        return True
+    finally:
+        arbiter.release()
 
 
 def authorize_bootstrap(exact_acknowledgement: str) -> dict[str, object]:
@@ -535,6 +584,7 @@ def run_worker() -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     ledger = ScheduleLedger(RENDER_STATE_ROOT / "render_schedule.sqlite3")
+    phase_arbiter = PhaseArbiter()
     waiting_reported = False
     while not stop.is_set():
         try:
@@ -569,22 +619,13 @@ def run_worker() -> int:
                     for phase in scheduled_phases_due(now)
                     if phase.phase == "watchdog"
                 )
-                if ledger.claim(item, now=now):
-                    result = watchdog_process.run(item, stop)
-                    status = (
-                        "interrupted"
-                        if stop.is_set()
-                        else ("completed" if result == 0 else "failed")
-                    )
-                    ledger.finish(item, status=status, now=datetime.now(UTC))
-                    _emit(
-                        "AAB4_RENDER_PHASE_COMPLETED",
-                        phase=item.phase,
-                        exit_code=result,
-                        status=status.upper(),
-                    )
-                    if result != 0 and not stop.is_set():
-                        raise RenderWorkerError("Render watchdog phase failed safely")
+                _run_serialized_phase(
+                    item,
+                    watchdog_process,
+                    ledger=ledger,
+                    stop=stop,
+                    arbiter=phase_arbiter,
+                )
                 stop.wait(POLL_SECONDS)
         except Exception:
             fatal_error.set()
@@ -602,23 +643,13 @@ def run_worker() -> int:
             for item in scheduled_phases_due(now):
                 if item.phase == "watchdog":
                     continue
-                if stop.is_set() or not ledger.claim(item, now=now):
-                    continue
-                result = scheduled_process.run(item, stop)
-                status = (
-                    "interrupted"
-                    if stop.is_set()
-                    else ("completed" if result == 0 else "failed")
+                _run_serialized_phase(
+                    item,
+                    scheduled_process,
+                    ledger=ledger,
+                    stop=stop,
+                    arbiter=phase_arbiter,
                 )
-                ledger.finish(item, status=status, now=datetime.now(UTC))
-                _emit(
-                    "AAB4_RENDER_PHASE_COMPLETED",
-                    phase=item.phase,
-                    exit_code=result,
-                    status=status.upper(),
-                )
-                if result != 0 and not stop.is_set():
-                    raise RenderWorkerError("Render autonomy phase failed safely")
             stop.wait(POLL_SECONDS)
     finally:
         stop.set()
@@ -652,6 +683,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "CHICAGO",
+    "PhaseArbiter",
     "PhaseProcess",
     "RenderWorkerError",
     "SCHEDULE",

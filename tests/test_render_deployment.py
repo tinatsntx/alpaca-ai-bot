@@ -9,6 +9,7 @@ import os
 import signal
 import stat
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
@@ -50,6 +51,7 @@ from alpaca_bot.render_shutdown import (
 from tools import build_render_dependency_manifest
 from alpaca_bot.render_worker import (
     CHICAGO,
+    PhaseArbiter,
     PhaseProcess,
     RENDER_ENROLLMENT_CONFIRMATION,
     ScheduleLedger,
@@ -517,6 +519,68 @@ class RenderScheduleTests(unittest.TestCase):
             signal.SIGTERM,
             [call.args[1] for call in killpg.call_args_list],
         )
+
+    def test_phase_arbiter_serializes_session_and_watchdog_launches(self) -> None:
+        arbiter = PhaseArbiter()
+
+        self.assertTrue(arbiter.try_acquire())
+        self.assertFalse(arbiter.try_acquire())
+        arbiter.release()
+
+        self.assertTrue(arbiter.try_acquire())
+        arbiter.release()
+
+    def test_busy_phase_arbiter_stands_down_before_claim_or_launch(self) -> None:
+        arbiter = PhaseArbiter()
+        ledger = Mock()
+        process = Mock()
+        stop = threading.Event()
+        item = ScheduledPhase("watchdog", datetime(2026, 8, 26, 17, 40, tzinfo=UTC))
+
+        self.assertTrue(arbiter.try_acquire())
+        self.assertFalse(
+            render_worker_module._run_serialized_phase(
+                item,
+                process,
+                ledger=ledger,
+                stop=stop,
+                arbiter=arbiter,
+            )
+        )
+        ledger.claim.assert_not_called()
+        process.run.assert_not_called()
+        arbiter.release()
+
+    def test_launched_phase_exit_three_remains_fatal(self) -> None:
+        arbiter = PhaseArbiter()
+        ledger = Mock()
+        ledger.claim.return_value = True
+        process = Mock()
+        process.run.return_value = 3
+        stop = threading.Event()
+        item = ScheduledPhase("session", datetime(2026, 8, 26, 13, 31, tzinfo=UTC))
+
+        with (
+            patch.object(render_worker_module, "_emit") as emit,
+            self.assertRaisesRegex(RenderWorkerError, "session phase failed safely"),
+        ):
+            render_worker_module._run_serialized_phase(
+                item,
+                process,
+                ledger=ledger,
+                stop=stop,
+                arbiter=arbiter,
+            )
+        ledger.finish.assert_called_once()
+        self.assertEqual("failed", ledger.finish.call_args.kwargs["status"])
+        emit.assert_called_once_with(
+            "AAB4_RENDER_PHASE_COMPLETED",
+            phase="session",
+            exit_code=3,
+            status="FAILED",
+        )
+        self.assertTrue(arbiter.try_acquire())
+        arbiter.release()
 
 
 class RenderPackageTests(unittest.TestCase):
