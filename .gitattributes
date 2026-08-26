@@ -1,5 +1,6 @@
 * text=auto
 
+.gitattributes text eol=lf
 *.py text eol=lf
 *.md text eol=lf whitespace=-blank-at-eol
 *.json text eol=lf
@@ -8,6 +9,10 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.ps1 text eol=lf
+*.in text eol=lf
+.dockerignore text eol=lf
+Dockerfile.render text eol=lf
+requirements-render.lock text eol=lf
 requirements.lock text eol=crlf
 requirements-ci.lock -text whitespace=cr-at-eol
 *.txt text eol=lf

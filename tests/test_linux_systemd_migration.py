@@ -39,6 +39,26 @@ def _private_staging_directory() -> tempfile.TemporaryDirectory[str]:
 
 
 class LinuxSystemdMigrationTests(unittest.TestCase):
+    def test_ci_uses_canonical_windows_temporary_root(self) -> None:
+        workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        offline_job = workflow.split("  offline-verification:\n", maxsplit=1)[1]
+        self.assertIn("- name: Prove canonical Windows temporary root", offline_job)
+        self.assertIn("'~' not in str(p)", offline_job)
+        self.assertIn("os.environ['RUNNER_TEMP']", offline_job)
+        for step_name in (
+            "Prove canonical Windows temporary root",
+            "Complete offline unit and integration tests",
+            "Coverage gate",
+        ):
+            step = offline_job.split(f"      - name: {step_name}\n", maxsplit=1)[1]
+            if "      - name:" in step:
+                step = step.split("      - name:", maxsplit=1)[0]
+            self.assertIn("          TMPDIR: ${{ runner.temp }}\n", step)
+            self.assertIn("          TEMP: ${{ runner.temp }}\n", step)
+            self.assertIn("          TMP: ${{ runner.temp }}\n", step)
+
     def test_ci_reproves_complete_pyvenv_ancestor_chain_before_sealing(
         self,
     ) -> None:

@@ -311,6 +311,18 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Prove canonical Windows temporary root
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: >-
+          python -c "import os,pathlib,tempfile;
+          p=pathlib.Path(tempfile.gettempdir());
+          assert p.is_absolute() and p.is_dir() and '~' not in str(p);
+          assert p == pathlib.Path(os.environ['RUNNER_TEMP']);
+          f=tempfile.NamedTemporaryFile(dir=p); f.close()"
+
       - name: Forbidden-file and secret-pattern preflight
         run: python tools/repository_preflight.py --root . --json
 
@@ -336,9 +348,20 @@ jobs:
         run: python -m pyright
 
       - name: Complete offline unit and integration tests
+        # Avoid the hosted runner's 8.3 user-profile alias. Path.resolve() and
+        # PowerShell expand RUNNER~1 to runneradmin, which breaks exact-path
+        # safety tests even though both spellings identify the same directory.
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: python tools/offline_test_runner.py
 
       - name: Coverage gate
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: python tools/coverage_gate.py
 
       - name: Production authority and deprecated-field guard

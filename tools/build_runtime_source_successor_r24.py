@@ -36,6 +36,7 @@ MAX_BOUND_FILE_BYTES = 64 * 1024 * 1024
 # load time.  Existing sealed artifacts are not rewritten.
 EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
     (".dockerignore", "RELEASE_CONFIGURATION"),
+    (".gitattributes", "RELEASE_CONFIGURATION"),
     (".github/workflows/ci.yml", "CI"),
     ("Dockerfile.render", "OPERATIONS"),
     ("docs/LINUX_SYSTEMD_MIGRATION.md", "DOCUMENTATION"),

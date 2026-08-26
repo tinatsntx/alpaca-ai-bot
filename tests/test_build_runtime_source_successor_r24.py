@@ -73,6 +73,7 @@ class RuntimeSourceSuccessorR24BuilderTests(unittest.TestCase):
         self.assertTrue(
             {
                 ".dockerignore",
+                ".gitattributes",
                 "Dockerfile.render",
                 "render.yaml",
                 "requirements-render.lock",

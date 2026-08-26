@@ -1106,6 +1106,7 @@ PINNED_R23_COMPATIBLE_IMPLEMENTATION_HASHES = (
 )
 R24_EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
     (".dockerignore", "RELEASE_CONFIGURATION"),
+    (".gitattributes", "RELEASE_CONFIGURATION"),
     (".github/workflows/ci.yml", "CI"),
     ("Dockerfile.render", "OPERATIONS"),
     ("docs/LINUX_SYSTEMD_MIGRATION.md", "DOCUMENTATION"),
