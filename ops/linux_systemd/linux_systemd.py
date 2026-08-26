@@ -406,6 +406,7 @@ def build_installation_receipt(config: LinuxSystemdConfig) -> dict[str, object]:
         "state_root": config.state_root,
         "service_user": config.service_user,
         "service_group": config.service_user,
+        "python_path": config.python_path,
         "installed_unit_directory": _INSTALLED_UNIT_DIRECTORY,
         "effective_unit_contract": "SYSTEMD_EXACT_FRAGMENT_NO_OVERRIDE_V2",
         "effective_unit_fragment_paths": [

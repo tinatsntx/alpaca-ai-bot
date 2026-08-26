@@ -317,6 +317,7 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertEqual(64, len(cast(str, inventory["manifest_sha256"])))
         receipt = linux_systemd.build_installation_receipt(_config())
         self.assertEqual("/opt/aab4", receipt["source_inventory_root"])
+        self.assertEqual("/opt/aab4/.venv/bin/python", receipt["python_path"])
         self.assertEqual(
             inventory["manifest_sha256"], receipt["source_inventory_manifest_sha256"]
         )
@@ -611,6 +612,45 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertIn("allow_links=True", program)
         self.assertIn("tree_link_targets", program)
         self.assertNotIn("ldd", program)
+
+    def test_installation_receipt_binds_python_path_and_bad_values_fail_closed(
+        self,
+    ) -> None:
+        from ops.linux_systemd import runtime_seal
+
+        receipt = linux_systemd.build_installation_receipt(_config())
+        self.assertEqual("/opt/aab4/.venv/bin/python", receipt["python_path"])
+        material = dict(receipt)
+        claimed = material.pop("content_sha256")
+        self.assertEqual(
+            hashlib.sha256(
+                linux_systemd._canonical_json(material).encode("ascii")
+            ).hexdigest(),
+            claimed,
+        )
+        with patch.object(runtime_seal, "Path", PurePosixPath):
+            self.assertEqual(
+                PurePosixPath("/opt/aab4/.venv/bin/python"),
+                runtime_seal._absolute_receipt(
+                    str(receipt.get("python_path")), "virtualenv interpreter"
+                ),
+            )
+            for invalid in (
+                None,
+                "/opt/aab4/.venv/bin/../bin/python",
+            ):
+                with self.subTest(invalid=invalid):
+                    try:
+                        runtime_seal._absolute_receipt(
+                            str(invalid), "virtualenv interpreter"
+                        )
+                    except runtime_seal.RuntimeSealError as error:
+                        self.assertEqual(
+                            "RUNTIME_SEAL_RECEIPT_PATH_INVALID",
+                            runtime_seal._failure_reason_code(error),
+                        )
+                    else:
+                        self.fail("invalid receipt python path was accepted")
 
     def test_runtime_sealer_failure_diagnostics_are_fixed_and_secret_safe(self) -> None:
         from ops.linux_systemd import runtime_seal
