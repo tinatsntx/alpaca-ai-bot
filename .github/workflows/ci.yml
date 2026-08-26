@@ -94,7 +94,7 @@ jobs:
           sudo install -d -o root -g root -m 0755 /etc/aab4
           sudo install -o root -g aab4 -m 0640 /dev/null /etc/aab4/paper.env
 
-      - name: Render and install exact target package without activation
+      - name: Render exact target package and verify syntax
         run: |
           test -x /usr/bin/systemd-analyze
           stage="$HOME/aab4-systemd-ci-stage"
@@ -103,13 +103,6 @@ jobs:
             --repository-root /opt/aab4 --state-root /var/lib/aab4 \
             --service-user aab4 --python-path /opt/aab4/.venv/bin/python \
             --credential-file /etc/aab4/paper.env --output-dir "$stage"
-          for unit in "$stage"/*.service "$stage"/*.timer; do
-            sudo install -o root -g root -m 0644 "$unit" "/etc/systemd/system/$(basename "$unit")"
-          done
-          sudo install -o root -g root -m 0644 "$stage/aab4-linux-installation.json" /etc/aab4/systemd-installation.json
-          sudo install -o root -g root -m 0444 "$stage/aab4-runtime.sha256" /etc/aab4/runtime.source.sha256
-          sudo install -o root -g root -m 0555 "$stage/aab4-seal-runtime.sh" /usr/local/sbin/aab4-seal-runtime
-          sudo install -o root -g root -m 0444 "$stage/aab4-runtime-seal.py" /usr/local/libexec/aab4-runtime-seal.py
           sudo install -o root -g root -m 0444 "$stage/aab4-runtime-gate.c" /usr/local/libexec/aab4-runtime-gate.c
           sudo env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/cc -static -O2 -Wall -Wextra -Werror -std=c11 \
             /usr/local/libexec/aab4-runtime-gate.c -o /usr/local/libexec/aab4-verify-runtime
@@ -120,6 +113,22 @@ jobs:
 
       - name: Render, receipt, watchdog dependency, and runner contract
         run: python -m unittest tests.test_linux_systemd_migration -v
+
+      - name: Install exact target package without activation
+        run: |
+          stage="$HOME/aab4-systemd-ci-stage"
+          python -m ops.linux_systemd.linux_systemd verify \
+            --repository-root /opt/aab4 --state-root /var/lib/aab4 \
+            --service-user aab4 --python-path /opt/aab4/.venv/bin/python \
+            --credential-file /etc/aab4/paper.env \
+            --output-dir "$HOME/aab4-systemd-ci-stage"
+          for unit in "$stage"/*.service "$stage"/*.timer; do
+            sudo install -o root -g root -m 0644 "$unit" "/etc/systemd/system/$(basename "$unit")"
+          done
+          sudo install -o root -g root -m 0644 "$stage/aab4-linux-installation.json" /etc/aab4/systemd-installation.json
+          sudo install -o root -g root -m 0444 "$stage/aab4-runtime.sha256" /etc/aab4/runtime.source.sha256
+          sudo install -o root -g root -m 0555 "$stage/aab4-seal-runtime.sh" /usr/local/sbin/aab4-seal-runtime
+          sudo install -o root -g root -m 0444 "$stage/aab4-runtime-seal.py" /usr/local/libexec/aab4-runtime-seal.py
 
       - name: Seal exact runtime and verify preactivation receipt
         run: |
