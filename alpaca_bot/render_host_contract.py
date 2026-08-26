@@ -479,35 +479,115 @@ def _require_dependency_image(
         raise RenderHostContractError("Render interpreter bytes differ")
 
 
+def _validate_render_secret_projection(
+    *,
+    repository_link_metadata: os.stat_result,
+    repository_link_target: str,
+    secret_root_metadata: os.stat_result,
+    secret_link_metadata: os.stat_result,
+    secret_link_target: str,
+    data_link_metadata: os.stat_result,
+    data_link_target: str,
+    data_directory_metadata: os.stat_result,
+    target_metadata: os.stat_result,
+    resolved_layout_exact: bool,
+    readable: bool,
+) -> None:
+    """Validate Render's root-owned atomic secret-file projection."""
+
+    relative_data_target = Path(data_link_target)
+    if (
+        not stat.S_ISLNK(repository_link_metadata.st_mode)
+        or repository_link_metadata.st_uid != 0
+        or repository_link_metadata.st_gid != 0
+        or stat.S_IMODE(repository_link_metadata.st_mode) != 0o777
+        or repository_link_target != str(RENDER_SECRET_PATH)
+        or not stat.S_ISDIR(secret_root_metadata.st_mode)
+        or stat.S_ISLNK(secret_root_metadata.st_mode)
+        or secret_root_metadata.st_uid != 0
+        or secret_root_metadata.st_gid != RENDER_SECRET_GROUP_ID
+        or stat.S_IMODE(secret_root_metadata.st_mode) != 0o3777
+        or not stat.S_ISLNK(secret_link_metadata.st_mode)
+        or secret_link_metadata.st_uid != 0
+        or secret_link_metadata.st_gid != RENDER_SECRET_GROUP_ID
+        or stat.S_IMODE(secret_link_metadata.st_mode) != 0o777
+        or secret_link_target != "..data/paper.env"
+        or not stat.S_ISLNK(data_link_metadata.st_mode)
+        or data_link_metadata.st_uid != 0
+        or data_link_metadata.st_gid != RENDER_SECRET_GROUP_ID
+        or stat.S_IMODE(data_link_metadata.st_mode) != 0o777
+        or relative_data_target.is_absolute()
+        or relative_data_target.name != data_link_target
+        or data_link_target in {"", ".", ".."}
+        or not stat.S_ISDIR(data_directory_metadata.st_mode)
+        or stat.S_ISLNK(data_directory_metadata.st_mode)
+        or data_directory_metadata.st_uid != 0
+        or data_directory_metadata.st_gid != RENDER_SECRET_GROUP_ID
+        or stat.S_IMODE(data_directory_metadata.st_mode) != 0o2755
+        or not stat.S_ISREG(target_metadata.st_mode)
+        or stat.S_ISLNK(target_metadata.st_mode)
+        or target_metadata.st_uid != 0
+        or target_metadata.st_gid != RENDER_SECRET_GROUP_ID
+        or stat.S_IMODE(target_metadata.st_mode) != 0o640
+        or target_metadata.st_nlink != 1
+        or not resolved_layout_exact
+        or not readable
+    ):
+        raise RenderHostContractError("Render secret-file ownership or access differs")
+
+
+def _render_secret_layout_exact(
+    secret_root: PurePath,
+    resolved_data_directory: PurePath,
+    resolved_secret: PurePath,
+) -> bool:
+    """Require the resolved credential to be the direct data-generation file."""
+
+    return (
+        resolved_data_directory.parent == secret_root
+        and resolved_secret == resolved_data_directory / RENDER_SECRET_PATH.name
+    )
+
+
 def _require_secret_boundary(repository_root: Path) -> None:
-    link = repository_root / ".env"
+    repository_link = repository_root / ".env"
+    secret_root = RENDER_SECRET_PATH.parent
+    data_link = secret_root / "..data"
     try:
-        link_metadata = link.lstat()
-        target_text = os.readlink(link)
-        secret_root = RENDER_SECRET_PATH.parent.resolve(strict=True)
+        repository_link_metadata = repository_link.lstat()
+        repository_link_target = os.readlink(repository_link)
+        secret_root_metadata = secret_root.lstat()
+        secret_link_metadata = RENDER_SECRET_PATH.lstat()
+        secret_link_target = os.readlink(RENDER_SECRET_PATH)
+        data_link_metadata = data_link.lstat()
+        data_link_target = os.readlink(data_link)
+        resolved_data_directory = data_link.resolve(strict=True)
         resolved_secret = RENDER_SECRET_PATH.resolve(strict=True)
         resolved_secret.relative_to(secret_root)
-        target_metadata = resolved_secret.lstat()
-        secret_root_metadata = secret_root.lstat()
+        projected_secret = resolved_data_directory / RENDER_SECRET_PATH.name
+        target_metadata = projected_secret.lstat()
+        data_directory_metadata = resolved_data_directory.lstat()
     except (OSError, RuntimeError) as exc:
         raise RenderHostContractError("Render secret-file boundary is unavailable") from exc
     except ValueError as exc:
         raise RenderHostContractError("Render secret-file projection escaped") from exc
-    if not stat.S_ISLNK(link_metadata.st_mode) or target_text != str(RENDER_SECRET_PATH):
-        raise RenderHostContractError("Render credential link differs")
-    if (
-        not stat.S_ISREG(target_metadata.st_mode)
-        or stat.S_ISLNK(target_metadata.st_mode)
-        or target_metadata.st_uid != 0
-        or target_metadata.st_gid != RENDER_SECRET_GROUP_ID
-        or stat.S_IMODE(target_metadata.st_mode) != 0o440
-        or not stat.S_ISDIR(secret_root_metadata.st_mode)
-        or stat.S_ISLNK(secret_root_metadata.st_mode)
-        or secret_root_metadata.st_uid != 0
-        or stat.S_IMODE(secret_root_metadata.st_mode) & 0o022
-        or not os.access(RENDER_SECRET_PATH, os.R_OK)
-    ):
-        raise RenderHostContractError("Render secret-file ownership or access differs")
+    _validate_render_secret_projection(
+        repository_link_metadata=repository_link_metadata,
+        repository_link_target=repository_link_target,
+        secret_root_metadata=secret_root_metadata,
+        secret_link_metadata=secret_link_metadata,
+        secret_link_target=secret_link_target,
+        data_link_metadata=data_link_metadata,
+        data_link_target=data_link_target,
+        data_directory_metadata=data_directory_metadata,
+        target_metadata=target_metadata,
+        resolved_layout_exact=_render_secret_layout_exact(
+            secret_root,
+            resolved_data_directory,
+            resolved_secret,
+        ),
+        readable=os.access(RENDER_SECRET_PATH, os.R_OK),
+    )
 
 
 def require_render_runtime_contract(

@@ -37,17 +37,23 @@ jobs:
         shell: bash
         run: |
           disk="$RUNNER_TEMP/aab4-render-disk"
-          credentials_file="$RUNNER_TEMP/aab4-render-paper.env"
+          secret_projection="$RUNNER_TEMP/aab4-render-secrets"
+          secret_generation="$secret_projection/..2026_ci_projection"
           sudo install -d -o 0 -g 1000 -m 2775 "$disk"
-          printf 'ALPACA_API_KEY=paper-test-key\nALPACA_SECRET_KEY=paper-test-secret\nAAB4_CREDENTIALS_ROTATED=true\n' > "$credentials_file"
-          sudo chown root:1000 "$credentials_file"
-          sudo chmod 0440 "$credentials_file"
+          sudo install -d -o 0 -g 1000 -m 3777 "$secret_projection"
+          sudo install -d -o 0 -g 1000 -m 2755 "$secret_generation"
+          printf 'ALPACA_API_KEY=paper-test-key\nALPACA_SECRET_KEY=paper-test-secret\nAAB4_CREDENTIALS_ROTATED=true\n' | sudo tee "$secret_generation/paper.env" >/dev/null
+          sudo chown root:1000 "$secret_generation/paper.env"
+          sudo chmod 0640 "$secret_generation/paper.env"
+          sudo ln --symbolic "$(basename "$secret_generation")" "$secret_projection/..data"
+          sudo ln --symbolic ..data/paper.env "$secret_projection/paper.env"
+          sudo chown --no-dereference root:1000 "$secret_projection/..data" "$secret_projection/paper.env"
           docker run --rm --network none --cap-drop ALL \
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
             --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
             --security-opt no-new-privileges:true --group-add 1000 \
             --mount "type=bind,src=$disk,dst=/var/lib/aab4" \
-            --mount "type=bind,src=$credentials_file,dst=/etc/secrets/paper.env,readonly" \
+            --mount "type=bind,src=$secret_projection,dst=/etc/secrets,readonly" \
             --env RENDER=true --env RENDER_SERVICE_TYPE=worker \
             --env RENDER_SERVICE_NAME=alpaca-paper-worker \
             --env RENDER_GIT_REPO_SLUG=tinatsntx/alpaca-ai-bot \

@@ -333,6 +333,86 @@ class RenderHostEnvironmentTests(unittest.TestCase):
                     with self.assertRaises(RenderHostContractError):
                         render_host_contract_module._require_render_disk_root(disk_root)
 
+    def test_atomic_secret_projection_requires_exact_root_owned_chain(self) -> None:
+        def metadata(mode: int, uid: int, gid: int, *, nlink: int = 1) -> Mock:
+            return Mock(st_mode=mode, st_uid=uid, st_gid=gid, st_nlink=nlink)
+
+        exact: dict[str, object] = {
+            "repository_link_metadata": metadata(stat.S_IFLNK | 0o777, 0, 0),
+            "repository_link_target": str(
+                render_host_contract_module.RENDER_SECRET_PATH
+            ),
+            "secret_root_metadata": metadata(
+                stat.S_IFDIR | 0o3777, 0, RENDER_SECRET_GROUP_ID
+            ),
+            "secret_link_metadata": metadata(
+                stat.S_IFLNK | 0o777, 0, RENDER_SECRET_GROUP_ID
+            ),
+            "secret_link_target": "..data/paper.env",
+            "data_link_metadata": metadata(
+                stat.S_IFLNK | 0o777, 0, RENDER_SECRET_GROUP_ID
+            ),
+            "data_link_target": "..2026_08_26_15_45_55.2975010408",
+            "data_directory_metadata": metadata(
+                stat.S_IFDIR | 0o2755, 0, RENDER_SECRET_GROUP_ID
+            ),
+            "target_metadata": metadata(
+                stat.S_IFREG | 0o640, 0, RENDER_SECRET_GROUP_ID
+            ),
+            "resolved_layout_exact": True,
+            "readable": True,
+        }
+        render_host_contract_module._validate_render_secret_projection(**exact)
+        deviations = (
+            ("repository_link_metadata", metadata(stat.S_IFLNK | 0o777, 10001, 0)),
+            ("repository_link_target", "/other/secret.env"),
+            ("secret_root_metadata", metadata(stat.S_IFDIR | 0o2777, 0, 1000)),
+            ("secret_link_metadata", metadata(stat.S_IFLNK | 0o777, 10001, 1000)),
+            ("secret_link_metadata", metadata(stat.S_IFLNK | 0o700, 0, 1000)),
+            ("secret_link_metadata", metadata(stat.S_IFREG | 0o777, 0, 1000)),
+            ("secret_link_target", "other/paper.env"),
+            ("data_link_metadata", metadata(stat.S_IFLNK | 0o777, 10001, 1000)),
+            ("data_link_target", "/tmp/escaped"),
+            ("data_link_target", "../escaped"),
+            ("data_link_target", "nested/generation"),
+            ("data_link_target", "nested/.."),
+            ("data_directory_metadata", metadata(stat.S_IFDIR | 0o2775, 0, 1000)),
+            ("data_directory_metadata", metadata(stat.S_IFLNK | 0o777, 0, 1000)),
+            ("data_directory_metadata", metadata(stat.S_IFDIR | 0o2755, 10001, 1000)),
+            ("target_metadata", metadata(stat.S_IFREG | 0o660, 0, 1000)),
+            ("target_metadata", metadata(stat.S_IFREG | 0o640, 0, 1000, nlink=2)),
+            ("resolved_layout_exact", False),
+            ("readable", False),
+        )
+        for field, value in deviations:
+            with self.subTest(field=field, value=value):
+                changed = dict(exact)
+                changed[field] = value
+                with self.assertRaises(RenderHostContractError):
+                    render_host_contract_module._validate_render_secret_projection(
+                        **changed
+                    )
+
+    def test_atomic_secret_resolver_requires_direct_generation_file(self) -> None:
+        secret_root = PurePosixPath("/etc/secrets")
+        data_directory = secret_root / "..2026_08_26_15_45_55.2975010408"
+        direct_secret = data_directory / "paper.env"
+        self.assertTrue(
+            render_host_contract_module._render_secret_layout_exact(
+                secret_root, data_directory, direct_secret
+            )
+        )
+        for invalid in (
+            secret_root / "other" / "paper.env",
+            data_directory / "decoy.env",
+        ):
+            with self.subTest(resolved_secret=invalid):
+                self.assertFalse(
+                    render_host_contract_module._render_secret_layout_exact(
+                        secret_root, data_directory, invalid
+                    )
+                )
+
     def test_root_owned_image_marker_detects_render_when_environment_is_removed(
         self,
     ) -> None:
