@@ -26,6 +26,7 @@ from alpaca_bot.autonomy_runtime import ProductionPhaseRunner
 from alpaca_bot.autonomy_service import AutonomyService, AutonomyServiceError
 from alpaca_bot.config import ConfigurationError
 from alpaca_bot.render_host_contract import (
+    RENDER_CAPABILITY_BOUNDING_SET,
     RENDER_DISK_GROUP_ID,
     RENDER_DISK_ROOT,
     RENDER_SECRET_GROUP_ID,
@@ -89,7 +90,7 @@ def proc_status(*, uid: int = 10001, gid: int = 10001) -> str:
             "CapInh:\t0000000000000000",
             "CapPrm:\t0000000000000000",
             "CapEff:\t0000000000000000",
-            "CapBnd:\t0000000000000000",
+            f"CapBnd:\t{RENDER_CAPABILITY_BOUNDING_SET}",
             "CapAmb:\t0000000000000000",
             "NoNewPrivs:\t1",
         )
@@ -130,7 +131,13 @@ class RenderHostEnvironmentTests(unittest.TestCase):
             supplementary_groups=(RENDER_SECRET_GROUP_ID,),
         )
         for status, groups in (
+            (proc_status().replace("NoNewPrivs:\t1", "NoNewPrivs:\t0"), (10001, 1000)),
+            (proc_status().replace("CapInh:\t0000000000000000", "CapInh:\t0000000000000001"), (10001, 1000)),
+            (proc_status().replace("CapPrm:\t0000000000000000", "CapPrm:\t0000000000000001"), (10001, 1000)),
             (proc_status().replace("CapEff:\t0000000000000000", "CapEff:\t0000000000000001"), (10001, 1000)),
+            (proc_status().replace("CapAmb:\t0000000000000000", "CapAmb:\t0000000000000001"), (10001, 1000)),
+            (proc_status().replace(RENDER_CAPABILITY_BOUNDING_SET, "0000000000000000"), (10001, 1000)),
+            (proc_status().replace(RENDER_CAPABILITY_BOUNDING_SET, "00000000000401cb"), (10001, 1000)),
             (proc_status(), (10001,)),
             (proc_status(), (0, 10001, 1000)),
         ):
@@ -140,6 +147,15 @@ class RenderHostEnvironmentTests(unittest.TestCase):
                         status,
                         effective_uid=10001,
                         effective_gid=10001,
+                        supplementary_groups=groups,
+                    )
+        for gid, groups in ((0, (1000,)), (1000, ())):
+            with self.subTest(primary_gid=gid):
+                with self.assertRaises(RenderHostContractError):
+                    validate_render_process_status(
+                        proc_status(gid=gid),
+                        effective_uid=10001,
+                        effective_gid=gid,
                         supplementary_groups=groups,
                     )
 

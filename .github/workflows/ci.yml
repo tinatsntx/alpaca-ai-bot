@@ -43,6 +43,8 @@ jobs:
           sudo chown root:1000 "$credentials_file"
           sudo chmod 0440 "$credentials_file"
           docker run --rm --network none --cap-drop ALL \
+            --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+            --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
             --security-opt no-new-privileges:true --group-add 1000 \
             --mount "type=bind,src=$disk,dst=/var/lib/aab4" \
             --mount "type=bind,src=$credentials_file,dst=/etc/secrets/paper.env,readonly" \

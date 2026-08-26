@@ -27,8 +27,11 @@ RENDER_SECRET_PATH = Path("/etc/secrets/paper.env")
 RENDER_IMAGE_MARKER = Path("/etc/aab4-render-image")
 RENDER_SERVICE_NAME = "alpaca-paper-worker"
 RENDER_REPOSITORY_SLUG = "tinatsntx/alpaca-ai-bot"
+RENDER_WORKER_UID = 10001
+RENDER_WORKER_GID = 10001
 RENDER_DISK_GROUP_ID = 1000
 RENDER_SECRET_GROUP_ID = 1000
+RENDER_CAPABILITY_BOUNDING_SET = "00000000000400cb"
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 _CUTOVER_EPOCH_RE = re.compile(r"[0-9a-f]{32}")
 _RENDER_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{5,127}")
@@ -173,17 +176,25 @@ def validate_render_process_status(
     """Prove the unprivileged process and its deliberately tiny group set."""
 
     fields = _status_fields(status_text)
-    if effective_uid <= 0 or fields.get("Umask") != "0077":
+    if (
+        effective_uid != RENDER_WORKER_UID
+        or effective_gid != RENDER_WORKER_GID
+        or fields.get("Umask") != "0077"
+    ):
         raise RenderHostContractError("Render worker privilege or umask differs")
     uid_values = fields.get("Uid", "").split()
     gid_values = fields.get("Gid", "").split()
     if uid_values != [str(effective_uid)] * 4 or gid_values != [str(effective_gid)] * 4:
         raise RenderHostContractError("Render worker process credentials differ")
-    if fields.get("NoNewPrivs") != "1" or any(
-        fields.get(name) != "0000000000000000"
-        for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    if (
+        fields.get("NoNewPrivs") != "1"
+        or fields.get("CapBnd") != RENDER_CAPABILITY_BOUNDING_SET
+        or any(
+            fields.get(name) != "0000000000000000"
+            for name in ("CapInh", "CapPrm", "CapEff", "CapAmb")
+        )
     ):
-        raise RenderHostContractError("Render worker retains active capabilities")
+        raise RenderHostContractError("Render worker capability boundary differs")
     if set(supplementary_groups).union({effective_gid}) != {
         effective_gid,
         RENDER_SECRET_GROUP_ID,
@@ -607,6 +618,7 @@ def require_render_paper_secret_contents(path: Path = RENDER_SECRET_PATH) -> Non
 
 
 __all__ = [
+    "RENDER_CAPABILITY_BOUNDING_SET",
     "RENDER_REPOSITORY_ROOT",
     "RENDER_IMAGE_MARKER",
     "RENDER_DISK_GROUP_ID",
@@ -614,6 +626,8 @@ __all__ = [
     "RENDER_SECRET_PATH",
     "RENDER_SERVICE_NAME",
     "RENDER_STATE_ROOT",
+    "RENDER_WORKER_GID",
+    "RENDER_WORKER_UID",
     "RenderHostContractError",
     "is_render_background_worker",
     "prepare_render_state_root",
