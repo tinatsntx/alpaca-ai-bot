@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -111,6 +112,10 @@ class CliBlocked(RuntimeError):
     def __init__(self, reason_code: str, message: str) -> None:
         super().__init__(message)
         self.reason_code = reason_code
+
+
+class _RenderTerminationRequested(RuntimeError):
+    """A Render SIGTERM requested durable fail-closed command cleanup."""
 
 
 def _jsonable(value: object) -> object:
@@ -2504,21 +2509,34 @@ def _command_swing_run(args: argparse.Namespace) -> int:
                 timeout_seconds=10,
             )
 
-        payload = run_swing_paper_session(
-            store=store,
-            lease=lease,
-            read_client=read_client,
-            daily_reader=SwingDailyBarRest(
-                api_key=api_key,
-                secret_key=secret_key,
-            ),
-            quote_reader=AlpacaMarketDataRest(
-                api_key=api_key,
-                secret_key=secret_key,
-            ),
-            broker_factory=broker_factory,
-            observed_at_utc=observed_at,
-            official_regular_session_open=official_open,
+        try:
+            payload = run_swing_paper_session(
+                store=store,
+                lease=lease,
+                read_client=read_client,
+                daily_reader=SwingDailyBarRest(
+                    api_key=api_key,
+                    secret_key=secret_key,
+                ),
+                quote_reader=AlpacaMarketDataRest(
+                    api_key=api_key,
+                    secret_key=secret_key,
+                ),
+                broker_factory=broker_factory,
+                observed_at_utc=observed_at,
+                official_regular_session_open=official_open,
+            )
+        except _RenderTerminationRequested:
+            _write_render_shutdown_receipt(state_root, payload=None)
+            raise CliBlocked(
+                "RENDER_SESSION_INTERRUPTED_RECONCILIATION_REQUIRED",
+                "Render interrupted the paper session; owner-scoped reconciliation is required",
+            ) from None
+    if bool(getattr(args, "_render_termination_requested", False)):
+        _write_render_shutdown_receipt(state_root, payload=payload)
+        raise CliBlocked(
+            "RENDER_SESSION_INTERRUPTED_RECONCILIATION_REQUIRED",
+            "Render interrupted the paper session; owner-scoped reconciliation is required",
         )
     receipt_hash = str(payload["receipt_sha256"])
     immutable = _write_runtime_json(
@@ -2543,6 +2561,30 @@ def _command_swing_run(args: argparse.Namespace) -> int:
         }
     )
     return 0
+
+
+def _write_render_shutdown_receipt(
+    state_root: Path,
+    *,
+    payload: Mapping[str, object] | None,
+) -> Path:
+    """Persist an interruption fence without claiming broker truth or flatness."""
+
+    from .render_shutdown import write_render_shutdown_receipt
+
+    document = write_render_shutdown_receipt(
+        state_root,
+        phase="session",
+        source="alpaca_bot.cli",
+        orders_submitted=(
+            payload.get("orders_submitted") if isinstance(payload, Mapping) else None
+        ),
+    )
+    return (
+        Path(state_root).resolve()
+        / "render-shutdown"
+        / f"{document['receipt_sha256']}.json"
+    )
 
 
 def _command_dashboard(args: argparse.Namespace) -> int:
@@ -4152,6 +4194,7 @@ def _run_paper_execution_recovery_after_rotation(
                 arm_token=cleanup_token,
                 credentials_rotated="true",
                 timeout_seconds=10,
+                render_recovery_only=True,
             )
             authority = PaperExecutionValidationAuthority.issue(
                 signing_key=signing_key,
@@ -5440,11 +5483,73 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _invoke_cli_handler(args: argparse.Namespace) -> int:
+    from .render_host_contract import is_render_background_worker
+
+    render_runtime = is_render_background_worker()
+    broker_commands = {
+        "swing-run",
+        "paper-validate-execution",
+        "paper-validate-recover-owned",
+    }
+    if render_runtime and args.command == "enroll-paper-account":
+        raise CliBlocked(
+            "RENDER_ISOLATED_ENROLLMENT_REQUIRED",
+            "Render account enrollment requires the isolated read-only owner launcher",
+        )
+    if render_runtime and args.command in broker_commands:
+        from .render_host_contract import RENDER_STATE_ROOT
+        from .render_shutdown import require_render_shutdown_fence
+        from .render_worker import require_bootstrap_approval
+
+        if Path(args.state_root).resolve() != RENDER_STATE_ROOT:
+            raise CliBlocked(
+                "RENDER_STATE_ROOT_REQUIRED",
+                "Render broker authority requires the fixed persistent state root",
+            )
+        try:
+            require_bootstrap_approval()
+        except Exception:
+            raise CliBlocked(
+                "RENDER_OWNER_BOOTSTRAP_APPROVAL_REQUIRED",
+                "Render owner bootstrap approval is required before broker authority",
+            ) from None
+        try:
+            shutdown_fence = require_render_shutdown_fence(RENDER_STATE_ROOT)
+        except Exception:
+            raise CliBlocked(
+                "RENDER_SHUTDOWN_FENCE_INVALID",
+                "Render shutdown reconciliation evidence did not verify",
+            ) from None
+        if shutdown_fence is not None and args.command != "paper-validate-recover-owned":
+            raise CliBlocked(
+                "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                "Render entry authority remains fenced pending owner-scoped recovery",
+            )
+    previous_handler: object | None = None
+    if render_runtime and args.command in broker_commands:
+        previous_handler = signal.getsignal(signal.SIGTERM)
+
+        def request_termination(_signum: int, _frame: object) -> None:
+            from .render_shutdown import request_render_shutdown
+
+            request_render_shutdown()
+            setattr(args, "_render_termination_requested", True)
+            raise _RenderTerminationRequested("Render termination requested")
+
+        signal.signal(signal.SIGTERM, request_termination)
+    try:
+        return int(args.handler(args))
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return int(args.handler(args))
+        return _invoke_cli_handler(args)
     except CliBlocked as exc:
         _emit(
             {

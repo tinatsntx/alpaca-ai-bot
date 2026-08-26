@@ -39,7 +39,7 @@ class Aug14ExecutionAuthorityCoverageTests(unittest.TestCase):
             exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
             credential_rotation_confirmed=True,
             private_credentials_present=True,
-            windows_automation_enabled=True,
+            platform_automation_enabled=True,
         )
 
     def _activate(self, controller: AutonomyController | None = None) -> int:
@@ -52,7 +52,7 @@ class Aug14ExecutionAuthorityCoverageTests(unittest.TestCase):
                     "bootstrap_receipt_valid": True,
                     "credential_rotation_confirmed": True,
                     "private_credentials_present": True,
-                    "windows_automation_enabled": True,
+                    "platform_automation_enabled": True,
                     "paper_host_exact": True,
                     "live_endpoint_absent": True,
                 },
@@ -540,7 +540,7 @@ class Aug14ExecutionAuthorityCoverageTests(unittest.TestCase):
                 exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
                 credential_rotation_confirmed=True,
                 private_credentials_present=False,
-                windows_automation_enabled=True,
+                platform_automation_enabled=True,
             )
         with self.assertRaisesRegex(AutonomyError, "facts are required"):
             self.controller.transition(
@@ -561,7 +561,7 @@ class Aug14ExecutionAuthorityCoverageTests(unittest.TestCase):
                     "bootstrap_receipt_valid": True,
                     "credential_rotation_confirmed": True,
                     "private_credentials_present": True,
-                    "windows_automation_enabled": True,
+                    "platform_automation_enabled": True,
                     "paper_host_exact": True,
                     "live_endpoint_absent": True,
                 },

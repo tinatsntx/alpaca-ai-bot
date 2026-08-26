@@ -205,6 +205,146 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Latest trusted reason", rendered)
         self.assertIn("SESSION_ENGINE_FAILED_CLOSED", rendered)
 
+    def test_terminal_session_receipt_and_later_watchdog_recovery_are_separate(
+        self,
+    ) -> None:
+        session_at = "2026-08-24T16:04:21+00:00"
+        watchdog_at = "2026-08-24T16:10:44+00:00"
+        payload = DashboardState(
+            {
+                "autonomy": {
+                    "state": "NO_NEW_ENTRIES",
+                    "last_reason_code": "WINDOWS_RUNTIME_FAULT_CLEARED",
+                    "scheduler_executor_worker": {"active": False},
+                    "paper_order_authority": "DISABLED",
+                    "phase_work": {
+                        "latest_receipt": {
+                            "phase": "watchdog",
+                            "reason_code": "WINDOWS_RUNTIME_FAULT_CLEARED",
+                        },
+                        "latest_receipts_by_phase": {
+                            "session": {
+                                "phase": "session",
+                                "status": "BLOCKED_SAFE",
+                                "reason_code": "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+                                "observed_at_utc": session_at,
+                            },
+                            "watchdog": {
+                                "phase": "watchdog",
+                                "status": "DUE_WORK_PENDING",
+                                "reason_code": "WINDOWS_RUNTIME_FAULT_CLEARED",
+                                "observed_at_utc": watchdog_at,
+                            },
+                        },
+                    },
+                }
+            }
+        ).sanitized()
+
+        autonomy = payload["operator_view"]["autonomy"]
+        self.assertEqual(
+            "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+            autonomy["terminal_session_failure_reason"],
+        )
+        self.assertEqual(session_at, autonomy["terminal_session_failure_at_utc"])
+        self.assertEqual(
+            "WINDOWS_RUNTIME_FAULT_CLEARED", autonomy["later_watchdog_reason"]
+        )
+        self.assertEqual(watchdog_at, autonomy["later_watchdog_at_utc"])
+        self.assertEqual(
+            "NO_AUTHORITY_INFERENCE", autonomy["later_watchdog_authority"]
+        )
+
+        rendered = render_dashboard(payload).decode("utf-8")
+        self.assertIn("Terminal session receipt reason", rendered)
+        self.assertIn("SESSION_CONTROLLER_AUTHORITY_REVOKED", rendered)
+        self.assertIn("Later Watchdog recovery reason", rendered)
+        self.assertIn("WINDOWS_RUNTIME_FAULT_CLEARED", rendered)
+        self.assertIn("NO_AUTHORITY_INFERENCE", rendered)
+
+    def test_watchdog_receipt_is_not_projected_as_recovery_before_failure(self) -> None:
+        payload = DashboardState(
+            {
+                "autonomy": {
+                    "phase_work": {
+                        "latest_receipts_by_phase": {
+                            "session": {
+                                "phase": "session",
+                                "status": "BLOCKED_SAFE",
+                                "reason_code": "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+                                "observed_at_utc": "2026-08-24T16:04:21+00:00",
+                            },
+                            "watchdog": {
+                                "phase": "watchdog",
+                                "status": "DUE_WORK_PENDING",
+                                "reason_code": "WINDOWS_RUNTIME_FAULT_CLEARED",
+                                "observed_at_utc": "2026-08-24T16:04:20+00:00",
+                            },
+                        }
+                    }
+                }
+            }
+        ).sanitized()
+
+        autonomy = payload["operator_view"]["autonomy"]
+        self.assertEqual("NOT_RUN", autonomy["later_watchdog_status"])
+        self.assertEqual("NOT_RUN", autonomy["later_watchdog_reason"])
+
+    def test_linux_systemd_installation_evidence_is_rendered_without_windows_claims(
+        self,
+    ) -> None:
+        payload = DashboardState(
+            {
+                "autonomy": {
+                    "task_installation": {
+                        "status": "INSTALLED",
+                        "receipt_valid": True,
+                        "task_contract_valid": True,
+                        "private_acl_contract_valid": True,
+                        "private_acl_reason_code": "LINUX_HOST_CONTRACT_VALID",
+                        "platform": "LINUX_SYSTEMD",
+                    }
+                }
+            }
+        ).sanitized()
+
+        autonomy = payload["operator_view"]["autonomy"]
+        self.assertEqual("LINUX_SYSTEMD", autonomy["runtime_platform"])
+        self.assertEqual("INSTALLED", autonomy["runtime_installation"])
+        self.assertEqual("LINUX_HOST_CONTRACT_VALID", autonomy["runtime_host_contract"])
+        self.assertIs(autonomy["runtime_installation_receipt_valid"], True)
+        rendered = render_dashboard(payload).decode("utf-8")
+        self.assertIn("Runtime platform", rendered)
+        self.assertIn("LINUX_SYSTEMD", rendered)
+        self.assertIn("LINUX_HOST_CONTRACT_VALID", rendered)
+        self.assertNotIn("WINDOWS_TASK_CONTRACT_NOT_PROVEN", rendered)
+
+    def test_unverified_linux_systemd_host_contract_stays_explicit(self) -> None:
+        payload = DashboardState(
+            {
+                "autonomy": {
+                    "task_installation": {
+                        "status": "INSTALLATION_NOT_REPROVED",
+                        "receipt_valid": False,
+                        "task_contract_valid": False,
+                        "private_acl_contract_valid": False,
+                        "private_acl_reason_code": "LINUX_HOST_CONTRACT_UNVERIFIED",
+                        "platform": "LINUX_SYSTEMD",
+                    }
+                }
+            }
+        ).sanitized()
+
+        autonomy = payload["operator_view"]["autonomy"]
+        self.assertEqual("LINUX_SYSTEMD", autonomy["runtime_platform"])
+        self.assertEqual(
+            "INSTALLATION_NOT_REPROVED", autonomy["runtime_installation"]
+        )
+        self.assertEqual(
+            "LINUX_HOST_CONTRACT_UNVERIFIED", autonomy["runtime_host_contract"]
+        )
+        self.assertIs(autonomy["runtime_installation_receipt_valid"], False)
+
     def test_controller_reason_rejects_exception_text_and_provider_payloads(self) -> None:
         payload = DashboardState(
             {

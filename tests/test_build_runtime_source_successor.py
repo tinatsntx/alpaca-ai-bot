@@ -340,18 +340,45 @@ class Fixture:
 
 
 class RuntimeSuccessorBuilderTests(unittest.TestCase):
-    def test_accepts_exact_real_r7_canonicalization(self) -> None:
+    def test_preserves_exact_real_r7_canonicalization_when_superseded(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        paths = [
-            builder.DYNAMIC_R7_PATH,
-            *(row[0] for row in builder.DYNAMIC_R7_EXPECTED_REPLACEMENTS),
-        ]
-        snapshot = builder._stable_public_snapshot(root, paths)
-        rows = builder._verify_dynamic_r7(snapshot[builder.DYNAMIC_R7_PATH], snapshot)
+        artifact_snapshot = builder._stable_public_snapshot(
+            root, [builder.DYNAMIC_R7_PATH]
+        )
+        raw = artifact_snapshot[builder.DYNAMIC_R7_PATH]
+        self.assertEqual(builder.DYNAMIC_R7_BYTE_SHA256, builder._sha256(raw))
+        document = builder._parse_document(raw, "dynamic r7 artifact")
+        integrity = document["integrity"]
+        self.assertIsInstance(integrity, dict)
+        self.assertEqual(
+            builder.DYNAMIC_R7_CANONICALIZATION,
+            integrity["canonicalization"],  # type: ignore[index]
+        )
+        self.assertEqual(
+            builder.DYNAMIC_R7_CONTENT_SHA256,
+            builder._content_sha256(document),
+        )
+        rows = document["replacements"]
+        self.assertIsInstance(rows, list)
         self.assertEqual(
             [row[0] for row in builder.DYNAMIC_R7_EXPECTED_REPLACEMENTS],
-            [row["path"] for row in rows],
+            [row["path"] for row in rows],  # type: ignore[index]
         )
+
+        # r7 remains immutable historical evidence.  Its source rows are
+        # intentionally superseded by r8/r9 and the current r24 closure; the
+        # legacy builder must not reinterpret those current bytes as r7.
+        current_snapshot = builder._stable_public_snapshot(
+            root,
+            [
+                builder.DYNAMIC_R7_PATH,
+                *(row[0] for row in builder.DYNAMIC_R7_EXPECTED_REPLACEMENTS),
+            ],
+        )
+        with self.assertRaisesRegex(
+            builder.RuntimeSuccessorBuildError, "dynamic r7 current source identity"
+        ):
+            builder._verify_dynamic_r7(raw, current_snapshot)
 
     def test_generic_integrity_rejects_r7_only_canonicalization(self) -> None:
         document: dict[str, object] = {"schema_version": "strict-synthetic"}

@@ -33,6 +33,7 @@ from .draft_approvals import (
 
 
 _DASHBOARD_HEALTH_PROTOCOL = "AAB4_DASHBOARD_HEALTH_V1"
+_APPROVAL_BODY_READ_TIMEOUT_SECONDS = 2.0
 _WINDOWS_SOL_SOCKET = 0xFFFF
 _WINDOWS_SO_EXCLUSIVEADDRUSE = -5
 
@@ -100,6 +101,9 @@ _DANGEROUS_AUTONOMY_STATE_PARTS = (
     "RECONCILE",
     "OWNER_SCOPED_CANCEL_OR_EXIT",
 )
+_SESSION_FAILURE_RECEIPT_STATUSES = frozenset(
+    {"BLOCKED_SAFE", "BLOCKED_SAFELY", "FAILED", "SAFE_DISABLED"}
+)
 
 
 def _controller_reason(value: object) -> str:
@@ -121,6 +125,54 @@ def _controller_reason(value: object) -> str:
 def _is_dangerous_autonomy_state(value: object) -> bool:
     state = _status(value, _UNKNOWN)
     return any(part in state for part in _DANGEROUS_AUTONOMY_STATE_PARTS)
+
+
+def _safe_utc_timestamp(value: object) -> str | None:
+    """Return a normalized UTC timestamp, never arbitrary receipt text."""
+
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _phase_receipt_projection(
+    value: object, *, expected_phase: str
+) -> Mapping[str, str]:
+    """Project one trusted phase receipt using a bounded display schema."""
+
+    receipt = _mapping(value)
+    if _status(receipt.get("phase"), _UNKNOWN) != expected_phase:
+        return {}
+    reason = _controller_reason(receipt.get("reason_code"))
+    observed_at = _safe_utc_timestamp(receipt.get("observed_at_utc"))
+    status = _controller_reason(receipt.get("status"))
+    if reason == _UNKNOWN or observed_at is None or status == _UNKNOWN:
+        return {}
+    return {
+        "status": status,
+        "reason_code": reason,
+        "observed_at_utc": observed_at,
+    }
+
+
+def _later_watchdog_projection(
+    value: object, *, after_utc: str | None
+) -> Mapping[str, str]:
+    """Return only a valid Watchdog receipt that followed the session receipt."""
+
+    session_at = _safe_utc_timestamp(after_utc)
+    watchdog = _phase_receipt_projection(value, expected_phase="WATCHDOG")
+    watchdog_at = _safe_utc_timestamp(watchdog.get("observed_at_utc"))
+    if session_at is None or watchdog_at is None or watchdog_at <= session_at:
+        return {}
+    return watchdog
 
 
 def load_session_resilience_status(state_root: Path) -> Mapping[str, object]:
@@ -790,8 +842,22 @@ def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
     session_resilience = _mapping(snapshot.get("session_resilience"))
     control = _mapping(source.get("control_plane"))
     full = _mapping(source.get("full_autonomy"))
+    installation = _mapping(source.get("task_installation"))
     work = _mapping(source.get("phase_work"))
     receipt = _mapping(work.get("latest_receipt"))
+    by_phase = _mapping(work.get("latest_receipts_by_phase"))
+    session_receipt = _phase_receipt_projection(
+        by_phase.get("session"), expected_phase="SESSION"
+    )
+    terminal_session_failure = (
+        session_receipt
+        if session_receipt.get("status") in _SESSION_FAILURE_RECEIPT_STATUSES
+        else {}
+    )
+    later_watchdog = _later_watchdog_projection(
+        by_phase.get("watchdog"),
+        after_utc=terminal_session_failure.get("observed_at_utc"),
+    )
     state = _status(source.get("state"), "BOOTSTRAP_REQUIRED")
     return {
         "status": _status(source.get("status"), _NOT_RUN),
@@ -826,9 +892,37 @@ def _normalize_autonomy(snapshot: Mapping[str, object]) -> dict[str, object]:
         "control_plane": _status(control.get("status"), "NOT_ACTIVE"),
         "full_autonomy": _status(full.get("status"), "NOT_PROVEN"),
         "full_autonomy_reason": _first(full.get("reason_code")),
+        "runtime_platform": _controller_reason(installation.get("platform")),
+        "runtime_installation": _controller_reason(installation.get("status")),
+        "runtime_host_contract": _controller_reason(
+            installation.get("private_acl_reason_code")
+        ),
+        "runtime_installation_receipt_valid": (
+            installation.get("receipt_valid")
+            if installation.get("receipt_valid") in {True, False}
+            else _UNKNOWN
+        ),
         "due_job_count": _count(work.get("due_job_count")),
         "latest_phase": _first(receipt.get("phase")),
         "latest_reason": _first(receipt.get("reason_code")),
+        # A session receipt and a later Watchdog receipt are distinct facts.
+        # In particular, a recovery receipt never proves an active worker,
+        # market stream, broker flatness, or restored paper-entry authority.
+        "terminal_session_failure_status": terminal_session_failure.get(
+            "status", _NOT_RUN
+        ),
+        "terminal_session_failure_reason": terminal_session_failure.get(
+            "reason_code", _NOT_RUN
+        ),
+        "terminal_session_failure_at_utc": terminal_session_failure.get(
+            "observed_at_utc", _NOT_RUN
+        ),
+        "later_watchdog_status": later_watchdog.get("status", _NOT_RUN),
+        "later_watchdog_reason": later_watchdog.get("reason_code", _NOT_RUN),
+        "later_watchdog_at_utc": later_watchdog.get(
+            "observed_at_utc", _NOT_RUN
+        ),
+        "later_watchdog_authority": "NO_AUTHORITY_INFERENCE",
         "session_display": _session_display(session_resilience),
         "session_symbols_remaining": _first(
             session_resilience.get("symbols_remaining")
@@ -1874,6 +1968,29 @@ def render_dashboard(payload: Mapping[str, object]) -> bytes:
     ladder_evaluation = _mapping(advancement_evidence.get("ladder_evaluation"))
     clock_skew = _mapping(advancement_evidence.get("clock_skew"))
     soak_evidence = _mapping(advancement_evidence.get("soak_evidence"))
+    terminal_session_rows = (
+        _kv(
+            "Terminal session receipt status",
+            autonomy.get("terminal_session_failure_status"),
+        )
+        + _kv(
+            "Terminal session receipt reason",
+            autonomy.get("terminal_session_failure_reason"),
+        )
+        + _kv(
+            "Terminal session receipt at",
+            autonomy.get("terminal_session_failure_at_utc"),
+        )
+    )
+    later_watchdog_rows = (
+        _kv("Later Watchdog recovery status", autonomy.get("later_watchdog_status"))
+        + _kv("Later Watchdog recovery reason", autonomy.get("later_watchdog_reason"))
+        + _kv("Later Watchdog recovery at", autonomy.get("later_watchdog_at_utc"))
+        + _kv(
+            "Watchdog recovery authority",
+            autonomy.get("later_watchdog_authority"),
+        )
+    )
 
     challenger_rows = "".join(
         "<tr><td>" + _safe(_mapping(row).get("artifact_id")) + "</td><td>"
@@ -2004,7 +2121,7 @@ p{{margin:5px 0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-c
   <div class='third'>{_kv('Strategy specification', autonomy.get('strategy_specification'))}{_kv('Durable state', autonomy.get('state'))}{_kv('Paper execution path', autonomy.get('paper_execution_path'))}{_kv('Deterministic canary', autonomy.get('deterministic_canary'))}</div>
   <div class='third'>{_kv('Adaptive shadow', autonomy.get('adaptive_shadow'))}{_kv('Adaptive champion', autonomy.get('adaptive_champion'))}{_kv('Scheduler', autonomy.get('autonomous_scheduler'))}{_kv('Control plane', autonomy.get('control_plane'))}</div>
   <div class='third'>{_kv('Paper order authority', autonomy.get('paper_order_authority'))}{_kv('Live-money authority', autonomy.get('live_money_authority'))}{_kv('Edge claim', autonomy.get('edge_claim'))}{_kv('Full autonomy proof', autonomy.get('full_autonomy'))}</div></div>
-  {_kv('Current session', autonomy.get('session_display'))}{_kv('Symbols remaining', autonomy.get('session_symbols_remaining'))}{_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Controller safety reason' if _is_dangerous_autonomy_state(autonomy.get('state')) else 'Controller reason', autonomy.get('controller_reason'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}</section>
+  {_kv('Current session', autonomy.get('session_display'))}{_kv('Symbols remaining', autonomy.get('session_symbols_remaining'))}{_kv('Full-autonomy reason', autonomy.get('full_autonomy_reason'))}{_kv('Controller safety reason' if _is_dangerous_autonomy_state(autonomy.get('state')) else 'Controller reason', autonomy.get('controller_reason'))}{_kv('Runtime platform', autonomy.get('runtime_platform'))}{_kv('Runtime installation', autonomy.get('runtime_installation'))}{_kv('Runtime host contract', autonomy.get('runtime_host_contract'))}{_kv('Installation receipt valid', autonomy.get('runtime_installation_receipt_valid'))}{_kv('Due machine jobs', autonomy.get('due_job_count'))}{_kv('Latest trusted phase', autonomy.get('latest_phase'))}{_kv('Latest trusted reason', autonomy.get('latest_reason'))}{terminal_session_rows}{later_watchdog_rows}</section>
   <section class='card'><h2>Advancement evidence</h2>
   {_kv('Ladder evaluation', ladder_evaluation.get('status'))}{_kv('Decision', ladder_evaluation.get('decision'))}{_kv('Receipt age (seconds)', ladder_evaluation.get('age_seconds'))}{_kv('Receipt hash prefix', ladder_evaluation.get('receipt_hash_prefix'))}
   {_kv('Clock-skew status', clock_skew.get('status'))}{_kv('Last observation age (seconds)', clock_skew.get('last_observation_age_seconds'))}{_kv('Last-ten breach count', clock_skew.get('breach_count'))}
@@ -2135,13 +2252,25 @@ def build_server(
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body_size"}
                 )
                 return
+            previous_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(_APPROVAL_BODY_READ_TIMEOUT_SECONDS)
+                body_bytes = self.rfile.read(length)
+            except OSError:
+                body_bytes = b""
+            finally:
+                self.connection.settimeout(previous_timeout)
+            if len(body_bytes) != length:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "body_incomplete"})
+                return
             content_type = self.headers.get("Content-Type", "")
-            if not content_type.startswith("application/x-www-form-urlencoded"):
+            media_type = content_type.partition(";")[0].strip().lower()
+            if media_type != "application/x-www-form-urlencoded":
                 self._send_json(
                     HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "content_type"}
                 )
                 return
-            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            body = body_bytes.decode("utf-8", errors="replace")
             try:
                 fields = parse_qs(body, keep_blank_values=True, max_num_fields=8)
             except ValueError:

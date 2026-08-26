@@ -33,6 +33,7 @@ from .market_calendar import MarketSession, OfficialSessionCalendar
 from .market_data_adapter import AlpacaEventContext, EventBatch
 from .live_bar_gap_normalization import (
     LiveBarGapError,
+    bar_is_imputed,
     normalize_live_closed_bars,
 )
 from .percent_equity_risk import (
@@ -40,6 +41,10 @@ from .percent_equity_risk import (
     RiskBudgetSnapshot,
 )
 from .session_market_stream import (
+    BarEvidenceDeltaPlanV3,
+    BarEvidenceHead,
+    BarEvidenceHeadV3,
+    BarEvidenceSource,
     PersistentIexEventBuffer,
     SessionMarketLineage,
     SessionMarketStreamError,
@@ -51,6 +56,7 @@ from .session_stream_supervisor import (
     SessionStreamHealthEvidence,
     SessionStreamStatus,
     SessionStreamSupervisor,
+    StreamOwnershipLease,
     StreamSymbolFreshnessEvidence,
 )
 
@@ -65,6 +71,8 @@ FROZEN_STREAM_UNIVERSE = ("SPY", "QQQ", "IWM", "DIA")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _ERROR_CODE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+
+StreamLeaseFactory = Callable[[str], StreamOwnershipLease]
 
 
 class ProductionSessionMarketDataError(RuntimeError):
@@ -508,6 +516,7 @@ class ProductionSessionMarketDataCoordinator:
         stream_bar_freshness: timedelta = timedelta(seconds=90),
         rest_deadline_budget: timedelta = timedelta(seconds=20),
         stop_timeout: timedelta = timedelta(seconds=10),
+        stream_lease_factory: StreamLeaseFactory | None = None,
     ) -> None:
         if not callable(bar_stream_factory):
             raise TypeError("bar_stream_factory must be callable")
@@ -534,6 +543,7 @@ class ProductionSessionMarketDataCoordinator:
         self._risk_source = risk_source
         self._market_data_rest = market_data_rest
         self._bar_stream_factory = bar_stream_factory
+        self._runtime_root = root
         self._state_root = root / "session_market_data"
         self._buffer_root = self._state_root / "buffers"
         self.health_artifact_path = self._state_root / "latest_health.json"
@@ -552,6 +562,7 @@ class ProductionSessionMarketDataCoordinator:
         self.stream_bar_freshness = stream_bar_freshness
         self.rest_deadline_budget = rest_deadline_budget
         self.stop_timeout = stop_timeout
+        self._stream_lease_factory = stream_lease_factory
 
         self._lock = threading.RLock()
         self._binding: HybridSessionBinding | None = None
@@ -934,6 +945,11 @@ class ProductionSessionMarketDataCoordinator:
                 stop_timeout=self.stop_timeout,
                 required_event_kinds=("bar",),
                 bar_freshness_max_age=self.stream_bar_freshness,
+                ownership_lease=(
+                    None
+                    if self._stream_lease_factory is None
+                    else self._stream_lease_factory(normalized_run_id)
+                ),
             )
             candidate = _OwnedGeneration(
                 run_id=normalized_run_id,
@@ -1088,6 +1104,12 @@ class ProductionSessionMarketDataCoordinator:
                 else "STREAM_NOT_READY_REST_FALLBACK",
                 error_code=health_after.last_error_code,
             )
+        if generation is None:
+            self._set_degraded("DURABLE_SESSION_BUFFER_UNAVAILABLE")
+            self.persist_health()
+            raise ProductionSessionMarketDataError(
+                "REST decision fallback requires the durable session buffer"
+            )
         try:
             bars = self._rest_bars(
                 symbol,
@@ -1102,12 +1124,235 @@ class ProductionSessionMarketDataCoordinator:
             )
             self.persist_health()
             raise
+        try:
+            for bar in bars:
+                generation.buffer.ingest_bar(
+                    bar,
+                    origin="rest_freshness_fallback",
+                )
+            durable_as_of = max(
+                require_utc(as_of_utc, "bar durable fallback as_of"),
+                self._now(),
+            )
+            bars = generation.buffer.bars(symbol, as_of_utc=durable_as_of)
+            bars = self._grace_bars(
+                bars,
+                session=session,
+                as_of_utc=durable_as_of,
+            )
+        except SessionMarketStreamError as exc:
+            self._set_degraded(
+                "REST_BAR_FALLBACK_PERSIST_FAILED",
+                error_code=_error_code("REST_BAR_PERSIST", exc),
+            )
+            self.persist_health()
+            raise ProductionSessionMarketDataError(
+                "REST fallback bars did not persist to the durable buffer"
+            ) from exc
         self.persist_health()
         return self._normalize_closed_bars(
             bars,
             symbol=symbol,
             session=session,
             as_of_utc=as_of_utc,
+        )
+
+    def exact_bar_batch_reference(
+        self,
+        *,
+        symbol: str,
+        session: MarketSession,
+        run_id: str,
+        bars: Sequence[MarketBar],
+    ) -> dict[str, object]:
+        """Return a stable state-root-relative proof for observed batch rows."""
+
+        normalized_run_id = _identifier(run_id, "run_id")
+        with self._lock:
+            binding = self._binding
+            generation = self._generation
+        if (
+            binding is None
+            or generation is None
+            or generation.run_id != normalized_run_id
+            or binding.session.checksum != session.checksum
+            or binding.session.session_date != session.session_date
+        ):
+            raise ProductionSessionMarketDataError(
+                "bar reference requires the exact active session buffer"
+            )
+        observed = tuple(bar for bar in bars if not bar_is_imputed(bar))
+        reference = generation.buffer.exact_bar_reference(symbol, observed)
+        try:
+            relative = generation.buffer.path.relative_to(self._runtime_root)
+        except ValueError:
+            raise ProductionSessionMarketDataError(
+                "bar reference buffer escaped the runtime root"
+            ) from None
+        material = {
+            key: value
+            for key, value in reference.items()
+            if key != "reference_sha256"
+        }
+        material["buffer_relative_path"] = relative.as_posix()
+        return {**material, "reference_sha256": canonical_sha256(material)}
+
+    def _bar_evidence_generation(self, *, run_id: str) -> _OwnedGeneration:
+        normalized_run_id = _identifier(run_id, "run_id")
+        with self._lock:
+            binding = self._binding
+            generation = self._generation
+        if (
+            binding is None
+            or generation is None
+            or generation.buffer_closed
+            or generation.run_id != normalized_run_id
+            or generation.binding.checksum != binding.checksum
+        ):
+            raise ProductionSessionMarketDataError(
+                "bar evidence heads require the exact active session buffer"
+            )
+        return generation
+
+    def load_bar_evidence_head(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+    ) -> BarEvidenceHead | None:
+        """Forward a verified head read to the exact run-bound buffer."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        return generation.buffer.load_bar_evidence_head(
+            run_id=run_id,
+            symbol=symbol,
+        )
+
+    def bar_evidence_heads(self, *, run_id: str) -> tuple[BarEvidenceHead, ...]:
+        """Return the exact run's durable, sorted per-symbol heads."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        return generation.buffer.bar_evidence_heads(run_id=run_id)
+
+    def compare_and_swap_bar_evidence_head(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+        expected_revision: int,
+        expected_head_sha256: str | None,
+        head_sha256: str,
+        state_count: int,
+        state_lineage_sha256: str,
+        state: Sequence[BarEvidenceSource | Mapping[str, object]],
+    ) -> BarEvidenceHead:
+        """Forward a file-first CAS only to the exact run-bound buffer."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        return generation.buffer.compare_and_swap_bar_evidence_head(
+            run_id=run_id,
+            symbol=symbol,
+            expected_revision=expected_revision,
+            expected_head_sha256=expected_head_sha256,
+            head_sha256=head_sha256,
+            state_count=state_count,
+            state_lineage_sha256=state_lineage_sha256,
+            state=state,
+        )
+
+    def load_bar_evidence_head_v3(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+    ) -> BarEvidenceHeadV3 | None:
+        """Load the scalar incremental cursor for the active run."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        return generation.buffer.load_bar_evidence_head_v3(
+            run_id=run_id,
+            symbol=symbol,
+        )
+
+    def bar_evidence_heads_v3(
+        self,
+        *,
+        run_id: str,
+    ) -> tuple[BarEvidenceHeadV3, ...]:
+        """Materialize the active run's terminal v3 source rows once."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        return generation.buffer.bar_evidence_heads_v3(run_id=run_id)
+
+    def plan_bar_evidence_delta_v3(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        symbol: str,
+        prior_head: BarEvidenceHeadV3 | None,
+        bars: Sequence[MarketBar],
+    ) -> tuple[BarEvidenceDeltaPlanV3, str]:
+        """Return the exact normalized-buffer delta and its state-root path."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        if (
+            generation.binding.session.checksum != session.checksum
+            or generation.binding.session.session_date != session.session_date
+        ):
+            raise ProductionSessionMarketDataError(
+                "v3 bar evidence plan requires the exact active session"
+            )
+        plan = generation.buffer.plan_bar_evidence_delta_v3(
+            run_id=run_id,
+            symbol=symbol,
+            prior_head=prior_head,
+            bars=bars,
+        )
+        try:
+            relative = generation.buffer.path.relative_to(self._runtime_root)
+        except ValueError:
+            raise ProductionSessionMarketDataError(
+                "v3 bar evidence buffer escaped the runtime root"
+            ) from None
+        return plan, relative.as_posix()
+
+    def compare_and_swap_bar_evidence_head_v3(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+        expected_revision: int,
+        expected_head_sha256: str | None,
+        head_sha256: str,
+        state_lineage_sha256: str,
+        observed_rowid_cursor: int,
+        replacements: Sequence[Mapping[str, object]],
+        appended_sources: Sequence[BarEvidenceSource | Mapping[str, object]],
+        observed_bar_count: int,
+        imputed_bar_count: int,
+        maximum_consecutive_imputed_bars: int,
+        lineage_material: Mapping[str, object],
+    ) -> BarEvidenceHeadV3:
+        """Forward the exact file-first incremental CAS to the active buffer."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        return generation.buffer.compare_and_swap_bar_evidence_head_v3(
+            run_id=run_id,
+            symbol=symbol,
+            expected_revision=expected_revision,
+            expected_head_sha256=expected_head_sha256,
+            head_sha256=head_sha256,
+            state_lineage_sha256=state_lineage_sha256,
+            observed_rowid_cursor=observed_rowid_cursor,
+            replacements=replacements,
+            appended_sources=appended_sources,
+            observed_bar_count=observed_bar_count,
+            imputed_bar_count=imputed_bar_count,
+            maximum_consecutive_imputed_bars=(
+                maximum_consecutive_imputed_bars
+            ),
+            lineage_material=lineage_material,
         )
 
     def latest_quote(self, symbol: str, *, deadline_at_utc: datetime) -> MarketQuote:
@@ -1173,5 +1418,6 @@ __all__ = [
     "QUOTE_AUTHORITY",
     "REST_AUTHORITY",
     "STREAM_ASSISTED_AUTHORITY",
+    "StreamLeaseFactory",
     "load_verified_hybrid_health",
 ]

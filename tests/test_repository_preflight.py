@@ -7,10 +7,19 @@ import tempfile
 import unittest
 
 from tools.repository_preflight import (
+    DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
     FORBIDDEN_WORKFLOW_COMMANDS,
+    MAX_CANDIDATE_BYTES,
+    REQUIRED_RELEASE_ARTIFACT_PATHS,
     REQUIRED_TRACKED_RELEASE_PATHS,
+    REVIEWED_ARTIFACT_PATHS,
     RUNTIME_R21_ARTIFACT_PATH,
     RUNTIME_R23_ARTIFACT_PATH,
+    RUNTIME_R24_ARTIFACT_PATH,
+    WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
+    _scan_bytes,
     is_private_path,
     scan_repository,
     scan_staged_index,
@@ -27,6 +36,47 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_r10_release_closure_is_exactly_allowlisted(self) -> None:
+        self.assertTrue(
+            {
+                "alpaca_bot/dynamic_capture_r10_pins.py",
+                DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+                "tests/test_build_dynamic_capture_source_successor_r10.py",
+                "tools/build_dynamic_capture_source_successor_r10.py",
+            }.issubset(REQUIRED_TRACKED_RELEASE_PATHS)
+        )
+        self.assertIn(
+            DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+            REQUIRED_RELEASE_ARTIFACT_PATHS,
+        )
+        self.assertIn(DYNAMIC_CAPTURE_R10_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(DYNAMIC_CAPTURE_R10_ARTIFACT_PATH))
+        self.assertTrue(
+            is_private_path(
+                DYNAMIC_CAPTURE_R10_ARTIFACT_PATH.replace(".json", "_copy.json")
+            )
+        )
+
+    def test_exact_offline_runtime_manifest_has_a_bounded_large_scan_allowance(
+        self,
+    ) -> None:
+        reviewed = b"{}" + b" " * MAX_CANDIDATE_BYTES
+        self.assertEqual(
+            [],
+            _scan_bytes(reviewed, WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH),
+        )
+        self.assertEqual(
+            "UNREVIEWED_LARGE_CANDIDATE",
+            _scan_bytes(reviewed, "ops/autonomy/unreviewed-large.json")[0].rule_id,
+        )
+        oversized = b"{}" + b" " * 4_000_000
+        self.assertEqual(
+            "UNREVIEWED_LARGE_CANDIDATE",
+            _scan_bytes(oversized, WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH)[
+                0
+            ].rule_id,
+        )
+
     def test_required_tracking_fails_closed_without_git_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             report = scan_repository(Path(temporary))
@@ -48,8 +98,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             _git(root, "init", "--quiet")
             missing_report = scan_repository(root)
             missing = {
-                (item["rule_id"], item["path"])
-                for item in missing_report["findings"]
+                (item["rule_id"], item["path"]) for item in missing_report["findings"]
             }
             self.assertEqual(
                 {
@@ -70,7 +119,9 @@ class RepositoryPreflightTests(unittest.TestCase):
                 )
             (root / ".gitignore").write_text("artifacts/**\n", encoding="utf-8")
             ignored_artifact = RUNTIME_R21_ARTIFACT_PATH
-            _git(root, "add", "--", ".gitignore", "alpaca_bot/dynamic_capture_r7_pins.py")
+            _git(
+                root, "add", "--", ".gitignore", "alpaca_bot/dynamic_capture_r7_pins.py"
+            )
             for relative_path in REQUIRED_TRACKED_RELEASE_PATHS:
                 if relative_path != ignored_artifact:
                     _git(root, "add", "--force", "--", relative_path)
@@ -89,9 +140,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             self.assertEqual("PASSED", scan_repository(root)["status"])
             self.assertEqual("PASSED", scan_staged_index(root)["status"])
 
-            duplicate = root / RUNTIME_R21_ARTIFACT_PATH.replace(
-                ".json", "_copy.json"
-            )
+            duplicate = root / RUNTIME_R21_ARTIFACT_PATH.replace(".json", "_copy.json")
             duplicate.write_text("{}\n", encoding="utf-8")
             duplicate_ignored = scan_repository(root)
             self.assertEqual("FAILED", duplicate_ignored["status"])
@@ -157,9 +206,7 @@ class RepositoryPreflightTests(unittest.TestCase):
         self.assertFalse(is_private_path(".env.example"))
         self.assertFalse(is_private_path("tests/fixtures/replay_session.json"))
         self.assertFalse(
-            is_private_path(
-                "artifacts/audits/historical_paper_execution_baseline.json"
-            )
+            is_private_path("artifacts/audits/historical_paper_execution_baseline.json")
         )
         self.assertFalse(
             is_private_path("artifacts/research/strategy_experiment_ledger.jsonl")
@@ -198,6 +245,7 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260814_r21.json",
             "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260818_r22.json",
             RUNTIME_R23_ARTIFACT_PATH,
+            RUNTIME_R24_ARTIFACT_PATH,
             "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
             "artifacts/coverage_baseline.json",
             "artifacts/paper-runs/validated_20260723_pval_60efb81ca65e.json",
@@ -209,6 +257,8 @@ class RepositoryPreflightTests(unittest.TestCase):
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2.json",
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c.json",
             "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260814_r7-2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3.json",
+            DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+            DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
             "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
             "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
@@ -260,6 +310,16 @@ class RepositoryPreflightTests(unittest.TestCase):
         self.assertTrue(
             is_private_path(
                 "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260814_r7-2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3-copy.json"
+            )
+        )
+        self.assertTrue(
+            is_private_path(
+                DYNAMIC_CAPTURE_R8_ARTIFACT_PATH.replace(".json", "-copy.json")
+            )
+        )
+        self.assertTrue(
+            is_private_path(
+                DYNAMIC_CAPTURE_R9_ARTIFACT_PATH.replace(".json", "-copy.json")
             )
         )
         self.assertTrue(
@@ -348,8 +408,7 @@ class RepositoryPreflightTests(unittest.TestCase):
     def test_generic_credentials_and_bearer_tokens_are_rejected(self) -> None:
         credential_value = "Genuine-Passphrase-2026"
         bearer_value = (
-            "aB3dE5fG7hJ9kLmN2pQrS4tUvW6xYz8A"
-            "cD1eF2gH3iJ4kL5mN6oP7qR8sT9uV0wX"
+            "aB3dE5fG7hJ9kLmN2pQrS4tUvW6xYz8A" + "cD1eF2gH3iJ4kL5mN6oP7qR8sT9uV0wX"
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -371,8 +430,7 @@ class RepositoryPreflightTests(unittest.TestCase):
 
     def test_conservative_entropy_rule_rejects_opaque_token(self) -> None:
         opaque_value = (
-            "aB3dE5fG7hJ9kLmN2pQrS4tUvW6xYz8A"
-            "cD1eF2gH3iJ4kL5mN6oP7qR8sT9uV0wX"
+            "aB3dE5fG7hJ9kLmN2pQrS4tUvW6xYz8A" + "cD1eF2gH3iJ4kL5mN6oP7qR8sT9uV0wX"
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

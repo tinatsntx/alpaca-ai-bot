@@ -1,0 +1,26 @@
+# Render Blueprint for the isolated AAB4 paper-only background worker.
+#
+# This service has no public HTTP endpoint.  Credentials are intentionally not
+# represented here: provision the Render secret file named "paper.env" through
+# the dashboard after the service exists.  The running image exposes it only as
+# /etc/secrets/paper.env, reached by the fixed /opt/aab4/.env symlink.
+services:
+  - type: worker
+    name: alpaca-paper-worker
+    runtime: docker
+    repo: https://github.com/tinatsntx/alpaca-ai-bot
+    plan: starter
+    region: oregon
+    branch: main
+    autoDeployTrigger: off
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    dockerCommand: python -I -B /opt/aab4/ops/render_worker/isolated_launcher.py
+    numInstances: 1
+    envVars:
+      - key: AAB4_RENDER_CUTOVER_EPOCH
+        sync: false
+    disk:
+      name: alpaca-paper-state
+      mountPath: /var/lib/aab4
+      sizeGB: 1

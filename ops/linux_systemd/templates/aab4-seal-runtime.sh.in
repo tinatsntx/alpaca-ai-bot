@@ -1,0 +1,33 @@
+#!/bin/sh
+# Root-only wrapper.  It invokes only a receipt-bound, root-owned OS Python and
+# a root-owned stdlib-only sealer installed outside the project checkout.
+set -efu
+umask 077
+unset CDPATH ENV BASH_ENV PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT PYTHONWARNINGS
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG GLIBC_TUNABLES GCONV_PATH LOCPATH
+export PATH='/usr/bin:/bin'
+export LC_ALL='C'
+export PYTHONDONTWRITEBYTECODE='1'
+export PYTHONNOUSERSITE='1'
+test "$(/usr/bin/id -u)" -eq 0 || exit 2
+os_python='@OS_INTERPRETER_PATH@'
+seal_program='@RUNTIME_SEAL_PROGRAM@'
+test -e "$os_python" && test ! -L "$os_python" || exit 2
+test -f "$seal_program" && test ! -L "$seal_program" || exit 2
+test "$(/usr/bin/stat -c '%u:%g:%a:%h' "$os_python")" = '0:0:755:1' || exit 2
+test "$(/usr/bin/stat -c '%u:%g:%a:%h' "$seal_program")" = '0:0:444:1' || exit 2
+printf '%s  %s\n' '@RUNTIME_SEAL_PROGRAM_SHA256@' "$seal_program" |
+  /usr/bin/sha256sum --strict --status -c - || exit 2
+exec /usr/bin/env -i PATH='/usr/bin:/bin' LC_ALL='C' PYTHONDONTWRITEBYTECODE='1' PYTHONNOUSERSITE='1' \
+  "$os_python" -I -S -B "$seal_program" \
+  --installation-receipt '@INSTALLATION_FILE@' \
+  --source-manifest '/etc/aab4/runtime.source.sha256' \
+  --output-manifest '/etc/aab4/runtime.sha256' \
+  --output-receipt '/etc/aab4/runtime-seal.receipt' \
+  --output-native-graph '/etc/aab4/runtime.elf.json' \
+  --wrapper-path '/usr/local/sbin/aab4-seal-runtime' \
+  --seal-program-path "$seal_program" \
+  --verify-program-path '/usr/local/libexec/aab4-verify-runtime' \
+  --verify-source-path '/usr/local/libexec/aab4-runtime-gate.c' \
+  --readelf-path '/usr/bin/readelf' \
+  --ldconfig-path '/usr/sbin/ldconfig'

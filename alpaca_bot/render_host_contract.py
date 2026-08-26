@@ -1,0 +1,521 @@
+"""Fail-closed host proof for the fixed Render paper-only worker.
+
+The Render worker is intentionally a separate Linux host profile from the
+systemd installation.  This module proves the current container, immutable
+source image, persistent state mount, and external credential-file boundary
+before the autonomy service can construct its controller or broker workflow.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from collections.abc import Mapping
+from pathlib import Path, PurePath
+
+from .linux_host_contract import LinuxSourceClosureError, linux_source_paths
+
+
+RENDER_REPOSITORY_ROOT = Path("/opt/aab4")
+RENDER_STATE_ROOT = Path("/var/lib/aab4")
+RENDER_SECRET_PATH = Path("/etc/secrets/paper.env")
+RENDER_IMAGE_MARKER = Path("/etc/aab4-render-image")
+RENDER_SERVICE_NAME = "alpaca-paper-worker"
+RENDER_REPOSITORY_SLUG = "tinatsntx/alpaca-ai-bot"
+RENDER_SECRET_GROUP_ID = 1000
+_SHA40_RE = re.compile(r"[0-9a-f]{40}")
+_CUTOVER_EPOCH_RE = re.compile(r"[0-9a-f]{32}")
+_RENDER_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{5,127}")
+_ENV_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
+_MAX_SECRET_BYTES = 64 * 1024
+_MAX_DEPENDENCY_MANIFEST_BYTES = 16 * 1024 * 1024
+_DEPENDENCY_MANIFEST = RENDER_REPOSITORY_ROOT / ".aab4-render-dependencies.json"
+_RENDER_IMAGE_MARKER_BYTES = b"AAB4_RENDER_BACKGROUND_WORKER_IMAGE_V1\n"
+_REQUIRED_RENDER_BOUND_PATHS = frozenset(
+    {
+        ".dockerignore",
+        "Dockerfile.render",
+        "render.yaml",
+        "requirements-render.lock",
+        "docs/RENDER_BACKGROUND_WORKER_MIGRATION.md",
+        "alpaca_bot/render_host_contract.py",
+        "alpaca_bot/render_worker.py",
+        "ops/render_worker/isolated_launcher.py",
+        "tests/test_render_deployment.py",
+        "tools/build_render_dependency_manifest.py",
+    }
+)
+_FORBIDDEN_ENVIRONMENT = frozenset(
+    {
+        "AAB4_CI_OFFLINE",
+        "ALPACA_API_BASE_URL",
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "ALL_PROXY",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LOCPATH",
+        "NO_PROXY",
+        "PYTHONHOME",
+        "PYTHONINSPECT",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONWARNINGS",
+        "SSLKEYLOGFILE",
+        "all_proxy",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+    }
+)
+
+
+class RenderHostContractError(RuntimeError):
+    """The current process cannot prove the fixed Render worker boundary."""
+
+
+def is_render_background_worker(environ: Mapping[str, str] | None = None) -> bool:
+    """Detect Render even if a child removes mutable environment metadata."""
+
+    selected = os.environ if environ is None else environ
+    if selected.get("RENDER") == "true":
+        return True
+    try:
+        metadata = RENDER_IMAGE_MARKER.lstat()
+        raw = RENDER_IMAGE_MARKER.read_bytes()
+    except OSError:
+        return False
+    return bool(
+        not stat.S_ISLNK(metadata.st_mode)
+        and stat.S_ISREG(metadata.st_mode)
+        and metadata.st_uid == 0
+        and metadata.st_gid == 0
+        and stat.S_IMODE(metadata.st_mode) == 0o444
+        and raw == _RENDER_IMAGE_MARKER_BYTES
+    )
+
+
+def _require_render_image_marker() -> None:
+    marker = RENDER_IMAGE_MARKER
+    try:
+        metadata = marker.lstat()
+        raw = marker.read_bytes()
+    except OSError as exc:
+        raise RenderHostContractError("Render immutable image marker is absent") from exc
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or stat.S_IMODE(metadata.st_mode) != 0o444
+        or raw != _RENDER_IMAGE_MARKER_BYTES
+    ):
+        raise RenderHostContractError("Render immutable image marker differs")
+
+
+def validate_render_environment(environ: Mapping[str, str]) -> None:
+    """Validate identity fields without reading credentials or source state."""
+
+    expected = {
+        "RENDER": "true",
+        "RENDER_SERVICE_TYPE": "worker",
+        "RENDER_SERVICE_NAME": RENDER_SERVICE_NAME,
+        "RENDER_GIT_REPO_SLUG": RENDER_REPOSITORY_SLUG,
+        "RENDER_GIT_BRANCH": "main",
+        "IS_PULL_REQUEST": "false",
+    }
+    if any(environ.get(key) != value for key, value in expected.items()):
+        raise RenderHostContractError("Render worker identity differs")
+    if any(
+        environ.get(key, "") != ""
+        for key in ("RENDER_EXTERNAL_URL", "RENDER_EXTERNAL_HOSTNAME")
+    ):
+        raise RenderHostContractError("Render worker unexpectedly has a public endpoint")
+    if any(key in environ for key in _FORBIDDEN_ENVIRONMENT):
+        raise RenderHostContractError("Render worker environment contains a forbidden override")
+    if _SHA40_RE.fullmatch(environ.get("RENDER_GIT_COMMIT", "")) is None:
+        raise RenderHostContractError("Render commit identity differs")
+    if _CUTOVER_EPOCH_RE.fullmatch(environ.get("AAB4_RENDER_CUTOVER_EPOCH", "")) is None:
+        raise RenderHostContractError("Render cutover epoch differs")
+    for key in ("RENDER_SERVICE_ID", "RENDER_INSTANCE_ID"):
+        if _RENDER_ID_RE.fullmatch(environ.get(key, "")) is None:
+            raise RenderHostContractError("Render service identity differs")
+
+
+def _status_fields(status_text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for raw in status_text.splitlines():
+        key, separator, value = raw.partition(":")
+        if separator:
+            fields[key] = value.strip()
+    return fields
+
+
+def validate_render_process_status(
+    status_text: str,
+    *,
+    effective_uid: int,
+    effective_gid: int,
+    supplementary_groups: tuple[int, ...],
+) -> None:
+    """Prove the unprivileged process and its deliberately tiny group set."""
+
+    fields = _status_fields(status_text)
+    if effective_uid <= 0 or fields.get("Umask") != "0077":
+        raise RenderHostContractError("Render worker privilege or umask differs")
+    uid_values = fields.get("Uid", "").split()
+    gid_values = fields.get("Gid", "").split()
+    if uid_values != [str(effective_uid)] * 4 or gid_values != [str(effective_gid)] * 4:
+        raise RenderHostContractError("Render worker process credentials differ")
+    if fields.get("NoNewPrivs") != "1" or any(
+        fields.get(name) != "0000000000000000"
+        for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    ):
+        raise RenderHostContractError("Render worker retains active capabilities")
+    if set(supplementary_groups).union({effective_gid}) != {
+        effective_gid,
+        RENDER_SECRET_GROUP_ID,
+    }:
+        raise RenderHostContractError("Render worker supplementary groups differ")
+
+
+def _decode_mount_path(value: str) -> str:
+    return (
+        value.replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", "\\")
+    )
+
+
+def validate_render_state_mount(mountinfo_text: str, state_root: PurePath) -> None:
+    """Require one exact read-write mount for the persistent state directory."""
+
+    matches: list[list[str]] = []
+    for raw in mountinfo_text.splitlines():
+        fields = raw.split()
+        if len(fields) >= 10 and _decode_mount_path(fields[4]) == str(state_root):
+            matches.append(fields)
+    if len(matches) != 1 or "rw" not in matches[0][5].split(","):
+        raise RenderHostContractError("Render persistent state mount differs")
+
+
+def prepare_render_state_root(state_root: Path = RENDER_STATE_ROOT) -> None:
+    """Create/chmod only the fixed mounted state root before full verification."""
+
+    if state_root != RENDER_STATE_ROOT:
+        raise RenderHostContractError("Render state root differs")
+    state_root.mkdir(mode=0o700, parents=False, exist_ok=True)
+    if state_root.is_symlink() or not state_root.is_dir():
+        raise RenderHostContractError("Render state root is unsafe")
+    state_root.chmod(0o700)
+
+
+def _require_root_owned_readonly(path: Path, *, directory: bool) -> None:
+    try:
+        metadata = path.lstat()
+    except (OSError, RuntimeError) as exc:
+        raise RenderHostContractError("Render source image is incomplete") from exc
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not expected_type(metadata.st_mode)
+        or metadata.st_uid != 0
+        or stat.S_IMODE(metadata.st_mode) & 0o022
+    ):
+        raise RenderHostContractError("Render source ownership or mode differs")
+
+
+def _require_source_image(repository_root: Path) -> None:
+    _require_root_owned_readonly(repository_root, directory=True)
+    try:
+        paths = linux_source_paths(repository_root)
+    except LinuxSourceClosureError as exc:
+        raise RenderHostContractError("Render sealed source closure differs") from exc
+    relatives = {path.relative_to(repository_root).as_posix() for path in paths}
+    if not _REQUIRED_RENDER_BOUND_PATHS.issubset(relatives):
+        raise RenderHostContractError("Render deployment closure is not sealed")
+    for path in paths:
+        _require_root_owned_readonly(path, directory=False)
+        current = path.parent
+        while current != repository_root:
+            _require_root_owned_readonly(current, directory=True)
+            current = current.parent
+
+
+def _canonical(value: object) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("ascii")
+
+
+def _require_dependency_image(
+    *,
+    manifest_path: Path = _DEPENDENCY_MANIFEST,
+    site_packages_root: Path = Path("/usr/local/lib/python3.12/site-packages"),
+    executable_path: Path | None = None,
+    expected_python_version: str = "3.12.11",
+) -> None:
+    """Rehash the exact wheel-installed image before any secret-file read."""
+
+    try:
+        manifest_metadata = manifest_path.lstat()
+        raw_manifest = manifest_path.read_bytes()
+        document = json.loads(raw_manifest.decode("ascii"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RenderHostContractError("Render dependency manifest is unavailable") from exc
+    if (
+        manifest_path.is_symlink()
+        or not manifest_path.is_file()
+        or manifest_metadata.st_uid != 0
+        or manifest_metadata.st_gid != 0
+        or manifest_metadata.st_nlink != 1
+        or manifest_metadata.st_mode & 0o7777 != 0o444
+        or not 1 <= len(raw_manifest) <= _MAX_DEPENDENCY_MANIFEST_BYTES
+        or not isinstance(document, dict)
+        or set(document)
+        != {
+            "content_sha256",
+            "file_count",
+            "files",
+            "interpreter_length_bytes",
+            "interpreter_path",
+            "interpreter_sha256",
+            "manifest_type",
+            "python_version",
+            "schema_version",
+            "site_packages_root",
+        }
+    ):
+        raise RenderHostContractError("Render dependency manifest shape differs")
+    claimed = document.get("content_sha256")
+    material = {key: value for key, value in document.items() if key != "content_sha256"}
+    root = site_packages_root.resolve(strict=True)
+    executable = Path(sys.executable if executable_path is None else executable_path).resolve(
+        strict=True
+    )
+    if (
+        not isinstance(claimed, str)
+        or re.fullmatch(r"[0-9a-f]{64}", claimed) is None
+        or hashlib.sha256(_canonical(material)).hexdigest() != claimed
+        or document.get("schema_version") != 1
+        or document.get("manifest_type") != "AAB4_RENDER_DEPENDENCY_IMAGE_V1"
+        or document.get("python_version") != expected_python_version
+        or document.get("site_packages_root") != str(root)
+        or document.get("interpreter_path") != str(executable)
+    ):
+        raise RenderHostContractError("Render dependency manifest identity differs")
+    rows = document.get("files")
+    if not isinstance(rows, list) or document.get("file_count") != len(rows) or not rows:
+        raise RenderHostContractError("Render dependency inventory differs")
+    expected: dict[str, tuple[int, str]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"length_bytes", "path", "sha256"}:
+            raise RenderHostContractError("Render dependency inventory row differs")
+        relative = row.get("path")
+        length = row.get("length_bytes")
+        digest = row.get("sha256")
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or PurePath(relative).is_absolute()
+            or "\\" in relative
+            or any(part in {"", ".", "..", "__pycache__"} for part in relative.split("/"))
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or length < 0
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or relative in expected
+        ):
+            raise RenderHostContractError("Render dependency inventory row differs")
+        expected[relative] = (length, digest)
+    if list(expected) != sorted(expected):
+        raise RenderHostContractError("Render dependency inventory ordering differs")
+    observed: set[str] = set()
+    for path in sorted(root.rglob("*")):
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) & 0o022:
+            raise RenderHostContractError("Render dependency image ownership differs")
+        if not stat.S_ISREG(metadata.st_mode):
+            continue
+        relative = path.relative_to(root).as_posix()
+        observed.add(relative)
+        raw = path.read_bytes()
+        if expected.get(relative) != (len(raw), hashlib.sha256(raw).hexdigest()):
+            raise RenderHostContractError("Render dependency image bytes differ")
+    if observed != set(expected):
+        raise RenderHostContractError("Render dependency image topology differs")
+    executable_raw = executable.read_bytes()
+    if (
+        document.get("interpreter_length_bytes") != len(executable_raw)
+        or document.get("interpreter_sha256")
+        != hashlib.sha256(executable_raw).hexdigest()
+    ):
+        raise RenderHostContractError("Render interpreter bytes differ")
+
+
+def _require_secret_boundary(repository_root: Path) -> None:
+    link = repository_root / ".env"
+    try:
+        link_metadata = link.lstat()
+        target_text = os.readlink(link)
+        secret_root = RENDER_SECRET_PATH.parent.resolve(strict=True)
+        resolved_secret = RENDER_SECRET_PATH.resolve(strict=True)
+        resolved_secret.relative_to(secret_root)
+        target_metadata = resolved_secret.lstat()
+        secret_root_metadata = secret_root.lstat()
+    except (OSError, RuntimeError) as exc:
+        raise RenderHostContractError("Render secret-file boundary is unavailable") from exc
+    except ValueError as exc:
+        raise RenderHostContractError("Render secret-file projection escaped") from exc
+    if not stat.S_ISLNK(link_metadata.st_mode) or target_text != str(RENDER_SECRET_PATH):
+        raise RenderHostContractError("Render credential link differs")
+    if (
+        not stat.S_ISREG(target_metadata.st_mode)
+        or stat.S_ISLNK(target_metadata.st_mode)
+        or target_metadata.st_uid != 0
+        or target_metadata.st_gid != RENDER_SECRET_GROUP_ID
+        or stat.S_IMODE(target_metadata.st_mode) != 0o440
+        or not stat.S_ISDIR(secret_root_metadata.st_mode)
+        or stat.S_ISLNK(secret_root_metadata.st_mode)
+        or secret_root_metadata.st_uid != 0
+        or stat.S_IMODE(secret_root_metadata.st_mode) & 0o022
+        or not os.access(RENDER_SECRET_PATH, os.R_OK)
+    ):
+        raise RenderHostContractError("Render secret-file ownership or access differs")
+
+
+def require_render_runtime_contract(
+    state_root: Path,
+    *,
+    repository_root: Path = RENDER_REPOSITORY_ROOT,
+    proc_root: Path = Path("/proc"),
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Prove the fixed Render host without reading the credential contents."""
+
+    selected_environment = os.environ if environ is None else environ
+    validate_render_environment(selected_environment)
+    if os.name != "posix" or not (proc_root / "self" / "status").is_file():
+        raise RenderHostContractError("Render worker requires Linux procfs")
+    if repository_root != RENDER_REPOSITORY_ROOT or state_root != RENDER_STATE_ROOT:
+        raise RenderHostContractError("Render fixed path identity differs")
+    try:
+        state_metadata = state_root.lstat()
+        status_text = (proc_root / "self" / "status").read_text(encoding="utf-8")
+        mountinfo_text = (proc_root / "self" / "mountinfo").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RenderHostContractError("Render host evidence is unavailable") from exc
+    effective_uid = os.geteuid()
+    effective_gid = os.getegid()
+    validate_render_process_status(
+        status_text,
+        effective_uid=effective_uid,
+        effective_gid=effective_gid,
+        supplementary_groups=tuple(os.getgroups()),
+    )
+    if (
+        not stat.S_ISDIR(state_metadata.st_mode)
+        or stat.S_ISLNK(state_metadata.st_mode)
+        or state_metadata.st_uid != effective_uid
+        or state_metadata.st_gid != effective_gid
+        or stat.S_IMODE(state_metadata.st_mode) != 0o700
+    ):
+        raise RenderHostContractError("Render state ownership or mode differs")
+    validate_render_state_mount(mountinfo_text, state_root)
+    _require_render_image_marker()
+    _require_source_image(repository_root)
+    _require_dependency_image()
+    _require_secret_boundary(repository_root)
+    executable = Path(sys.executable)
+    try:
+        executable_metadata = executable.resolve(strict=True).stat()
+    except OSError as exc:
+        raise RenderHostContractError("Render interpreter identity is unavailable") from exc
+    if executable_metadata.st_uid != 0 or stat.S_IMODE(executable_metadata.st_mode) & 0o022:
+        raise RenderHostContractError("Render interpreter ownership or mode differs")
+    return {
+        "status": "INSTALLED",
+        "receipt_valid": True,
+        "task_contract_valid": True,
+        "private_acl_contract_valid": True,
+        "private_acl_reason_code": "RENDER_HOST_CONTRACT_VALID",
+        "platform": "RENDER_BACKGROUND_WORKER",
+        "render_service_id_sha256": hashlib.sha256(
+            selected_environment["RENDER_SERVICE_ID"].encode("utf-8")
+        ).hexdigest(),
+        "render_git_commit": selected_environment["RENDER_GIT_COMMIT"],
+        "render_cutover_epoch_sha256": hashlib.sha256(
+            selected_environment["AAB4_RENDER_CUTOVER_EPOCH"].encode("ascii")
+        ).hexdigest(),
+    }
+
+
+def require_render_paper_secret_contents(path: Path = RENDER_SECRET_PATH) -> None:
+    """Confirm bootstrap claims without returning or emitting any secret value."""
+
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise RenderHostContractError("Render paper secret is unreadable") from exc
+    if not 1 <= len(raw) <= _MAX_SECRET_BYTES:
+        raise RenderHostContractError("Render paper secret size differs")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RenderHostContractError("Render paper secret encoding differs") from exc
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if (
+            separator != "="
+            or _ENV_KEY_RE.fullmatch(key) is None
+            or key in values
+        ):
+            raise RenderHostContractError("Render paper secret syntax differs")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    if "ALPACA_API_BASE_URL" in values or values.get("AAB4_CREDENTIALS_ROTATED") != "true":
+        raise RenderHostContractError("Render paper secret safety fields differ")
+    for key in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY"):
+        value = values.get(key, "")
+        if not value or value.startswith("<") or len(value) > 4096:
+            raise RenderHostContractError("Render paper credentials are unavailable")
+
+
+__all__ = [
+    "RENDER_REPOSITORY_ROOT",
+    "RENDER_IMAGE_MARKER",
+    "RENDER_SECRET_PATH",
+    "RENDER_SERVICE_NAME",
+    "RENDER_STATE_ROOT",
+    "RenderHostContractError",
+    "is_render_background_worker",
+    "prepare_render_state_root",
+    "require_render_paper_secret_contents",
+    "require_render_runtime_contract",
+    "validate_render_environment",
+    "validate_render_process_status",
+    "validate_render_state_mount",
+]

@@ -55,6 +55,11 @@ _COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256_SET = frozenset(
     COMPATIBLE_CAPTURE_IMPLEMENTATION_SHA256S
 )
 _KNOWN_SINGLETON_IMPLEMENTATION_CONTRACT_SHA256S = (
+    # Phase 12 changed only the live stream lifecycle in
+    # ``market_data_adapter.py``.  Historical GET capture remains a distinct,
+    # explicitly recognized cohort; it is intentionally not merged into the
+    # two-member completed-session compatibility family above.
+    "f329cb7c139f362e9234816fbbed920e99d774b0962fa8e26c6cfe582e6a9b6d",
     "02162c9140458d2fcc266aa9c59381be7ebd7bc9754f992c70c8f816d694c991",
     "028da6c1d4be228b1320df0448ae65dc65270e1abf77bcd79080b81ccf8c0761",
     "5e600ecd53a1adcd30046f942311dcca3b2fd3261c0e8a8f1a2e0abefe83994f",

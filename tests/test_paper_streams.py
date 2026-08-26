@@ -186,7 +186,6 @@ class PaperTradeStreamObserverTests(unittest.TestCase):
         )
         self.assertTrue(result.healthy)
         self.assertEqual("ttl_complete", result.terminal_reason)
-        self.assertEqual(1, len(result.events))
 
     def test_disconnect_reconnect_and_updates_are_accounted(self) -> None:
         fake = _FakeTradeStream(

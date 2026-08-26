@@ -69,6 +69,18 @@ DYNAMIC_CAPTURE_R7_ARTIFACT_PATH = (
     "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
     "20260814_r7-2f47f0877128d2c24818ff9bf8f7be75ad8f64227024b8177cdf83aac08a36a3.json"
 )
+DYNAMIC_CAPTURE_R8_ARTIFACT_PATH = (
+    "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
+    "20260824_r8-387abc775e3434365e59101f79e683fdd06843097cbb1556723498b8594ff69f.json"
+)
+DYNAMIC_CAPTURE_R9_ARTIFACT_PATH = (
+    "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
+    "20260824_r9-06e829fd0f3342628d469e0bd97249bf9fdbb91220696258bda1a803bd727d92.json"
+)
+DYNAMIC_CAPTURE_R10_ARTIFACT_PATH = (
+    "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
+    "20260825_r10-6199fa45413b08952ea9259b00317967f37b7a69b26df4603b1ac7107ca1baad.json"
+)
 PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
 )
@@ -81,23 +93,50 @@ RUNTIME_R22_ARTIFACT_PATH = (
 RUNTIME_R23_ARTIFACT_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260819_r23.json"
 )
+RUNTIME_R24_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
+)
+WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH = (
+    "ops/autonomy/windows-cp312-offline-runtime-manifest.json"
+)
+WINDOWS_RELEASE_SOURCE_MANIFEST_PATH = (
+    "ops/autonomy/windows-release-source-manifest.json"
+)
 REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
     {
         "alpaca_bot/dynamic_capture_r7_pins.py",
+        "alpaca_bot/dynamic_capture_r8_pins.py",
+        "alpaca_bot/dynamic_capture_r9_pins.py",
+        "alpaca_bot/dynamic_capture_r10_pins.py",
         DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+        "tests/test_build_dynamic_capture_source_successor_r10.py",
+        "tools/build_dynamic_capture_source_successor_r10.py",
         PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
         RUNTIME_R21_ARTIFACT_PATH,
         RUNTIME_R22_ARTIFACT_PATH,
         RUNTIME_R23_ARTIFACT_PATH,
+        RUNTIME_R24_ARTIFACT_PATH,
+        WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
+        WINDOWS_RELEASE_SOURCE_MANIFEST_PATH,
     }
 )
+REVIEWED_LARGE_CANDIDATE_LIMITS = {
+    WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH: 4_000_000,
+}
 REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
     {
         DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
         PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
         RUNTIME_R21_ARTIFACT_PATH,
         RUNTIME_R22_ARTIFACT_PATH,
         RUNTIME_R23_ARTIFACT_PATH,
+        RUNTIME_R24_ARTIFACT_PATH,
     }
 )
 REVIEWED_ARTIFACT_PATHS = frozenset(
@@ -144,6 +183,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         RUNTIME_R21_ARTIFACT_PATH,
         RUNTIME_R22_ARTIFACT_PATH,
         RUNTIME_R23_ARTIFACT_PATH,
+        RUNTIME_R24_ARTIFACT_PATH,
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",
@@ -161,6 +201,9 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260805_r5-7e7f4dda2d7a26a0ba7776a731b20912532a4b2cd3191793732fc75151512bf2.json",
         "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260812_r6-769438c3ac40bbba08017a1bc9ac65b9330c8f3bc71d78b95983b6368c06d32c.json",
         DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
         "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
         "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
         "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",
@@ -356,9 +399,7 @@ def is_private_path(relative_path: str) -> bool:
         return True
     if lowered.startswith("market_data/raw/"):
         return True
-    if lowered.startswith("ops/") and (
-        "credential" in name or "task-password" in name
-    ):
+    if lowered.startswith("ops/") and ("credential" in name or "task-password" in name):
         return True
     if "codex-conversation" in name or "conversation-export" in name:
         return True
@@ -371,8 +412,7 @@ def _walk(root: Path) -> Iterable[Path]:
         names[:] = [
             name
             for name in names
-            if name not in SKIP_DIRECTORY_NAMES
-            and not (base / name).is_symlink()
+            if name not in SKIP_DIRECTORY_NAMES and not (base / name).is_symlink()
         ]
         for name in files:
             yield base / name
@@ -441,10 +481,14 @@ def _required_artifact_duplicate_findings(root: Path) -> list[Finding]:
         try:
             candidates = expected.parent.glob(f"{expected.stem}*")
         except OSError:
-            findings.append(Finding("REQUIRED_RELEASE_ARTIFACT_DIRECTORY_UNREADABLE", relative_path))
+            findings.append(
+                Finding("REQUIRED_RELEASE_ARTIFACT_DIRECTORY_UNREADABLE", relative_path)
+            )
             continue
         for candidate in candidates:
-            if candidate == expected or not (candidate.is_file() or candidate.is_symlink()):
+            if candidate == expected or not (
+                candidate.is_file() or candidate.is_symlink()
+            ):
                 continue
             findings.append(
                 Finding(
@@ -544,7 +588,9 @@ def _scan_text_content(text: str, relative_path: str) -> list[Finding]:
             )
         for entropy_match in HIGH_ENTROPY_TOKEN_RE.finditer(line):
             if _looks_high_entropy(entropy_match.group("secret")):
-                findings.append(Finding("HIGH_ENTROPY_TOKEN", relative_path, line_number))
+                findings.append(
+                    Finding("HIGH_ENTROPY_TOKEN", relative_path, line_number)
+                )
         if workflow and re.search(r"\$\{\{\s*secrets\.", line, re.IGNORECASE):
             findings.append(
                 Finding("GITHUB_ACTION_SECRET_REFERENCE", relative_path, line_number)
@@ -557,7 +603,10 @@ def _scan_text_content(text: str, relative_path: str) -> list[Finding]:
 
 
 def _scan_bytes(data: bytes, relative_path: str) -> list[Finding]:
-    if len(data) > MAX_CANDIDATE_BYTES:
+    maximum_bytes = REVIEWED_LARGE_CANDIDATE_LIMITS.get(
+        relative_path, MAX_CANDIDATE_BYTES
+    )
+    if len(data) > maximum_bytes:
         return [Finding("UNREVIEWED_LARGE_CANDIDATE", relative_path)]
     if b"\0" in data:
         return [Finding("UNSUPPORTED_CANDIDATE_BINARY", relative_path)]
@@ -708,9 +757,7 @@ def scan_staged_index(root: Path) -> dict[str, object]:
 
     resolved = root.resolve(strict=True)
     paths, findings = _staged_paths(resolved)
-    findings.extend(
-        _required_tracking_findings(resolved, require_worktree_file=False)
-    )
+    findings.extend(_required_tracking_findings(resolved, require_worktree_file=False))
     scanned = 0
     for relative_path in paths:
         parts = relative_path.split("/")

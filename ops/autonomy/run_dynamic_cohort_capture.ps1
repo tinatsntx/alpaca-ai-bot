@@ -2,10 +2,20 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$python = Join-Path $repoRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    exit 3
+if ($env:AAB4_TRUSTED_BOUNDARY_V1 -cnotmatch "^[0-9a-f]{64}$") {
+    throw "The verified pre-Python boundary token is unavailable."
 }
+foreach ($name in @(
+    "AAB4_TRUSTED_PYTHON", "AAB4_TRUSTED_ENTRYPOINT", "AAB4_TRUSTED_STDLIB",
+    "AAB4_TRUSTED_DLLS", "AAB4_TRUSTED_SITE_PACKAGES",
+    "AAB4_TRUSTED_SOURCE_ROOT", "AAB4_TRUSTED_SOURCE_MAP",
+    "AAB4_TRUSTED_DEPENDENCY_ENTRIES", "AAB4_TRUSTED_IMAGE_INVENTORY"
+)) {
+    if (-not [Environment]::GetEnvironmentVariable($name, "Process")) {
+        throw "The protected Python image contract is incomplete."
+    }
+}
+$python = $env:AAB4_TRUSTED_PYTHON
 
 $stateRoot = Join-Path $repoRoot "runtime"
 $envFile = Join-Path $repoRoot ".env"
@@ -23,7 +33,15 @@ foreach ($file in $files | Select-Object -Skip 20) {
 $stamp = [DateTimeOffset]::UtcNow.ToString("yyyyMMddTHHmmssZ")
 $logPath = Join-Path $logRoot "dynamic-cohort-capture-$stamp.log"
 $arguments = @(
-    "-m", "alpaca_bot.dynamic_cohort_capture",
+    "-I", "-S", "-B", $env:AAB4_TRUSTED_ENTRYPOINT,
+    $env:AAB4_TRUSTED_STDLIB,
+    $env:AAB4_TRUSTED_DLLS,
+    $env:AAB4_TRUSTED_SITE_PACKAGES,
+    $env:AAB4_TRUSTED_SOURCE_ROOT,
+    $env:AAB4_TRUSTED_SOURCE_MAP,
+    $env:AAB4_TRUSTED_DEPENDENCY_ENTRIES,
+    $env:AAB4_TRUSTED_IMAGE_INVENTORY,
+    "DYNAMIC_COHORT_CAPTURE",
     "--state-root", $stateRoot,
     "--env-file", $envFile
 )

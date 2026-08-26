@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -10,7 +12,9 @@ from datetime import datetime, timedelta, timezone
 
 from tools.verify_release import (
     LATEST_POINTER_SCHEMA,
+    OUTPUT_TAIL_LIMIT,
     SCHEMA_VERSION,
+    TOOL_VERSION,
     Check,
     CheckResult,
     VerifyReleaseError,
@@ -135,6 +139,29 @@ class DefaultChecksTests(unittest.TestCase):
         ids = [check.check_id for check in default_checks("python")]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_default_check_budgets_are_exact_and_per_check(self) -> None:
+        checks = default_checks("python")
+        self.assertEqual(
+            {
+                "compileall": 600,
+                "coverage-gate": 3600,
+                "git-diff-check": 120,
+                "lock-consistency": 300,
+                "offline-test-runner": 2700,
+                "pip-check": 600,
+                "pyright": 1800,
+                "replay-determinism": 900,
+                "repository-preflight": 900,
+                "ruff": 900,
+                "static-guard": 900,
+                "unittest-connection-sentiment": 600,
+                "unittest-discover": 3600,
+            },
+            {check.check_id: check.timeout_seconds for check in checks},
+        )
+        for check in checks:
+            self.assertNotIn("--timeout-seconds", check.argv)
+
 
 class BatteryTests(unittest.TestCase):
     def test_all_pass_battery_seals_and_persists_a_receipt(self) -> None:
@@ -149,10 +176,10 @@ class BatteryTests(unittest.TestCase):
                 git_probe=_no_git,
             )
             self.assertEqual(SCHEMA_VERSION, payload["schema_version"])
+            self.assertEqual(2, TOOL_VERSION)
+            self.assertEqual(TOOL_VERSION, payload["tool_version"])
             self.assertEqual("PASSED", payload["overall_status"])
-            self.assertEqual(
-                {"total": 3, "passed": 3, "failed": 0}, payload["counts"]
-            )
+            self.assertEqual({"total": 3, "passed": 3, "failed": 0}, payload["counts"])
             self.assertNotIn("content_sha256", payload)
 
             receipt = seal_receipt(payload)
@@ -199,9 +226,7 @@ class BatteryTests(unittest.TestCase):
                 git_probe=_no_git,
             )
             self.assertEqual("FAILED", payload["overall_status"])
-            self.assertEqual(
-                {"total": 2, "passed": 1, "failed": 1}, payload["counts"]
-            )
+            self.assertEqual({"total": 2, "passed": 1, "failed": 1}, payload["counts"])
 
     def test_receipt_is_immutable_at_its_content_address(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -291,9 +316,7 @@ class MainTests(unittest.TestCase):
                         "--root",
                         str(root),
                         "--skip",
-                        ",".join(
-                            check.check_id for check in default_checks("python")
-                        ),
+                        ",".join(check.check_id for check in default_checks("python")),
                     ],
                 ),
             )
@@ -350,6 +373,98 @@ class MainTests(unittest.TestCase):
                 git_probe=_no_git,
             )
             self.assertEqual(1, exit_code)
+
+    def test_nonpassing_checks_emit_bounded_tails_and_preserve_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = _repo_root(Path(directory))
+            output = root / "out"
+            failed_tail = "discarded-prefix-" + "x" * OUTPUT_TAIL_LIMIT
+            timeout_tail = "bounded timeout evidence"
+
+            def runner(check: Check, check_root: Path) -> CheckResult:
+                status, tail = (
+                    ("FAILED", failed_tail)
+                    if check.check_id == "compileall"
+                    else ("TIMEOUT", timeout_tail)
+                )
+                return CheckResult(
+                    check_id=check.check_id,
+                    argv=check.argv,
+                    contract=check.contract,
+                    timeout_seconds=check.timeout_seconds,
+                    status=status,
+                    exit_code=1 if status == "FAILED" else None,
+                    duration_seconds=1.25,
+                    output_sha256=hashlib.sha256(tail.encode("utf-8")).hexdigest(),
+                    output_tail=tail,
+                )
+
+            progress = io.StringIO()
+            with redirect_stdout(progress):
+                exit_code = main(
+                    [
+                        "--root",
+                        str(root),
+                        "--only",
+                        "compileall,pip-check",
+                        "--output-dir",
+                        str(output),
+                    ],
+                    runner=runner,
+                    clock=_clock(),
+                    git_probe=_no_git,
+                )
+            self.assertEqual(1, exit_code)
+            rendered = progress.getvalue()
+            self.assertIn("OUTPUT_TAIL_BEGIN FAILED compileall", rendered)
+            self.assertIn("OUTPUT_TAIL_END FAILED compileall", rendered)
+            self.assertIn("OUTPUT_TAIL_BEGIN TIMEOUT pip-check", rendered)
+            self.assertIn("OUTPUT_TAIL_END TIMEOUT pip-check", rendered)
+            self.assertNotIn("discarded-prefix-", rendered)
+            self.assertIn("x" * OUTPUT_TAIL_LIMIT, rendered)
+            self.assertIn(timeout_tail, rendered)
+
+            receipts = list(output.glob("verify-release-*.json"))
+            self.assertEqual(1, len(receipts))
+            payload = json.loads(receipts[0].read_text(encoding="utf-8"))
+            rows = {row["check_id"]: row for row in payload["checks"]}
+            self.assertEqual(failed_tail, rows["compileall"]["output_tail"])
+            self.assertEqual(timeout_tail, rows["pip-check"]["output_tail"])
+            self.assertEqual(
+                hashlib.sha256(failed_tail.encode("utf-8")).hexdigest(),
+                rows["compileall"]["output_sha256"],
+            )
+
+    def test_json_mode_keeps_failure_tail_on_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = _repo_root(Path(directory))
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = main(
+                    [
+                        "--root",
+                        str(root),
+                        "--only",
+                        "pip-check",
+                        "--output-dir",
+                        str(root / "out"),
+                        "--json",
+                    ],
+                    runner=lambda check, check_root: _fake_result(
+                        check,
+                        check_root,
+                        exit_code=1,
+                    ),
+                    clock=_clock(),
+                    git_probe=_no_git,
+                )
+            self.assertEqual(1, exit_code)
+            summary = json.loads(stdout.getvalue())
+            self.assertEqual("FAILED", summary["overall_status"])
+            self.assertNotIn("OUTPUT_TAIL_BEGIN", stdout.getvalue())
+            self.assertIn("OUTPUT_TAIL_BEGIN FAILED pip-check", stderr.getvalue())
+            self.assertIn("fake output for pip-check", stderr.getvalue())
 
 
 if __name__ == "__main__":

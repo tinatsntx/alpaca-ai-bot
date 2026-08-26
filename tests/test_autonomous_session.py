@@ -101,7 +101,7 @@ def ready_controller(path: Path, clock: MutableClock) -> AutonomyController:
         exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
         credential_rotation_confirmed=True,
         private_credentials_present=True,
-        windows_automation_enabled=True,
+        platform_automation_enabled=True,
     )
     controller.transition(
         AutonomyState.READ_ONLY_PREFLIGHT,
@@ -109,7 +109,7 @@ def ready_controller(path: Path, clock: MutableClock) -> AutonomyController:
             "bootstrap_receipt_valid": True,
             "credential_rotation_confirmed": True,
             "private_credentials_present": True,
-            "windows_automation_enabled": True,
+            "platform_automation_enabled": True,
             "paper_host_exact": True,
             "live_endpoint_absent": True,
         },

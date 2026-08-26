@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -40,7 +40,7 @@ class AutonomyControllerTests(unittest.TestCase):
             exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
             credential_rotation_confirmed=True,
             private_credentials_present=True,
-            windows_automation_enabled=True,
+            platform_automation_enabled=True,
         )
 
     def make_pristine_stale_policy(
@@ -112,7 +112,7 @@ class AutonomyControllerTests(unittest.TestCase):
                 exact_acknowledgement="yes",
                 credential_rotation_confirmed=True,
                 private_credentials_present=True,
-                windows_automation_enabled=True,
+                platform_automation_enabled=True,
             )
         first = self.acknowledge()
         second = self.acknowledge()
@@ -239,7 +239,7 @@ class AutonomyControllerTests(unittest.TestCase):
                     "bootstrap_receipt_valid": True,
                     "credential_rotation_confirmed": True,
                     "private_credentials_present": True,
-                    "windows_automation_enabled": True,
+                    "platform_automation_enabled": True,
                     "paper_host_exact": True,
                     "live_endpoint_absent": True,
                 },
@@ -302,6 +302,51 @@ class AutonomyControllerTests(unittest.TestCase):
         self.assertEqual(LIVE_MONEY_AUTHORITY, status.live_money_authority)
         self.assertGreaterEqual(self.controller.verify_event_chain(), 6)
 
+        revision = status.revision
+        self.controller.set_runtime_entry_authority(
+            verified=False,
+            reason_code="WINDOWS_RUNTIME_ACL_UNAVAILABLE",
+        )
+        suspended = self.controller.status()
+        self.assertEqual(AutonomyState.DETERMINISTIC_CANARY_ACTIVE, suspended.state)
+        self.assertEqual("DISABLED", suspended.paper_order_authority)
+        with self.assertRaisesRegex(AutonomyError, "runtime host proof"):
+            with self.controller.execution_authority_fence(
+                expected_revision=revision
+            ):
+                self.fail("unverified runtime authority entered the execution sink")
+
+        self.controller.set_runtime_entry_authority(
+            verified=True,
+            reason_code="WINDOWS_RUNTIME_CONTRACT_VERIFIED",
+        )
+        with self.controller.execution_authority_fence(
+            expected_revision=revision
+        ) as fenced_revision:
+            self.assertEqual(revision, fenced_revision)
+
+        self.now += timedelta(minutes=6, seconds=1)
+        stale = self.controller.status()
+        self.assertEqual(AutonomyState.DETERMINISTIC_CANARY_ACTIVE, stale.state)
+        self.assertEqual(revision, stale.revision)
+        self.assertEqual("DISABLED", stale.paper_order_authority)
+        with self.assertRaisesRegex(AutonomyError, "runtime host proof"):
+            with self.controller.execution_authority_fence(
+                expected_revision=revision
+            ):
+                self.fail("a stale host proof entered the execution sink")
+
+        self.controller.set_runtime_entry_authority(
+            verified=True,
+            reason_code="WINDOWS_RUNTIME_CONTRACT_VERIFIED",
+        )
+        refreshed = self.controller.status()
+        self.assertEqual(AutonomyState.DETERMINISTIC_CANARY_ACTIVE, refreshed.state)
+        self.assertEqual(
+            "DISABLED_RISK_BUDGET_SNAPSHOT_REQUIRED",
+            refreshed.paper_order_authority,
+        )
+
     def test_missing_gate_fails_without_advancing(self) -> None:
         self.acknowledge()
         with self.assertRaisesRegex(AutonomyError, "live_endpoint_absent"):
@@ -311,7 +356,7 @@ class AutonomyControllerTests(unittest.TestCase):
                     "bootstrap_receipt_valid": True,
                     "credential_rotation_confirmed": True,
                     "private_credentials_present": True,
-                    "windows_automation_enabled": True,
+                    "platform_automation_enabled": True,
                     "paper_host_exact": True,
                 },
                 reason_code="BOOTSTRAP_GATES_PASSED",
@@ -326,7 +371,7 @@ class AutonomyControllerTests(unittest.TestCase):
                 "bootstrap_receipt_valid": True,
                 "credential_rotation_confirmed": True,
                 "private_credentials_present": True,
-                "windows_automation_enabled": True,
+                "platform_automation_enabled": True,
                 "paper_host_exact": True,
                 "live_endpoint_absent": True,
             },

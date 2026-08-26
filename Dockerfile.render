@@ -1,0 +1,43 @@
+# The image is deliberately a background-worker image, not a web image.  The
+# fixed module command is declared by render.yaml so the deployment definition
+# (rather than a mutable service setting) remains the launcher authority.
+FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+# Render secret files are readable by group 1000.  Retain a dedicated primary
+# group for the application and add it only to that Render-managed group.
+RUN set -eux; \
+    if ! getent group 1000 >/dev/null; then groupadd --gid 1000 render-secrets; fi; \
+    groupadd --gid 10001 aab4; \
+    useradd --uid 10001 --gid aab4 --groups 1000 --create-home --home-dir /home/aab4 --shell /bin/sh aab4; \
+    install --directory --owner=aab4 --group=aab4 --mode=0700 /home/aab4/.ssh; \
+    install --directory --owner=aab4 --group=aab4 --mode=0700 /var/lib/aab4
+
+WORKDIR /opt/aab4
+
+COPY requirements-render.lock /tmp/requirements-render.lock
+RUN python -m pip install --no-compile --only-binary=:all: --require-hashes \
+      --requirement /tmp/requirements-render.lock && \
+    rm --force /tmp/requirements-render.lock
+
+# Copy only the Docker context after dependencies so an application source edit
+# does not invalidate the dependency layer.  The source must remain immutable
+# to the worker account; durable state belongs only under /var/lib/aab4.
+COPY --chown=root:root . /opt/aab4
+RUN set -eux; \
+    python /opt/aab4/tools/build_render_dependency_manifest.py \
+      --output /opt/aab4/.aab4-render-dependencies.json; \
+    find /opt/aab4 -xdev -type d -exec chmod 0755 {} +; \
+    find /opt/aab4 -xdev -type f -exec chmod 0644 {} +; \
+    printf 'AAB4_RENDER_BACKGROUND_WORKER_IMAGE_V1\n' > /etc/aab4-render-image; \
+    chmod 0444 /etc/aab4-render-image; \
+    chmod 0444 /opt/aab4/.aab4-render-dependencies.json; \
+    ln --symbolic /etc/secrets/paper.env /opt/aab4/.env; \
+    test "$(readlink /opt/aab4/.env)" = /etc/secrets/paper.env
+
+USER aab4
+WORKDIR /opt/aab4

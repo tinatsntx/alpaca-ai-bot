@@ -14,7 +14,7 @@ import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -125,6 +125,11 @@ _FAILURE_SEQUENCE = (
     AutonomyState.SAFE_DISABLED_STATE,
 )
 
+# The watchdog re-proves the host contract every five minutes.  One missed
+# cadence is tolerated for scheduling jitter; a proof older than this fixed
+# six-minute window can never authorize a new entry.
+RUNTIME_ENTRY_AUTHORITY_TTL = timedelta(minutes=6)
+
 _REQUIRED_GATES: Mapping[tuple[AutonomyState, AutonomyState], frozenset[str]] = {
     (
         AutonomyState.BOOTSTRAP_REQUIRED,
@@ -134,7 +139,7 @@ _REQUIRED_GATES: Mapping[tuple[AutonomyState, AutonomyState], frozenset[str]] = 
             "bootstrap_receipt_valid",
             "credential_rotation_confirmed",
             "private_credentials_present",
-            "windows_automation_enabled",
+            "platform_automation_enabled",
             "paper_host_exact",
             "live_endpoint_absent",
         }
@@ -512,6 +517,12 @@ class AutonomyController:
                     event_hash TEXT NOT NULL UNIQUE,
                     event_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS autonomy_runtime_entry_authority_v1 (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    verified INTEGER NOT NULL CHECK(verified IN (0,1)),
+                    reason_code TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
                 """
             )
             connection.execute("BEGIN IMMEDIATE")
@@ -544,6 +555,11 @@ class AutonomyController:
                     raise AutonomyError("autonomy policy state is unavailable or mismatched")
                 elif str(rows[0]["policy_hash"]) != POLICY_HASH:
                     self._migrate_pristine_fail_closed_policy(connection, rows[0])
+                connection.execute(
+                    "INSERT OR IGNORE INTO autonomy_runtime_entry_authority_v1 "
+                    "VALUES(1,1,'LEGACY_RUNTIME_AUTHORITY_COMPATIBLE',?)",
+                    (self._now_utc().isoformat(),),
+                )
                 connection.execute("COMMIT")
             except Exception:
                 if connection.in_transaction:
@@ -700,7 +716,7 @@ class AutonomyController:
         exact_acknowledgement: str,
         credential_rotation_confirmed: bool,
         private_credentials_present: bool,
-        windows_automation_enabled: bool,
+        platform_automation_enabled: bool,
     ) -> BootstrapReceipt:
         """Persist the sole human enablement; never infer or synthesize it."""
 
@@ -711,7 +727,7 @@ class AutonomyController:
             for value in (
                 credential_rotation_confirmed,
                 private_credentials_present,
-                windows_automation_enabled,
+                platform_automation_enabled,
             )
         ):
             raise AutonomyError("every one-time bootstrap prerequisite must be explicit")
@@ -721,7 +737,7 @@ class AutonomyController:
             "acknowledgement": exact_acknowledgement,
             "credential_rotation_confirmed": True,
             "private_credentials_present": True,
-            "windows_automation_enabled": True,
+            "platform_automation_enabled": True,
             "paper_host": PAPER_HOST,
             "live_money_authority": LIVE_MONEY_AUTHORITY,
             "policy_hash": POLICY_HASH,
@@ -818,7 +834,7 @@ class AutonomyController:
             and document.get("live_money_authority") == LIVE_MONEY_AUTHORITY
             and document.get("credential_rotation_confirmed") is True
             and document.get("private_credentials_present") is True
-            and document.get("windows_automation_enabled") is True
+            and document.get("platform_automation_enabled") is True
         )
 
     def transition(
@@ -1106,6 +1122,10 @@ class AutonomyController:
                 AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
             }:
                 raise AutonomyError("execution fence new-entry authority is revoked")
+            if not self._runtime_entry_authority_verified(connection):
+                raise AutonomyError(
+                    "execution fence runtime host proof is unavailable"
+                )
             yield revision
             connection.execute("COMMIT")
             transaction_started = False
@@ -1361,7 +1381,7 @@ class AutonomyController:
                     != LIVE_MONEY_AUTHORITY
                     or receipt_document.get("credential_rotation_confirmed") is not True
                     or receipt_document.get("private_credentials_present") is not True
-                    or receipt_document.get("windows_automation_enabled") is not True
+                    or receipt_document.get("platform_automation_enabled") is not True
                 ):
                     raise AutonomyError("execution fence bootstrap authority is invalid")
                 receipt_token = (
@@ -1484,6 +1504,60 @@ class AutonomyController:
         with self._connection() as connection:
             return self._verify_event_chain(connection)
 
+    def set_runtime_entry_authority(
+        self,
+        *,
+        verified: bool,
+        reason_code: str,
+    ) -> None:
+        """Publish a transient host-proof fence without changing lifecycle state."""
+
+        if not isinstance(verified, bool) or not _REASON.fullmatch(reason_code):
+            raise AutonomyError("runtime entry-authority evidence is invalid")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                "UPDATE autonomy_runtime_entry_authority_v1 SET "
+                "verified=?,reason_code=?,updated_at_utc=? WHERE singleton=1",
+                (int(verified), reason_code, self._now_utc().isoformat()),
+            ).rowcount
+            if changed != 1:
+                connection.execute("ROLLBACK")
+                raise AutonomyError("runtime entry-authority fence is unavailable")
+            connection.execute("COMMIT")
+
+    def _runtime_entry_authority_verified(
+        self, connection: sqlite3.Connection
+    ) -> bool:
+        metadata = connection.execute(
+            "SELECT typeof(verified) AS verified_type,"
+            "typeof(reason_code) AS reason_type,"
+            "typeof(updated_at_utc) AS updated_type,verified,reason_code,updated_at_utc "
+            "FROM autonomy_runtime_entry_authority_v1 WHERE singleton=1"
+        ).fetchone()
+        if metadata is None or any(
+            str(metadata[name]) != expected
+            for name, expected in (
+                ("verified_type", "integer"),
+                ("reason_type", "text"),
+                ("updated_type", "text"),
+            )
+        ):
+            raise AutonomyError("runtime entry-authority fence is unavailable")
+        try:
+            observed_at = datetime.fromisoformat(str(metadata["updated_at_utc"]))
+        except (TypeError, ValueError):
+            raise AutonomyError("runtime entry-authority timestamp is invalid") from None
+        if observed_at.tzinfo is None:
+            raise AutonomyError("runtime entry-authority timestamp is invalid")
+        if not _REASON.fullmatch(str(metadata["reason_code"])):
+            raise AutonomyError("runtime entry-authority reason is invalid")
+        age = self._now_utc() - observed_at.astimezone(UTC)
+        return (
+            int(metadata["verified"]) == 1
+            and timedelta(0) <= age <= RUNTIME_ENTRY_AUTHORITY_TTL
+        )
+
     def status(self) -> AutonomyStatus:
         connection = self._connect_execution_fence()
         try:
@@ -1494,6 +1568,9 @@ class AutonomyController:
             if int(connection.execute("PRAGMA data_version").fetchone()[0]) != snapshot[0]:
                 raise AutonomyError("autonomy status snapshot changed")
             state_token = snapshot[3]
+            runtime_entry_authority_verified = (
+                self._runtime_entry_authority_verified(connection)
+            )
             state = AutonomyState(state_token[0])
             bootstrap = bool(snapshot[2][0])
             try:
@@ -1526,7 +1603,7 @@ class AutonomyController:
             strategy_edge_claim=STRATEGY_EDGE_CLAIM,
             paper_order_authority=(
                 "DISABLED_RISK_BUDGET_SNAPSHOT_REQUIRED"
-                if order_capable
+                if order_capable and runtime_entry_authority_verified
                 else "DISABLED"
             ),
             live_money_authority=LIVE_MONEY_AUTHORITY,

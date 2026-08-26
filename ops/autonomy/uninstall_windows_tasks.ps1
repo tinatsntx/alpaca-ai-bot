@@ -2,6 +2,9 @@ param([string]$RepositoryRoot = "")
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# This is an explicit elevated owner lifecycle action, never a registered task
+# or a protected phase-launch identity.  It can only fail closed, disable, and
+# remove the exact six tasks; it has no path that starts a trading phase.
 if (-not $RepositoryRoot) {
     $RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 } else {

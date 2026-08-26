@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -49,6 +50,24 @@ from .dynamic_capture_r7_pins import (
     DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
     DYNAMIC_CAPTURE_R7_REPLACEMENT_PINS,
 )
+from .dynamic_capture_r8_pins import (
+    DYNAMIC_CAPTURE_R8_ARTIFACT_BYTE_SHA256,
+    DYNAMIC_CAPTURE_R8_ARTIFACT_CONTENT_SHA256,
+    DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R8_REPLACEMENT_PINS,
+)
+from .dynamic_capture_r9_pins import (
+    DYNAMIC_CAPTURE_R9_ARTIFACT_BYTE_SHA256,
+    DYNAMIC_CAPTURE_R9_ARTIFACT_CONTENT_SHA256,
+    DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R9_REPLACEMENT_PINS,
+)
+from .dynamic_capture_r10_pins import (
+    DYNAMIC_CAPTURE_R10_ARTIFACT_BYTE_SHA256,
+    DYNAMIC_CAPTURE_R10_ARTIFACT_CONTENT_SHA256,
+    DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R10_REPLACEMENT_PINS,
+)
 from .percent_equity_risk import paper_canary_policy, paper_standard_policy
 from .path_identity import path_has_link_component
 from .scheduler import JobOverlap, LocalScheduler, SESSION_WORKER_LEASE_TTL
@@ -57,6 +76,53 @@ from .scheduler import JobOverlap, LocalScheduler, SESSION_WORKER_LEASE_TTL
 UTC = timezone.utc
 TASK_SET_ID = "AAB4_WINDOWS_AUTONOMY_V1"
 TASK_PATH = "\\AlpacaAdaptivePaperV4\\"
+WINDOWS_BOOTSTRAP_ROOT = Path(r"C:\ProgramData\AlpacaAdaptivePaperV4\BootstrapV1")
+WINDOWS_BOOTSTRAP_LAUNCHER = (
+    WINDOWS_BOOTSTRAP_ROOT / "Invoke-TrustedAutonomyBootstrap.ps1"
+)
+WINDOWS_BOOTSTRAP_CONTRACT = WINDOWS_BOOTSTRAP_ROOT / "runtime-contract.json"
+WINDOWS_NATIVE_LAUNCHER = WINDOWS_BOOTSTRAP_ROOT / "Launch-TrustedAutonomy.cmd"
+WINDOWS_TRUSTED_PYTHON_ROOT = WINDOWS_BOOTSTRAP_ROOT / "Python312V1"
+WINDOWS_TRUSTED_DEPENDENCY_ROOT = WINDOWS_TRUSTED_PYTHON_ROOT / "Lib" / "site-packages"
+WINDOWS_TRUSTED_SOURCE_ROOT = WINDOWS_BOOTSTRAP_ROOT / "SourceV1"
+WINDOWS_TRUSTED_RUNTIME_FILE_COUNT = 35
+WINDOWS_BOOTSTRAP_CONTRACT_MAX_TARGET_COUNT = 8_192
+WINDOWS_BOOTSTRAP_CONTRACT_FIXED_TARGET_MINIMUM = 1
+WINDOWS_TRUSTED_PYTHON = WINDOWS_TRUSTED_PYTHON_ROOT / "python.exe"
+WINDOWS_TRUSTED_ENTRYPOINT = WINDOWS_BOOTSTRAP_ROOT / "VerifiedPythonEntrypoint.py"
+WINDOWS_TRUSTED_SOURCE_MAP = WINDOWS_BOOTSTRAP_ROOT / "verified-source-map.json"
+WINDOWS_TRUSTED_DEPENDENCY_ENTRIES = WINDOWS_BOOTSTRAP_ROOT / "dependency-entries.json"
+WINDOWS_TRUSTED_IMAGE_INVENTORY = WINDOWS_BOOTSTRAP_ROOT / "python-image-inventory.json"
+WINDOWS_OFFLINE_RUNTIME_MANIFEST = (
+    Path(__file__).resolve().parents[1]
+    / "ops/autonomy/windows-cp312-offline-runtime-manifest.json"
+)
+WINDOWS_RELEASE_SOURCE_MANIFEST = (
+    Path(__file__).resolve().parents[1]
+    / "ops/autonomy/windows-release-source-manifest.json"
+)
+WINDOWS_R24_RELEASE_BINDING = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
+)
+WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256 = (
+    "0af8c14dc96c99b430e69a99a095ae159a44dc846b424eb005918896bab1d9ce"
+)
+WINDOWS_OFFLINE_WHEEL_INVENTORY_SHA256 = (
+    "86e9ca8b330d504ccded5b58bf270756a450eb89dc1f81766d6400eac2a3795c"
+)
+WINDOWS_OFFLINE_IMAGE_ROOT = Path(
+    r"C:\ProgramData\AlpacaAdaptivePaperV4\OfflineCp312V1"
+)
+WINDOWS_OFFLINE_INSTALLED_MANIFEST = (
+    WINDOWS_OFFLINE_IMAGE_ROOT / "trusted-manifest.json"
+)
+MAX_OFFLINE_IMAGE_MEMBER_BYTES = 128 * 1024 * 1024
+WINDOWS_PYTHON_ISOLATED_FLAGS = ("-I", "-S", "-B")
+WINDOWS_ALLOWED_ENTRY_IDS = (
+    "AUTONOMY_SERVICE",
+    "DYNAMIC_COHORT_CAPTURE",
+    "LIVE_DASHBOARD",
+)
 REQUIRED_TASK_NAMES = (
     "Premarket",
     "Session",
@@ -98,20 +164,20 @@ MAX_EVIDENCE_BYTES = 512 * 1024
 EXIT_BLOCKED = 3
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 FULL_AUTONOMY_HEARTBEAT_FRESHNESS = timedelta(seconds=30)
-# Recursive private-ACL proof can take over 30 seconds on a loaded Windows host.
-# Keep the query fail-closed while allowing bounded scheduling/IO jitter.
+# The hot-path verifier checks only the fixed execution trust boundary.  Cold
+# immutable evidence is content-addressed when consumed and is deliberately
+# excluded from this entry-authority proof; recursively walking runtime state
+# caused the 2026-08-24 watchdog denial of service.
 WINDOWS_JSON_QUERY_TIMEOUT_SECONDS = 60
-PRIVATE_ACL_SCAN_DEADLINE_SECONDS = 150
-PRIVATE_ACL_QUERY_TIMEOUT_SECONDS = 180
-PRIVATE_ACL_MAX_ENUMERATED_ENTRIES = 250_000
-PRIVATE_ACL_DIRECTORY_RETRY_COUNT = 2
+PRIVATE_ACL_QUERY_TIMEOUT_SECONDS = 45
+# Compatibility-only diagnostics retained for older status/test consumers.
+# The Phase 12 verifier never performs a recursive scan or applies these bounds.
+PRIVATE_ACL_SCAN_DEADLINE_SECONDS = 20
+PRIVATE_ACL_MAX_ENUMERATED_ENTRIES = 0
+PRIVATE_ACL_DIRECTORY_RETRY_COUNT = 0
 DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY = "artifacts/research"
-DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX = (
-    "basic_iex_cohort_cutoff_capture_v1_manifest-"
-)
-DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB = (
-    f"{DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}*.json"
-)
+DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX = "basic_iex_cohort_cutoff_capture_v1_manifest-"
+DYNAMIC_COHORT_CAPTURE_MANIFEST_GLOB = f"{DYNAMIC_COHORT_CAPTURE_MANIFEST_PREFIX}*.json"
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREFIX = (
     "basic_iex_cohort_cutoff_capture_v1_source_amendment-"
 )
@@ -135,6 +201,24 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX = (
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX}*.json"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260824_r8-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PREFIX}*.json"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260824_r9-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PREFIX}*.json"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260825_r10-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PREFIX}*.json"
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREDECESSOR = (
     "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-"
@@ -219,6 +303,26 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS = {
         "source_binding_amendment.replacements_for_parent_source_bindings"
     ),
 }
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_BINDINGS = {
+    "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
+    "alpaca_bot/dashboard.py": (
+        "source_binding_amendment.replacements_for_parent_source_bindings"
+    ),
+    "pyproject.toml": "source_binding_amendment.implementation_bindings",
+    "ops/autonomy/run_dynamic_cohort_capture.ps1": (
+        "source_binding_amendment.implementation_bindings"
+    ),
+}
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_BINDINGS = {
+    "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
+}
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_BINDINGS = {
+    "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
+    "alpaca_bot/dashboard.py": (
+        "source_binding_amendment.replacements_for_parent_source_bindings"
+    ),
+    "pyproject.toml": "source_binding_amendment.implementation_bindings",
+}
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PATHS = frozenset(
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_BINDINGS
 )
@@ -227,6 +331,15 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS = frozenset(
 )
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS = frozenset(
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_BINDINGS
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS = frozenset(
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_BINDINGS
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS = frozenset(
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_BINDINGS
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS = frozenset(
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_BINDINGS
 )
 _REGISTERED_DAY_RISK_POLICIES = {
     policy.stage.value: policy.policy_sha256
@@ -252,6 +365,18 @@ _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_NAME = re.compile(
 )
 _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_NAME = re.compile(
     rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+_DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+_DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+_DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PREFIX)}"
     r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
 )
 _WINDOWS_SID = re.compile(r"^S-\d+(?:-\d+)+$")
@@ -345,9 +470,7 @@ def _strict_manifest_document(raw: bytes) -> Mapping[str, object]:
         return document
 
     def reject_nonfinite(value: str) -> object:
-        raise AutonomyServiceError(
-            f"dynamic cohort capture manifest contains {value}"
-        )
+        raise AutonomyServiceError(f"dynamic cohort capture manifest contains {value}")
 
     try:
         document = json.loads(
@@ -360,9 +483,7 @@ def _strict_manifest_document(raw: bytes) -> Mapping[str, object]:
             "dynamic cohort capture manifest is invalid JSON"
         ) from exc
     if not isinstance(document, Mapping):
-        raise AutonomyServiceError(
-            "dynamic cohort capture manifest root is invalid"
-        )
+        raise AutonomyServiceError("dynamic cohort capture manifest root is invalid")
     return document
 
 
@@ -418,9 +539,7 @@ def _discover_dynamic_cohort_capture_source_amendment(
             "dynamic cohort capture source amendment directory is unsafe"
         )
     try:
-        candidates = tuple(
-            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB)
-        )
+        candidates = tuple(directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_GLOB))
     except OSError as exc:
         raise AutonomyServiceError(
             "dynamic cohort capture source amendment discovery failed"
@@ -431,9 +550,7 @@ def _discover_dynamic_cohort_capture_source_amendment(
             "source amendment"
         )
     candidate = candidates[0]
-    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_NAME.fullmatch(
-        candidate.name
-    )
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_NAME.fullmatch(candidate.name)
     if match is None:
         raise AutonomyServiceError(
             "dynamic cohort capture source amendment filename is invalid"
@@ -463,9 +580,7 @@ def _discover_dynamic_cohort_capture_source_successor(
             "dynamic cohort capture source successor directory is unsafe"
         )
     try:
-        candidates = tuple(
-            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB)
-        )
+        candidates = tuple(directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_GLOB))
     except OSError as exc:
         raise AutonomyServiceError(
             "dynamic cohort capture source successor discovery failed"
@@ -476,9 +591,7 @@ def _discover_dynamic_cohort_capture_source_successor(
             "source successor"
         )
     candidate = candidates[0]
-    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_NAME.fullmatch(
-        candidate.name
-    )
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_NAME.fullmatch(candidate.name)
     if match is None:
         raise AutonomyServiceError(
             "dynamic cohort capture source successor filename is invalid"
@@ -521,9 +634,7 @@ def _discover_dynamic_cohort_capture_source_successor_r7(
             "r7 source successor"
         )
     candidate = candidates[0]
-    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_NAME.fullmatch(
-        candidate.name
-    )
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_NAME.fullmatch(candidate.name)
     if match is None:
         raise AutonomyServiceError(
             "dynamic cohort capture r7 source successor filename is invalid"
@@ -537,6 +648,137 @@ def _discover_dynamic_cohort_capture_source_successor_r7(
         relative_path,
         byte_sha256,
         name="dynamic cohort capture r7 source successor",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _discover_dynamic_cohort_capture_source_successor_r8(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "r8 source successor"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_NAME.fullmatch(candidate.name)
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture r8 source successor",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _discover_dynamic_cohort_capture_source_successor_r9(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "r9 source successor"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_NAME.fullmatch(candidate.name)
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture r9 source successor",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _discover_dynamic_cohort_capture_source_successor_r10(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "r10 source successor"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_NAME.fullmatch(
+        candidate.name
+    )
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture r10 source successor",
     )
     return relative_path, byte_sha256, raw
 
@@ -566,9 +808,7 @@ def _discover_dynamic_cohort_capture_source_successor_r5(
             "r5 source successor"
         )
     candidate = candidates[0]
-    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_NAME.fullmatch(
-        candidate.name
-    )
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_NAME.fullmatch(candidate.name)
     if match is None:
         raise AutonomyServiceError(
             "dynamic cohort capture r5 source successor filename is invalid"
@@ -635,22 +875,16 @@ def _verify_dynamic_cohort_capture_source_amendment(
         != "basic-iex-cohort-cutoff-capture-source-amendment-v1"
         or document.get("manifest_id")
         != "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-amendment-20260724-r1"
-        or document.get("status")
-        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
         or document.get("approval_origin") != "HUMAN_AUTHORIZED_REPAIR"
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or _HEX_64.fullmatch(claimed) is None
-        or not secrets.compare_digest(
-            hashlib.sha256(canonical).hexdigest(), claimed
-        )
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
         or integrity.get("content_address") != f"sha256:{claimed}"
         or predecessor.get("path") != predecessor_path
-        or predecessor.get("manifest_byte_sha256")
-        != predecessor_byte_sha256
-        or predecessor.get("specification_sha256")
-        != predecessor_specification_sha256
+        or predecessor.get("manifest_byte_sha256") != predecessor_byte_sha256
+        or predecessor.get("specification_sha256") != predecessor_specification_sha256
         or authority.get("strategy_parameters_changed") is not False
         or authority.get("risk_policy_changed") is not False
         or authority.get("capture_parameters_changed") is not False
@@ -799,17 +1033,13 @@ def _verify_dynamic_cohort_capture_source_successor_r5(
             "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
             "amendment-20260805-r5"
         )
-        or document.get("status")
-        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
         or document.get("approval_origin")
         != "HUMAN_AUTHORIZED_DASHBOARD_SINGLE_INSTANCE_RECOVERY"
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or _HEX_64.fullmatch(claimed) is None
-        or not secrets.compare_digest(
-            hashlib.sha256(canonical).hexdigest(), claimed
-        )
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
         or integrity.get("content_address") != f"sha256:{claimed}"
         or immutable_predecessor.get("path")
         != DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREDECESSOR
@@ -929,6 +1159,16 @@ def _verify_dynamic_cohort_capture_source_successor_r5(
         "manifest_byte_sha256": successor_byte_sha256,
         "content_sha256": claimed,
         "replacements": observed,
+        "carried": {
+            key: document[key]
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        },
     }
 
 
@@ -985,8 +1225,7 @@ def _verify_dynamic_cohort_capture_source_successor(
             "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
             "amendment-20260812-r6"
         )
-        or document.get("status")
-        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
         or document.get("approved_at_utc") != "2026-08-12T14:16:31Z"
         or document.get("approval_origin") != "HUMAN_AUTHORIZED_FIX"
         or document.get("reason")
@@ -995,12 +1234,9 @@ def _verify_dynamic_cohort_capture_source_successor(
             "PERFORMANCE_WITH_ALL_EXISTING_CHECKS_PRESERVED"
         )
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or _HEX_64.fullmatch(claimed) is None
-        or not secrets.compare_digest(
-            hashlib.sha256(canonical).hexdigest(), claimed
-        )
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
         or integrity.get("content_address") != f"sha256:{claimed}"
         or immutable_predecessor.get("path")
         != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PREDECESSOR
@@ -1139,6 +1375,7 @@ def _verify_dynamic_cohort_capture_source_successor_r7(
     *,
     predecessor: Mapping[str, object],
     effective_bindings: Mapping[str, tuple[str, object]],
+    downstream_replacement_paths: frozenset[str],
 ) -> Mapping[str, object]:
     """Verify the narrow r7 source binding over the immutable r6 head."""
 
@@ -1212,8 +1449,7 @@ def _verify_dynamic_cohort_capture_source_successor_r7(
             "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
             "amendment-20260814-r7"
         )
-        or document.get("status")
-        != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
         or document.get("approved_at_utc") != "2026-08-14T18:08:56Z"
         or document.get("approval_origin") != "HUMAN_AUTHORIZED_FIX"
         or document.get("reason")
@@ -1293,11 +1529,7 @@ def _verify_dynamic_cohort_capture_source_successor_r7(
             if isinstance(relative_path, str)
             else None
         )
-        pin = (
-            pinned_rows.get(relative_path)
-            if isinstance(relative_path, str)
-            else None
-        )
+        pin = pinned_rows.get(relative_path) if isinstance(relative_path, str) else None
         expected_row = (
             {
                 "binding_group": pin.binding_group,
@@ -1335,16 +1567,18 @@ def _verify_dynamic_cohort_capture_source_successor_r7(
             raise AutonomyServiceError(
                 "dynamic cohort capture r7 source successor row is invalid"
             )
-        body = _verified_repository_file(
-            repository_root,
-            relative_path,
-            effective_sha256,
-            name="dynamic cohort capture r7 successor implementation",
-        )
-        if len(body) != effective_length:
-            raise AutonomyServiceError(
-                "dynamic cohort capture r7 successor implementation length is invalid"
+        if relative_path not in downstream_replacement_paths:
+            body = _verified_repository_file(
+                repository_root,
+                relative_path,
+                effective_sha256,
+                name="dynamic cohort capture r7 successor implementation",
             )
+            if len(body) != effective_length:
+                raise AutonomyServiceError(
+                    "dynamic cohort capture r7 successor implementation length "
+                    "is invalid"
+                )
         observed[relative_path] = row
     if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS:
         raise AutonomyServiceError(
@@ -1355,6 +1589,698 @@ def _verify_dynamic_cohort_capture_source_successor_r7(
         "manifest_byte_sha256": successor_byte_sha256,
         "content_sha256": claimed,
         "replacements": observed,
+        "carried": {
+            key: document[key]
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        },
+    }
+
+
+def _verify_dynamic_cohort_capture_source_successor_r8(
+    repository_root: Path,
+    *,
+    predecessor: Mapping[str, object],
+    effective_bindings: Mapping[str, tuple[str, object]],
+    downstream_replacement_paths: frozenset[str],
+) -> Mapping[str, object]:
+    """Verify the exact immutable r8 binding over r7 before r9 and r10."""
+
+    successor_path, successor_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_source_successor_r8(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    immutable_predecessor = document.get("immutable_predecessor")
+    source_revision = document.get("source_revision")
+    replacements = document.get("replacements")
+    predecessor_carried = predecessor.get("carried")
+    if (
+        set(document)
+        != {
+            "approval_origin",
+            "approved_at_utc",
+            "authority",
+            "immutable_predecessor",
+            "integrity",
+            "known_limitations",
+            "manifest_id",
+            "percentage_risk_audit_mapping",
+            "private_material",
+            "reason",
+            "replacements",
+            "schema_version",
+            "source_revision",
+            "status",
+        }
+        or not isinstance(integrity, Mapping)
+        or not isinstance(immutable_predecessor, Mapping)
+        or not isinstance(source_revision, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(predecessor_carried, Mapping)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor structure is invalid"
+        )
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("content_sha256", ""))
+    expected_predecessor = {
+        "path": DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
+        "manifest_byte_sha256": DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256,
+        "content_sha256": DYNAMIC_CAPTURE_R7_ARTIFACT_CONTENT_SHA256,
+    }
+    if (
+        successor_path != DYNAMIC_CAPTURE_R8_ARTIFACT_PATH
+        or successor_byte_sha256 != DYNAMIC_CAPTURE_R8_ARTIFACT_BYTE_SHA256
+        or claimed != DYNAMIC_CAPTURE_R8_ARTIFACT_CONTENT_SHA256
+        or document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v8"
+        or document.get("manifest_id")
+        != (
+            "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
+            "amendment-20260824-r8"
+        )
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("approved_at_utc") != "2026-08-24T23:20:00Z"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_PHASE_12_RUNTIME_RELIABILITY"
+        or document.get("reason")
+        != (
+            "BIND_PHASE_12_TOOLCHAIN_CONFIGURATION_WITH_ALL_EXISTING_"
+            "STRATEGY_RISK_CAPTURE_AND_AUTHORITY_LIMITS_PRESERVED"
+        )
+        or dict(integrity)
+        != {
+            "algorithm": "sha256",
+            "canonicalization": (
+                "UTF-8 JSON sorted keys separators comma and colon ensure_ascii "
+                "false allow_nan false"
+            ),
+            "content_address": f"sha256:{claimed}",
+            "content_sha256": claimed,
+            "scope": "canonical_json_excluding_top_level_integrity",
+        }
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
+        or dict(immutable_predecessor) != expected_predecessor
+        or {
+            "path": predecessor.get("path"),
+            "manifest_byte_sha256": predecessor.get("manifest_byte_sha256"),
+            "content_sha256": predecessor.get("content_sha256"),
+        }
+        != expected_predecessor
+        or {
+            key: document.get(key)
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        }
+        != dict(predecessor_carried)
+        or dict(source_revision)
+        != {
+            "baseline_commit": "2f0ae0cfdac4e1431f18d393c18679109cbad99b",
+            "baseline_tree": "0442c2244e064a1ebc0ef0a69f2b8b79e147797a",
+            "branch": "main",
+            "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_SUCCESSOR_HASH_SET",
+            "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+        }
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor integrity did not verify"
+        )
+
+    pinned_rows = {pin.path: pin for pin in DYNAMIC_CAPTURE_R8_REPLACEMENT_PINS}
+    if (
+        len(pinned_rows) != len(DYNAMIC_CAPTURE_R8_REPLACEMENT_PINS)
+        or set(pinned_rows) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 external source pins are invalid"
+        )
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r8 source successor row is invalid"
+            )
+        relative_path = row.get("path")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        predecessor_binding = (
+            effective_bindings.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        expected_group = (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_BINDINGS.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        pin = pinned_rows.get(relative_path) if isinstance(relative_path, str) else None
+        expected_row = (
+            {
+                "binding_group": pin.binding_group,
+                "effective_length_bytes": pin.effective_length_bytes,
+                "effective_sha256": pin.effective_sha256,
+                "path": pin.path,
+                "prior_sha256": pin.prior_sha256,
+                "scope": pin.scope,
+            }
+            if pin is not None
+            else None
+        )
+        if (
+            not isinstance(relative_path, str)
+            or relative_path in observed
+            or relative_path not in DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS
+            or expected_row is None
+            or dict(row) != expected_row
+            or row.get("binding_group") != expected_group
+            or predecessor_binding is None
+            or predecessor_binding[0] != expected_group
+            or predecessor_binding[1] != prior_sha256
+            or _HEX_64.fullmatch(str(prior_sha256)) is None
+            or _HEX_64.fullmatch(str(effective_sha256)) is None
+            or secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES
+            or row.get("scope")
+            != (
+                "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_"
+                "OR_AUTHORITY_CHANGE"
+            )
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r8 source successor row is invalid"
+            )
+        if relative_path not in downstream_replacement_paths:
+            body = _verified_repository_file(
+                repository_root,
+                relative_path,
+                effective_sha256,
+                name="dynamic cohort capture r8 successor implementation",
+            )
+            if len(body) != effective_length:
+                raise AutonomyServiceError(
+                    "dynamic cohort capture r8 successor implementation length is invalid"
+                )
+        observed[relative_path] = row
+    if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r8 source successor replacement set is invalid"
+        )
+    return {
+        "path": successor_path,
+        "manifest_byte_sha256": successor_byte_sha256,
+        "content_sha256": claimed,
+        "replacements": observed,
+        "carried": {
+            key: document[key]
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        },
+    }
+
+
+def _verify_dynamic_cohort_capture_source_successor_r9(
+    repository_root: Path,
+    *,
+    predecessor: Mapping[str, object],
+    effective_bindings: Mapping[str, tuple[str, object]],
+    downstream_replacement_paths: frozenset[str],
+) -> Mapping[str, object]:
+    """Verify the exact r9 service binding over immutable r8 before r10."""
+
+    successor_path, successor_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_source_successor_r9(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    immutable_predecessor = document.get("immutable_predecessor")
+    source_revision = document.get("source_revision")
+    replacements = document.get("replacements")
+    predecessor_carried = predecessor.get("carried")
+    if (
+        set(document)
+        != {
+            "approval_origin",
+            "approved_at_utc",
+            "authority",
+            "immutable_predecessor",
+            "integrity",
+            "known_limitations",
+            "manifest_id",
+            "percentage_risk_audit_mapping",
+            "private_material",
+            "reason",
+            "replacements",
+            "schema_version",
+            "source_revision",
+            "status",
+        }
+        or not isinstance(integrity, Mapping)
+        or not isinstance(immutable_predecessor, Mapping)
+        or not isinstance(source_revision, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(predecessor_carried, Mapping)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor structure is invalid"
+        )
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("content_sha256", ""))
+    expected_predecessor = {
+        "path": DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
+        "manifest_byte_sha256": DYNAMIC_CAPTURE_R8_ARTIFACT_BYTE_SHA256,
+        "content_sha256": DYNAMIC_CAPTURE_R8_ARTIFACT_CONTENT_SHA256,
+    }
+    if (
+        successor_path != DYNAMIC_CAPTURE_R9_ARTIFACT_PATH
+        or successor_byte_sha256 != DYNAMIC_CAPTURE_R9_ARTIFACT_BYTE_SHA256
+        or claimed != DYNAMIC_CAPTURE_R9_ARTIFACT_CONTENT_SHA256
+        or document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v9"
+        or document.get("manifest_id")
+        != (
+            "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
+            "amendment-20260824-r9"
+        )
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("approved_at_utc") != "2026-08-25T04:15:00Z"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_PHASE_12_RUNTIME_RELIABILITY"
+        or document.get("reason")
+        != (
+            "BIND_PHASE_12_WINDOWS_R8_ACL_HARDENING_WITH_ALL_EXISTING_"
+            "STRATEGY_RISK_CAPTURE_AND_AUTHORITY_LIMITS_PRESERVED"
+        )
+        or dict(integrity)
+        != {
+            "algorithm": "sha256",
+            "canonicalization": (
+                "UTF-8 JSON sorted keys separators comma and colon ensure_ascii "
+                "false allow_nan false"
+            ),
+            "content_address": f"sha256:{claimed}",
+            "content_sha256": claimed,
+            "scope": "canonical_json_excluding_top_level_integrity",
+        }
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
+        or dict(immutable_predecessor) != expected_predecessor
+        or {
+            "path": predecessor.get("path"),
+            "manifest_byte_sha256": predecessor.get("manifest_byte_sha256"),
+            "content_sha256": predecessor.get("content_sha256"),
+        }
+        != expected_predecessor
+        or {
+            key: document.get(key)
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        }
+        != dict(predecessor_carried)
+        or dict(source_revision)
+        != {
+            "baseline_commit": "2f0ae0cfdac4e1431f18d393c18679109cbad99b",
+            "baseline_tree": "0442c2244e064a1ebc0ef0a69f2b8b79e147797a",
+            "branch": "main",
+            "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_SUCCESSOR_HASH_SET",
+            "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+        }
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor integrity did not verify"
+        )
+
+    pinned_rows = {pin.path: pin for pin in DYNAMIC_CAPTURE_R9_REPLACEMENT_PINS}
+    if (
+        len(pinned_rows) != len(DYNAMIC_CAPTURE_R9_REPLACEMENT_PINS)
+        or set(pinned_rows) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 external source pins are invalid"
+        )
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r9 source successor row is invalid"
+            )
+        relative_path = row.get("path")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        predecessor_binding = (
+            effective_bindings.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        expected_group = (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_BINDINGS.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        pin = pinned_rows.get(relative_path) if isinstance(relative_path, str) else None
+        expected_row = (
+            {
+                "binding_group": pin.binding_group,
+                "effective_length_bytes": pin.effective_length_bytes,
+                "effective_sha256": pin.effective_sha256,
+                "path": pin.path,
+                "prior_sha256": pin.prior_sha256,
+                "scope": pin.scope,
+            }
+            if pin is not None
+            else None
+        )
+        if (
+            not isinstance(relative_path, str)
+            or relative_path in observed
+            or relative_path not in DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
+            or expected_row is None
+            or dict(row) != expected_row
+            or row.get("binding_group") != expected_group
+            or predecessor_binding is None
+            or predecessor_binding[0] != expected_group
+            or predecessor_binding[1] != prior_sha256
+            or _HEX_64.fullmatch(str(prior_sha256)) is None
+            or _HEX_64.fullmatch(str(effective_sha256)) is None
+            or secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES
+            or row.get("scope")
+            != (
+                "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_"
+                "OR_AUTHORITY_CHANGE"
+            )
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r9 source successor row is invalid"
+            )
+        if relative_path not in downstream_replacement_paths:
+            body = _verified_repository_file(
+                repository_root,
+                relative_path,
+                effective_sha256,
+                name="dynamic cohort capture r9 successor implementation",
+            )
+            if len(body) != effective_length:
+                raise AutonomyServiceError(
+                    "dynamic cohort capture r9 successor implementation length is invalid"
+                )
+        observed[relative_path] = row
+    if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r9 source successor replacement set is invalid"
+        )
+    return {
+        "path": successor_path,
+        "manifest_byte_sha256": successor_byte_sha256,
+        "content_sha256": claimed,
+        "replacements": observed,
+        "carried": {
+            key: document[key]
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        },
+    }
+
+
+def _verify_dynamic_cohort_capture_source_successor_r10(
+    repository_root: Path,
+    *,
+    predecessor: Mapping[str, object],
+    effective_bindings: Mapping[str, tuple[str, object]],
+) -> Mapping[str, object]:
+    """Verify the exact r10 service/dashboard binding over immutable r9."""
+
+    successor_path, successor_byte_sha256, raw = (
+        _discover_dynamic_cohort_capture_source_successor_r10(repository_root)
+    )
+    document = _strict_manifest_document(raw)
+    integrity = document.get("integrity")
+    immutable_predecessor = document.get("immutable_predecessor")
+    source_revision = document.get("source_revision")
+    replacements = document.get("replacements")
+    predecessor_carried = predecessor.get("carried")
+    if (
+        set(document)
+        != {
+            "approval_origin",
+            "approved_at_utc",
+            "authority",
+            "immutable_predecessor",
+            "integrity",
+            "known_limitations",
+            "manifest_id",
+            "percentage_risk_audit_mapping",
+            "private_material",
+            "reason",
+            "replacements",
+            "schema_version",
+            "source_revision",
+            "status",
+        }
+        or not isinstance(integrity, Mapping)
+        or not isinstance(immutable_predecessor, Mapping)
+        or not isinstance(source_revision, Mapping)
+        or not isinstance(replacements, list)
+        or not isinstance(predecessor_carried, Mapping)
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor structure is invalid"
+        )
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    try:
+        canonical = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor is not canonicalizable"
+        ) from exc
+    claimed = str(integrity.get("content_sha256", ""))
+    expected_predecessor = {
+        "path": DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
+        "manifest_byte_sha256": DYNAMIC_CAPTURE_R9_ARTIFACT_BYTE_SHA256,
+        "content_sha256": DYNAMIC_CAPTURE_R9_ARTIFACT_CONTENT_SHA256,
+    }
+    if (
+        successor_path != DYNAMIC_CAPTURE_R10_ARTIFACT_PATH
+        or successor_byte_sha256 != DYNAMIC_CAPTURE_R10_ARTIFACT_BYTE_SHA256
+        or claimed != DYNAMIC_CAPTURE_R10_ARTIFACT_CONTENT_SHA256
+        or document.get("schema_version")
+        != "basic-iex-cohort-cutoff-capture-source-amendment-v10"
+        or document.get("manifest_id")
+        != (
+            "alpaca-adaptive-basic-iex-cohort-cutoff-capture-source-"
+            "amendment-20260825-r10"
+        )
+        or document.get("status") != "SEALED_ADDITIVE_SHADOW_INFRASTRUCTURE_ONLY"
+        or document.get("approved_at_utc") != "2026-08-25T14:24:21Z"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_PHASE_12_RUNTIME_RELIABILITY"
+        or document.get("reason")
+        != (
+            "BIND_PHASE_12_DASHBOARD_HTTP_REPAIR_WITH_ALL_EXISTING_"
+            "STRATEGY_RISK_CAPTURE_AND_AUTHORITY_LIMITS_PRESERVED"
+        )
+        or dict(integrity)
+        != {
+            "algorithm": "sha256",
+            "canonicalization": (
+                "UTF-8 JSON sorted keys separators comma and colon ensure_ascii "
+                "false allow_nan false"
+            ),
+            "content_address": f"sha256:{claimed}",
+            "content_sha256": claimed,
+            "scope": "canonical_json_excluding_top_level_integrity",
+        }
+        or _HEX_64.fullmatch(claimed) is None
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
+        or dict(immutable_predecessor) != expected_predecessor
+        or {
+            "path": predecessor.get("path"),
+            "manifest_byte_sha256": predecessor.get("manifest_byte_sha256"),
+            "content_sha256": predecessor.get("content_sha256"),
+        }
+        != expected_predecessor
+        or {
+            key: document.get(key)
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        }
+        != dict(predecessor_carried)
+        or dict(source_revision)
+        != {
+            "baseline_commit": "2f0ae0cfdac4e1431f18d393c18679109cbad99b",
+            "baseline_tree": "0442c2244e064a1ebc0ef0a69f2b8b79e147797a",
+            "branch": "main",
+            "revision_identity": "BASELINE_COMMIT_PLUS_BOUND_SUCCESSOR_HASH_SET",
+            "workflow": "HUMAN_REVIEWED_SOURCE_BINDING_MINI_PHASE",
+        }
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor integrity did not verify"
+        )
+
+    pinned_rows = {pin.path: pin for pin in DYNAMIC_CAPTURE_R10_REPLACEMENT_PINS}
+    if (
+        len(pinned_rows) != len(DYNAMIC_CAPTURE_R10_REPLACEMENT_PINS)
+        or set(pinned_rows) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
+    ):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 external source pins are invalid"
+        )
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in replacements:
+        if not isinstance(row, Mapping):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r10 source successor row is invalid"
+            )
+        relative_path = row.get("path")
+        effective_length = row.get("effective_length_bytes")
+        prior_sha256 = row.get("prior_sha256")
+        effective_sha256 = row.get("effective_sha256")
+        predecessor_binding = (
+            effective_bindings.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        expected_group = (
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_BINDINGS.get(relative_path)
+            if isinstance(relative_path, str)
+            else None
+        )
+        pin = pinned_rows.get(relative_path) if isinstance(relative_path, str) else None
+        expected_row = (
+            {
+                "binding_group": pin.binding_group,
+                "effective_length_bytes": pin.effective_length_bytes,
+                "effective_sha256": pin.effective_sha256,
+                "path": pin.path,
+                "prior_sha256": pin.prior_sha256,
+                "scope": pin.scope,
+            }
+            if pin is not None
+            else None
+        )
+        if (
+            not isinstance(relative_path, str)
+            or relative_path in observed
+            or relative_path not in DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
+            or expected_row is None
+            or dict(row) != expected_row
+            or row.get("binding_group") != expected_group
+            or predecessor_binding is None
+            or predecessor_binding[0] != expected_group
+            or predecessor_binding[1] != prior_sha256
+            or _HEX_64.fullmatch(str(prior_sha256)) is None
+            or _HEX_64.fullmatch(str(effective_sha256)) is None
+            or secrets.compare_digest(str(prior_sha256), str(effective_sha256))
+            or isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= MAX_DYNAMIC_COHORT_BOUND_FILE_BYTES
+            or row.get("scope")
+            != (
+                "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_"
+                "OR_AUTHORITY_CHANGE"
+            )
+        ):
+            raise AutonomyServiceError(
+                "dynamic cohort capture r10 source successor row is invalid"
+            )
+        body = _verified_repository_file(
+            repository_root,
+            relative_path,
+            effective_sha256,
+            name="dynamic cohort capture r10 successor implementation",
+        )
+        if len(body) != effective_length:
+            raise AutonomyServiceError(
+                "dynamic cohort capture r10 successor implementation length is invalid"
+            )
+        observed[relative_path] = row
+    if set(observed) != DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r10 source successor replacement set is invalid"
+        )
+    return {
+        "path": successor_path,
+        "manifest_byte_sha256": successor_byte_sha256,
+        "content_sha256": claimed,
+        "replacements": observed,
+        "carried": {
+            key: document[key]
+            for key in (
+                "authority",
+                "percentage_risk_audit_mapping",
+                "private_material",
+                "known_limitations",
+                "status",
+            )
+        },
     }
 
 
@@ -1397,23 +2323,17 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         ) from exc
     claimed = str(integrity.get("specification_sha256", ""))
     if (
-        document.get("schema_version")
-        != "basic-iex-cohort-cutoff-capture-manifest-v1"
+        document.get("schema_version") != "basic-iex-cohort-cutoff-capture-manifest-v1"
         or document.get("manifest_id")
         != "alpaca-adaptive-basic-iex-cohort-cutoff-capture-v1"
-        or document.get("trial_id")
-        != "BASIC_IEX_ESTABLISHED_30_CUTOFF_CAPTURE_V1"
-        or document.get("specification_status")
-        != "FROZEN_ENGINEERING_CAPTURE_V1"
+        or document.get("trial_id") != "BASIC_IEX_ESTABLISHED_30_CUTOFF_CAPTURE_V1"
+        or document.get("specification_status") != "FROZEN_ENGINEERING_CAPTURE_V1"
         or document.get("authority") != "SHADOW_ONLY"
         or document.get("edge_claim") != "NO_EDGE_CLAIM"
         or integrity.get("algorithm") != "sha256"
-        or integrity.get("scope")
-        != "canonical_json_excluding_top_level_integrity"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
         or _HEX_64.fullmatch(claimed) is None
-        or not secrets.compare_digest(
-            hashlib.sha256(canonical).hexdigest(), claimed
-        )
+        or not secrets.compare_digest(hashlib.sha256(canonical).hexdigest(), claimed)
         or integrity.get("content_address") != f"sha256:{claimed}"
         or parent.get("path") != DYNAMIC_COHORT_PARENT_MANIFEST
         or parent.get("manifest_byte_sha256")
@@ -1445,9 +2365,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
     replacements = amendment.get("replacements_for_parent_source_bindings")
     bindings = amendment.get("implementation_bindings")
     if not isinstance(replacements, list) or not isinstance(bindings, list):
-        raise AutonomyServiceError(
-            "dynamic cohort capture source bindings are invalid"
-        )
+        raise AutonomyServiceError("dynamic cohort capture source bindings are invalid")
     observed_paths: set[str] = set()
     replacement_paths: set[str] = set()
     implementation_paths: set[str] = set()
@@ -1518,8 +2436,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             or predecessor_binding[1] != row.get("prior_sha256")
         ):
             raise AutonomyServiceError(
-                "dynamic cohort capture source amendment prior binding "
-                "did not verify"
+                "dynamic cohort capture source amendment prior binding did not verify"
             )
         effective_bindings[relative_path] = (
             "source_binding_amendment.replacements",
@@ -1533,6 +2450,9 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         downstream_replacement_paths=(
             DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
         ),
     )
     source_successor_r5_replacements = cast(
@@ -1551,6 +2471,9 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         effective_bindings=effective_bindings,
         downstream_replacement_paths=(
             DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R7_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
         ),
     )
     source_successor_replacements = cast(
@@ -1566,12 +2489,66 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor,
         effective_bindings=effective_bindings,
+        downstream_replacement_paths=(
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
+        ),
     )
     source_successor_r7_replacements = cast(
         Mapping[str, Mapping[str, object]],
         source_successor_r7["replacements"],
     )
     for relative_path, row in source_successor_r7_replacements.items():
+        effective_bindings[relative_path] = (
+            cast(str, row["binding_group"]),
+            row.get("effective_sha256"),
+        )
+    source_successor_r8 = _verify_dynamic_cohort_capture_source_successor_r8(
+        repository_root,
+        predecessor=source_successor_r7,
+        effective_bindings=effective_bindings,
+        downstream_replacement_paths=(
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
+        ),
+    )
+    source_successor_r8_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_successor_r8["replacements"],
+    )
+    for relative_path, row in source_successor_r8_replacements.items():
+        effective_bindings[relative_path] = (
+            cast(str, row["binding_group"]),
+            row.get("effective_sha256"),
+        )
+    source_successor_r9 = _verify_dynamic_cohort_capture_source_successor_r9(
+        repository_root,
+        predecessor=source_successor_r8,
+        effective_bindings=effective_bindings,
+        downstream_replacement_paths=(
+            DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
+        ),
+    )
+    source_successor_r9_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_successor_r9["replacements"],
+    )
+    for relative_path, row in source_successor_r9_replacements.items():
+        effective_bindings[relative_path] = (
+            cast(str, row["binding_group"]),
+            row.get("effective_sha256"),
+        )
+    source_successor_r10 = _verify_dynamic_cohort_capture_source_successor_r10(
+        repository_root,
+        predecessor=source_successor_r9,
+        effective_bindings=effective_bindings,
+    )
+    source_successor_r10_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_successor_r10["replacements"],
+    )
+    for relative_path, row in source_successor_r10_replacements.items():
         effective_bindings[relative_path] = (
             cast(str, row["binding_group"]),
             row.get("effective_sha256"),
@@ -1610,14 +2587,50 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         "source_successor_r7_manifest_byte_sha256": source_successor_r7[
             "manifest_byte_sha256"
         ],
-        "source_successor_r7_content_sha256": source_successor_r7[
-            "content_sha256"
-        ],
+        "source_successor_r7_content_sha256": source_successor_r7["content_sha256"],
         "source_successor_r7_predecessor_path": source_successor["path"],
         "source_successor_r7_predecessor_manifest_byte_sha256": source_successor[
             "manifest_byte_sha256"
         ],
         "source_successor_r7_predecessor_content_sha256": source_successor[
+            "content_sha256"
+        ],
+        "source_successor_r8_path": source_successor_r8["path"],
+        "source_successor_r8_manifest_byte_sha256": source_successor_r8[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r8_content_sha256": source_successor_r8["content_sha256"],
+        "source_successor_r8_predecessor_path": source_successor_r7["path"],
+        "source_successor_r8_predecessor_manifest_byte_sha256": source_successor_r7[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r8_predecessor_content_sha256": source_successor_r7[
+            "content_sha256"
+        ],
+        "source_successor_r9_path": source_successor_r9["path"],
+        "source_successor_r9_manifest_byte_sha256": source_successor_r9[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r9_content_sha256": source_successor_r9["content_sha256"],
+        "source_successor_r9_predecessor_path": source_successor_r8["path"],
+        "source_successor_r9_predecessor_manifest_byte_sha256": source_successor_r8[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r9_predecessor_content_sha256": source_successor_r8[
+            "content_sha256"
+        ],
+        "source_successor_r10_path": source_successor_r10["path"],
+        "source_successor_r10_manifest_byte_sha256": source_successor_r10[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r10_content_sha256": source_successor_r10[
+            "content_sha256"
+        ],
+        "source_successor_r10_predecessor_path": source_successor_r9["path"],
+        "source_successor_r10_predecessor_manifest_byte_sha256": source_successor_r9[
+            "manifest_byte_sha256"
+        ],
+        "source_successor_r10_predecessor_content_sha256": source_successor_r9[
             "content_sha256"
         ],
         "authority": "SHADOW_ONLY",
@@ -1660,6 +2673,47 @@ def _load_local_document(path: Path, name: str) -> Mapping[str, object]:
     return value
 
 
+def _bounded_regular_file_sha256(
+    path: Path,
+    name: str,
+    *,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> str:
+    """Hash one fixed no-link regular file without following its leaf."""
+
+    candidate = Path(path)
+    if path_has_link_component(candidate):
+        raise AutonomyServiceError(f"{name} contains a link or reparse component")
+    flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_BINARY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+    )
+    try:
+        descriptor = os.open(candidate, flags)
+    except OSError as exc:
+        raise AutonomyServiceError(f"{name} is unavailable") from exc
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > max_bytes:
+            raise AutonomyServiceError(f"{name} is not a bounded regular file")
+        while True:
+            block = os.read(descriptor, 64 * 1024)
+            if not block:
+                break
+            total += len(block)
+            if total > max_bytes:
+                raise AutonomyServiceError(f"{name} exceeds its fixed byte bound")
+            digest.update(block)
+    finally:
+        os.close(descriptor)
+    if path_has_link_component(candidate):
+        raise AutonomyServiceError(f"{name} changed path identity while hashing")
+    return digest.hexdigest()
+
+
 def _atomic_json(path: Path, payload: Mapping[str, object]) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1695,6 +2749,975 @@ def _normalized_windows_path(value: object) -> str:
     return ntpath.normcase(ntpath.normpath(str(value).strip().strip('"')))
 
 
+def _windows_system_directory() -> Path:
+    """Return the kernel-selected System32 directory without environment input.
+
+    Process environment path variables are process-controlled inputs.  The
+    installed task action and the service's independent re-query must instead
+    bind to the Win32 system directory.  The deterministic fallback exists only for
+    non-Windows unit tests; Windows production calls fail closed if the API is
+    unavailable or returns an invalid result.
+    """
+
+    if sys.platform != "win32":
+        return Path(r"C:\Windows\System32")
+    try:
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    except (AttributeError, OSError) as exc:
+        raise AutonomyServiceError(
+            "the Win32 system directory could not be resolved"
+        ) from exc
+    if not 1 <= length < len(buffer):
+        raise AutonomyServiceError("the Win32 system directory is invalid")
+    directory = Path(buffer.value)
+    if (
+        _normalized_windows_path(directory)
+        != _normalized_windows_path(Path(r"C:\Windows\System32"))
+        and directory.name.casefold() != "system32"
+    ):
+        raise AutonomyServiceError("the Win32 system directory is invalid")
+    return directory
+
+
+def _windows_trusted_manifest_paths() -> Mapping[str, Path]:
+    """Return every immutable executable/import boundary named in V2 evidence."""
+
+    system_directory = _windows_system_directory()
+    return {
+        "bootstrap_launcher_path": WINDOWS_BOOTSTRAP_LAUNCHER,
+        "bootstrap_contract_path": WINDOWS_BOOTSTRAP_CONTRACT,
+        "native_cmd_path": Path(ntpath.join(str(system_directory), "cmd.exe")),
+        "system_powershell_path": Path(
+            ntpath.join(
+                str(system_directory), "WindowsPowerShell", "v1.0", "powershell.exe"
+            )
+        ),
+        "native_launcher_path": WINDOWS_NATIVE_LAUNCHER,
+        "trusted_python_path": WINDOWS_TRUSTED_PYTHON,
+        "trusted_entrypoint_path": WINDOWS_TRUSTED_ENTRYPOINT,
+        "trusted_source_map_path": WINDOWS_TRUSTED_SOURCE_MAP,
+        "trusted_dependency_entries_path": WINDOWS_TRUSTED_DEPENDENCY_ENTRIES,
+        "trusted_image_inventory_path": WINDOWS_TRUSTED_IMAGE_INVENTORY,
+    }
+
+
+def _windows_trusted_manifest_expectations() -> dict[str, object]:
+    """Stable V2 facts which cannot be supplied by a task installer loosely."""
+
+    return {
+        **{
+            field: str(path)
+            for field, path in _windows_trusted_manifest_paths().items()
+        },
+        "python_isolated_flags": list(WINDOWS_PYTHON_ISOLATED_FLAGS),
+        "allowed_entry_ids": list(WINDOWS_ALLOWED_ENTRY_IDS),
+        "trusted_offline_image_root": str(WINDOWS_OFFLINE_IMAGE_ROOT),
+        "trusted_offline_committed_manifest_path": str(
+            WINDOWS_OFFLINE_RUNTIME_MANIFEST
+        ),
+        "trusted_release_manifest_path": str(WINDOWS_RELEASE_SOURCE_MANIFEST),
+        "trusted_offline_sealed_manifest_path": str(WINDOWS_OFFLINE_INSTALLED_MANIFEST),
+        "trusted_offline_runtime_root": str(
+            Path(ntpath.join(str(WINDOWS_OFFLINE_IMAGE_ROOT), "runtime"))
+        ),
+        "trusted_offline_dependency_root": str(
+            Path(ntpath.join(str(WINDOWS_OFFLINE_IMAGE_ROOT), "dependencies"))
+        ),
+        "trusted_offline_runtime_inventory_path": str(
+            WINDOWS_OFFLINE_INSTALLED_MANIFEST
+        ),
+        "trusted_offline_dependency_inventory_path": str(
+            WINDOWS_OFFLINE_INSTALLED_MANIFEST
+        ),
+        "trusted_runtime_root": str(WINDOWS_TRUSTED_PYTHON_ROOT),
+        "trusted_runtime_file_count": WINDOWS_TRUSTED_RUNTIME_FILE_COUNT,
+        "trusted_dependency_root": str(WINDOWS_TRUSTED_DEPENDENCY_ROOT),
+    }
+
+
+def _valid_windows_inventory_relative_path(value: object) -> bool:
+    """Accept one canonical non-ADS child path for a protected Windows tree."""
+
+    if not isinstance(value, str) or not value or "\\" in value or ":" in value:
+        return False
+    candidate = PurePosixPath(value)
+    if not (
+        not candidate.is_absolute()
+        and value == candidate.as_posix()
+        and all(part not in {"", ".", ".."} for part in candidate.parts)
+    ):
+        return False
+    reserved_device_names = {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    }
+    return all(
+        part.rstrip(". ") == part
+        and not any(
+            character in '<>:"\\|?*' or ord(character) < 32 for character in part
+        )
+        and part.split(".", 1)[0].upper() not in reserved_device_names
+        for part in candidate.parts
+    )
+
+
+def _inventory_sha256(
+    entries: Sequence[Mapping[str, object]], fields: Sequence[str]
+) -> str:
+    """Return the frozen UTF-8/LF/NUL aggregate for protected image rows."""
+
+    rows = ["\0".join(str(entry[field]) for field in fields) for entry in entries]
+    return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()
+
+
+def _trusted_offline_cp312_manifest(
+    expected_sha256: str,
+) -> tuple[Mapping[str, object], str]:
+    """Load and structurally verify the committed offline CPython trust root."""
+
+    path = WINDOWS_OFFLINE_RUNTIME_MANIFEST
+    if _HEX_64.fullmatch(expected_sha256) is None:
+        raise AutonomyServiceError("offline CPython manifest pin is invalid")
+    actual_sha256 = _bounded_regular_file_sha256(path, "offline CPython manifest")
+    if not secrets.compare_digest(actual_sha256, expected_sha256):
+        raise AutonomyServiceError("offline CPython manifest integrity did not verify")
+    raw = _verified_repository_file(
+        path.parents[2],
+        "ops/autonomy/windows-cp312-offline-runtime-manifest.json",
+        expected_sha256,
+        name="offline CPython manifest",
+    )
+    document = _strict_manifest_document(raw)
+    required_keys = {
+        "schema_version",
+        "manifest_type",
+        "python_version",
+        "python_tag",
+        "abi_tag",
+        "platform_tag",
+        "requirements_lock_sha256",
+        "python_archive",
+        "python_sigstore_sha256",
+        "python_sigstore_filename",
+        "python_sigstore_size",
+        "python_sigstore_identity",
+        "python_sigstore_issuer",
+        "python_sigstore_verification",
+        "wheel_count",
+        "wheel_inventory_sha256",
+        "runtime_file_count",
+        "dependency_file_count",
+        "runtime_inventory_sha256",
+        "dependency_inventory_sha256",
+        "wheels",
+        "runtime_files",
+        "dependency_files",
+    }
+    if set(document) != required_keys:
+        raise AutonomyServiceError("offline CPython manifest shape is invalid")
+    if (
+        document.get("schema_version") != 1
+        or document.get("manifest_type") != "AAB4_WINDOWS_CP312_OFFLINE_IMAGE_V1"
+        or document.get("python_version") != "3.12.10"
+        or document.get("python_tag") != "cp312"
+        or document.get("abi_tag") != "cp312"
+        or document.get("platform_tag") != "win_amd64"
+    ):
+        raise AutonomyServiceError("offline CPython manifest header is invalid")
+    digest_keys = (
+        "requirements_lock_sha256",
+        "python_sigstore_sha256",
+        "wheel_inventory_sha256",
+        "runtime_inventory_sha256",
+        "dependency_inventory_sha256",
+    )
+    if any(
+        not isinstance(document.get(key), str)
+        or _HEX_64.fullmatch(cast(str, document.get(key))) is None
+        for key in digest_keys
+    ):
+        raise AutonomyServiceError("offline CPython manifest digest is invalid")
+    requirements_lock = path.parents[2] / "requirements.lock"
+    if not secrets.compare_digest(
+        _bounded_regular_file_sha256(requirements_lock, "offline requirements lock"),
+        cast(str, document["requirements_lock_sha256"]),
+    ) or not secrets.compare_digest(
+        cast(str, document["requirements_lock_sha256"]),
+        "131a763b9dfb50e511d7ac5bc682f8d15bcf2eb93dab4a9993fe00228a023e73",
+    ):
+        raise AutonomyServiceError("offline CPython requirements lock drifted")
+    archive = document.get("python_archive")
+    wheels = document.get("wheels")
+    runtime_files = document.get("runtime_files")
+    dependency_files = document.get("dependency_files")
+    if (
+        not isinstance(archive, Mapping)
+        or not isinstance(wheels, list)
+        or not isinstance(runtime_files, list)
+        or not isinstance(dependency_files, list)
+        or document.get("wheel_count") != 31
+        or len(wheels) != 31
+        or not isinstance(document.get("runtime_file_count"), int)
+        or isinstance(document.get("runtime_file_count"), bool)
+        or not isinstance(document.get("dependency_file_count"), int)
+        or isinstance(document.get("dependency_file_count"), bool)
+        or document["runtime_file_count"] != len(runtime_files)
+        or document["dependency_file_count"] != len(dependency_files)
+        or document["runtime_file_count"] != WINDOWS_TRUSTED_RUNTIME_FILE_COUNT
+        or not 1 <= len(runtime_files) <= 10_000
+        or not 1 <= len(dependency_files) <= 100_000
+    ):
+        raise AutonomyServiceError("offline CPython manifest inventory is invalid")
+
+    def valid_name(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value)
+            and "/" not in value
+            and "\\" not in value
+            and value not in {".", ".."}
+        )
+
+    def valid_size(value: object, *, allow_zero: bool = False) -> bool:
+        return (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= (0 if allow_zero else 1)
+        )
+
+    def valid_digest(value: object) -> bool:
+        return isinstance(value, str) and _HEX_64.fullmatch(value) is not None
+
+    if not (
+        archive.get("filename") == "python-3.12.10-embed-amd64.zip"
+        and archive.get("size") == 11_133_606
+        and valid_digest(archive.get("sha256"))
+    ):
+        raise AutonomyServiceError("offline CPython archive manifest is invalid")
+    if (
+        document.get("python_sigstore_filename")
+        != "python-3.12.10-embed-amd64.zip.sigstore"
+        or document.get("python_sigstore_size") != 4_915
+        or not valid_digest(document.get("python_sigstore_sha256"))
+        or document.get("python_sigstore_identity") != "thomas@python.org"
+        or document.get("python_sigstore_issuer") != "https://accounts.google.com"
+        or document.get("python_sigstore_verification")
+        != "NOT_PERFORMED_PINNED_BUNDLE_ONLY"
+    ):
+        raise AutonomyServiceError("offline CPython Sigstore provenance is invalid")
+    wheel_names: set[str] = set()
+    for wheel in wheels:
+        if (
+            not isinstance(wheel, Mapping)
+            or set(wheel) != {"distribution", "version", "filename", "size", "sha256"}
+            or not all(
+                isinstance(wheel.get(key), str) and bool(wheel.get(key))
+                for key in ("distribution", "version")
+            )
+            or not valid_name(wheel.get("filename"))
+            or not valid_size(wheel.get("size"))
+            or not valid_digest(wheel.get("sha256"))
+        ):
+            raise AutonomyServiceError("offline CPython wheel manifest is invalid")
+        wheel_filename = cast(str, wheel["filename"])
+        if wheel_filename in wheel_names:
+            raise AutonomyServiceError("offline CPython wheel manifest is invalid")
+        wheel_names.add(wheel_filename)
+    wheel_rows = [
+        "\0".join(
+            (
+                cast(str, wheel["distribution"]),
+                cast(str, wheel["version"]),
+                cast(str, wheel["filename"]),
+                str(wheel["size"]),
+                cast(str, wheel["sha256"]),
+            )
+        )
+        for wheel in wheels
+    ]
+    wheel_inventory_sha256 = hashlib.sha256(
+        "\n".join(sorted(wheel_rows)).encode("utf-8")
+    ).hexdigest()
+    if not secrets.compare_digest(
+        cast(str, document["wheel_inventory_sha256"]), wheel_inventory_sha256
+    ) or not secrets.compare_digest(
+        wheel_inventory_sha256, WINDOWS_OFFLINE_WHEEL_INVENTORY_SHA256
+    ):
+        raise AutonomyServiceError("offline CPython wheel inventory drifted")
+
+    runtime_paths: set[str] = set()
+    runtime_windows_paths: set[str] = set()
+    for entry in runtime_files:
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != {"relative_path", "size", "sha256"}
+            or not _valid_windows_inventory_relative_path(entry.get("relative_path"))
+            or not valid_size(entry.get("size"), allow_zero=True)
+            or not valid_digest(entry.get("sha256"))
+        ):
+            raise AutonomyServiceError("offline CPython runtime inventory is invalid")
+        relative_path = cast(str, entry["relative_path"])
+        windows_relative_path = relative_path.casefold()
+        if (
+            relative_path in runtime_paths
+            or windows_relative_path in runtime_windows_paths
+        ):
+            raise AutonomyServiceError("offline CPython runtime inventory is invalid")
+        runtime_paths.add(relative_path)
+        runtime_windows_paths.add(windows_relative_path)
+    dependency_paths: set[str] = set()
+    dependency_windows_paths: set[str] = set()
+    for entry in dependency_files:
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry)
+            != {
+                "relative_path",
+                "size",
+                "sha256",
+                "wheel_filename",
+                "archive_path",
+                "install_scheme",
+            }
+            or not _valid_windows_inventory_relative_path(entry.get("relative_path"))
+            or not valid_size(entry.get("size"), allow_zero=True)
+            or not valid_digest(entry.get("sha256"))
+            or not valid_name(entry.get("wheel_filename"))
+            or cast(str, entry.get("wheel_filename")) not in wheel_names
+            or not _valid_windows_inventory_relative_path(entry.get("archive_path"))
+            or not isinstance(entry.get("install_scheme"), str)
+            or not bool(entry.get("install_scheme"))
+        ):
+            raise AutonomyServiceError(
+                "offline CPython dependency inventory is invalid"
+            )
+        relative_path = cast(str, entry["relative_path"])
+        windows_relative_path = relative_path.casefold()
+        if (
+            relative_path in dependency_paths
+            or windows_relative_path in dependency_windows_paths
+        ):
+            raise AutonomyServiceError(
+                "offline CPython dependency inventory is invalid"
+            )
+        dependency_paths.add(relative_path)
+        dependency_windows_paths.add(windows_relative_path)
+    runtime_inventory_sha256 = _inventory_sha256(
+        cast(Sequence[Mapping[str, object]], runtime_files),
+        ("relative_path", "size", "sha256"),
+    )
+    dependency_inventory_sha256 = _inventory_sha256(
+        cast(Sequence[Mapping[str, object]], dependency_files),
+        (
+            "relative_path",
+            "size",
+            "sha256",
+            "wheel_filename",
+            "archive_path",
+            "install_scheme",
+        ),
+    )
+    if not secrets.compare_digest(
+        cast(str, document["runtime_inventory_sha256"]), runtime_inventory_sha256
+    ) or not secrets.compare_digest(
+        cast(str, document["dependency_inventory_sha256"]),
+        dependency_inventory_sha256,
+    ):
+        raise AutonomyServiceError("offline CPython inventory aggregate drifted")
+    return document, actual_sha256
+
+
+def _verify_offline_image_tree(
+    root: Path,
+    entries: Sequence[Mapping[str, object]],
+    *,
+    name: str,
+    excluded_subtrees: Sequence[Path] = (),
+) -> None:
+    """Prove one sealed ProgramData image tree is exactly its pinned inventory."""
+
+    candidate_root = Path(root)
+    if path_has_link_component(candidate_root):
+        raise AutonomyServiceError(f"{name} contains a link or reparse component")
+    try:
+        resolved_root = candidate_root.resolve(strict=True)
+    except OSError as exc:
+        raise AutonomyServiceError(f"{name} is unavailable") from exc
+    if resolved_root != candidate_root or not candidate_root.is_dir():
+        raise AutonomyServiceError(f"{name} root is unsafe")
+    expected: dict[str, tuple[int, str]] = {}
+    for entry in entries:
+        relative_path = cast(str, entry["relative_path"])
+        expected[relative_path] = (
+            cast(int, entry["size"]),
+            cast(str, entry["sha256"]),
+        )
+    observed: set[str] = set()
+    excluded = {Path(path) for path in excluded_subtrees}
+    try:
+        for directory, directories, filenames in os.walk(candidate_root):
+            directory_path = Path(directory)
+            if path_has_link_component(directory_path):
+                raise AutonomyServiceError(
+                    f"{name} contains a link or reparse component"
+                )
+            for child in list(directories):
+                child_path = directory_path / child
+                if child_path in excluded:
+                    directories.remove(child)
+                    continue
+                if path_has_link_component(child_path):
+                    raise AutonomyServiceError(
+                        f"{name} contains a link or reparse component"
+                    )
+            for filename in filenames:
+                path = directory_path / filename
+                if path_has_link_component(path):
+                    raise AutonomyServiceError(
+                        f"{name} contains a link or reparse component"
+                    )
+                relative_path = path.relative_to(candidate_root).as_posix()
+                if (
+                    not _valid_windows_inventory_relative_path(relative_path)
+                    or relative_path not in expected
+                    or relative_path in observed
+                ):
+                    raise AutonomyServiceError(f"{name} contains an untrusted file")
+                before = path.stat()
+                if (
+                    not stat.S_ISREG(before.st_mode)
+                    or before.st_size > MAX_OFFLINE_IMAGE_MEMBER_BYTES
+                ):
+                    raise AutonomyServiceError(
+                        f"{name} member is not a bounded regular file"
+                    )
+                digest = _bounded_regular_file_sha256(
+                    path,
+                    f"{name} member",
+                    max_bytes=MAX_OFFLINE_IMAGE_MEMBER_BYTES,
+                )
+                after = path.stat()
+                expected_size, expected_sha256 = expected[relative_path]
+                if (
+                    before.st_size != expected_size
+                    or after.st_size != expected_size
+                    or before.st_size != after.st_size
+                    or not secrets.compare_digest(digest, expected_sha256)
+                ):
+                    raise AutonomyServiceError(f"{name} member integrity drifted")
+                observed.add(relative_path)
+    except OSError as exc:
+        raise AutonomyServiceError(f"{name} cannot be enumerated safely") from exc
+    if observed != set(expected):
+        raise AutonomyServiceError(f"{name} inventory is incomplete")
+
+
+def _trusted_release_source_manifest(
+    expected_sha256: str,
+) -> tuple[Mapping[str, object], str]:
+    """Verify the exact held source closure that feeds the staged runtime image."""
+
+    path = WINDOWS_RELEASE_SOURCE_MANIFEST
+    if _HEX_64.fullmatch(expected_sha256) is None:
+        raise AutonomyServiceError("release source manifest digest is invalid")
+    actual_sha256 = _bounded_regular_file_sha256(path, "release source manifest")
+    if not secrets.compare_digest(actual_sha256, expected_sha256):
+        raise AutonomyServiceError("release source manifest integrity did not verify")
+    raw = _verified_repository_file(
+        path.parents[2],
+        "ops/autonomy/windows-release-source-manifest.json",
+        expected_sha256,
+        name="release source manifest",
+    )
+    document = _strict_manifest_document(raw)
+    if set(document) != {
+        "schema_version",
+        "manifest_type",
+        "file_count",
+        "aggregate_sha256",
+        "files",
+    }:
+        raise AutonomyServiceError("release source manifest shape is invalid")
+    files = document.get("files")
+    if (
+        document.get("schema_version") != 1
+        or document.get("manifest_type") != "AAB4_WINDOWS_RELEASE_SOURCE_V1"
+        or not isinstance(files, list)
+        or document.get("file_count") != len(files)
+        or not 10 <= len(files) <= 4096
+        or not isinstance(document.get("aggregate_sha256"), str)
+        or _HEX_64.fullmatch(cast(str, document.get("aggregate_sha256"))) is None
+    ):
+        raise AutonomyServiceError("release source manifest header is invalid")
+    required_wrappers = {
+        "ops/autonomy/Invoke-AutonomyPhase.ps1",
+        "ops/autonomy/run_premarket.ps1",
+        "ops/autonomy/run_session.ps1",
+        "ops/autonomy/run_session_end.ps1",
+        "ops/autonomy/run_nightly_autonomy.ps1",
+        "ops/autonomy/run_weekly_autonomy.ps1",
+        "ops/autonomy/run_watchdog.ps1",
+        "ops/autonomy/run_dynamic_cohort_capture.ps1",
+    }
+    rows: list[Mapping[str, object]] = []
+    seen_paths: set[str] = set()
+    wrappers: set[str] = set()
+    bootstrap_count = 0
+    application_count = 0
+    research_binding_count = 0
+    r24_binding_count = 0
+    root = path.parents[2]
+    for entry in files:
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != {"relative_path", "role", "size", "sha256"}
+            or not _valid_windows_inventory_relative_path(entry.get("relative_path"))
+            or not isinstance(entry.get("role"), str)
+            or not isinstance(entry.get("size"), int)
+            or isinstance(entry.get("size"), bool)
+            or not 0 <= cast(int, entry.get("size")) <= 64 * 1024 * 1024
+            or not isinstance(entry.get("sha256"), str)
+            or _HEX_64.fullmatch(cast(str, entry.get("sha256"))) is None
+        ):
+            raise AutonomyServiceError("release source manifest row is invalid")
+        relative_path = cast(str, entry["relative_path"])
+        role = cast(str, entry["role"])
+        entry_size = cast(int, entry["size"])
+        entry_sha256 = cast(str, entry["sha256"])
+        if relative_path.casefold() in seen_paths:
+            raise AutonomyServiceError("release source manifest duplicates a path")
+        seen_paths.add(relative_path.casefold())
+        if role == "bootstrap":
+            valid_role_path = (
+                relative_path == "ops/autonomy/Invoke-TrustedAutonomyBootstrap.ps1"
+            )
+            bootstrap_count += 1
+        elif role == "wrapper":
+            valid_role_path = relative_path in required_wrappers
+            wrappers.add(relative_path)
+        elif role == "application":
+            valid_role_path = (
+                re.fullmatch(
+                    r"alpaca_bot/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py", relative_path
+                )
+                is not None
+            )
+            application_count += 1
+        elif role == "research_binding":
+            ordinary_research_binding = (
+                re.fullmatch(r"artifacts/research/[A-Za-z0-9_.-]+\.json", relative_path)
+                is not None
+            )
+            r24_binding = relative_path == WINDOWS_R24_RELEASE_BINDING
+            valid_role_path = ordinary_research_binding or r24_binding
+            research_binding_count += 1
+            if r24_binding:
+                r24_binding_count += 1
+        else:
+            valid_role_path = False
+        if not valid_role_path:
+            raise AutonomyServiceError("release source manifest role is invalid")
+        candidate = root.joinpath(*PurePosixPath(relative_path).parts)
+        if path_has_link_component(candidate):
+            raise AutonomyServiceError("release source manifest member is unsafe")
+        try:
+            resolved_root = root.resolve(strict=True)
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(resolved_root)
+            metadata = candidate.stat()
+        except (OSError, ValueError) as exc:
+            raise AutonomyServiceError(
+                "release source manifest member is unavailable"
+            ) from exc
+        if (
+            resolved != candidate
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_size != entry_size
+            or not secrets.compare_digest(
+                _bounded_regular_file_sha256(
+                    candidate,
+                    "release source manifest member",
+                    max_bytes=64 * 1024 * 1024,
+                ),
+                entry_sha256,
+            )
+        ):
+            raise AutonomyServiceError("release source manifest member drifted")
+        rows.append(cast(Mapping[str, object], entry))
+    if (
+        wrappers != required_wrappers
+        or bootstrap_count != 1
+        or application_count < 1
+        or research_binding_count < 1
+        or r24_binding_count != 1
+        or not secrets.compare_digest(
+            cast(str, document["aggregate_sha256"]),
+            _inventory_sha256(rows, ("relative_path", "role", "size", "sha256")),
+        )
+    ):
+        raise AutonomyServiceError("release source manifest inventory drifted")
+    return document, actual_sha256
+
+
+def _trusted_installed_image_inventory(
+    manifest: Mapping[str, object],
+    offline_manifest: Mapping[str, object],
+    *,
+    verifier: Callable[[Path, str], bool],
+) -> Mapping[str, object]:
+    """Verify the sealed Bootstrap image inventory against the offline source map."""
+
+    path = WINDOWS_TRUSTED_IMAGE_INVENTORY
+    expected_sha256 = manifest.get("trusted_image_inventory_sha256")
+    if (
+        not isinstance(expected_sha256, str)
+        or _HEX_64.fullmatch(expected_sha256) is None
+    ):
+        raise AutonomyServiceError("protected Python image inventory digest is invalid")
+    if not verifier(path, expected_sha256):
+        raise AutonomyServiceError("protected Python image inventory did not verify")
+    actual_sha256 = _bounded_regular_file_sha256(
+        path, "protected Python image inventory"
+    )
+    if not secrets.compare_digest(actual_sha256, expected_sha256):
+        raise AutonomyServiceError("protected Python image inventory did not verify")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "protected Python image inventory is unavailable"
+        ) from exc
+    if not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256):
+        raise AutonomyServiceError(
+            "protected Python image inventory changed while reading"
+        )
+    document = _strict_manifest_document(raw)
+    required_keys = {
+        "schema_version",
+        "inventory_type",
+        "runtime_root",
+        "dependency_root",
+        "source_root",
+        "runtime_file_count",
+        "runtime_inventory_sha256",
+        "dependency_file_count",
+        "dependency_content_inventory_sha256",
+        "source_file_count",
+        "file_count",
+        "aggregate_sha256",
+        "files",
+    }
+    if set(document) != required_keys:
+        raise AutonomyServiceError("protected Python image inventory shape is invalid")
+    if (
+        document.get("schema_version") != 2
+        or document.get("inventory_type") != "AAB4_PROTECTED_PYTHON_IMAGE_V2"
+        or _normalized_windows_path(document.get("runtime_root"))
+        != _normalized_windows_path(WINDOWS_TRUSTED_PYTHON_ROOT)
+        or _normalized_windows_path(document.get("dependency_root"))
+        != _normalized_windows_path(WINDOWS_TRUSTED_DEPENDENCY_ROOT)
+        or _normalized_windows_path(document.get("source_root"))
+        != _normalized_windows_path(WINDOWS_TRUSTED_SOURCE_ROOT)
+    ):
+        raise AutonomyServiceError("protected Python image inventory header is invalid")
+    files = document.get("files")
+    if not isinstance(files, list):
+        raise AutonomyServiceError("protected Python image inventory rows are invalid")
+    count_fields = (
+        "runtime_file_count",
+        "dependency_file_count",
+        "source_file_count",
+        "file_count",
+    )
+    digest_fields = (
+        "runtime_inventory_sha256",
+        "dependency_content_inventory_sha256",
+        "aggregate_sha256",
+    )
+    if (
+        any(
+            not isinstance(document.get(field), int)
+            or isinstance(document.get(field), bool)
+            or cast(int, document.get(field)) < 1
+            for field in count_fields
+        )
+        or any(
+            not isinstance(document.get(field), str)
+            or _HEX_64.fullmatch(cast(str, document.get(field))) is None
+            for field in digest_fields
+        )
+        or document["file_count"] != len(files)
+        or not 1 <= len(files) <= 100_000
+    ):
+        raise AutonomyServiceError(
+            "protected Python image inventory bounds are invalid"
+        )
+    rows_by_scope: dict[str, list[Mapping[str, object]]] = {
+        "runtime": [],
+        "dependency": [],
+        "source": [],
+    }
+    seen_paths: dict[str, set[str]] = {scope: set() for scope in rows_by_scope}
+    prior_sort_key: tuple[str, str] | None = None
+    for row in files:
+        if (
+            not isinstance(row, Mapping)
+            or set(row) != {"scope", "relative_path", "size", "sha256"}
+            or row.get("scope") not in rows_by_scope
+            or not _valid_windows_inventory_relative_path(row.get("relative_path"))
+            or not isinstance(row.get("size"), int)
+            or isinstance(row.get("size"), bool)
+            or cast(int, row.get("size")) < 0
+            or not isinstance(row.get("sha256"), str)
+            or _HEX_64.fullmatch(cast(str, row.get("sha256"))) is None
+        ):
+            raise AutonomyServiceError(
+                "protected Python image inventory row is invalid"
+            )
+        scope = cast(str, row["scope"])
+        relative_path = cast(str, row["relative_path"])
+        sort_key = (scope, relative_path)
+        if prior_sort_key is not None and sort_key <= prior_sort_key:
+            raise AutonomyServiceError(
+                "protected Python image inventory order is invalid"
+            )
+        prior_sort_key = sort_key
+        folded_path = relative_path.casefold()
+        if folded_path in seen_paths[scope]:
+            raise AutonomyServiceError(
+                "protected Python image inventory duplicates a path"
+            )
+        seen_paths[scope].add(folded_path)
+        rows_by_scope[scope].append(cast(Mapping[str, object], row))
+    expected_runtime_count = offline_manifest["runtime_file_count"]
+    expected_dependency_count = offline_manifest["dependency_file_count"]
+    expected_runtime_inventory = offline_manifest["runtime_inventory_sha256"]
+    expected_dependency_content_inventory = _inventory_sha256(
+        cast(Sequence[Mapping[str, object]], offline_manifest["dependency_files"]),
+        ("relative_path", "size", "sha256"),
+    )
+    if (
+        expected_runtime_count != WINDOWS_TRUSTED_RUNTIME_FILE_COUNT
+        or document["runtime_file_count"] != expected_runtime_count
+        or document["dependency_file_count"] != expected_dependency_count
+        or document["source_file_count"] != len(rows_by_scope["source"])
+        or document["runtime_file_count"] != len(rows_by_scope["runtime"])
+        or document["dependency_file_count"] != len(rows_by_scope["dependency"])
+        or not secrets.compare_digest(
+            cast(str, document["runtime_inventory_sha256"]),
+            cast(str, expected_runtime_inventory),
+        )
+        or not secrets.compare_digest(
+            cast(str, document["runtime_inventory_sha256"]),
+            _inventory_sha256(
+                rows_by_scope["runtime"], ("relative_path", "size", "sha256")
+            ),
+        )
+        or not secrets.compare_digest(
+            cast(str, document["dependency_content_inventory_sha256"]),
+            expected_dependency_content_inventory,
+        )
+        or not secrets.compare_digest(
+            cast(str, document["dependency_content_inventory_sha256"]),
+            _inventory_sha256(
+                rows_by_scope["dependency"], ("relative_path", "size", "sha256")
+            ),
+        )
+        or not secrets.compare_digest(
+            cast(str, document["aggregate_sha256"]),
+            _inventory_sha256(
+                cast(Sequence[Mapping[str, object]], files),
+                ("scope", "relative_path", "size", "sha256"),
+            ),
+        )
+    ):
+        raise AutonomyServiceError("protected Python image inventory drifted")
+    _verify_offline_image_tree(
+        WINDOWS_TRUSTED_PYTHON_ROOT,
+        rows_by_scope["runtime"],
+        name="sealed Bootstrap CPython runtime",
+        excluded_subtrees=(WINDOWS_TRUSTED_DEPENDENCY_ROOT,),
+    )
+    _verify_offline_image_tree(
+        WINDOWS_TRUSTED_DEPENDENCY_ROOT,
+        rows_by_scope["dependency"],
+        name="sealed Bootstrap CPython dependencies",
+    )
+    _verify_offline_image_tree(
+        WINDOWS_TRUSTED_SOURCE_ROOT,
+        rows_by_scope["source"],
+        name="sealed Bootstrap Python source",
+    )
+    return document
+
+
+def _windows_trusted_manifest_integrity_is_valid(
+    manifest: Mapping[str, object],
+    *,
+    verifier: Callable[[Path, str], bool],
+) -> bool:
+    """Prove every executable and Python import artifact before task trust.
+
+    This is deliberately independent of the Scheduler re-query.  A valid task
+    which points at a valid administrator-owned launcher is insufficient if the
+    launcher's cmd/PowerShell/Python/import-map chain has drifted.
+    """
+
+    try:
+        for field, expected in _windows_trusted_manifest_expectations().items():
+            observed = manifest.get(field)
+            if field.endswith(("_path", "_root")):
+                if _normalized_windows_path(observed) != _normalized_windows_path(
+                    expected
+                ):
+                    return False
+            elif observed != expected:
+                return False
+        image_file_count = manifest.get("trusted_image_file_count")
+        if (
+            not isinstance(image_file_count, int)
+            or isinstance(image_file_count, bool)
+            or not 1 <= image_file_count <= 100_000
+        ):
+            return False
+        for path_field, path in _windows_trusted_manifest_paths().items():
+            digest_field = path_field.removesuffix("_path") + "_sha256"
+            digest = manifest.get(digest_field)
+            if not isinstance(digest, str) or _HEX_64.fullmatch(digest) is None:
+                return False
+            if not verifier(path, digest):
+                return False
+        committed_manifest_sha256 = str(
+            manifest.get("trusted_offline_committed_manifest_sha256", "")
+        )
+        sealed_manifest_sha256 = str(
+            manifest.get("trusted_offline_sealed_manifest_sha256", "")
+        )
+        if (
+            not secrets.compare_digest(
+                committed_manifest_sha256,
+                WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256,
+            )
+            or not secrets.compare_digest(
+                sealed_manifest_sha256,
+                WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256,
+            )
+            or not secrets.compare_digest(
+                committed_manifest_sha256, sealed_manifest_sha256
+            )
+        ):
+            return False
+        offline_manifest, offline_manifest_sha256 = _trusted_offline_cp312_manifest(
+            WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256
+        )
+        release_manifest, release_manifest_sha256 = _trusted_release_source_manifest(
+            str(manifest.get("trusted_release_manifest_sha256", ""))
+        )
+        _verify_offline_image_tree(
+            WINDOWS_OFFLINE_IMAGE_ROOT / "runtime",
+            cast(Sequence[Mapping[str, object]], offline_manifest["runtime_files"]),
+            name="sealed offline CPython runtime",
+        )
+        _verify_offline_image_tree(
+            WINDOWS_OFFLINE_IMAGE_ROOT / "dependencies",
+            cast(Sequence[Mapping[str, object]], offline_manifest["dependency_files"]),
+            name="sealed offline CPython dependencies",
+        )
+        if not verifier(
+            WINDOWS_OFFLINE_INSTALLED_MANIFEST,
+            WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256,
+        ) or not secrets.compare_digest(
+            _bounded_regular_file_sha256(
+                WINDOWS_OFFLINE_INSTALLED_MANIFEST,
+                "sealed offline CPython manifest",
+            ),
+            WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256,
+        ):
+            return False
+        installed_inventory = _trusted_installed_image_inventory(
+            manifest, offline_manifest, verifier=verifier
+        )
+        offline_archive = offline_manifest.get("python_archive")
+        if not isinstance(offline_archive, Mapping):
+            return False
+        expected_offline_fields = {
+            "trusted_offline_committed_manifest_sha256": offline_manifest_sha256,
+            "trusted_offline_sealed_manifest_sha256": offline_manifest_sha256,
+            "trusted_offline_requirements_lock_sha256": offline_manifest[
+                "requirements_lock_sha256"
+            ],
+            "trusted_offline_python_archive_filename": offline_archive["filename"],
+            "trusted_offline_python_archive_size": offline_archive["size"],
+            "trusted_offline_python_archive_sha256": offline_archive["sha256"],
+            "trusted_offline_python_sigstore_sha256": offline_manifest[
+                "python_sigstore_sha256"
+            ],
+            "trusted_offline_python_sigstore_filename": offline_manifest[
+                "python_sigstore_filename"
+            ],
+            "trusted_offline_python_sigstore_size": offline_manifest[
+                "python_sigstore_size"
+            ],
+            "trusted_offline_python_sigstore_identity": offline_manifest[
+                "python_sigstore_identity"
+            ],
+            "trusted_offline_python_sigstore_issuer": offline_manifest[
+                "python_sigstore_issuer"
+            ],
+            "trusted_offline_python_sigstore_verification": (
+                "NOT_PERFORMED_PINNED_BUNDLE_ONLY"
+            ),
+            "trusted_offline_wheel_count": offline_manifest["wheel_count"],
+            "trusted_offline_wheel_inventory_sha256": offline_manifest[
+                "wheel_inventory_sha256"
+            ],
+            "trusted_offline_runtime_file_count": offline_manifest[
+                "runtime_file_count"
+            ],
+            "trusted_offline_dependency_file_count": offline_manifest[
+                "dependency_file_count"
+            ],
+            "trusted_offline_runtime_inventory_sha256": offline_manifest[
+                "runtime_inventory_sha256"
+            ],
+            "trusted_offline_dependency_inventory_sha256": offline_manifest[
+                "dependency_inventory_sha256"
+            ],
+            "trusted_runtime_file_count": installed_inventory["runtime_file_count"],
+            "trusted_runtime_inventory_sha256": installed_inventory[
+                "runtime_inventory_sha256"
+            ],
+            "trusted_dependency_file_count": installed_inventory[
+                "dependency_file_count"
+            ],
+            "trusted_dependency_content_inventory_sha256": installed_inventory[
+                "dependency_content_inventory_sha256"
+            ],
+            "trusted_image_file_count": installed_inventory["file_count"],
+            "trusted_image_inventory_aggregate_sha256": installed_inventory[
+                "aggregate_sha256"
+            ],
+            "trusted_release_manifest_sha256": release_manifest_sha256,
+            "trusted_release_file_count": release_manifest["file_count"],
+            "trusted_release_inventory_sha256": release_manifest["aggregate_sha256"],
+        }
+        if any(
+            manifest.get(field) != expected
+            for field, expected in expected_offline_fields.items()
+        ):
+            return False
+    except (AutonomyServiceError, OSError, ValueError):
+        return False
+    return True
+
+
 def _trigger_local_time(trigger: Mapping[str, object]) -> tuple[int, int] | None:
     raw = str(trigger.get("StartBoundary", ""))
     try:
@@ -1725,8 +3748,9 @@ def _validate_windows_task_payload(
     payload: object,
     *,
     repository_root: Path,
-    system_root: Path,
+    system_directory: Path,
     expected_watchdog_start_boundary: str,
+    expected_contract_sha256: str,
 ) -> bool:
     """Validate the complete, sanitized Task Scheduler query result."""
 
@@ -1746,17 +3770,45 @@ def _validate_windows_task_payload(
     if set(tasks) != set(REQUIRED_TASK_NAMES):
         return False
 
-    powershell = system_root / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    expected_execute = _normalized_windows_path(powershell)
-    expected_working_directory = _normalized_windows_path(repository_root)
-    wrapper_root = repository_root / "ops/autonomy"
+    del repository_root
+    expected_execute = _normalized_windows_path(
+        Path(ntpath.join(str(system_directory), "cmd.exe"))
+    )
+    if _HEX_64.fullmatch(expected_contract_sha256) is None:
+        return False
+    expected_working_directory = _normalized_windows_path(WINDOWS_BOOTSTRAP_ROOT)
+    expected_launcher = WINDOWS_NATIVE_LAUNCHER
 
     for name in REQUIRED_TASK_NAMES:
         item = tasks[name]
-        wrapper = wrapper_root / TASK_WRAPPERS[name]
         expected_arguments = (
-            "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned "
-            f'-File "{wrapper}"'
+            "/D /Q /V:OFF /C "
+            f'""{expected_launcher}" "{name}" '
+            f'"{expected_contract_sha256}" """'
+        )
+        raw_task_security_rules = item.get("TaskSecurityRules")
+        if not isinstance(raw_task_security_rules, list) or any(
+            not isinstance(rule, Mapping) for rule in raw_task_security_rules
+        ):
+            return False
+        security_rules = {
+            str(rule.get("IdentitySid", "")): rule for rule in raw_task_security_rules
+        }
+        expected_security_masks = {
+            "S-1-5-18": 0x10000000,
+            "S-1-5-32-544": 0x10000000,
+            current_user_sid: 0xA0000000,
+        }
+        security_valid = (
+            str(item.get("TaskSecurityOwnerSid", "")) == "S-1-5-32-544"
+            and item.get("TaskSecurityProtected") is True
+            and set(security_rules) == set(expected_security_masks)
+            and all(
+                str(security_rules[sid].get("AceQualifier", "")) == "AccessAllowed"
+                and security_rules[sid].get("IsInherited") is False
+                and int(security_rules[sid].get("AccessMaskUnsigned", -1)) == mask
+                for sid, mask in expected_security_masks.items()
+            )
         )
         if (
             str(item.get("Path", "")) != TASK_PATH
@@ -1767,11 +3819,11 @@ def _validate_windows_task_payload(
             or str(item.get("State", "")).casefold() == "disabled"
             or item.get("Enabled") is not True
             or int(item.get("ActionCount", 0)) != 1
-            or _normalized_windows_path(item.get("Execute", ""))
-            != expected_execute
+            or _normalized_windows_path(item.get("Execute", "")) != expected_execute
             or str(item.get("Arguments", "")) != expected_arguments
             or _normalized_windows_path(item.get("WorkingDirectory", ""))
             != expected_working_directory
+            or not security_valid
             or str(item.get("MultipleInstances", "")).casefold() != "ignorenew"
             or int(item.get("RestartCount", 0)) != 3
             or int(item.get("RestartIntervalSeconds", 0)) != 60
@@ -1780,8 +3832,7 @@ def _validate_windows_task_payload(
             or item.get("WakeToRun") is not True
             or item.get("DisallowStartIfOnBatteries") is not False
             or item.get("StopIfGoingOnBatteries") is not False
-            or str(item.get("Description", ""))
-            != f"Alpaca paper-only autonomy: {name}"
+            or str(item.get("Description", "")) != f"Alpaca paper-only autonomy: {name}"
         ):
             return False
 
@@ -1901,14 +3952,47 @@ class AutonomyService:
         *,
         now: Callable[[], datetime] | None = None,
         phase_runner: object | None = None,
-        task_verifier: Callable[[str], bool] | None = None,
+        task_verifier: Callable[[str, str], bool] | None = None,
         task_absence_verifier: Callable[[], bool] | None = None,
         private_acl_verifier: Callable[[], bool | PrivateAclVerification] | None = None,
+        bootstrap_integrity_verifier: Callable[[Path, str], bool] | None = None,
         dynamic_capture_integrity_verifier: (
             Callable[[Path], Mapping[str, object]] | None
         ) = None,
     ) -> None:
-        self.paths = ServicePaths(Path(state_root).resolve())
+        selected_state_root = Path(state_root)
+        # Linux host proof is deliberately first: no controller, scheduler,
+        # phase store, .env reader, or client-capable composition may run first.
+        if sys.platform.startswith("linux"):
+            from .render_host_contract import is_render_background_worker
+
+            if is_render_background_worker():
+                from .render_host_contract import (
+                    RenderHostContractError,
+                    require_render_runtime_contract,
+                )
+
+                try:
+                    require_render_runtime_contract(selected_state_root)
+                except RenderHostContractError as exc:
+                    raise AutonomyServiceError(
+                        "the Render runtime host contract did not verify"
+                    ) from exc
+            else:
+                from .linux_host_contract import (
+                    LinuxHostContractError,
+                    require_linux_runtime_contract,
+                )
+
+                try:
+                    require_linux_runtime_contract(selected_state_root)
+                except LinuxHostContractError as exc:
+                    raise AutonomyServiceError(
+                        "the Linux runtime host contract did not verify"
+                    ) from exc
+        elif sys.platform != "win32":
+            raise AutonomyServiceError("the autonomy host platform is unsupported")
+        self.paths = ServicePaths(selected_state_root.resolve())
         self._now = now or (lambda: datetime.now(UTC))
         self.controller = AutonomyController(
             self.paths.autonomy_database, now=self._now
@@ -1920,6 +4004,12 @@ class AutonomyService:
         )
         self._private_acl_verifier = (
             private_acl_verifier or self._verify_private_acl_contract
+        )
+        self._bootstrap_integrity_verifier = bootstrap_integrity_verifier or (
+            lambda path, expected: (
+                _bounded_regular_file_sha256(path, "trusted Windows bootstrap file")
+                == expected
+            )
         )
         self._dynamic_capture_integrity_verifier = (
             dynamic_capture_integrity_verifier
@@ -1955,15 +4045,17 @@ class AutonomyService:
         if os.name != "nt":
             return None, "WINDOWS_QUERY_UNAVAILABLE"
         try:
+            powershell = Path(
+                ntpath.join(
+                    str(_windows_system_directory()),
+                    "WindowsPowerShell",
+                    "v1.0",
+                    "powershell.exe",
+                )
+            )
             completed = subprocess.run(
                 [
-                    os.path.join(
-                        os.environ.get("SystemRoot", r"C:\Windows"),
-                        "System32",
-                        "WindowsPowerShell",
-                        "v1.0",
-                        "powershell.exe",
-                    ),
+                    str(powershell),
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
@@ -1985,11 +4077,16 @@ class AutonomyService:
 
     @staticmethod
     def _run_windows_json_query(script: str) -> object | None:
-        payload, _reason_code = AutonomyService._run_windows_json_query_with_status(script)
+        payload, _reason_code = AutonomyService._run_windows_json_query_with_status(
+            script
+        )
         return payload
 
     @staticmethod
-    def _verify_windows_task_set(expected_watchdog_start_boundary: str) -> bool:
+    def _verify_windows_task_set(
+        expected_watchdog_start_boundary: str,
+        expected_contract_sha256: str,
+    ) -> bool:
         """Independently re-query and prove the complete scheduler contract."""
 
         script = (
@@ -2005,9 +4102,21 @@ class AutonomyService:
             "catch{try{return ([Security.Principal.SecurityIdentifier]::new("
             "[string]$value)).Value}catch{return ''}}};"
             "$currentIdentity=[Security.Principal.WindowsIdentity]::GetCurrent();"
+            "$scheduler=New-Object -ComObject 'Schedule.Service';"
+            "$scheduler.Connect();"
+            f"$taskFolder=$scheduler.GetFolder('{TASK_PATH}');"
             f"$tasks=@(Get-ScheduledTask -TaskPath '{TASK_PATH}' -ErrorAction Stop);"
             "$items=@();"
             "foreach($task in $tasks){"
+            "$registered=$taskFolder.GetTask([string]$task.TaskName);"
+            "$rawSecurity=[Security.AccessControl.RawSecurityDescriptor]::new("
+            "[string]$registered.GetSecurityDescriptor(7));"
+            "$securityRules=@();foreach($ace in @($rawSecurity.DiscretionaryAcl)){"
+            "$securityRules += [pscustomobject]@{"
+            "IdentitySid=[string]$ace.SecurityIdentifier.Value;"
+            "AceQualifier=[string]$ace.AceQualifier;"
+            "IsInherited=[bool]$ace.IsInherited;"
+            "AccessMaskUnsigned=[uint64]([uint32]$ace.AccessMask)}};"
             "$actions=@($task.Actions);$triggers=@();"
             "foreach($trigger in @($task.Triggers)){"
             "$triggers += [pscustomobject]@{"
@@ -2042,6 +4151,10 @@ class AutonomyService:
             "ActionCount=$actions.Count;Execute=[string]$action.Execute;"
             "Arguments=[string]$action.Arguments;"
             "WorkingDirectory=[string]$action.WorkingDirectory;"
+            "TaskSecurityOwnerSid=[string]$rawSecurity.Owner.Value;"
+            "TaskSecurityProtected=[bool](($rawSecurity.ControlFlags -band "
+            "[Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -ne 0);"
+            "TaskSecurityRules=@($securityRules);"
             "Triggers=@($triggers)};"
             "};"
             "$payload=[pscustomobject]@{"
@@ -2055,8 +4168,9 @@ class AutonomyService:
             return _validate_windows_task_payload(
                 payload,
                 repository_root=REPOSITORY_ROOT,
-                system_root=Path(os.environ.get("SystemRoot", r"C:\Windows")),
+                system_directory=_windows_system_directory(),
                 expected_watchdog_start_boundary=expected_watchdog_start_boundary,
+                expected_contract_sha256=expected_contract_sha256,
             )
         except (TypeError, ValueError, OSError):
             return False
@@ -2073,27 +4187,204 @@ class AutonomyService:
         payload = AutonomyService._run_windows_json_query(script)
         return isinstance(payload, Mapping) and payload.get("Absent") is True
 
+    def _private_acl_boundary_targets(
+        self,
+    ) -> tuple[
+        tuple[tuple[Path, bool], ...],
+        tuple[tuple[Path, bool], ...],
+    ]:
+        """Return the fixed Windows execution boundary, never cold evidence.
+
+        Required targets exist before an installed scheduled invocation can be
+        trusted.  Optional targets are mutable runtime objects that are created
+        lazily; if present, their exact handle, final path, owner, and DACL are
+        verified.  No descendant tree is enumerated.  Private mutable parents
+        protect bounded session buffers, while cold evidence is independently
+        hash/provenance verified at each consumption boundary.
+        """
+
+        state_root = self.paths.state_root
+        autonomy_root = self.paths.autonomy_root
+        repository_targets = (
+            (REPOSITORY_ROOT, True),
+            (REPOSITORY_ROOT / "ops" / "autonomy" / "Invoke-AutonomyPhase.ps1", False),
+            *(
+                (REPOSITORY_ROOT / "ops" / "autonomy" / wrapper, False)
+                for wrapper in TASK_WRAPPERS.values()
+            ),
+            (REPOSITORY_ROOT / "alpaca_bot" / "autonomy_service.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "autonomy.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "autonomy_runtime.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "autonomous_session.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "domain.py", False),
+            (
+                REPOSITORY_ROOT / "alpaca_bot" / "dynamic_capture_r7_pins.py",
+                False,
+            ),
+            (
+                REPOSITORY_ROOT / "alpaca_bot" / "dynamic_capture_r8_pins.py",
+                False,
+            ),
+            (
+                REPOSITORY_ROOT / "alpaca_bot" / "dynamic_capture_r9_pins.py",
+                False,
+            ),
+            (
+                REPOSITORY_ROOT / "alpaca_bot" / "dynamic_capture_r10_pins.py",
+                False,
+            ),
+            (REPOSITORY_ROOT / "alpaca_bot" / "path_identity.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "percent_equity_risk.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "production_session_engine.py", False),
+            (REPOSITORY_ROOT / "alpaca_bot" / "scheduler.py", False),
+        )
+        required: tuple[tuple[Path, bool], ...] = (
+            (state_root, True),
+            (autonomy_root, True),
+            *repository_targets,
+            (self.paths.scheduler_database, False),
+            (self.paths.autonomy_database, False),
+            (REPOSITORY_ROOT / ".env", False),
+        )
+        critical_databases = (
+            state_root / "core.sqlite3",
+            autonomy_root / "session_engine.sqlite3",
+            autonomy_root / "phase_work.sqlite3",
+            autonomy_root / "adaptive_governance.sqlite3",
+        )
+        # Once an installation receipt exists, deleting any critical database
+        # must be a mismatch rather than permission to recreate empty truth.
+        if self.paths.task_receipt.exists():
+            required = (
+                *required,
+                *((database, False) for database in critical_databases),
+            )
+        mutable_databases = (
+            *critical_databases,
+            self.paths.scheduler_database,
+            self.paths.autonomy_database,
+        )
+        optional: list[tuple[Path, bool]] = [
+            (self.paths.task_receipt, False),
+            (self.paths.heartbeat, False),
+            (self.paths.latest_status, False),
+            (autonomy_root / "session_evidence", True),
+            (autonomy_root / "session_evidence" / "nightly_inbox", True),
+            (state_root / "session_market_data", True),
+            (state_root / "session_market_data" / "buffers", True),
+            (state_root / "session_market_data" / "latest_health.json", False),
+            (state_root / "production_risk", True),
+            (state_root / "production_risk" / "governance", True),
+            (state_root / "production_risk" / "governance" / "head.json", False),
+            (state_root / "production_risk" / "startup_anchors", True),
+            (state_root / "production_risk" / "startup_anchors" / "by_session", True),
+            (state_root / "evolution" / "governance", True),
+        ]
+        optional.extend(self._active_session_buffer_acl_targets())
+        for database in mutable_databases:
+            if (
+                database not in critical_databases
+                or not self.paths.task_receipt.exists()
+            ):
+                optional.append((database, False))
+            optional.extend(
+                (Path(f"{database}{suffix}"), False)
+                for suffix in ("-wal", "-shm", "-journal")
+            )
+        return required, tuple(optional)
+
+    def _active_session_buffer_acl_targets(self) -> tuple[tuple[Path, bool], ...]:
+        """Resolve only lifecycle-active buffer leaves, never historical state."""
+
+        engine = self.paths.autonomy_root / "session_engine.sqlite3"
+        if not engine.exists():
+            return ()
+        try:
+            with closing(
+                sqlite3.connect(f"file:{engine.as_posix()}?mode=ro", uri=True)
+            ) as connection:
+                rows = connection.execute(
+                    "SELECT session_date FROM autonomous_sessions_v1 "
+                    "WHERE state NOT IN ('COMPLETE','NO_TRADE') "
+                    "ORDER BY session_date DESC LIMIT 5"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise AutonomyServiceError(
+                "active session-buffer scope could not be resolved"
+            ) from exc
+        if len(rows) > 4:
+            raise AutonomyServiceError(
+                "active session-buffer scope exceeds the fixed lifecycle bound"
+            )
+        buffer_root = self.paths.state_root / "session_market_data" / "buffers"
+        targets: list[tuple[Path, bool]] = []
+        for row in rows:
+            session_date = str(row[0])
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", session_date) is None:
+                raise AutonomyServiceError("active session-buffer date is invalid")
+            session_root = buffer_root / session_date
+            if not session_root.exists():
+                continue
+            if path_has_link_component(session_root) or not session_root.is_dir():
+                raise AutonomyServiceError("active session-buffer directory is unsafe")
+            targets.append((session_root, True))
+            entries = 0
+            main_databases = 0
+            with os.scandir(session_root) as children:
+                for child in children:
+                    entries += 1
+                    if entries > 16:
+                        raise AutonomyServiceError(
+                            "active session-buffer file bound was exceeded"
+                        )
+                    if (
+                        child.is_symlink()
+                        or not child.is_file(follow_symlinks=False)
+                        or re.fullmatch(
+                            r"[0-9a-f]{64}\.sqlite3(?:-(?:wal|shm|journal))?",
+                            child.name,
+                        )
+                        is None
+                    ):
+                        raise AutonomyServiceError(
+                            "active session-buffer contains an unexpected entry"
+                        )
+                    if child.name.endswith(".sqlite3"):
+                        main_databases += 1
+                    targets.append((Path(child.path), False))
+            if main_databases > 1:
+                raise AutonomyServiceError(
+                    "active session-buffer contains multiple database identities"
+                )
+        return tuple(targets)
+
     def _verify_private_acl_contract(self) -> PrivateAclVerification:
-        targets_json = json.dumps(
-            [
-                str(self.paths.state_root),
-                str(self.paths.autonomy_root),
-                str(self.paths.scheduler_database),
-                str(REPOSITORY_ROOT / ".env"),
-            ],
+        required, optional = self._private_acl_boundary_targets()
+        required_targets_json = json.dumps(
+            [str(path) for path, _is_directory in required],
             separators=(",", ":"),
         ).replace("'", "''")
+        required_directories_json = json.dumps(
+            [is_directory for _path, is_directory in required],
+            separators=(",", ":"),
+        ).replace("'", "''")
+        optional_targets_json = json.dumps(
+            [str(path) for path, _is_directory in optional],
+            separators=(",", ":"),
+        ).replace("'", "''")
+        optional_directories_json = json.dumps(
+            [is_directory for _path, is_directory in optional],
+            separators=(",", ":"),
+        ).replace("'", "''")
+        repository_root_ps = str(REPOSITORY_ROOT).replace("'", "''")
         verifier_source = r"""
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 public sealed class PrivateAclResult
@@ -2117,7 +4408,6 @@ public static class PrivateAclContractVerifier
     private const int Valid = 0;
     private const int Mismatch = 1;
     private const int QueryFailed = 2;
-    private const int QueryLimit = 3;
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
     private const uint FileFlagOpenReparsePoint = 0x00200000;
@@ -2129,7 +4419,6 @@ public static class PrivateAclContractVerifier
     private const uint DeleteAccess = 0x00010000;
     private const int OwnerSecurityInformation = 0x00000001;
     private const int DaclSecurityInformation = 0x00000004;
-    private const int MaxDirectoryDepth = 128;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ByHandleFileInformation
@@ -2177,12 +4466,12 @@ public static class PrivateAclContractVerifier
         out uint lengthNeeded);
 
     public static PrivateAclResult Verify(
-        string[] baseTargets,
-        int maxEntries,
-        int deadlineSeconds,
-        int directoryRetryCount)
+        string[] requiredTargets,
+        bool[] requiredDirectories,
+        string[] optionalTargets,
+        bool[] optionalDirectories,
+        string repositoryRootValue)
     {
-        Stopwatch clock = Stopwatch.StartNew();
         HashSet<string> allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         SecurityIdentifier current = WindowsIdentity.GetCurrent().User;
         allowed.Add(current.Value);
@@ -2192,174 +4481,125 @@ public static class PrivateAclContractVerifier
             StringComparer.OrdinalIgnoreCase);
         HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (baseTargets == null || baseTargets.Length != 4 || maxEntries < 1 ||
-            deadlineSeconds < 1 || directoryRetryCount < 1)
+        if (requiredTargets == null || requiredDirectories == null ||
+            optionalTargets == null || optionalDirectories == null ||
+            String.IsNullOrEmpty(repositoryRootValue) ||
+            requiredTargets.Length < 6 ||
+            requiredTargets.Length != requiredDirectories.Length ||
+            optionalTargets.Length != optionalDirectories.Length)
         {
             return Result(QueryFailed, 0, 0);
         }
 
-        for (int index = 0; index < baseTargets.Length; index++)
+        for (int index = 0; index < requiredTargets.Length; index++)
         {
-            protectedTargets.Add(Path.GetFullPath(baseTargets[index]));
+            protectedTargets.Add(Path.GetFullPath(requiredTargets[index]));
         }
-        bool[] baseDirectory = new bool[] { true, true, false, false };
-        string stateRoot = Path.GetFullPath(baseTargets[0]);
-        string repositoryRoot = Path.GetDirectoryName(
-            Path.GetFullPath(baseTargets[3]));
-        if (String.IsNullOrEmpty(repositoryRoot))
+        string stateRoot = Path.GetFullPath(requiredTargets[0]);
+        string repositoryRoot = Path.GetFullPath(repositoryRootValue);
+        if (!String.Equals(
+                Path.GetFullPath(requiredTargets[2]), repositoryRoot,
+                StringComparison.OrdinalIgnoreCase))
         {
             return Result(QueryFailed, 0, 0);
         }
-        PrivateAclTarget root = null;
-        for (int index = 0; index < baseTargets.Length; index++)
-        {
-            PrivateAclTarget expected = new PrivateAclTarget {
-                FullPath = Path.GetFullPath(baseTargets[index]),
-                Identity = String.Empty,
-                IsDirectory = baseDirectory[index],
-                IsReparse = false
-            };
-            PrivateAclTarget verified;
-            int errorCode;
-            string trustedRoot = index == 3 ? repositoryRoot : stateRoot;
-            int state = CheckTarget(
-                expected, trustedRoot, allowed, protectedTargets,
-                out verified, out errorCode);
-            if (state != Valid)
-            {
-                return Result(state, 0, seen.Count);
-            }
-            seen.Add(verified.FullPath);
-            if (index == 0)
-            {
-                root = verified;
-            }
-        }
-        if (root == null)
-        {
-            return Result(QueryFailed, 0, seen.Count);
-        }
 
+        List<SafeFileHandle> ancestorHandles = new List<SafeFileHandle>();
+        List<PrivateAclTarget> ancestors = new List<PrivateAclTarget>();
+        List<string> ancestorRoots = new List<string>();
         int entryCount = 0;
-        int scanState = ScanDirectory(
-            root, stateRoot, allowed, protectedTargets, seen, clock,
-            maxEntries, deadlineSeconds, directoryRetryCount,
-            0, ref entryCount);
-        return Result(scanState, entryCount, seen.Count);
-    }
-
-    private static int ScanDirectory(
-        PrivateAclTarget expected,
-        string trustedRoot,
-        HashSet<string> allowed,
-        HashSet<string> protectedTargets,
-        HashSet<string> seen,
-        Stopwatch clock,
-        int maxEntries,
-        int deadlineSeconds,
-        int retryCount,
-        int depth,
-        ref int entryCount)
-    {
-        if (depth > MaxDirectoryDepth)
+        try
         {
-            return QueryLimit;
-        }
-        SafeFileHandle directoryHandle = null;
-        for (int attempt = 0; attempt < retryCount; attempt++)
-        {
-            SafeFileHandle candidate = CreateFile(
-                expected.FullPath,
-                ReadControl | FileReadAttributes | DeleteAccess,
-                FileShareRead | FileShareWrite,
-                IntPtr.Zero,
-                OpenExisting,
-                FileFlagBackupSemantics | FileFlagOpenReparsePoint,
-                IntPtr.Zero);
-            if (!candidate.IsInvalid)
+            for (int index = 0; index < requiredTargets.Length; index++)
             {
-                directoryHandle = candidate;
-                break;
-            }
-            candidate.Dispose();
-            Thread.Yield();
-        }
-        if (directoryHandle == null)
-        {
-            return QueryFailed;
-        }
-        using (directoryHandle)
-        {
-            PrivateAclTarget verified;
-            int state = ValidateOpenHandle(
-                expected, trustedRoot, directoryHandle, allowed, protectedTargets,
-                out verified);
-            if (state != Valid || verified == null || !verified.IsDirectory)
-            {
-                return state == Valid ? QueryFailed : state;
-            }
-            seen.Add(verified.FullPath);
-            try
-            {
-                DirectoryInfo directory = new DirectoryInfo(verified.FullPath);
-                foreach (FileSystemInfo child in directory.EnumerateFileSystemInfos())
+                PrivateAclTarget expected = new PrivateAclTarget {
+                    FullPath = Path.GetFullPath(requiredTargets[index]),
+                    Identity = String.Empty,
+                    IsDirectory = requiredDirectories[index],
+                    IsReparse = false
+                };
+                PrivateAclTarget verified;
+                int errorCode;
+                string trustedRoot = IsPathWithin(
+                    expected.FullPath, repositoryRoot) ? repositoryRoot : stateRoot;
+                int state;
+                if (index < 3)
                 {
-                    if (clock.Elapsed.TotalSeconds > deadlineSeconds)
+                    SafeFileHandle handle;
+                    state = OpenAndValidateTarget(
+                        expected, trustedRoot, allowed, protectedTargets,
+                        true, out handle, out verified, out errorCode);
+                    if (state == Valid)
                     {
-                        return QueryLimit;
+                        ancestorHandles.Add(handle);
+                        ancestors.Add(verified);
+                        ancestorRoots.Add(trustedRoot);
                     }
-                    entryCount++;
-                    if (entryCount > maxEntries)
+                    else if (handle != null)
                     {
-                        return QueryLimit;
-                    }
-                    PrivateAclTarget childExpected = new PrivateAclTarget {
-                        FullPath = Path.GetFullPath(child.FullName),
-                        Identity = String.Empty,
-                        IsDirectory = child is DirectoryInfo,
-                        IsReparse = false
-                    };
-                    if (childExpected.IsDirectory)
-                    {
-                        state = ScanDirectory(
-                            childExpected, trustedRoot, allowed, protectedTargets, seen,
-                            clock, maxEntries, deadlineSeconds, retryCount,
-                            depth + 1, ref entryCount);
-                    }
-                    else
-                    {
-                        PrivateAclTarget childVerified;
-                        int errorCode;
-                        state = CheckTarget(
-                            childExpected, trustedRoot, allowed, protectedTargets,
-                            out childVerified, out errorCode);
-                        if (state == QueryFailed &&
-                            (errorCode == 2 || errorCode == 3))
-                        {
-                            continue;
-                        }
-                        if (state == Valid)
-                        {
-                            seen.Add(childVerified.FullPath);
-                        }
-                    }
-                    if (state != Valid)
-                    {
-                        return state;
+                        handle.Dispose();
                     }
                 }
+                else
+                {
+                    state = CheckTarget(
+                        expected, trustedRoot, allowed, protectedTargets,
+                        out verified, out errorCode);
+                }
+                if (state != Valid || verified == null)
+                {
+                    return Result(state == Valid ? QueryFailed : state,
+                        entryCount, seen.Count);
+                }
+                seen.Add(verified.FullPath);
             }
-            catch
+
+            for (int index = 0; index < optionalTargets.Length; index++)
             {
-                return QueryFailed;
+                PrivateAclTarget expected = new PrivateAclTarget {
+                    FullPath = Path.GetFullPath(optionalTargets[index]),
+                    Identity = String.Empty,
+                    IsDirectory = optionalDirectories[index],
+                    IsReparse = false
+                };
+                PrivateAclTarget verified;
+                int errorCode;
+                int state = CheckTarget(
+                    expected, stateRoot, allowed, protectedTargets,
+                    out verified, out errorCode);
+                if (state == QueryFailed && (errorCode == 2 || errorCode == 3))
+                {
+                    continue;
+                }
+                if (state != Valid || verified == null)
+                {
+                    return Result(state == Valid ? QueryFailed : state,
+                        entryCount, seen.Count);
+                }
+                seen.Add(verified.FullPath);
             }
-            PrivateAclTarget after = CaptureFromHandle(
-                verified.FullPath, directoryHandle);
-            if (after == null || after.IsReparse || !SameTarget(verified, after))
+
+            for (int index = 0; index < ancestorHandles.Count; index++)
             {
-                return after != null && after.IsReparse ? Mismatch : QueryFailed;
+                PrivateAclTarget verified;
+                int state = ValidateOpenHandle(
+                    ancestors[index], ancestorRoots[index], ancestorHandles[index], allowed,
+                    protectedTargets, out verified);
+                if (state != Valid || verified == null ||
+                    !SameTarget(ancestors[index], verified))
+                {
+                    return Result(state == Valid ? QueryFailed : state,
+                        entryCount, seen.Count);
+                }
             }
-            return Valid;
+            return Result(Valid, entryCount, seen.Count);
+        }
+        finally
+        {
+            foreach (SafeFileHandle handle in ancestorHandles)
+            {
+                handle.Dispose();
+            }
         }
     }
 
@@ -2544,6 +4784,17 @@ public static class PrivateAclContractVerifier
              observed.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase));
     }
 
+    private static bool IsPathWithin(string path, string trustedRoot)
+    {
+        string selected = Path.GetFullPath(path);
+        string root = Path.GetFullPath(trustedRoot);
+        string rootPrefix = root.TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+            Path.DirectorySeparatorChar;
+        return String.Equals(selected, root, StringComparison.OrdinalIgnoreCase) ||
+            selected.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static int CheckTarget(
         PrivateAclTarget target,
         string trustedRoot,
@@ -2552,32 +4803,73 @@ public static class PrivateAclContractVerifier
         out PrivateAclTarget verifiedTarget,
         out int errorCode)
     {
+        SafeFileHandle handle;
+        int state = OpenAndValidateTarget(
+            target, trustedRoot, allowed, protectedTargets, false,
+            out handle, out verifiedTarget, out errorCode);
+        if (handle != null)
+        {
+            handle.Dispose();
+        }
+        return state;
+    }
+
+    private static int OpenAndValidateTarget(
+        PrivateAclTarget target,
+        string trustedRoot,
+        HashSet<string> allowed,
+        HashSet<string> protectedTargets,
+        bool holdAgainstReplacement,
+        out SafeFileHandle openedHandle,
+        out PrivateAclTarget verifiedTarget,
+        out int errorCode)
+    {
+        openedHandle = null;
         verifiedTarget = null;
         errorCode = 0;
         try
         {
             string fullPath = Path.GetFullPath(target.FullPath);
-            using (SafeFileHandle handle = CreateFile(
+            uint desiredAccess = ReadControl;
+            uint shareMode = FileShareRead | FileShareWrite | FileShareDelete;
+            if (holdAgainstReplacement)
+            {
+                desiredAccess |= FileReadAttributes | DeleteAccess;
+                shareMode = FileShareRead | FileShareWrite;
+            }
+            SafeFileHandle handle = CreateFile(
                 fullPath,
-                ReadControl,
-                FileShareRead | FileShareWrite | FileShareDelete,
+                desiredAccess,
+                shareMode,
                 IntPtr.Zero,
                 OpenExisting,
                 FileFlagBackupSemantics | FileFlagOpenReparsePoint,
-                IntPtr.Zero))
+                IntPtr.Zero);
+            if (handle.IsInvalid)
             {
-                if (handle.IsInvalid)
-                {
-                    errorCode = Marshal.GetLastWin32Error();
-                    return QueryFailed;
-                }
-                return ValidateOpenHandle(
-                    target, trustedRoot, handle, allowed, protectedTargets,
-                    out verifiedTarget);
+                errorCode = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                return QueryFailed;
             }
+            openedHandle = handle;
+            int state = ValidateOpenHandle(
+                target, trustedRoot, handle, allowed, protectedTargets,
+                out verifiedTarget);
+            if (state != Valid)
+            {
+                handle.Dispose();
+                openedHandle = null;
+                return state;
+            }
+            return Valid;
         }
         catch
         {
+            if (openedHandle != null)
+            {
+                openedHandle.Dispose();
+                openedHandle = null;
+            }
             return QueryFailed;
         }
     }
@@ -2674,11 +4966,6 @@ public static class PrivateAclContractVerifier
             status = "MISMATCH";
             reason = "PRIVATE_ACL_CONTRACT_MISMATCH";
         }
-        else if (state == QueryLimit)
-        {
-            status = "QUERY_LIMIT";
-            reason = "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED";
-        }
         return new PrivateAclResult {
             Status = status,
             ReasonCode = reason,
@@ -2694,11 +4981,13 @@ public static class PrivateAclContractVerifier
             f"{verifier_source}"
             "\n'@;"
             "Add-Type -TypeDefinition $source -Language CSharp;"
-            f"$baseTargets=[string[]](ConvertFrom-Json '{targets_json}');"
-            f"[PrivateAclContractVerifier]::Verify($baseTargets,"
-            f"{PRIVATE_ACL_MAX_ENUMERATED_ENTRIES},"
-            f"{PRIVATE_ACL_SCAN_DEADLINE_SECONDS},"
-            f"{PRIVATE_ACL_DIRECTORY_RETRY_COUNT})|ConvertTo-Json -Compress"
+            f"$requiredTargets=[string[]](ConvertFrom-Json '{required_targets_json}');"
+            f"$requiredDirectories=[bool[]](ConvertFrom-Json '{required_directories_json}');"
+            f"$optionalTargets=[string[]](ConvertFrom-Json '{optional_targets_json}');"
+            f"$optionalDirectories=[bool[]](ConvertFrom-Json '{optional_directories_json}');"
+            f"[PrivateAclContractVerifier]::Verify($requiredTargets,"
+            "$requiredDirectories,$optionalTargets,$optionalDirectories,"
+            f"'{repository_root_ps}')|ConvertTo-Json -Compress"
         )
         payload, query_reason = self._run_windows_json_query_with_status(
             script,
@@ -2706,7 +4995,9 @@ public static class PrivateAclContractVerifier
         )
         if query_reason == "WINDOWS_QUERY_TIMEOUT":
             return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_TIMEOUT")
-        if query_reason != "WINDOWS_QUERY_SUCCEEDED" or not isinstance(payload, Mapping):
+        if query_reason != "WINDOWS_QUERY_SUCCEEDED" or not isinstance(
+            payload, Mapping
+        ):
             return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
         reason_code = str(payload.get("ReasonCode", ""))
         status = str(payload.get("Status", ""))
@@ -2714,7 +5005,6 @@ public static class PrivateAclContractVerifier
             ("VALID", "PRIVATE_ACL_CONTRACT_VALID"),
             ("MISMATCH", "PRIVATE_ACL_CONTRACT_MISMATCH"),
             ("QUERY_FAILED", "PRIVATE_ACL_QUERY_FAILED"),
-            ("QUERY_LIMIT", "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED"),
         }
         if (status, reason_code) not in allowed_results:
             return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
@@ -2745,9 +5035,7 @@ public static class PrivateAclContractVerifier
                 "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
                 "PRIVATE_ACL_QUERY_TIMEOUT",
             }
-            if (result.valid and valid_reason) or (
-                not result.valid and invalid_reason
-            ):
+            if (result.valid and valid_reason) or (not result.valid and invalid_reason):
                 return result
             return PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
         if result is True:
@@ -2779,10 +5067,50 @@ public static class PrivateAclContractVerifier
             }
             task_names = material.get("task_names")
             acl_principals = material.get("acl_principals")
+            installed_claim = material.get("status") == "INSTALLED"
+            bootstrap_contract_target_count = material.get(
+                "bootstrap_contract_target_count"
+            )
+            trusted_runtime_file_count = material.get("trusted_runtime_file_count")
+            trusted_dependency_file_count = material.get(
+                "trusted_dependency_file_count"
+            )
+            minimum_bootstrap_contract_target_count = (
+                trusted_runtime_file_count
+                + trusted_dependency_file_count
+                + WINDOWS_BOOTSTRAP_CONTRACT_FIXED_TARGET_MINIMUM
+                if (
+                    isinstance(trusted_runtime_file_count, int)
+                    and not isinstance(trusted_runtime_file_count, bool)
+                    and isinstance(trusted_dependency_file_count, int)
+                    and not isinstance(trusted_dependency_file_count, bool)
+                )
+                else None
+            )
+            bootstrap_valid = not installed_claim or (
+                material.get("trusted_prepython_bootstrap") is True
+                and isinstance(bootstrap_contract_target_count, int)
+                and not isinstance(bootstrap_contract_target_count, bool)
+                and 1
+                <= bootstrap_contract_target_count
+                <= WINDOWS_BOOTSTRAP_CONTRACT_MAX_TARGET_COUNT
+                and isinstance(minimum_bootstrap_contract_target_count, int)
+                and bootstrap_contract_target_count
+                >= minimum_bootstrap_contract_target_count
+                and material.get("bootstrap_root_administrator_owned") is True
+                and material.get("bootstrap_principal_read_execute_only") is True
+                and material.get("task_objects_administrator_owned") is True
+                and material.get("task_object_dacl_protected") is True
+                and material.get("task_principal_action_mutation_denied") is True
+                and _windows_trusted_manifest_integrity_is_valid(
+                    material,
+                    verifier=self._bootstrap_integrity_verifier,
+                )
+            )
             valid = (
                 _HEX_64.fullmatch(claimed) is not None
                 and _sha256(material) == claimed
-                and material.get("schema_version") == 1
+                and material.get("schema_version") == 3
                 and material.get("task_set_id") == TASK_SET_ID
                 and material.get("task_path") == TASK_PATH
                 and isinstance(task_names, list)
@@ -2807,6 +5135,7 @@ public static class PrivateAclContractVerifier
                 and isinstance(material.get("watchdog_repeat_start_boundary"), str)
                 and bool(str(material.get("watchdog_repeat_start_boundary", "")))
                 and material.get("status") in {"INSTALLED", "NOT_INSTALLED"}
+                and bootstrap_valid
             )
         except AutonomyServiceError:
             valid = False
@@ -2822,7 +5151,8 @@ public static class PrivateAclContractVerifier
         acl_status = PrivateAclVerification(False, "PRIVATE_ACL_QUERY_FAILED")
         if installed:
             task_contract_valid = self._task_verifier(
-                str(material["watchdog_repeat_start_boundary"])
+                str(material["watchdog_repeat_start_boundary"]),
+                str(material["bootstrap_contract_sha256"]),
             )
             acl_status = self._private_acl_status()
         else:
@@ -2831,9 +5161,7 @@ public static class PrivateAclContractVerifier
         if not task_contract_valid or not acl_status.valid:
             return {
                 "status": (
-                    "INSTALLATION_NOT_REPROVED"
-                    if installed
-                    else "REMOVAL_NOT_REPROVED"
+                    "INSTALLATION_NOT_REPROVED" if installed else "REMOVAL_NOT_REPROVED"
                 ),
                 "receipt_valid": True,
                 "task_count": 0,
@@ -2858,6 +5186,56 @@ public static class PrivateAclContractVerifier
             "principal_current_user": installed,
             "tasks_enabled": installed,
         }
+
+    def _runtime_installation_status(self) -> dict[str, object]:
+        """Return the fixed host-specific installation proof."""
+
+        if sys.platform == "win32":
+            return self._task_receipt_status()
+        if sys.platform.startswith("linux"):
+            from .render_host_contract import (
+                RenderHostContractError,
+                is_render_background_worker,
+                require_render_runtime_contract,
+            )
+
+            if is_render_background_worker():
+                try:
+                    return require_render_runtime_contract(self.paths.state_root)
+                except RenderHostContractError:
+                    return {
+                        "status": "INSTALLATION_NOT_REPROVED",
+                        "receipt_valid": False,
+                        "task_contract_valid": False,
+                        "private_acl_contract_valid": False,
+                        "private_acl_reason_code": "RENDER_HOST_CONTRACT_UNVERIFIED",
+                        "platform": "RENDER_BACKGROUND_WORKER",
+                    }
+            from .linux_host_contract import (
+                LinuxHostContractError,
+                require_linux_runtime_contract,
+            )
+
+            try:
+                require_linux_runtime_contract(self.paths.state_root)
+            except LinuxHostContractError:
+                return {
+                    "status": "INSTALLATION_NOT_REPROVED",
+                    "receipt_valid": False,
+                    "task_contract_valid": False,
+                    "private_acl_contract_valid": False,
+                    "private_acl_reason_code": "LINUX_HOST_CONTRACT_UNVERIFIED",
+                    "platform": "LINUX_SYSTEMD",
+                }
+            return {
+                "status": "INSTALLED",
+                "receipt_valid": True,
+                "task_contract_valid": True,
+                "private_acl_contract_valid": True,
+                "private_acl_reason_code": "LINUX_HOST_CONTRACT_VALID",
+                "platform": "LINUX_SYSTEMD",
+            }
+        raise AutonomyServiceError("the autonomy host platform is unsupported")
 
     def _heartbeat_status(self) -> dict[str, object]:
         if not self.paths.heartbeat.exists():
@@ -3086,7 +5464,7 @@ public static class PrivateAclContractVerifier
         task_status = (
             dict(verified_task_status)
             if verified_task_status is not None
-            else self._task_receipt_status()
+            else self._runtime_installation_status()
         )
         heartbeat = self._heartbeat_status()
         executor_worker = self._scheduler_executor_worker_status()
@@ -3112,8 +5490,7 @@ public static class PrivateAclContractVerifier
         full_autonomy_active = full_autonomy["proven"] is True
         current_session_active = full_autonomy["current_session_active"] is True
         current_risk_authority = (
-            full_autonomy["current_risk_budget_and_percentage_decision_proven"]
-            is True
+            full_autonomy["current_risk_budget_and_percentage_decision_proven"] is True
         )
         active_risk_stage = str(full_autonomy["effective_risk_stage"])
         active_risk_policy_sha256 = str(full_autonomy["risk_policy_sha256"])
@@ -3146,6 +5523,7 @@ public static class PrivateAclContractVerifier
             current_session_active
             and current_risk_authority
             and entry_capable_state
+            and controller_status.paper_order_authority != "DISABLED"
         )
         paper_authority = (
             f"ENABLED_{active_risk_stage}_FIXED_FRACTIONAL_STOP_RISK"
@@ -3154,6 +5532,11 @@ public static class PrivateAclContractVerifier
         )
         if not control_plane_active:
             paper_authority = "DISABLED_AUTOMATION_NOT_HEALTHY"
+        elif (
+            entry_capable_state
+            and controller_status.paper_order_authority == "DISABLED"
+        ):
+            paper_authority = "DISABLED_RUNTIME_CONTRACT_UNVERIFIED"
         elif entry_capable_state and not paper_authority_active:
             paper_authority = (
                 "DISABLED_CURRENT_RISK_SNAPSHOT_OR_DECISION_NOT_PROVEN"
@@ -3242,8 +5625,7 @@ public static class PrivateAclContractVerifier
                     "percentage_risk_decision_required": True,
                     "permanent_production_sizing": False,
                     "currently_authorized": (
-                        paper_authority_active
-                        and active_risk_stage == "PAPER_CANARY"
+                        paper_authority_active and active_risk_stage == "PAPER_CANARY"
                     ),
                 },
                 "production_paper": {
@@ -3285,7 +5667,7 @@ public static class PrivateAclContractVerifier
         if _contains_forbidden_key(manifest):
             raise AutonomyServiceError("task manifest contains a forbidden key")
         expected = {
-            "schema_version": 1,
+            "schema_version": 3,
             "task_set_id": TASK_SET_ID,
             "task_path": TASK_PATH,
             "task_names": list(REQUIRED_TASK_NAMES),
@@ -3295,6 +5677,14 @@ public static class PrivateAclContractVerifier
             "principal_current_user": True,
             "tasks_enabled": True,
             "exact_action_trigger_settings": True,
+            "trusted_prepython_bootstrap": True,
+            "bootstrap_launcher_path": str(WINDOWS_BOOTSTRAP_LAUNCHER),
+            "bootstrap_contract_path": str(WINDOWS_BOOTSTRAP_CONTRACT),
+            "bootstrap_root_administrator_owned": True,
+            "bootstrap_principal_read_execute_only": True,
+            "task_objects_administrator_owned": True,
+            "task_object_dacl_protected": True,
+            "task_principal_action_mutation_denied": True,
             "restart_count": 3,
             "restart_interval_seconds": 60,
             "execution_time_limit_seconds": 28800,
@@ -3305,8 +5695,13 @@ public static class PrivateAclContractVerifier
             "paper_only": True,
             "live_endpoint_absent": True,
             "loopback_dashboard": True,
+            **_windows_trusted_manifest_expectations(),
         }
         for key, value in expected.items():
+            if key.endswith("_path"):
+                # Windows path identity is case-insensitive.  The independent
+                # V2 verifier below compares the canonical Windows spelling.
+                continue
             if manifest.get(key) != value:
                 raise AutonomyServiceError(f"task installation evidence failed: {key}")
         watchdog_start = str(manifest.get("watchdog_repeat_start_boundary", ""))
@@ -3314,7 +5709,38 @@ public static class PrivateAclContractVerifier
             raise AutonomyServiceError(
                 "task installation evidence failed: watchdog_repeat_start_boundary"
             )
-        if not self._task_verifier(watchdog_start):
+        contract_sha256 = str(manifest.get("bootstrap_contract_sha256", ""))
+        target_count = manifest.get("bootstrap_contract_target_count")
+        trusted_runtime_file_count = manifest.get("trusted_runtime_file_count")
+        trusted_dependency_file_count = manifest.get("trusted_dependency_file_count")
+        minimum_target_count = (
+            trusted_runtime_file_count
+            + trusted_dependency_file_count
+            + WINDOWS_BOOTSTRAP_CONTRACT_FIXED_TARGET_MINIMUM
+            if (
+                isinstance(trusted_runtime_file_count, int)
+                and not isinstance(trusted_runtime_file_count, bool)
+                and isinstance(trusted_dependency_file_count, int)
+                and not isinstance(trusted_dependency_file_count, bool)
+            )
+            else None
+        )
+        if (
+            _HEX_64.fullmatch(contract_sha256) is None
+            or not isinstance(target_count, int)
+            or isinstance(target_count, bool)
+            or not 1 <= target_count <= WINDOWS_BOOTSTRAP_CONTRACT_MAX_TARGET_COUNT
+            or not isinstance(minimum_target_count, int)
+            or target_count < minimum_target_count
+            or not _windows_trusted_manifest_integrity_is_valid(
+                manifest,
+                verifier=self._bootstrap_integrity_verifier,
+            )
+        ):
+            raise AutonomyServiceError(
+                "task installation evidence failed: trusted pre-Python bootstrap"
+            )
+        if not self._task_verifier(watchdog_start, contract_sha256):
             raise AutonomyServiceError(
                 "the exact Windows task set could not be independently re-verified"
             )
@@ -3329,6 +5755,89 @@ public static class PrivateAclContractVerifier
         )
         material = {
             **expected,
+            **{
+                path_field.removesuffix("_path") + "_sha256": str(
+                    manifest.get(path_field.removesuffix("_path") + "_sha256", "")
+                )
+                for path_field in _windows_trusted_manifest_paths()
+            },
+            "bootstrap_contract_target_count": target_count,
+            "trusted_image_file_count": manifest["trusted_image_file_count"],
+            "trusted_image_inventory_aggregate_sha256": manifest[
+                "trusted_image_inventory_aggregate_sha256"
+            ],
+            "trusted_runtime_file_count": manifest["trusted_runtime_file_count"],
+            "trusted_runtime_inventory_sha256": manifest[
+                "trusted_runtime_inventory_sha256"
+            ],
+            "trusted_dependency_file_count": manifest["trusted_dependency_file_count"],
+            "trusted_dependency_content_inventory_sha256": manifest[
+                "trusted_dependency_content_inventory_sha256"
+            ],
+            "trusted_offline_committed_manifest_sha256": manifest[
+                "trusted_offline_committed_manifest_sha256"
+            ],
+            "trusted_offline_sealed_manifest_sha256": manifest[
+                "trusted_offline_sealed_manifest_sha256"
+            ],
+            "trusted_release_manifest_sha256": manifest[
+                "trusted_release_manifest_sha256"
+            ],
+            "trusted_release_file_count": manifest["trusted_release_file_count"],
+            "trusted_release_inventory_sha256": manifest[
+                "trusted_release_inventory_sha256"
+            ],
+            "trusted_offline_image_root": manifest["trusted_offline_image_root"],
+            "trusted_offline_requirements_lock_sha256": manifest[
+                "trusted_offline_requirements_lock_sha256"
+            ],
+            "trusted_offline_python_archive_filename": manifest[
+                "trusted_offline_python_archive_filename"
+            ],
+            "trusted_offline_python_archive_size": manifest[
+                "trusted_offline_python_archive_size"
+            ],
+            "trusted_offline_python_archive_sha256": manifest[
+                "trusted_offline_python_archive_sha256"
+            ],
+            "trusted_offline_python_sigstore_sha256": manifest[
+                "trusted_offline_python_sigstore_sha256"
+            ],
+            "trusted_offline_python_sigstore_filename": manifest[
+                "trusted_offline_python_sigstore_filename"
+            ],
+            "trusted_offline_python_sigstore_size": manifest[
+                "trusted_offline_python_sigstore_size"
+            ],
+            "trusted_offline_python_sigstore_identity": manifest[
+                "trusted_offline_python_sigstore_identity"
+            ],
+            "trusted_offline_python_sigstore_issuer": manifest[
+                "trusted_offline_python_sigstore_issuer"
+            ],
+            "trusted_offline_python_sigstore_verification": manifest[
+                "trusted_offline_python_sigstore_verification"
+            ],
+            "trusted_offline_wheel_count": manifest["trusted_offline_wheel_count"],
+            "trusted_offline_wheel_inventory_sha256": manifest[
+                "trusted_offline_wheel_inventory_sha256"
+            ],
+            "trusted_offline_runtime_root": manifest["trusted_offline_runtime_root"],
+            "trusted_offline_runtime_file_count": manifest[
+                "trusted_offline_runtime_file_count"
+            ],
+            "trusted_offline_dependency_file_count": manifest[
+                "trusted_offline_dependency_file_count"
+            ],
+            "trusted_offline_runtime_inventory_sha256": manifest[
+                "trusted_offline_runtime_inventory_sha256"
+            ],
+            "trusted_offline_dependency_root": manifest[
+                "trusted_offline_dependency_root"
+            ],
+            "trusted_offline_dependency_inventory_sha256": manifest[
+                "trusted_offline_dependency_inventory_sha256"
+            ],
             "status": "INSTALLED",
             "watchdog_repeat_start_boundary": watchdog_start,
             "installed_at_utc": installed_at,
@@ -3337,6 +5846,29 @@ public static class PrivateAclContractVerifier
         document = {**material, "receipt_sha256": _sha256(material)}
         _atomic_json(self.paths.task_receipt, document)
         return self._task_receipt_status()
+
+    def initialize_windows_runtime_boundary(self) -> dict[str, object]:
+        """Create only fixed broker-free control databases before ACL sealing."""
+
+        if sys.platform != "win32":
+            raise AutonomyServiceError(
+                "Windows runtime-boundary initialization requires Windows"
+            )
+        from .autonomous_session import SessionStateStore
+        from .storage import CoreStore
+
+        core = CoreStore(self.paths.state_root / "core.sqlite3")
+        core.close()
+        SessionStateStore(self.paths.autonomy_root / "session_engine.sqlite3")
+        required, _optional = self._private_acl_boundary_targets()
+        return {
+            "status": "WINDOWS_RUNTIME_BOUNDARY_INITIALIZED",
+            "required_target_count": len(required),
+            "credentials_read": False,
+            "broker_clients_created": 0,
+            "orders_submitted": 0,
+            "live_money_authority": LIVE_MONEY_AUTHORITY,
+        }
 
     def prepare_tasks_uninstall(self) -> dict[str, object]:
         state = self.controller.status().state
@@ -3368,7 +5900,7 @@ public static class PrivateAclContractVerifier
                 "the Windows task set is still present; removal was not recorded"
             )
         material = {
-            "schema_version": 1,
+            "schema_version": 3,
             "task_set_id": TASK_SET_ID,
             "task_path": TASK_PATH,
             "task_names": list(REQUIRED_TASK_NAMES),
@@ -3378,6 +5910,72 @@ public static class PrivateAclContractVerifier
             "principal_current_user": True,
             "tasks_enabled": True,
             "exact_action_trigger_settings": True,
+            "trusted_prepython_bootstrap": False,
+            "bootstrap_launcher_path": None,
+            "bootstrap_launcher_sha256": None,
+            "bootstrap_contract_path": None,
+            "bootstrap_contract_sha256": None,
+            "bootstrap_contract_target_count": 0,
+            "native_cmd_path": None,
+            "native_cmd_sha256": None,
+            "system_powershell_path": None,
+            "system_powershell_sha256": None,
+            "native_launcher_path": None,
+            "native_launcher_sha256": None,
+            "trusted_python_path": None,
+            "trusted_python_sha256": None,
+            "trusted_entrypoint_path": None,
+            "trusted_entrypoint_sha256": None,
+            "trusted_source_map_path": None,
+            "trusted_source_map_sha256": None,
+            "trusted_dependency_entries_path": None,
+            "trusted_dependency_entries_sha256": None,
+            "trusted_image_inventory_path": None,
+            "trusted_image_inventory_sha256": None,
+            "trusted_image_file_count": 0,
+            "trusted_image_inventory_aggregate_sha256": None,
+            "trusted_runtime_root": None,
+            "trusted_runtime_file_count": 0,
+            "trusted_runtime_inventory_sha256": None,
+            "trusted_dependency_root": None,
+            "trusted_dependency_file_count": 0,
+            "trusted_dependency_content_inventory_sha256": None,
+            "trusted_offline_committed_manifest_path": None,
+            "trusted_offline_committed_manifest_sha256": None,
+            "trusted_offline_sealed_manifest_path": None,
+            "trusted_offline_sealed_manifest_sha256": None,
+            "trusted_release_manifest_path": None,
+            "trusted_release_manifest_sha256": None,
+            "trusted_release_file_count": 0,
+            "trusted_release_inventory_sha256": None,
+            "trusted_offline_image_root": None,
+            "trusted_offline_requirements_lock_sha256": None,
+            "trusted_offline_python_archive_filename": None,
+            "trusted_offline_python_archive_size": None,
+            "trusted_offline_python_archive_sha256": None,
+            "trusted_offline_python_sigstore_sha256": None,
+            "trusted_offline_python_sigstore_filename": None,
+            "trusted_offline_python_sigstore_size": None,
+            "trusted_offline_python_sigstore_identity": None,
+            "trusted_offline_python_sigstore_issuer": None,
+            "trusted_offline_python_sigstore_verification": None,
+            "trusted_offline_wheel_count": 0,
+            "trusted_offline_wheel_inventory_sha256": None,
+            "trusted_offline_runtime_root": None,
+            "trusted_offline_runtime_file_count": 0,
+            "trusted_offline_runtime_inventory_path": None,
+            "trusted_offline_dependency_file_count": 0,
+            "trusted_offline_runtime_inventory_sha256": None,
+            "trusted_offline_dependency_root": None,
+            "trusted_offline_dependency_inventory_path": None,
+            "trusted_offline_dependency_inventory_sha256": None,
+            "python_isolated_flags": [],
+            "allowed_entry_ids": [],
+            "bootstrap_root_administrator_owned": False,
+            "bootstrap_principal_read_execute_only": False,
+            "task_objects_administrator_owned": False,
+            "task_object_dacl_protected": False,
+            "task_principal_action_mutation_denied": False,
             "restart_count": 3,
             "restart_interval_seconds": 60,
             "execution_time_limit_seconds": 28800,
@@ -3404,16 +6002,16 @@ public static class PrivateAclContractVerifier
         credential_rotation_confirmed: bool,
         private_credentials_present: bool,
     ) -> dict[str, object]:
-        tasks = self._task_receipt_status()
+        tasks = self._runtime_installation_status()
         if tasks.get("status") != "INSTALLED" or tasks.get("receipt_valid") is not True:
             raise AutonomyServiceError(
-                "verified Windows automation installation is required"
+                "a verified host-specific automation installation is required"
             )
         receipt = self.controller.acknowledge_bootstrap(
             exact_acknowledgement=exact_acknowledgement,
             credential_rotation_confirmed=credential_rotation_confirmed,
             private_credentials_present=private_credentials_present,
-            windows_automation_enabled=True,
+            platform_automation_enabled=True,
         )
         return {
             "status": "BOOTSTRAP_ACKNOWLEDGED",
@@ -3440,7 +6038,7 @@ public static class PrivateAclContractVerifier
         tasks = (
             dict(verified_task_status)
             if verified_task_status is not None
-            else self._task_receipt_status()
+            else self._runtime_installation_status()
         )
         if tasks.get("status") != "INSTALLED" or tasks.get("receipt_valid") is not True:
             return False
@@ -3450,7 +6048,7 @@ public static class PrivateAclContractVerifier
                 "bootstrap_receipt_valid": True,
                 "credential_rotation_confirmed": True,
                 "private_credentials_present": True,
-                "windows_automation_enabled": True,
+                "platform_automation_enabled": True,
                 "paper_host_exact": PAPER_HOST == "https://paper-api.alpaca.markets",
                 "live_endpoint_absent": True,
             },
@@ -3474,6 +6072,10 @@ public static class PrivateAclContractVerifier
             and tasks.get("task_contract_valid") is True
             and tasks.get("private_acl_contract_valid") is True
         ):
+            self.controller.set_runtime_entry_authority(
+                verified=True,
+                reason_code="WINDOWS_RUNTIME_CONTRACT_VERIFIED",
+            )
             return tasks
 
         current = self.controller.status()
@@ -3486,18 +6088,34 @@ public static class PrivateAclContractVerifier
         }
         acl_reason = str(tasks.get("private_acl_reason_code", ""))
         acl_mismatch = acl_reason == "PRIVATE_ACL_CONTRACT_MISMATCH"
-        acl_unverified = bool(acl_reason) and not acl_mismatch
+        acl_availability_failure = acl_reason in {
+            "PRIVATE_ACL_QUERY_FAILED",
+            "PRIVATE_ACL_QUERY_LIMIT_EXCEEDED",
+            "PRIVATE_ACL_QUERY_TIMEOUT",
+        }
         task_mismatch = tasks.get("task_contract_valid") is not True
-        if not already_fail_closed and (task_mismatch or acl_mismatch or acl_unverified):
+        self.controller.set_runtime_entry_authority(
+            verified=False,
+            reason_code=(
+                "WINDOWS_RUNTIME_ACL_UNAVAILABLE"
+                if acl_availability_failure and not task_mismatch
+                else "WINDOWS_RUNTIME_CONTRACT_REVOKED"
+            ),
+        )
+        # Availability is not evidence of tampering.  The transient execution
+        # fence suspends new entries while the existing worker/session remains
+        # intact for the next bounded verification attempt.
+        if acl_availability_failure and not task_mismatch:
+            raise AutonomyServiceError(
+                "the current Windows private ACL contract is temporarily "
+                f"unverified ({acl_reason})"
+            )
+        if not already_fail_closed and (task_mismatch or acl_mismatch):
             self.controller.trip_safety(
                 reason_code=(
                     "WINDOWS_RUNTIME_PRIVATE_ACL_MISMATCH"
                     if acl_mismatch and not task_mismatch
-                    else (
-                        "WINDOWS_RUNTIME_PRIVATE_ACL_UNVERIFIED"
-                        if acl_unverified and not task_mismatch
-                        else "WINDOWS_RUNTIME_CONTRACT_FAILED"
-                    )
+                    else "WINDOWS_RUNTIME_CONTRACT_FAILED"
                 ),
                 facts={
                     "safety_failure_detected": True,
@@ -3513,6 +6131,68 @@ public static class PrivateAclContractVerifier
             "the current Windows task and private ACL contract did not verify "
             f"({acl_reason or 'WINDOWS_RUNTIME_CONTRACT_FAILED'})"
         )
+
+    def _require_current_runtime_contract(self) -> dict[str, object]:
+        """Re-prove the non-configurable host boundary for this platform."""
+
+        if sys.platform == "win32":
+            return self._require_current_windows_runtime_contract()
+        if sys.platform.startswith("linux"):
+            status = self._runtime_installation_status()
+            render_runtime = status.get("platform") == "RENDER_BACKGROUND_WORKER"
+            if (
+                status.get("status") == "INSTALLED"
+                and status.get("receipt_valid") is True
+                and status.get("task_contract_valid") is True
+                and status.get("private_acl_contract_valid") is True
+            ):
+                if render_runtime:
+                    from .render_shutdown import require_render_shutdown_fence
+
+                    try:
+                        shutdown_fence = require_render_shutdown_fence(
+                            self.paths.state_root
+                        )
+                    except Exception:
+                        self.controller.set_runtime_entry_authority(
+                            verified=False,
+                            reason_code="RENDER_SHUTDOWN_FENCE_UNVERIFIED",
+                        )
+                        raise AutonomyServiceError(
+                            "the Render shutdown reconciliation fence did not verify"
+                        ) from None
+                    if shutdown_fence is not None:
+                        self.controller.set_runtime_entry_authority(
+                            verified=False,
+                            reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                        )
+                        return {
+                            **status,
+                            "shutdown_reconciliation_required": True,
+                        }
+                self.controller.set_runtime_entry_authority(
+                    verified=True,
+                    reason_code=(
+                        "RENDER_RUNTIME_CONTRACT_VERIFIED"
+                        if render_runtime
+                        else "LINUX_RUNTIME_CONTRACT_VERIFIED"
+                    ),
+                )
+                return status
+            self.controller.set_runtime_entry_authority(
+                verified=False,
+                reason_code=(
+                    "RENDER_RUNTIME_CONTRACT_UNVERIFIED"
+                    if render_runtime
+                    else "LINUX_RUNTIME_CONTRACT_UNVERIFIED"
+                ),
+            )
+            raise AutonomyServiceError(
+                "the Render runtime contract did not verify"
+                if render_runtime
+                else "the Linux runtime contract did not verify"
+            )
+        raise AutonomyServiceError("the autonomy host platform is unsupported")
 
     def _integrity_ok(self) -> bool:
         self.controller.verify_event_chain()
@@ -3550,6 +6230,39 @@ public static class PrivateAclContractVerifier
     ) -> dict[str, object]:
         if phase not in PHASES:
             raise AutonomyServiceError("autonomy phase is not allowlisted")
+        from .render_host_contract import is_render_background_worker
+
+        if is_render_background_worker():
+            from .render_worker import require_bootstrap_approval
+            from .render_shutdown import require_render_shutdown_fence
+
+            try:
+                require_bootstrap_approval()
+                shutdown_fence = require_render_shutdown_fence(self.paths.state_root)
+            except Exception:
+                raise AutonomyServiceError(
+                    "Render owner bootstrap approval did not verify"
+                ) from None
+            if shutdown_fence is not None:
+                current = self.controller.status()
+                self.controller.set_runtime_entry_authority(
+                    verified=False,
+                    reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                )
+                if current.state in {
+                    AutonomyState.DETERMINISTIC_CANARY_READY,
+                    AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                    AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                    AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                    AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                }:
+                    self.controller.trip_safety(
+                        reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                        facts={
+                            "safety_failure_detected": True,
+                            "trusted_phase_workflow_valid": False,
+                        },
+                    )
         if phase == "premarket":
             self._dynamic_capture_integrity_verifier(REPOSITORY_ROOT)
         if evidence_path is not None:
@@ -3569,7 +6282,7 @@ public static class PrivateAclContractVerifier
             }:
                 if not self._integrity_ok():
                     raise AutonomyServiceError("durable state integrity check failed")
-                verified_task_status = self._require_current_windows_runtime_contract()
+                verified_task_status = self._require_current_runtime_contract()
                 job_id = str(worker.get("job_id", ""))
                 healthy = {
                     "status": "SESSION_WORKER_HEALTHY",
@@ -3605,7 +6318,7 @@ public static class PrivateAclContractVerifier
             }:
                 if not self._integrity_ok():
                     raise AutonomyServiceError("durable state integrity check failed")
-                verified_task_status = self._require_current_windows_runtime_contract()
+                verified_task_status = self._require_current_runtime_contract()
                 job_id = str(worker.get("job_id", ""))
                 pending = {
                     "status": "SESSION_RECOVERY_PENDING",
@@ -3661,7 +6374,7 @@ public static class PrivateAclContractVerifier
             nonlocal verified_task_status
             if not self._integrity_ok():
                 raise AutonomyServiceError("durable state integrity check failed")
-            verified_task_status = self._require_current_windows_runtime_contract()
+            verified_task_status = self._require_current_runtime_contract()
             bootstrap_advanced = False
             if phase in {"premarket", "session", "watchdog"}:
                 bootstrap_advanced = self._bootstrap_transition_if_ready(
@@ -3702,7 +6415,9 @@ public static class PrivateAclContractVerifier
                     ) from None
                 source_state = getattr(trusted, "source_state", None)
                 if source_state is not current.state:
-                    raise AutonomyServiceError("trusted phase result source state is stale")
+                    raise AutonomyServiceError(
+                        "trusted phase result source state is stale"
+                    )
                 target = getattr(trusted, "target_state", None)
                 facts = getattr(trusted, "transition_facts", None)
                 if getattr(trusted, "safety_trip", False) is True:
@@ -3715,7 +6430,9 @@ public static class PrivateAclContractVerifier
                     )
                 elif target is not None:
                     if not isinstance(facts, Mapping) or not facts:
-                        raise AutonomyServiceError("trusted transition facts are missing")
+                        raise AutonomyServiceError(
+                            "trusted transition facts are missing"
+                        )
                     next_status = self.controller.transition(
                         target,
                         facts=facts,
@@ -3824,6 +6541,30 @@ public static class PrivateAclContractVerifier
                 else None
             ),
         }
+        if (
+            sys.platform.startswith("linux")
+            and isinstance(result.result, Mapping)
+            and result.result.get("reason_code")
+            == "OWNER_SCOPED_LIFECYCLE_COMPLETE"
+            and result.result.get("durable_lifecycle_proven") is True
+            and result.result.get("state_integrity_verified") is True
+            and result.result.get("execution_lease_active") is False
+        ):
+            from .render_host_contract import is_render_background_worker
+
+            if is_render_background_worker():
+                from .render_shutdown import (
+                    require_render_shutdown_fence,
+                    resolve_render_shutdown_fence,
+                )
+
+                pending = require_render_shutdown_fence(self.paths.state_root)
+                trusted_receipt = result.result.get("trusted_receipt_sha256")
+                if pending is not None and isinstance(trusted_receipt, str):
+                    resolve_render_shutdown_fence(
+                        self.paths.state_root,
+                        trusted_recovery_receipt_sha256=trusted_receipt,
+                    )
         # Refresh and atomically publish the sanitized dashboard artifact after
         # the scheduler commit, never while a job transaction is in progress.
         self._status(verified_task_status=verified_task_status)
@@ -3877,6 +6618,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     installed.add_argument("--manifest", required=True)
     commands.add_parser(
+        "initialize-windows-runtime-boundary",
+        help="create fixed broker-free control databases before ACL sealing",
+    )
+    commands.add_parser(
         "prepare-tasks-uninstall",
         help="fail closed before removing the exact Windows task set",
     )
@@ -3899,6 +6644,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "status":
             payload = service.status()
         elif args.command == "acknowledge-bootstrap":
+            from .render_host_contract import is_render_background_worker
+
+            if is_render_background_worker():
+                raise AutonomyServiceError(
+                    "Render bootstrap acknowledgement requires the isolated owner launcher"
+                )
             payload = service.acknowledge_bootstrap(
                 exact_acknowledgement=args.acknowledgement,
                 credential_rotation_confirmed=bool(args.credential_rotation_confirmed),
@@ -3908,6 +6659,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload = service.record_tasks_installed(
                 _load_local_document(Path(args.manifest), "task installation manifest")
             )
+        elif args.command == "initialize-windows-runtime-boundary":
+            payload = service.initialize_windows_runtime_boundary()
         elif args.command == "prepare-tasks-uninstall":
             payload = service.prepare_tasks_uninstall()
         elif args.command == "record-tasks-uninstalled":

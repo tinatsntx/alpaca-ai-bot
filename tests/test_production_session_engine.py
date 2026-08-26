@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -8,11 +9,14 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from alpaca_bot.autonomous_session import (
     FROZEN_UNIVERSE,
+    ImmutableSessionEvidence,
+    MODEL_ID,
+    SessionEngineError,
     SessionStatus,
 )
 from alpaca_bot.broker import FakeBroker
@@ -23,6 +27,7 @@ from alpaca_bot.data import (
     MarketBar,
     MarketQuote,
     TimestampIntegrityError,
+    canonical_sha256,
 )
 from alpaca_bot.market_calendar import OfficialSessionCalendar, session_from_eastern
 from alpaca_bot.market_data_adapter import (
@@ -34,13 +39,18 @@ from alpaca_bot.market_data_adapter import (
 )
 from alpaca_bot.live_bar_gap_normalization import (
     LiveBarGapError,
+    bar_is_imputed,
     normalize_live_closed_bars,
 )
 from alpaca_bot.production_session_engine import (
     ProductionCausalSessionEngine,
     SanitizedTimestampFailure,
 )
+from alpaca_bot.percent_equity_risk import paper_canary_policy
 from alpaca_bot.session_market_stream import (
+    BarEvidenceDeltaPlanV3,
+    BarEvidenceHeadV3,
+    BarEvidenceReplacementV3,
     PersistentIexEventBuffer,
     SessionMarketLineage,
     StreamFirstSessionDataSource,
@@ -92,7 +102,254 @@ class MutableClock:
         self.value += timedelta(seconds=seconds)
 
 
-class ReceiptStampedSource:
+def test_bar_buffer_reference(
+    *,
+    symbol: str,
+    session: Any,
+    bars: tuple[MarketBar, ...],
+) -> dict[str, object]:
+    observed = tuple(bar for bar in bars if not bar_is_imputed(bar))
+    material: dict[str, object] = {
+        "schema_version": "persistent_iex_bar_reference_v1",
+        "session_date": session.session_date.isoformat(),
+        "session_checksum": session.checksum,
+        "symbol": symbol,
+        "event_ids": tuple(bar.event_id for bar in observed),
+        "record_sha256s": tuple(bar.checksum for bar in observed),
+        "buffer_relative_path": (
+            "session_market_data/buffers/2026-07-21/test-buffer.sqlite3"
+        ),
+    }
+    return {**material, "reference_sha256": canonical_sha256(material)}
+
+
+class DurableReferenceTestMixin:
+    def exact_bar_batch_reference(
+        self,
+        *,
+        symbol: str,
+        session: Any,
+        run_id: str,
+        bars: tuple[MarketBar, ...],
+    ) -> dict[str, object]:
+        del run_id
+        return test_bar_buffer_reference(symbol=symbol, session=session, bars=bars)
+
+    def load_bar_evidence_head(self, *, run_id: str, symbol: str) -> object | None:
+        heads = getattr(self, "_test_bar_evidence_heads", {})
+        return heads.get((run_id, symbol))
+
+    def bar_evidence_heads(self, *, run_id: str) -> tuple[object, ...]:
+        heads = getattr(self, "_test_bar_evidence_heads", {})
+        return tuple(
+            head
+            for (selected_run_id, _symbol), head in heads.items()
+            if selected_run_id == run_id
+        )
+
+    def compare_and_swap_bar_evidence_head(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+        expected_revision: int,
+        expected_head_sha256: str | None,
+        head_sha256: str,
+        state_count: int,
+        state_lineage_sha256: str,
+        state: tuple[dict[str, object], ...],
+    ) -> object:
+        heads = getattr(self, "_test_bar_evidence_heads", None)
+        if heads is None:
+            heads = {}
+            setattr(self, "_test_bar_evidence_heads", heads)
+        prior = heads.get((run_id, symbol))
+        if (0 if prior is None else prior.revision) != expected_revision or (
+            None if prior is None else prior.head_sha256
+        ) != expected_head_sha256:
+            raise SessionEngineError("test bar head compare-and-swap failed")
+        head = SimpleNamespace(
+            run_id=run_id,
+            symbol=symbol,
+            revision=expected_revision + 1,
+            head_sha256=head_sha256,
+            state_count=state_count,
+            state_lineage_sha256=state_lineage_sha256,
+            state=state,
+        )
+        heads[(run_id, symbol)] = head
+        return head
+
+    def load_bar_evidence_head_v3(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+    ) -> BarEvidenceHeadV3 | None:
+        self._test_v3_load_calls = getattr(self, "_test_v3_load_calls", 0) + 1
+        heads = getattr(self, "_test_bar_evidence_heads_v3", {})
+        return heads.get((run_id, symbol))
+
+    def plan_bar_evidence_delta_v3(
+        self,
+        *,
+        run_id: str,
+        session: Any,
+        symbol: str,
+        prior_head: BarEvidenceHeadV3 | None,
+        bars: tuple[MarketBar, ...],
+    ) -> tuple[BarEvidenceDeltaPlanV3, str]:
+        del session
+        self._test_v3_plan_calls = getattr(self, "_test_v3_plan_calls", 0) + 1
+        states = getattr(self, "_test_bar_evidence_states_v3", {})
+        prior_state = tuple(states.get((run_id, symbol), ()))
+        if len(bars) < len(prior_state):
+            raise SessionEngineError("test v3 bar evidence cannot shrink")
+        replacements: list[BarEvidenceReplacementV3] = []
+        for index, prior in enumerate(prior_state):
+            bar = bars[index]
+            kind = "DERIVED" if bar_is_imputed(bar) else "OBSERVED"
+            if (
+                prior["source_kind"] != kind
+                or prior["event_id"] != bar.event_id
+                or prior["record_sha256"] != bar.checksum
+            ):
+                if prior["source_kind"] == "OBSERVED":
+                    raise SessionEngineError("test v3 observed source changed")
+                replacements.append(
+                    BarEvidenceReplacementV3(
+                        index=index,
+                        prior_source_sha256=canonical_sha256(prior),
+                        bar=bar,
+                    )
+                )
+        appended = bars[len(prior_state) :]
+        imputed = sum(bar_is_imputed(bar) for bar in bars)
+        maximum = 0
+        consecutive = 0
+        for bar in bars:
+            if bar_is_imputed(bar):
+                consecutive += 1
+                maximum = max(maximum, consecutive)
+            else:
+                consecutive = 0
+        plan = BarEvidenceDeltaPlanV3(
+            prior_head=prior_head,
+            observed_rowid_cursor=len(bars) - imputed,
+            replacements=tuple(replacements),
+            appended_bars=appended,
+            observed_bar_count=len(bars) - imputed,
+            imputed_bar_count=imputed,
+            maximum_consecutive_imputed_bars=maximum,
+        )
+        return (
+            plan,
+            "session_market_data/buffers/2026-07-21/test-buffer.sqlite3",
+        )
+
+    def compare_and_swap_bar_evidence_head_v3(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+        expected_revision: int,
+        expected_head_sha256: str | None,
+        head_sha256: str,
+        state_lineage_sha256: str,
+        observed_rowid_cursor: int,
+        replacements: tuple[dict[str, object], ...],
+        appended_sources: tuple[dict[str, object], ...],
+        observed_bar_count: int,
+        imputed_bar_count: int,
+        maximum_consecutive_imputed_bars: int,
+        lineage_material: dict[str, object],
+    ) -> BarEvidenceHeadV3:
+        del lineage_material
+        self._test_v3_cas_calls = getattr(self, "_test_v3_cas_calls", 0) + 1
+        self._test_v3_source_delta_count = (
+            getattr(
+                self,
+                "_test_v3_source_delta_count",
+                0,
+            )
+            + len(replacements)
+            + len(appended_sources)
+        )
+        heads = getattr(self, "_test_bar_evidence_heads_v3", None)
+        if heads is None:
+            heads = {}
+            self._test_bar_evidence_heads_v3 = heads
+        states = getattr(self, "_test_bar_evidence_states_v3", None)
+        if states is None:
+            states = {}
+            self._test_bar_evidence_states_v3 = states
+        prior = heads.get((run_id, symbol))
+        if (0 if prior is None else prior.revision) != expected_revision or (
+            None if prior is None else prior.head_sha256
+        ) != expected_head_sha256:
+            raise SessionEngineError("test v3 bar head compare-and-swap failed")
+        state = list(states.get((run_id, symbol), ()))
+        for replacement in replacements:
+            index = int(replacement["index"])
+            if canonical_sha256(state[index]) != replacement["prior_source_sha256"]:
+                raise SessionEngineError("test v3 replacement predecessor differs")
+            state[index] = dict(replacement["new_source"])
+        state.extend(dict(source) for source in appended_sources)
+        head = BarEvidenceHeadV3(
+            run_id=run_id,
+            symbol=symbol,
+            revision=expected_revision + 1,
+            head_sha256=head_sha256,
+            state_count=len(state),
+            state_lineage_sha256=state_lineage_sha256,
+            observed_bar_count=observed_bar_count,
+            imputed_bar_count=imputed_bar_count,
+            maximum_consecutive_imputed_bars=maximum_consecutive_imputed_bars,
+            observed_rowid_cursor=observed_rowid_cursor,
+        )
+        states[(run_id, symbol)] = tuple(state)
+        heads[(run_id, symbol)] = head
+        return head
+
+    def bar_evidence_heads_v3(
+        self,
+        *,
+        run_id: str,
+    ) -> tuple[BarEvidenceHeadV3, ...]:
+        heads = getattr(self, "_test_bar_evidence_heads_v3", {})
+        states = getattr(self, "_test_bar_evidence_states_v3", {})
+        selected: list[BarEvidenceHeadV3] = []
+        for (head_run_id, symbol), head in heads.items():
+            if head_run_id != run_id:
+                continue
+            selected.append(
+                BarEvidenceHeadV3(
+                    run_id=head.run_id,
+                    symbol=head.symbol,
+                    revision=head.revision,
+                    head_sha256=head.head_sha256,
+                    state_count=head.state_count,
+                    state_lineage_sha256=head.state_lineage_sha256,
+                    observed_bar_count=head.observed_bar_count,
+                    imputed_bar_count=head.imputed_bar_count,
+                    maximum_consecutive_imputed_bars=(
+                        head.maximum_consecutive_imputed_bars
+                    ),
+                    observed_rowid_cursor=head.observed_rowid_cursor,
+                    state=states[(run_id, symbol)],
+                )
+            )
+        return tuple(sorted(selected, key=lambda item: item.symbol))
+
+
+class ReferenceStampedStreamFirstSessionDataSource(
+    DurableReferenceTestMixin,
+    StreamFirstSessionDataSource,
+):
+    pass
+
+
+class ReceiptStampedSource(DurableReferenceTestMixin):
     def __init__(self, clock: MutableClock) -> None:
         self.clock = clock
         self.calls: list[tuple[str, datetime]] = []
@@ -194,6 +451,17 @@ class ReceiptStampedSource:
             ask_size=Decimal("100"),
             feed=Feed.IEX,
         )
+
+    def exact_bar_batch_reference(
+        self,
+        *,
+        symbol: str,
+        session: Any,
+        run_id: str,
+        bars: tuple[MarketBar, ...],
+    ) -> dict[str, object]:
+        del run_id
+        return test_bar_buffer_reference(symbol=symbol, session=session, bars=bars)
 
 
 class InclusiveCurrentMinuteTransport:
@@ -299,7 +567,7 @@ class CapturingSessions:
         return self.record
 
 
-class AdvancingSessionData(FakeSessionData):
+class AdvancingSessionData(DurableReferenceTestMixin, FakeSessionData):
     def closed_bars(
         self,
         symbol: str,
@@ -318,7 +586,7 @@ class AdvancingSessionData(FakeSessionData):
         return tuple(replace(bar, available_at=self.clock()) for bar in bars)
 
 
-class ExpiringCandidateSessionData(FakeSessionData):
+class ExpiringCandidateSessionData(DurableReferenceTestMixin, FakeSessionData):
     def __init__(self, clock: MutableClock) -> None:
         super().__init__(clock)
         self.quote_call_counts: dict[str, int] = {}
@@ -353,6 +621,9 @@ def make_engine(
     engine.data_source = source
     engine.evidence = evidence
     engine.sessions = CapturingSessions("causal-production-run")
+    engine.specification_sha256 = SPECIFICATION_SHA256
+    engine.manifest_byte_sha256 = MANIFEST_BYTE_SHA256
+    engine.risk_policy = paper_canary_policy()
     return engine
 
 
@@ -364,7 +635,438 @@ def make_strategy() -> OpeningRangeMomentumStrategy:
     )
 
 
+class PersistentBufferEvidenceFacade:
+    """Count the production forwarding contract over one real SQLite buffer."""
+
+    def __init__(self, buffer: PersistentIexEventBuffer, state_root: Path) -> None:
+        self.buffer = buffer
+        self.state_root = state_root
+        self.load_calls = 0
+        self.plan_calls = 0
+        self.cas_calls = 0
+        self.source_delta_count = 0
+        self.head_set_calls = 0
+        self.vm_step_counter: Callable[[], int] | None = None
+        self.unchanged_plan_vm_steps: dict[int, list[int]] = {}
+
+    def load_bar_evidence_head_v3(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+    ) -> BarEvidenceHeadV3 | None:
+        self.load_calls += 1
+        return self.buffer.load_bar_evidence_head_v3(
+            run_id=run_id,
+            symbol=symbol,
+        )
+
+    def plan_bar_evidence_delta_v3(
+        self,
+        *,
+        run_id: str,
+        session: object,
+        symbol: str,
+        prior_head: BarEvidenceHeadV3 | None,
+        bars: tuple[MarketBar, ...],
+    ) -> tuple[BarEvidenceDeltaPlanV3, str]:
+        del session
+        self.plan_calls += 1
+        before_vm_steps = (
+            None if self.vm_step_counter is None else self.vm_step_counter()
+        )
+        plan = self.buffer.plan_bar_evidence_delta_v3(
+            run_id=run_id,
+            symbol=symbol,
+            prior_head=prior_head,
+            bars=bars,
+        )
+        if before_vm_steps is not None and plan.unchanged:
+            assert self.vm_step_counter is not None
+            self.unchanged_plan_vm_steps.setdefault(len(bars), []).append(
+                self.vm_step_counter() - before_vm_steps
+            )
+        return plan, self.buffer.path.relative_to(self.state_root).as_posix()
+
+    def compare_and_swap_bar_evidence_head_v3(
+        self,
+        **kwargs: Any,
+    ) -> BarEvidenceHeadV3:
+        self.cas_calls += 1
+        replacements = tuple(kwargs["replacements"])
+        appended_sources = tuple(kwargs["appended_sources"])
+        self.source_delta_count += len(replacements) + len(appended_sources)
+        return self.buffer.compare_and_swap_bar_evidence_head_v3(**kwargs)
+
+    def bar_evidence_heads_v3(
+        self,
+        *,
+        run_id: str,
+    ) -> tuple[BarEvidenceHeadV3, ...]:
+        self.head_set_calls += 1
+        return self.buffer.bar_evidence_heads_v3(run_id=run_id)
+
+
 class ProductionCausalSessionEngineTests(unittest.TestCase):
+    def test_full_session_delta_evidence_is_linear_and_terminal_has_four_heads(
+        self,
+    ) -> None:
+        clock = MutableClock(SESSION.close_utc + timedelta(seconds=1))
+        calendar_sha256 = "c" * 64
+        all_bars: dict[str, tuple[MarketBar, ...]] = {}
+        for symbol in FROZEN_UNIVERSE:
+            all_bars[symbol] = tuple(
+                MarketBar(
+                    event_id=f"{symbol}-full-day-{minute:03d}",
+                    symbol=symbol,
+                    start_at=SESSION.open_utc + timedelta(minutes=minute),
+                    end_at=SESSION.open_utc + timedelta(minutes=minute + 1),
+                    available_at=(
+                        SESSION.open_utc + timedelta(minutes=minute + 1, seconds=1)
+                    ),
+                    open=Decimal("100"),
+                    high=Decimal("101"),
+                    low=Decimal("99"),
+                    close=Decimal("100.5"),
+                    volume=Decimal("1000"),
+                    feed=Feed.IEX,
+                )
+                for minute in range(390)
+            )
+
+        with TemporaryDirectory() as temporary:
+            state_root = Path(temporary)
+            risk_policy = paper_canary_policy()
+            strategy = registered_v1r2_config(expected_feed=Feed.IEX)
+            buffer_path = (
+                state_root
+                / "session_market_data"
+                / "buffers"
+                / SESSION.session_date.isoformat()
+                / "full-session.sqlite3"
+            )
+            lineage = SessionMarketLineage(
+                session_date=SESSION.session_date,
+                session_checksum=SESSION.checksum,
+                specification_sha256=SPECIFICATION_SHA256,
+                manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                risk_policy_sha256=risk_policy.policy_sha256,
+                strategy_id=strategy.strategy_id,
+                model_id=MODEL_ID,
+            )
+            evidence = ImmutableSessionEvidence(state_root / "session_evidence")
+            with PersistentIexEventBuffer(
+                buffer_path,
+                symbols=FROZEN_UNIVERSE,
+                lineage=lineage,
+                clock=clock,
+            ) as buffer:
+                for symbol in FROZEN_UNIVERSE:
+                    for bar in all_bars[symbol]:
+                        buffer.ingest_bar(bar)
+
+                source = PersistentBufferEvidenceFacade(buffer, state_root)
+                engine = object.__new__(ProductionCausalSessionEngine)
+                engine.data_source = source
+                engine.evidence = evidence
+                engine.specification_sha256 = SPECIFICATION_SHA256
+                engine.manifest_byte_sha256 = MANIFEST_BYTE_SHA256
+                engine.risk_policy = risk_policy
+                emitted: list[str] = []
+                latest_by_symbol: dict[str, str] = {}
+                sql_statements = 0
+                sqlite_vm_steps = 0
+
+                def count_sql(statement: str) -> None:
+                    nonlocal sql_statements
+                    if (
+                        statement.lstrip()
+                        .upper()
+                        .startswith(
+                            (
+                                "BEGIN",
+                                "COMMIT",
+                                "DELETE",
+                                "INSERT",
+                                "ROLLBACK",
+                                "SELECT",
+                                "UPDATE",
+                            )
+                        )
+                    ):
+                        sql_statements += 1
+
+                def count_sqlite_vm_step() -> int:
+                    nonlocal sqlite_vm_steps
+                    sqlite_vm_steps += 1
+                    return 0
+
+                buffer._connection.set_trace_callback(count_sql)
+                buffer._connection.set_progress_handler(count_sqlite_vm_step, 1)
+                source.vm_step_counter = lambda: sqlite_vm_steps
+                try:
+                    for count in range(1, 391):
+                        for symbol in FROZEN_UNIVERSE:
+                            for _poll in range(12):
+                                digest = engine._append_bar_batch_evidence(
+                                    run_id="full-session-delta-run",
+                                    session=SESSION,
+                                    calendar_sha256=calendar_sha256,
+                                    symbol=symbol,
+                                    bars=all_bars[symbol][:count],
+                                    observed_at_utc=clock(),
+                                )
+                                emitted.append(digest)
+                                latest_by_symbol[symbol] = digest
+
+                    terminal_hashes, terminal_heads = (
+                        engine._terminal_bar_evidence_references(
+                            record=SimpleNamespace(
+                                run_id="full-session-delta-run",
+                                session_date=SESSION.session_date.isoformat(),
+                                calendar_sha256=calendar_sha256,
+                                risk_policy_sha256=risk_policy.policy_sha256,
+                            ),
+                            session=SESSION,
+                            evidence_hashes=tuple(emitted),
+                        )
+                    )
+                finally:
+                    buffer._connection.set_progress_handler(None, 0)
+                    buffer._connection.set_trace_callback(None)
+
+                bar_files = tuple((evidence.root / "bar_batch").glob("*/*.json"))
+                total_bytes = sum(path.stat().st_size for path in bar_files)
+                self.assertEqual(4 * 390, len(bar_files))
+                self.assertLess(total_bytes, 16 * 1024 * 1024)
+                self.assertEqual(4 * 390 * 12, source.plan_calls)
+                self.assertEqual(4 * 390, source.cas_calls)
+                self.assertEqual(4 * 390, source.source_delta_count)
+                self.assertEqual(
+                    4 * 390 * 11,
+                    source.plan_calls - source.cas_calls,
+                )
+                self.assertEqual(4, source.load_calls)
+                self.assertEqual(1, source.head_set_calls)
+                self.assertLessEqual(sql_statements, 60_000)
+                measured_vm_steps = {
+                    count: tuple(source.unchanged_plan_vm_steps[count])
+                    for count in (10, 100, 390)
+                }
+                self.assertTrue(
+                    all(len(steps) == 4 * 11 for steps in measured_vm_steps.values()),
+                    measured_vm_steps,
+                )
+                flattened_vm_steps = tuple(
+                    step for steps in measured_vm_steps.values() for step in steps
+                )
+                self.assertLessEqual(max(flattened_vm_steps), 256, measured_vm_steps)
+                self.assertLessEqual(
+                    max(flattened_vm_steps) - min(flattened_vm_steps),
+                    64,
+                    measured_vm_steps,
+                )
+
+                table_counts = {
+                    table: int(
+                        buffer._connection.execute(
+                            f"SELECT COUNT(*) FROM {table}"
+                        ).fetchone()[0]
+                    )
+                    for table in (
+                        "bars",
+                        "bar_evidence_heads_v3",
+                        "bar_evidence_sources_v3",
+                        "bar_evidence_imputed_runs_v3",
+                    )
+                }
+                self.assertEqual(
+                    {
+                        "bars": 4 * 390,
+                        "bar_evidence_heads_v3": 4,
+                        "bar_evidence_sources_v3": 4 * 390,
+                        "bar_evidence_imputed_runs_v3": 0,
+                    },
+                    table_counts,
+                )
+                self.assertIsNotNone(terminal_heads)
+                self.assertEqual(4, len(terminal_hashes))
+                self.assertEqual(4, len(terminal_heads or ()))
+                self.assertEqual(
+                    list(FROZEN_UNIVERSE),
+                    [head["symbol"] for head in terminal_heads or ()],
+                )
+                self.assertTrue(
+                    all(
+                        head["revision"] == 390 and head["result_bar_count"] == 390
+                        for head in terminal_heads or ()
+                    )
+                )
+
+                before_repeat = len(bar_files)
+                repeated = engine._append_bar_batch_evidence(
+                    run_id="full-session-delta-run",
+                    session=SESSION,
+                    calendar_sha256=calendar_sha256,
+                    symbol="SPY",
+                    bars=all_bars["SPY"],
+                    observed_at_utc=clock() + timedelta(seconds=5),
+                )
+                self.assertEqual(latest_by_symbol["SPY"], repeated)
+                self.assertEqual(4 * 390 * 12 + 1, source.plan_calls)
+                self.assertEqual(4 * 390, source.cas_calls)
+                self.assertEqual(
+                    before_repeat,
+                    len(tuple((evidence.root / "bar_batch").glob("*/*.json"))),
+                )
+
+    def test_evidence_references_recover_exact_kind_without_recursive_scan(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "session_evidence"
+            evidence = ImmutableSessionEvidence(root)
+            digest = evidence.append("bar_batch", {"stable": True})
+            self.assertEqual(
+                ({"kind": "bar_batch", "sha256": digest},),
+                evidence.references((digest, digest)),
+            )
+
+            reopened = ImmutableSessionEvidence(root)
+            self.assertEqual(
+                ({"kind": "bar_batch", "sha256": digest},),
+                reopened.references((digest,)),
+            )
+
+    def test_evidence_writer_rejects_linked_kind_without_outside_write(self) -> None:
+        with TemporaryDirectory() as temporary, TemporaryDirectory() as outside:
+            root = Path(temporary) / "session_evidence"
+            evidence = ImmutableSessionEvidence(root)
+            linked_kind = root / "bar_batch"
+            try:
+                os.symlink(outside, linked_kind, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks are unavailable on this host")
+
+            with self.assertRaisesRegex(SessionEngineError, "link"):
+                evidence.append("bar_batch", {"must_not_escape": True})
+            self.assertEqual([], list(Path(outside).iterdir()))
+
+    def test_identical_bar_set_reuses_compact_artifact_across_clock_advance(
+        self,
+    ) -> None:
+        clock = MutableClock(SESSION.open_utc + timedelta(minutes=32, seconds=2))
+        source = ReceiptStampedSource(clock)
+        bars = source.closed_bars(
+            "SPY",
+            session=SESSION,
+            as_of_utc=clock(),
+            run_id="stable-evidence-run",
+        )
+        with TemporaryDirectory() as temporary:
+            evidence = ImmutableSessionEvidence(Path(temporary) / "session_evidence")
+            engine = object.__new__(ProductionCausalSessionEngine)
+            engine.data_source = source
+            engine.evidence = evidence
+
+            first_payload = engine._bar_batch_evidence_payload(
+                run_id="stable-evidence-run",
+                session=SESSION,
+                symbol="SPY",
+                bars=bars,
+                observed_at_utc=clock(),
+            )
+            first = evidence.append("bar_batch", first_payload)
+            clock.advance(timedelta(seconds=5))
+            second_payload = engine._bar_batch_evidence_payload(
+                run_id="stable-evidence-run",
+                session=SESSION,
+                symbol="SPY",
+                bars=bars,
+                observed_at_utc=clock(),
+            )
+            second = evidence.append("bar_batch", second_payload)
+
+            self.assertEqual(first, second)
+            self.assertEqual(first_payload, second_payload)
+            self.assertNotIn("bars", first_payload)
+            self.assertNotIn("requested_as_of_utc", first_payload)
+            self.assertNotIn("observed_at_utc", first_payload)
+            self.assertEqual(
+                1,
+                len(list(evidence.root.joinpath("bar_batch").rglob("*.json"))),
+            )
+
+            clock.advance(timedelta(minutes=1))
+            source.bar_count += 1
+            expanded = source.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=clock(),
+                run_id="stable-evidence-run",
+            )
+            third = evidence.append(
+                "bar_batch",
+                engine._bar_batch_evidence_payload(
+                    run_id="stable-evidence-run",
+                    session=SESSION,
+                    symbol="SPY",
+                    bars=expanded,
+                    observed_at_utc=clock(),
+                ),
+            )
+            self.assertNotEqual(first, third)
+            self.assertEqual(
+                2,
+                len(list(evidence.root.joinpath("bar_batch").rglob("*.json"))),
+            )
+
+    def test_imputed_bar_record_is_stable_and_nested_in_compact_batch(self) -> None:
+        clock = MutableClock(SESSION.open_utc + timedelta(minutes=32, seconds=2))
+        source = ReceiptStampedSource(clock)
+        source.normalized_gap_symbols.add("SPY")
+        bars = source.closed_bars(
+            "SPY",
+            session=SESSION,
+            as_of_utc=clock(),
+            run_id="imputed-evidence-run",
+        )
+        with TemporaryDirectory() as temporary:
+            evidence = ImmutableSessionEvidence(Path(temporary) / "session_evidence")
+            engine = object.__new__(ProductionCausalSessionEngine)
+            engine.data_source = source
+            engine.evidence = evidence
+
+            payload = engine._bar_batch_evidence_payload(
+                run_id="imputed-evidence-run",
+                session=SESSION,
+                symbol="SPY",
+                bars=bars,
+                observed_at_utc=clock(),
+            )
+            first = evidence.append("bar_batch", payload)
+            repeated = evidence.append(
+                "bar_batch",
+                engine._bar_batch_evidence_payload(
+                    run_id="imputed-evidence-run",
+                    session=SESSION,
+                    symbol="SPY",
+                    bars=bars,
+                    observed_at_utc=clock() + timedelta(seconds=5),
+                ),
+            )
+
+            self.assertEqual(first, repeated)
+            self.assertEqual(1, len(payload["derived_bar_references"]))
+            self.assertEqual(
+                1,
+                len(list(evidence.root.joinpath("derived_bar_record").rglob("*.json"))),
+            )
+            self.assertEqual(
+                1,
+                len(list(evidence.root.joinpath("bar_batch").rglob("*.json"))),
+            )
+
     def test_one_symbol_normalization_limit_does_not_abort_clean_universe(
         self,
     ) -> None:
@@ -443,7 +1145,13 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual(32, rows[0]["normalized_bar_count"])
         self.assertEqual(1, rows[0]["maximum_consecutive_imputed_bars"])
         self.assertEqual(312, rows[0]["observed_imputed_fraction_bps"])
-        self.assertEqual(1, len(rows[0]["imputed_event_ids"]))
+        self.assertEqual(
+            1,
+            sum(
+                source_row["source_kind"] == "DERIVED"
+                for source_row in rows[0]["appended_sources"]
+            ),
+        )
 
     def test_rest_receipt_time_is_used_for_immediate_candidate_lock_handoff(
         self,
@@ -466,13 +1174,18 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertTrue(all(call[1] == requested_at for call in source.calls))
         self.assertEqual(5, len(hashes))
         self.assertTrue(
-            all(
-                row[1]["requested_as_of_utc"] == requested_at
-                for row in evidence.rows[:4]
-            )
+            all("requested_as_of_utc" not in row[1] for row in evidence.rows[:4])
         )
         self.assertTrue(
-            all(row[1]["observed_at_utc"] == decision_at for row in evidence.rows[:4])
+            all("observed_at_utc" not in row[1] for row in evidence.rows[:4])
+        )
+        causal_rows = engine._causal_evidence_ledger.rows
+        self.assertTrue(
+            all(
+                row["material"]["decision_at_utc"]
+                == decision_at.isoformat().replace("+00:00", "Z")
+                for row in causal_rows[:4]
+            )
         )
 
         self.assertEqual(4, len(source.calls))
@@ -639,7 +1352,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
                 lineage=lineage,
                 clock=clock,
             )
-            data = StreamFirstSessionDataSource(
+            data = ReferenceStampedStreamFirstSessionDataSource(
                 buffer=buffer,
                 calendar_rest=SimpleNamespace(calendar=calendar_source.calendar),
                 market_data_rest=market,
@@ -1179,9 +1892,7 @@ class ProductionCausalSessionEngineTests(unittest.TestCase):
         self.assertEqual(6, len(hashes))
         causal = engine._causal_evidence_ledger.rows
         self.assertEqual(4, len(causal))
-        self.assertTrue(
-            all(row["material"]["feed"] == "iex" for row in causal)
-        )
+        self.assertTrue(all(row["material"]["feed"] == "iex" for row in causal))
         self.assertTrue(
             all(row["material"]["causal_at_decision"] is True for row in causal)
         )

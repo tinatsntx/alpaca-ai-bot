@@ -14,10 +14,10 @@ or cancelling an order.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1104,6 +1104,12 @@ class AlpacaStockStream:
         self._subscribe_quotes = subscribe_quotes
         self._clock = clock or (lambda: datetime.now(UTC))
         self._stream = None
+        self._lifecycle_lock = threading.RLock()
+        self._stop_requested = threading.Event()
+        self._stop_dispatched = threading.Event()
+        self._run_started = threading.Event()
+        self._run_finished = threading.Event()
+        self._stop_relay: threading.Thread | None = None
 
     def __repr__(self) -> str:
         return f"AlpacaStockStream(feed={self.feed.value!r}, symbols={self.symbols!r}, credentials='[REDACTED]')"
@@ -1177,37 +1183,94 @@ class AlpacaStockStream:
         from alpaca.data.enums import DataFeed
         from alpaca.data.live import StockDataStream
 
-        stream = StockDataStream(
-            self._api_key,
-            self._secret_key,
-            raw_data=False,
-            feed=DataFeed(self.feed.value),
+        with self._lifecycle_lock:
+            if self._run_started.is_set():
+                raise MarketDataAdapterError(
+                    "stock stream adapter is single-use"
+                )
+            if self._run_finished.is_set() or self._stop_requested.is_set():
+                self._run_finished.set()
+                return
+            self._run_started.set()
+        try:
+            stream = StockDataStream(
+                self._api_key,
+                self._secret_key,
+                raw_data=False,
+                feed=DataFeed(self.feed.value),
+            )
+            with self._lifecycle_lock:
+                self._stream = stream
+                if self._stop_requested.is_set():
+                    return
+            if self._subscribe_bars:
+                stream.subscribe_bars(self._bar, *self.symbols)
+            if self._subscribe_quotes:
+                stream.subscribe_quotes(self._quote, *self.symbols)
+            stream.run()
+        finally:
+            self._run_finished.set()
+
+    def _ensure_stop_relay_locked(self) -> None:
+        relay = self._stop_relay
+        if relay is not None:
+            return
+
+        def relay_stop() -> None:
+            while not self._run_finished.is_set():
+                with self._lifecycle_lock:
+                    stream = self._stream
+                    owner_loop = (
+                        None if stream is None else getattr(stream, "_loop", None)
+                    )
+                loop_is_running = (
+                    None
+                    if owner_loop is None
+                    else getattr(owner_loop, "is_running", None)
+                )
+                if (
+                    stream is not None
+                    and callable(loop_is_running)
+                    and bool(loop_is_running())
+                ):
+                    try:
+                        stream.stop()
+                    except Exception:
+                        return
+                    self._stop_dispatched.set()
+                    return
+                self._run_finished.wait(0.005)
+
+        relay = threading.Thread(
+            target=relay_stop,
+            name="alpaca-stock-stream-stop-relay",
+            daemon=True,
         )
-        self._stream = stream
-        if self._subscribe_bars:
-            stream.subscribe_bars(self._bar, *self.symbols)
-        if self._subscribe_quotes:
-            stream.subscribe_quotes(self._quote, *self.symbols)
-        stream.run()
+        self._stop_relay = relay
+        relay.start()
 
     def stop(self) -> None:
-        """Stop the SDK on its owner loop without cross-loop coroutine use.
+        """Latch stop even before the SDK stream/owner loop is assigned."""
 
-        Alpaca's public synchronous ``stop`` method marshals ``stop_ws`` onto
-        the loop owned by ``run``.  A callback failure already executing on
-        that loop cannot synchronously wait on itself, so that narrow case
-        schedules ``stop_ws`` locally and returns.
-        """
+        self._stop_requested.set()
+        with self._lifecycle_lock:
+            if not self._run_started.is_set():
+                self._run_finished.set()
+                return
+            if self._run_finished.is_set():
+                return
+            self._ensure_stop_relay_locked()
 
-        stream = self._stream
-        if stream is None:
-            return
-        owner_loop = getattr(stream, "_loop", None)
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-        if running_loop is not None and running_loop is owner_loop:
-            running_loop.create_task(stream.stop_ws())
-            return
-        stream.stop()
+    def join(self, timeout_seconds: float) -> None:
+        """Wait at most ``timeout_seconds`` for the blocking SDK run to finish."""
+
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not 0 <= timeout_seconds <= 60
+        ):
+            raise ValueError("stream join timeout must be in [0, 60] seconds")
+        self._run_finished.wait(float(timeout_seconds))
+
+    def is_alive(self) -> bool:
+        return self._run_started.is_set() and not self._run_finished.is_set()

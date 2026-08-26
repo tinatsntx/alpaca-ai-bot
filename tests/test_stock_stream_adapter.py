@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from alpaca.data.models import Bar as AlpacaBar
 from alpaca.data.models import Quote as AlpacaQuote
@@ -21,13 +23,45 @@ class _StoppedSdkStream:
     def __init__(self) -> None:
         self.stop_calls = 0
         self.stop_ws_calls = 0
-        self._loop = None
+        self._loop = _RunningLoop()
 
     def stop(self) -> None:
         self.stop_calls += 1
 
     async def stop_ws(self) -> None:
         self.stop_ws_calls += 1
+
+
+class _RunningLoop:
+    def is_running(self) -> bool:
+        return True
+
+
+class _RaceSdkStream:
+    def __init__(self) -> None:
+        self._loop = None
+        self.stop_event = threading.Event()
+        self.run_entered = threading.Event()
+        self.run_calls = 0
+        self.stop_calls = 0
+        self.bar_subscriptions: list[tuple[object, tuple[str, ...]]] = []
+        self.quote_subscriptions: list[tuple[object, tuple[str, ...]]] = []
+
+    def subscribe_bars(self, callback, *symbols: str) -> None:
+        self.bar_subscriptions.append((callback, symbols))
+
+    def subscribe_quotes(self, callback, *symbols: str) -> None:
+        self.quote_subscriptions.append((callback, symbols))
+
+    def run(self) -> None:
+        self.run_calls += 1
+        self._loop = _RunningLoop()
+        self.run_entered.set()
+        self.stop_event.wait(2)
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.stop_event.set()
 
 
 class AlpacaStockStreamContractTests(unittest.TestCase):
@@ -241,11 +275,98 @@ class AlpacaStockStreamContractTests(unittest.TestCase):
         )
         sdk_stream = _StoppedSdkStream()
         adapter._stream = sdk_stream
+        adapter._run_started.set()
 
         adapter.stop()
 
+        self.assertTrue(adapter._stop_dispatched.wait(1))
         self.assertEqual(1, sdk_stream.stop_calls)
         self.assertEqual(0, sdk_stream.stop_ws_calls)
+        adapter._run_finished.set()
+
+    def test_stop_before_run_is_latched_without_constructing_sdk_stream(self) -> None:
+        async def on_bar(_bar) -> None:
+            return None
+
+        adapter = AlpacaStockStream(
+            api_key="fake-key",
+            secret_key="fake-secret",
+            feed=Feed.IEX,
+            symbols=("SPY",),
+            on_bar=on_bar,
+            on_quote=None,
+            subscribe_quotes=False,
+        )
+
+        with patch("alpaca.data.live.StockDataStream") as sdk_constructor:
+            adapter.stop()
+            adapter.run()
+
+        sdk_constructor.assert_not_called()
+        adapter.join(0)
+        self.assertFalse(adapter.is_alive())
+
+    def test_stop_between_run_start_and_sdk_assignment_is_not_lost(self) -> None:
+        async def on_bar(_bar) -> None:
+            return None
+
+        adapter = AlpacaStockStream(
+            api_key="fake-key",
+            secret_key="fake-secret",
+            feed=Feed.IEX,
+            symbols=("SPY",),
+            on_bar=on_bar,
+            on_quote=None,
+            subscribe_quotes=False,
+        )
+        sdk_stream = _RaceSdkStream()
+        constructor_entered = threading.Event()
+        allow_assignment = threading.Event()
+
+        def construct(*_args, **_kwargs):
+            constructor_entered.set()
+            allow_assignment.wait(2)
+            return sdk_stream
+
+        with patch("alpaca.data.live.StockDataStream", side_effect=construct):
+            runner = threading.Thread(target=adapter.run)
+            runner.start()
+            self.assertTrue(constructor_entered.wait(1))
+            self.assertTrue(adapter.is_alive())
+
+            adapter.stop()
+            adapter.join(0.01)
+            self.assertTrue(adapter.is_alive())
+            allow_assignment.set()
+            adapter.join(1)
+            runner.join(1)
+
+        self.assertFalse(runner.is_alive())
+        self.assertFalse(adapter.is_alive())
+        self.assertFalse(sdk_stream.run_entered.is_set())
+        self.assertEqual(0, sdk_stream.run_calls)
+        self.assertEqual(0, sdk_stream.stop_calls)
+        self.assertEqual([], sdk_stream.bar_subscriptions)
+        self.assertEqual([], sdk_stream.quote_subscriptions)
+
+    def test_join_rejects_unbounded_or_malformed_timeout(self) -> None:
+        async def on_bar(_bar) -> None:
+            return None
+
+        adapter = AlpacaStockStream(
+            api_key="fake-key",
+            secret_key="fake-secret",
+            feed=Feed.IEX,
+            symbols=("SPY",),
+            on_bar=on_bar,
+            on_quote=None,
+            subscribe_quotes=False,
+        )
+
+        for invalid in (True, -1, 61, float("inf"), "1"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises((TypeError, ValueError)):
+                    adapter.join(invalid)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

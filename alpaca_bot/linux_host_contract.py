@@ -1,0 +1,1246 @@
+"""Fail-closed Linux execution-host checks for rendered AAB4 systemd units.
+
+This module does not treat a rendered manifest as host proof.  It validates the
+actual process and mount namespace immediately before a Linux autonomy phase.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import hashlib
+import json
+import re
+from pathlib import Path, PurePath, PurePosixPath
+from typing import Sequence
+
+
+_INSTALLED_UNIT_DIRECTORY = Path("/etc/systemd/system")
+_BOOTSTRAP_MARKER_PATH = Path("/etc/aab4/linux-bootstrap-approved")
+_BOOTSTRAP_MARKER_CONTRACT = "AAB4_LINUX_BOOTSTRAP_APPROVED_V2_RUNTIME_SEAL_BOUND"
+_RUNTIME_SEAL_BOUND_PATH = ".aab4-runtime-seal.receipt"
+_RUNTIME_SEAL_FIELDS = (
+    "schema",
+    "installation_receipt_sha256",
+    "runtime_sealer_sha256",
+    "runtime_seal_program_sha256",
+    "runtime_verify_program_sha256",
+    "runtime_verify_source_sha256",
+    "source_manifest_sha256",
+    "runtime_manifest_sha256",
+    "runtime_manifest_count",
+    "source_manifest_count",
+    "dependency_file_count",
+    "dependency_directory_count",
+    "stdlib_file_count",
+    "stdlib_directory_count",
+    "native_file_count",
+    "native_graph_sha256",
+    "native_graph_count",
+    "loader_input_count",
+    "loader_config_file_count",
+    "loader_config_directory_count",
+    "repository_python_count",
+    "package_file_count",
+    "package_directory_count",
+    "linux_file_count",
+    "linux_directory_count",
+    "artifact_file_count",
+    "artifact_directory_count",
+    "source_root",
+    "venv_interpreter_path",
+    "interpreter_path",
+    "pyvenv_config_path",
+    "stdlib_root",
+    "dependency_root",
+    "loader_config_root",
+)
+_AAB4_UNIT_NAMES = frozenset(
+    {
+        "aab4-bootstrap.service",
+        "aab4-watchdog.service",
+        "aab4-premarket.service",
+        "aab4-session.service",
+        "aab4-session-end.service",
+        "aab4-nightly.service",
+        "aab4-weekly.service",
+        "aab4-premarket.timer",
+        "aab4-session.timer",
+        "aab4-session-end.timer",
+        "aab4-nightly.timer",
+        "aab4-weekly.timer",
+    }
+)
+R24_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
+)
+R24_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v24"
+R24_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260824-r24"
+WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
+
+# The generated Windows manifest is deliberately post-r24 and excluded from
+# r24 to avoid a hash cycle.  Its builder and test are in the authenticated r24
+# topology and therefore are part of the Linux inventory below.
+REQUIRED_R24_RELEASE_INPUTS = frozenset(
+    {
+        ".dockerignore",
+        "Dockerfile.render",
+        "render.yaml",
+        "requirements-render.lock",
+        "docs/RENDER_BACKGROUND_WORKER_MIGRATION.md",
+        "alpaca_bot/render_host_contract.py",
+        "alpaca_bot/render_shutdown.py",
+        "alpaca_bot/render_worker.py",
+        "ops/render_worker/isolated_launcher.py",
+        "tests/test_render_deployment.py",
+        "tools/build_render_dependency_manifest.py",
+        "tests/test_build_dynamic_capture_source_successor_r8.py",
+        "tests/test_build_dynamic_capture_source_successor_r9.py",
+        "tests/test_build_runtime_source_successor_r24.py",
+        "tests/test_build_windows_release_source_manifest.py",
+        "tools/build_dynamic_capture_source_successor_r8.py",
+        "tools/build_dynamic_capture_source_successor_r9.py",
+        "tools/build_runtime_source_successor_r24.py",
+        "tools/build_windows_release_source_manifest.py",
+        "alpaca_bot/dynamic_capture_r9_pins.py",
+    }
+)
+R8_SOURCE_SUCCESSOR_ARTIFACT = (
+    "artifacts/research/"
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260824_r8-"
+    "387abc775e3434365e59101f79e683fdd06843097cbb1556723498b8594ff69f.json"
+)
+R9_SOURCE_SUCCESSOR_ARTIFACT = (
+    "artifacts/research/"
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260824_r9-"
+    "06e829fd0f3342628d469e0bd97249bf9fdbb91220696258bda1a803bd727d92.json"
+)
+REQUIRED_R24_CONTENT_PINS = REQUIRED_R24_RELEASE_INPUTS.union(
+    {R8_SOURCE_SUCCESSOR_ARTIFACT, R9_SOURCE_SUCCESSOR_ARTIFACT}
+)
+
+_LEGACY_SUPPLEMENTAL_FILES = frozenset(
+    {
+        "agent.py",
+        "alpaca_client.py",
+        "config.py",
+        "docs/BRAIN_OPERATOR_RUNBOOK.md",
+        "docs/BRAIN_WIKI.md",
+        "execution.py",
+        "logger.py",
+        "main.py",
+        "pyproject.toml",
+        "requirements-ci.lock",
+        "requirements.lock",
+        "sentiment.py",
+        "test_connection.py",
+        "test_x_sentiment.py",
+    }
+)
+_ROOT_PYTHON_FILES = frozenset(
+    path
+    for path in _LEGACY_SUPPLEMENTAL_FILES
+    if "/" not in path and path.endswith(".py")
+)
+_POST_R24_SUPPLEMENTAL_FILES: frozenset[str] = frozenset()
+_R24_DISCOVERY_ROOTS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("alpaca_bot", frozenset({".py"})),
+    ("artifacts/baselines", frozenset({".json"})),
+    ("artifacts/research", frozenset({".json"})),
+    ("ops/autonomy", frozenset({".json", ".ps1"})),
+    ("ops/linux_systemd", frozenset({".in", ".md", ".py"})),
+    ("ops/render_worker", frozenset({".py"})),
+    ("tests", frozenset({".json", ".py"})),
+    ("tools", frozenset({".py"})),
+)
+_R24_INTENTIONALLY_EXCLUDED = frozenset(
+    {R24_SOURCE_MANIFEST, WINDOWS_RELEASE_SOURCE_MANIFEST}
+)
+_ALLOWED_R24_ROLES = frozenset(
+    {
+        "BUILDER",
+        "CI",
+        "DOCUMENTATION",
+        "IMMUTABLE_ARTIFACT",
+        "OPERATIONS",
+        "PRODUCTION_SOURCE",
+        "RELEASE_CONFIGURATION",
+        "TEST",
+    }
+)
+_FORBIDDEN_INVENTORY_NAMES = frozenset(
+    {".env", "credentials", "runtime", "logs", "databases", "__pycache__"}
+)
+_SAFE_RELATIVE_RE = re.compile(r"[A-Za-z0-9_.\-/]+")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+_MAX_BOUND_FILE_BYTES = 64 * 1024 * 1024
+
+
+class LinuxHostContractError(RuntimeError):
+    """The current Linux process cannot prove the required systemd boundary."""
+
+
+class LinuxSourceClosureError(RuntimeError):
+    """The reviewed Linux source closure is absent, ambiguous, or unsafe."""
+
+
+def forbidden_source_parts(parts: Sequence[str]) -> bool:
+    """Return whether a path names mutable or private runtime material."""
+
+    for part in parts:
+        lowered = part.lower()
+        if lowered in _FORBIDDEN_INVENTORY_NAMES:
+            return True
+        if lowered in {"credentials.json", "credential.json"} or "database" in lowered:
+            return True
+    return False
+
+
+def _canonical_content(value: object) -> bytes:
+    try:
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise LinuxSourceClosureError(
+            "r24 source manifest content is not canonicalizable"
+        ) from exc
+
+
+def _safe_relative(value: object) -> str:
+    if not isinstance(value, str) or _SAFE_RELATIVE_RE.fullmatch(value) is None:
+        raise LinuxSourceClosureError("r24 source manifest contains an unsafe path")
+    relative = PurePosixPath(value)
+    if (
+        relative.is_absolute()
+        or relative.as_posix() != value
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise LinuxSourceClosureError("r24 source manifest contains an unsafe path")
+    return value
+
+
+def r24_bound_paths_from_document(document: object) -> tuple[str, ...]:
+    """Validate an r24 document and return its exact authenticated topology."""
+
+    if not isinstance(document, dict):
+        raise LinuxSourceClosureError("r24 source manifest root differs")
+    integrity = document.get("integrity")
+    material = {key: value for key, value in document.items() if key != "integrity"}
+    if not isinstance(integrity, dict):
+        raise LinuxSourceClosureError("r24 source manifest integrity differs")
+    claimed_digest = integrity.get("content_sha256")
+    if (
+        integrity.get("algorithm") != "sha256"
+        or integrity.get("scope") != "canonical_json_excluding_top_level_integrity"
+        or not isinstance(claimed_digest, str)
+        or _SHA256_RE.fullmatch(claimed_digest) is None
+        or hashlib.sha256(_canonical_content(material)).hexdigest() != claimed_digest
+    ):
+        raise LinuxSourceClosureError("r24 source manifest integrity differs")
+    authority = document.get("authority")
+    if (
+        document.get("schema_version") != R24_SCHEMA
+        or document.get("manifest_id") != R24_MANIFEST_ID
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or not isinstance(authority, dict)
+        or authority.get("paper_only") is not True
+        or authority.get("live_money_execution") != "STRUCTURALLY_FORBIDDEN"
+        or authority.get("runtime_source_authority") != "NONE"
+    ):
+        raise LinuxSourceClosureError("r24 source manifest authority differs")
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not rows:
+        raise LinuxSourceClosureError("r24 source manifest bound files differ")
+    paths: list[str] = []
+    folded_paths: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            "length_bytes",
+            "path",
+            "role",
+            "sha256",
+        }:
+            raise LinuxSourceClosureError("r24 source manifest bound-file row differs")
+        path = _safe_relative(row.get("path"))
+        length = row.get("length_bytes")
+        digest = row.get("sha256")
+        if (
+            row.get("role") not in _ALLOWED_R24_ROLES
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or not 1 <= length <= _MAX_BOUND_FILE_BYTES
+            or not isinstance(digest, str)
+            or _SHA256_RE.fullmatch(digest) is None
+        ):
+            raise LinuxSourceClosureError("r24 source manifest bound-file row differs")
+        folded = path.casefold()
+        if folded in folded_paths:
+            raise LinuxSourceClosureError("r24 source manifest paths are ambiguous")
+        folded_paths.add(folded)
+        paths.append(path)
+    if paths != sorted(paths):
+        raise LinuxSourceClosureError("r24 source manifest bound-file ordering differs")
+    path_set = set(paths)
+    if not REQUIRED_R24_RELEASE_INPUTS.issubset(path_set) or path_set.intersection(
+        _R24_INTENTIONALLY_EXCLUDED
+    ):
+        raise LinuxSourceClosureError("r24 release input closure differs")
+    return tuple(paths)
+
+
+def _regular_repository_file(repository: Path, relative: str) -> Path:
+    path = repository.joinpath(*PurePosixPath(relative).parts)
+    try:
+        metadata = path.lstat()
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(repository)
+    except (OSError, ValueError) as exc:
+        raise LinuxSourceClosureError(
+            f"required Linux source file is unavailable: {relative}"
+        ) from exc
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or resolved != path.absolute()
+    ):
+        raise LinuxSourceClosureError(
+            f"required Linux source file is unsafe: {relative}"
+        )
+    return path
+
+
+def r24_bound_paths(repository: Path) -> tuple[str, ...]:
+    """Read and authenticate the fixed r24 topology from a repository."""
+
+    manifest = _regular_repository_file(repository, R24_SOURCE_MANIFEST)
+    try:
+        raw = manifest.read_bytes()
+        if not 1 <= len(raw) <= _MAX_MANIFEST_BYTES:
+            raise LinuxSourceClosureError("r24 source manifest size differs")
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LinuxSourceClosureError("r24 source manifest is unreadable") from exc
+    return r24_bound_paths_from_document(document)
+
+
+def _verify_required_r24_content_pins(
+    repository: Path, document: dict[str, object]
+) -> None:
+    """Enforce every r24 row and the stable successor/release-input subset."""
+
+    raw_rows = document.get("bound_files")
+    if not isinstance(raw_rows, list):
+        raise LinuxSourceClosureError("r24 source manifest bound files differ")
+    rows = {
+        row["path"]: row
+        for row in raw_rows
+        if isinstance(row, dict) and isinstance(row.get("path"), str)
+    }
+    if not REQUIRED_R24_CONTENT_PINS.issubset(rows):
+        raise LinuxSourceClosureError("r24 stable content-pin closure differs")
+    for relative in sorted(rows):
+        row = rows[relative]
+        path = _regular_repository_file(repository, relative)
+        try:
+            before = path.stat()
+            content = path.read_bytes()
+            after = path.stat()
+        except OSError as exc:
+            raise LinuxSourceClosureError(
+                "r24 stable content pin is unreadable"
+            ) from exc
+        if (
+            before.st_size != len(content)
+            or after.st_size != len(content)
+            or before.st_mtime_ns != after.st_mtime_ns
+            or row.get("length_bytes") != len(content)
+            or row.get("sha256") != hashlib.sha256(content).hexdigest()
+        ):
+            raise LinuxSourceClosureError(f"r24 stable content pin differs: {relative}")
+
+
+def _policy_topology(repository: Path, bound_paths: set[str]) -> None:
+    """Reject additions or omissions under every r24 discovery root."""
+
+    for relative_root, suffixes in _R24_DISCOVERY_ROOTS:
+        directory = repository.joinpath(*PurePosixPath(relative_root).parts)
+        try:
+            metadata = directory.lstat()
+            resolved = directory.resolve(strict=True)
+            resolved.relative_to(repository)
+        except (OSError, ValueError) as exc:
+            raise LinuxSourceClosureError("r24 discovery root is unavailable") from exc
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISDIR(metadata.st_mode)
+            or resolved != directory.absolute()
+        ):
+            raise LinuxSourceClosureError("r24 discovery root is unsafe")
+        observed: set[str] = set()
+        try:
+            candidates = sorted(directory.rglob("*"))
+        except OSError as exc:
+            raise LinuxSourceClosureError("r24 discovery root is unreadable") from exc
+        for candidate in candidates:
+            try:
+                candidate_metadata = candidate.lstat()
+                candidate_resolved = candidate.resolve(strict=True)
+                candidate_resolved.relative_to(repository)
+            except (OSError, ValueError) as exc:
+                raise LinuxSourceClosureError(
+                    "r24 discovery member is unreadable"
+                ) from exc
+            if (
+                stat.S_ISLNK(candidate_metadata.st_mode)
+                or candidate_resolved != candidate.absolute()
+            ):
+                raise LinuxSourceClosureError("r24 discovery root contains a link")
+            if (
+                stat.S_ISREG(candidate_metadata.st_mode)
+                and candidate.suffix in suffixes
+            ):
+                observed.add(candidate.relative_to(repository).as_posix())
+        prefix = f"{relative_root}/"
+        expected = {path for path in bound_paths if path.startswith(prefix)}
+        expected.update(
+            path for path in _POST_R24_SUPPLEMENTAL_FILES if path.startswith(prefix)
+        )
+        expected.difference_update(_R24_INTENTIONALLY_EXCLUDED)
+        observed.difference_update(_R24_INTENTIONALLY_EXCLUDED)
+        if observed != expected:
+            raise LinuxSourceClosureError(
+                f"r24 discovery topology differs: {relative_root}"
+            )
+
+
+def _root_python_topology(repository: Path) -> None:
+    """Reject root-level import-shadow files outside the fixed legacy set."""
+
+    observed: set[str] = set()
+    try:
+        candidates = sorted(repository.glob("*.py"))
+    except OSError as exc:
+        raise LinuxSourceClosureError("root Python topology is unreadable") from exc
+    for candidate in candidates:
+        try:
+            metadata = candidate.lstat()
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(repository)
+        except (OSError, ValueError) as exc:
+            raise LinuxSourceClosureError("root Python topology is unreadable") from exc
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or resolved != candidate.absolute()
+        ):
+            raise LinuxSourceClosureError("root Python topology contains a link")
+        observed.add(candidate.name)
+    if observed != _ROOT_PYTHON_FILES:
+        raise LinuxSourceClosureError("root Python topology differs")
+
+
+def linux_source_paths(repository: Path) -> tuple[Path, ...]:
+    """Return one exact, deduplicated source inventory for both Linux callers."""
+
+    if not repository.is_absolute():
+        raise LinuxSourceClosureError("Linux source repository must be absolute")
+    try:
+        root_metadata = repository.lstat()
+        root = repository.resolve(strict=True)
+    except OSError as exc:
+        raise LinuxSourceClosureError("Linux source repository is unavailable") from exc
+    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+        raise LinuxSourceClosureError("Linux source repository is unsafe")
+    _root_python_topology(root)
+    manifest = _regular_repository_file(root, R24_SOURCE_MANIFEST)
+    try:
+        raw_manifest = manifest.read_bytes()
+        if not 1 <= len(raw_manifest) <= _MAX_MANIFEST_BYTES:
+            raise LinuxSourceClosureError("r24 source manifest size differs")
+        r24_document = json.loads(raw_manifest.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LinuxSourceClosureError("r24 source manifest is unreadable") from exc
+    if not isinstance(r24_document, dict):
+        raise LinuxSourceClosureError("r24 source manifest root differs")
+    bound = set(r24_bound_paths_from_document(r24_document))
+    _verify_required_r24_content_pins(root, r24_document)
+    _policy_topology(root, bound)
+    selected = bound.union(
+        _LEGACY_SUPPLEMENTAL_FILES,
+        _POST_R24_SUPPLEMENTAL_FILES,
+        {R24_SOURCE_MANIFEST, WINDOWS_RELEASE_SOURCE_MANIFEST},
+    )
+
+    # Preserve the earlier broad immutable-artifact coverage outside the two
+    # r24 artifact roots while keeping mutable/private runtime state excluded.
+    artifact_root = root / "artifacts"
+    try:
+        artifact_metadata = artifact_root.lstat()
+    except OSError as exc:
+        raise LinuxSourceClosureError(
+            "Linux artifact inventory is unavailable"
+        ) from exc
+    if stat.S_ISLNK(artifact_metadata.st_mode) or not stat.S_ISDIR(
+        artifact_metadata.st_mode
+    ):
+        raise LinuxSourceClosureError("Linux artifact inventory is unsafe")
+    for path in sorted(artifact_root.rglob("*")):
+        relative = path.relative_to(root)
+        if forbidden_source_parts(relative.parts):
+            continue
+        try:
+            metadata = path.lstat()
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(root)
+        except (OSError, ValueError) as exc:
+            raise LinuxSourceClosureError(
+                "Linux artifact inventory is unreadable"
+            ) from exc
+        if stat.S_ISLNK(metadata.st_mode) or resolved != path.absolute():
+            raise LinuxSourceClosureError("Linux artifact inventory contains a link")
+        if stat.S_ISREG(metadata.st_mode):
+            selected.add(relative.as_posix())
+
+    folded: dict[str, str] = {}
+    for relative in selected:
+        canonical = _safe_relative(relative)
+        if forbidden_source_parts(PurePosixPath(canonical).parts):
+            raise LinuxSourceClosureError(
+                "Linux source inventory selected private material"
+            )
+        prior = folded.setdefault(canonical.casefold(), canonical)
+        if prior != canonical:
+            raise LinuxSourceClosureError("Linux source inventory paths are ambiguous")
+    return tuple(
+        _regular_repository_file(root, relative) for relative in sorted(folded.values())
+    )
+
+
+def _regular_nonsymlink(path: Path, name: str) -> os.stat_result:
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise LinuxHostContractError(f"linux host contract missing {name}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise LinuxHostContractError(f"linux host contract unsafe {name}")
+    return metadata
+
+
+def _directory_nonsymlink(path: Path, name: str) -> os.stat_result:
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise LinuxHostContractError(f"linux host contract missing {name}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        raise LinuxHostContractError(f"linux host contract unsafe {name}")
+    return metadata
+
+
+def _reject_group_or_world_write(metadata: os.stat_result, name: str) -> None:
+    if stat.S_IMODE(metadata.st_mode) & 0o022:
+        raise LinuxHostContractError(f"linux host contract writable {name}")
+
+
+def _status_value(status_text: str, key: str) -> str:
+    prefix = f"{key}:"
+    for line in status_text.splitlines():
+        if line.startswith(prefix):
+            return line.removeprefix(prefix).strip()
+    return ""
+
+
+def _mount_is_readonly_bind(mountinfo_text: str, target: PurePath) -> bool:
+    target_text = str(target)
+    for line in mountinfo_text.splitlines():
+        before_separator, separator, after_separator = line.partition(" - ")
+        if not separator:
+            continue
+        fields = before_separator.split()
+        if len(fields) < 6 or fields[4] != target_text:
+            continue
+        mount_options = set(fields[5].split(","))
+        super_options = set(after_separator.split()[-1].split(","))
+        if "ro" in mount_options or "ro" in super_options:
+            return True
+    return False
+
+
+def _cgroup_has_exact_unit(cgroup_text: str, unit: str) -> bool:
+    return any(
+        line.rsplit(":", maxsplit=1)[-1].endswith(f"/{unit}")
+        for line in cgroup_text.splitlines()
+    )
+
+
+def _require_unprivileged_uid(effective_uid: int) -> None:
+    if effective_uid == 0:
+        raise LinuxHostContractError("linux host contract refuses root execution")
+
+
+def _require_only_primary_group(groups: list[int], primary_gid: int) -> None:
+    """Accept Linux variants that include the primary gid in getgroups()."""
+    if any(group != primary_gid for group in groups):
+        raise LinuxHostContractError("linux host contract retains supplementary groups")
+
+
+def _canonical_json(document: object) -> str:
+    return json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+
+
+def _receipt_content_sha256(document: dict[str, object]) -> str:
+    payload = dict(document)
+    claimed = payload.pop("content_sha256", None)
+    if not isinstance(claimed, str):
+        raise LinuxHostContractError(
+            "linux host contract installation receipt hash missing"
+        )
+    actual = hashlib.sha256(_canonical_json(payload).encode("ascii")).hexdigest()
+    if claimed != actual:
+        raise LinuxHostContractError(
+            "linux host contract installation receipt hash differs"
+        )
+    return claimed
+
+
+def _require_linux_installation_receipt(
+    *,
+    repository: Path,
+    state: Path,
+    effective_uid: int,
+    mountinfo_text: str,
+) -> None:
+    receipt = repository / ".aab4-linux-installation.json"
+    metadata = _regular_nonsymlink(receipt, "bound linux installation receipt")
+    if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o644:
+        raise LinuxHostContractError(
+            "linux host contract installation receipt ownership or mode differs"
+        )
+    if not os.access(receipt, os.R_OK) or not _mount_is_readonly_bind(
+        mountinfo_text, receipt
+    ):
+        raise LinuxHostContractError(
+            "linux host contract installation receipt bind mount differs"
+        )
+    try:
+        document = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LinuxHostContractError(
+            "linux host contract installation receipt unreadable"
+        ) from exc
+    if not isinstance(document, dict):
+        raise LinuxHostContractError(
+            "linux host contract installation receipt malformed"
+        )
+    _receipt_content_sha256(document)
+    try:
+        service_user = __import__("pwd").getpwuid(effective_uid).pw_name
+    except (ImportError, KeyError) as exc:
+        raise LinuxHostContractError(
+            "linux host contract cannot resolve service identity"
+        ) from exc
+    expected = {
+        "schema_version": 1,
+        "receipt_type": "AAB4_LINUX_SYSTEMD_INSTALLATION_V1",
+        "repository_root": str(repository),
+        "state_root": str(state),
+        "service_user": service_user,
+        "service_group": getattr(__import__("grp"), "getgrgid")(
+            int(getattr(os, "getegid")())
+        ).gr_name,
+        "installed_unit_directory": str(_INSTALLED_UNIT_DIRECTORY),
+        "effective_unit_contract": "SYSTEMD_EXACT_FRAGMENT_NO_OVERRIDE_V2",
+        "bootstrap_marker_path": str(_BOOTSTRAP_MARKER_PATH),
+        "bootstrap_marker_group": "root",
+        "bootstrap_marker_mode": "0400",
+        "bootstrap_marker_contract": _BOOTSTRAP_MARKER_CONTRACT,
+    }
+    if any(document.get(key) != value for key, value in expected.items()):
+        raise LinuxHostContractError(
+            "linux host contract installation receipt identity differs"
+        )
+    manifest = document.get("unit_manifest")
+    if not isinstance(manifest, dict):
+        raise LinuxHostContractError(
+            "linux host contract installation receipt manifest is absent"
+        )
+    actual_manifest_sha = hashlib.sha256(
+        _canonical_json(manifest).encode("ascii")
+    ).hexdigest()
+    if document.get("unit_manifest_sha256") != actual_manifest_sha:
+        raise LinuxHostContractError(
+            "linux host contract installation receipt unit manifest differs"
+        )
+    manifest_expected = {
+        "repository_root": str(repository),
+        "state_root": str(state),
+        "service_user": service_user,
+        "credential_file_reference": document.get("credential_file_reference"),
+        "installation_file_reference": document.get("installation_file_reference"),
+    }
+    if any(manifest.get(key) != value for key, value in manifest_expected.items()):
+        raise LinuxHostContractError(
+            "linux host contract installation manifest identity differs"
+        )
+    if document.get("credential_file_reference") in {None, ""} or document.get(
+        "installation_file_reference"
+    ) in {None, ""}:
+        raise LinuxHostContractError(
+            "linux host contract installation receipt references differ"
+        )
+    _verify_receipt_source_inventory(document, repository)
+    _verify_runtime_seal_receipt(
+        repository=repository,
+        installation_receipt=receipt,
+        installation=document,
+        mountinfo_text=mountinfo_text,
+    )
+    _verify_installed_effective_units(
+        receipt=document,
+        service_uid=effective_uid,
+        repository=repository,
+    )
+
+
+def _runtime_seal_values(payload: bytes) -> dict[str, str]:
+    try:
+        lines = payload.decode("ascii").splitlines(keepends=True)
+    except UnicodeDecodeError as exc:
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt encoding differs"
+        ) from exc
+    if len(lines) != len(_RUNTIME_SEAL_FIELDS) + 1 or any(
+        not line.endswith("\n") for line in lines
+    ):
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt shape differs"
+        )
+    values: dict[str, str] = {}
+    for expected, line in zip(_RUNTIME_SEAL_FIELDS, lines[:-1], strict=True):
+        key, separator, value = line.removesuffix("\n").partition("=")
+        if (
+            separator != "="
+            or key != expected
+            or not value
+            or any(char in value for char in " =\r\n")
+        ):
+            raise LinuxHostContractError(
+                "linux host contract runtime seal receipt field differs"
+            )
+        values[key] = value
+    key, separator, claimed = lines[-1].removesuffix("\n").partition("=")
+    if key != "content_sha256" or separator != "=" or len(claimed) != 64:
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt digest differs"
+        )
+    if hashlib.sha256("".join(lines[:-1]).encode("ascii")).hexdigest() != claimed:
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt digest differs"
+        )
+    return values
+
+
+def _verify_runtime_seal_receipt(
+    *,
+    repository: Path,
+    installation_receipt: Path,
+    installation: dict[str, object],
+    mountinfo_text: str,
+) -> None:
+    bound = repository / _RUNTIME_SEAL_BOUND_PATH
+    metadata = _regular_nonsymlink(bound, "bound runtime seal receipt")
+    if (
+        metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or metadata.st_nlink != 1
+        or stat.S_IMODE(metadata.st_mode) != 0o444
+    ):
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt metadata differs"
+        )
+    if not _mount_is_readonly_bind(mountinfo_text, bound):
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt bind differs"
+        )
+    try:
+        payload = bound.read_bytes()
+        installation_payload = installation_receipt.read_bytes()
+    except OSError as exc:
+        raise LinuxHostContractError(
+            "linux host contract runtime seal receipt unreadable"
+        ) from exc
+    values = _runtime_seal_values(payload)
+    expected = {
+        "schema": "AAB4_RUNTIME_SEAL_V1",
+        "installation_receipt_sha256": hashlib.sha256(installation_payload).hexdigest(),
+        "runtime_sealer_sha256": installation.get("runtime_sealer_sha256"),
+        "runtime_seal_program_sha256": installation.get("runtime_seal_program_sha256"),
+        "runtime_verify_source_sha256": installation.get(
+            "runtime_verify_source_sha256"
+        ),
+        "source_manifest_sha256": installation.get("runtime_checksum_manifest_sha256"),
+        "source_root": str(repository),
+        "stdlib_root": installation.get("stdlib_root"),
+        "dependency_root": installation.get("dependency_site_packages"),
+    }
+    if any(values.get(key) != value for key, value in expected.items()):
+        raise LinuxHostContractError("linux host contract runtime seal binding differs")
+    executable = Path(sys.executable).resolve(strict=True)
+    if (
+        values.get("interpreter_path") != str(executable)
+        or values.get("venv_interpreter_path")
+        != str(repository / ".venv" / "bin" / "python")
+        or values.get("pyvenv_config_path") != str(repository / ".venv" / "pyvenv.cfg")
+    ):
+        raise LinuxHostContractError("linux host contract sealed interpreter differs")
+    for name in (
+        "runtime_manifest_count",
+        "source_manifest_count",
+        "dependency_file_count",
+        "dependency_directory_count",
+        "stdlib_file_count",
+        "stdlib_directory_count",
+        "native_file_count",
+        "native_graph_count",
+        "loader_input_count",
+        "loader_config_file_count",
+        "loader_config_directory_count",
+        "repository_python_count",
+        "package_file_count",
+        "package_directory_count",
+        "linux_file_count",
+        "linux_directory_count",
+        "artifact_file_count",
+        "artifact_directory_count",
+    ):
+        raw = values.get(name, "")
+        if not raw.isdecimal() or not 0 < int(raw) <= 100_000:
+            raise LinuxHostContractError(
+                "linux host contract runtime seal count differs"
+            )
+    manifest_sha = values.get("runtime_manifest_sha256", "")
+    if len(manifest_sha) != 64 or any(
+        char not in "0123456789abcdef" for char in manifest_sha
+    ):
+        raise LinuxHostContractError(
+            "linux host contract runtime seal manifest digest differs"
+        )
+    verifier_sha = values.get("runtime_verify_program_sha256", "")
+    if len(verifier_sha) != 64 or any(
+        char not in "0123456789abcdef" for char in verifier_sha
+    ):
+        raise LinuxHostContractError(
+            "linux host contract native verifier digest differs"
+        )
+    native_graph_sha = values.get("native_graph_sha256", "")
+    if len(native_graph_sha) != 64 or any(
+        char not in "0123456789abcdef" for char in native_graph_sha
+    ):
+        raise LinuxHostContractError("linux host contract native graph digest differs")
+    if values.get("loader_config_root") != "/etc/ld.so.conf.d":
+        raise LinuxHostContractError(
+            "linux host contract loader configuration root differs"
+        )
+
+
+def _verify_receipt_source_inventory(
+    document: dict[str, object], repository: Path
+) -> None:
+    inventory = document.get("source_inventory")
+    claimed_digest = document.get("source_inventory_manifest_sha256")
+    if document.get("source_inventory_root") != str(repository) or not isinstance(
+        inventory, dict
+    ):
+        raise LinuxHostContractError(
+            "linux host contract receipt source inventory identity differs"
+        )
+    if (
+        not isinstance(claimed_digest, str)
+        or inventory.get("manifest_sha256") != claimed_digest
+    ):
+        raise LinuxHostContractError(
+            "linux host contract receipt source inventory digest differs"
+        )
+    actual = _build_runtime_inventory(repository)
+    if inventory != actual:
+        raise LinuxHostContractError("linux host contract runtime source bytes differ")
+
+
+def _forbidden_inventory_parts(parts: tuple[str, ...]) -> bool:
+    return forbidden_source_parts(parts)
+
+
+def _inventory_paths(repository: Path) -> list[Path]:
+    try:
+        return list(linux_source_paths(repository))
+    except LinuxSourceClosureError as exc:
+        raise LinuxHostContractError(
+            "linux host contract source closure differs"
+        ) from exc
+
+
+def _build_runtime_inventory(repository: Path) -> dict[str, object]:
+    files = []
+    for path in _inventory_paths(repository):
+        data = path.read_bytes()
+        files.append(
+            {
+                "path": path.relative_to(repository).as_posix(),
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    inventory: dict[str, object] = {
+        "schema_version": 1,
+        "mode": "DRY_RUN_INVENTORY_ONLY",
+        "copy_performed": False,
+        "service_enablement_performed": False,
+        "credential_file_read": False,
+        "runtime_state_read": False,
+        "excluded": [".env", "credentials", "runtime", "logs", "databases"],
+        "files": files,
+    }
+    inventory["manifest_sha256"] = hashlib.sha256(
+        _canonical_json(inventory).encode("ascii")
+    ).hexdigest()
+    return inventory
+
+
+def _verify_installed_effective_units(
+    *, receipt: dict[str, object], service_uid: int, repository: Path
+) -> None:
+    """Compare root-installed, effective units to the bound receipt manifest.
+
+    The receipt is only an identity record until these independently located
+    `/etc/systemd/system` bytes and the absence of AAB4 drop-ins prove that the
+    running process was launched by precisely the reviewed contract.
+    """
+    unit_root = _INSTALLED_UNIT_DIRECTORY
+    _verify_ancestor_chain(
+        unit_root, service_uid=service_uid, name="installed unit directory"
+    )
+    root_metadata = _directory_nonsymlink(unit_root, "installed unit directory")
+    if root_metadata.st_uid != 0 or stat.S_IMODE(root_metadata.st_mode) & 0o022:
+        raise LinuxHostContractError(
+            "linux host contract installed unit directory ownership differs"
+        )
+    manifest = receipt["unit_manifest"]
+    assert isinstance(manifest, dict)
+    entries = manifest.get("units")
+    if not isinstance(entries, list):
+        raise LinuxHostContractError("linux host contract unit manifest entries differ")
+    expected_hashes: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise LinuxHostContractError(
+                "linux host contract unit manifest entry differs"
+            )
+        name, digest = entry.get("name"), entry.get("sha256")
+        if (
+            not isinstance(name, str)
+            or not isinstance(digest, str)
+            or len(digest) != 64
+        ):
+            raise LinuxHostContractError(
+                "linux host contract unit manifest entry differs"
+            )
+        expected_hashes[name] = digest
+    if set(expected_hashes) != _AAB4_UNIT_NAMES:
+        raise LinuxHostContractError(
+            "linux host contract exact installed unit set differs"
+        )
+    for name, digest in expected_hashes.items():
+        unit = unit_root / name
+        metadata = _regular_nonsymlink(unit, f"installed unit {name}")
+        if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) not in {0o444, 0o644}:
+            raise LinuxHostContractError(
+                "linux host contract installed unit ownership or mode differs"
+            )
+        try:
+            unit_bytes = unit.read_bytes()
+        except OSError as exc:
+            raise LinuxHostContractError(
+                "linux host contract installed unit unreadable"
+            ) from exc
+        if hashlib.sha256(unit_bytes).hexdigest() != digest:
+            raise LinuxHostContractError(
+                "linux host contract installed unit bytes differ"
+            )
+        if name.endswith(".service"):
+            unit_text = unit_bytes.decode("utf-8", errors="strict")
+            if (
+                f"User={receipt['service_user']}" not in unit_text
+                or f"Group={receipt['service_group']}" not in unit_text
+            ):
+                raise LinuxHostContractError(
+                    "linux host contract installed unit identity differs"
+                )
+            if (
+                f"BindReadOnlyPaths={receipt['credential_file_reference']}:{repository}/.env"
+                not in unit_text
+            ):
+                raise LinuxHostContractError(
+                    "linux host contract installed credential reference differs"
+                )
+            if (
+                f"BindReadOnlyPaths={receipt['installation_file_reference']}:{repository}/.aab4-linux-installation.json"
+                not in unit_text
+            ):
+                raise LinuxHostContractError(
+                    "linux host contract installed receipt reference differs"
+                )
+            if (
+                f"BindReadOnlyPaths=/etc/aab4/runtime-seal.receipt:{repository}/.aab4-runtime-seal.receipt"
+                not in unit_text
+            ):
+                raise LinuxHostContractError(
+                    "linux host contract installed runtime seal reference differs"
+                )
+    expected_fragments = [f"{unit_root}/{name}" for name in sorted(_AAB4_UNIT_NAMES)]
+    if receipt.get("effective_unit_fragment_paths") != expected_fragments:
+        raise LinuxHostContractError(
+            "linux host contract effective unit fragment paths differ"
+        )
+    for name in _AAB4_UNIT_NAMES:
+        for override in _effective_override_paths(name):
+            if override == unit_root / name:
+                continue
+            if override.exists() or override.is_symlink():
+                raise LinuxHostContractError(
+                    "linux host contract effective unit override differs"
+                )
+
+
+def _effective_override_paths(name: str) -> tuple[Path, ...]:
+    """All systemd fragment/drop-in locations that can override an AAB4 unit."""
+    roots = (
+        Path("/etc/systemd/system"),
+        Path("/run/systemd/system"),
+        Path("/usr/lib/systemd/system"),
+        Path("/usr/local/lib/systemd/system"),
+        Path("/lib/systemd/system"),
+        Path("/etc/systemd/system.control"),
+        Path("/run/systemd/system.control"),
+        Path("/etc/systemd/system.attached"),
+        Path("/run/systemd/system.attached"),
+        Path("/run/systemd/transient"),
+        Path("/run/systemd/generator"),
+        Path("/run/systemd/generator.early"),
+        Path("/run/systemd/generator.late"),
+    )
+    stem, suffix = name.rsplit(".", maxsplit=1)
+    dropin_names = {f"{name}.d", f"{suffix}.d"}
+    segments = stem.split("-")
+    for count in range(1, len(segments)):
+        dropin_names.add(f"{'-'.join(segments[:count])}-.{suffix}.d")
+    paths: list[Path] = []
+    for root in roots:
+        paths.append(root / name)
+        paths.extend(root / dropin for dropin in sorted(dropin_names))
+    return tuple(paths)
+
+
+def _require_bootstrap_marker() -> None:
+    metadata = _regular_nonsymlink(_BOOTSTRAP_MARKER_PATH, "linux bootstrap marker")
+    # The service account must not read this root-only owner approval marker.
+    # Root's protected creation of the exact marker path is the authority; its
+    # receipt-bound content digest is recorded before service activation.
+    _validate_bootstrap_marker(metadata)
+
+
+def _validate_bootstrap_marker(metadata: os.stat_result) -> None:
+    if (
+        metadata.st_uid != 0
+        or metadata.st_gid != 0
+        or stat.S_IMODE(metadata.st_mode) != 0o400
+    ):
+        raise LinuxHostContractError(
+            "linux host contract bootstrap marker ownership or mode differs"
+        )
+
+
+def _verify_ancestor_chain(path: Path, *, service_uid: int, name: str) -> None:
+    """Reject symlinked or writable paths before the protected target."""
+    chain = (Path(path.anchor),) + tuple(reversed(path.parents)) + (path,)
+    for ancestor in chain:
+        try:
+            metadata = ancestor.lstat()
+        except OSError as exc:
+            raise LinuxHostContractError(
+                f"linux host contract missing {name} ancestor"
+            ) from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise LinuxHostContractError(f"linux host contract unsafe {name} ancestor")
+        if stat.S_IMODE(metadata.st_mode) & 0o022 or metadata.st_uid == service_uid:
+            raise LinuxHostContractError(
+                f"linux host contract writable {name} ancestor"
+            )
+
+
+def _verify_nested_source_tree(repository: Path, *, service_uid: int) -> None:
+    """Make the runtime source closure immutable to the service account."""
+    for item in _inventory_paths(repository):
+        metadata = _regular_nonsymlink(item, "runtime source")
+        if metadata.st_uid == service_uid or stat.S_IMODE(metadata.st_mode) & 0o022:
+            raise LinuxHostContractError(
+                "linux host contract runtime source ownership or mode differs"
+            )
+        _verify_ancestor_chain(
+            item.parent, service_uid=service_uid, name="runtime source"
+        )
+
+
+def require_linux_runtime_contract(
+    state_root: Path,
+    *,
+    repository_root: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    platform_name: str | None = None,
+    expected_unit: str | None = None,
+) -> None:
+    """Prove process and filesystem properties required by Linux units.
+
+    The bind-mounted credential must appear exactly at ``repository_root/.env``
+    and be read-only in this process's mount namespace.  Its source path and
+    contents are never read here.
+    """
+    if (platform_name or os.name) != "posix" or not (
+        proc_root / "self" / "status"
+    ).is_file():
+        raise LinuxHostContractError("linux host contract requires procfs")
+    repository = repository_root or Path(__file__).resolve().parents[1]
+    state = state_root
+    if state == repository or repository in state.parents:
+        raise LinuxHostContractError("linux host contract state root overlaps source")
+    effective_uid = int(getattr(os, "geteuid")())
+    _require_unprivileged_uid(effective_uid)
+    try:
+        status_text = (proc_root / "self" / "status").read_text(encoding="utf-8")
+        mountinfo_text = (proc_root / "self" / "mountinfo").read_text(encoding="utf-8")
+        cgroup_text = (proc_root / "self" / "cgroup").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise LinuxHostContractError(
+            "linux host contract cannot inspect procfs"
+        ) from exc
+    if _status_value(status_text, "Umask") != "0077":
+        raise LinuxHostContractError("linux host contract requires umask 0077")
+    if _status_value(status_text, "NoNewPrivs") != "1":
+        raise LinuxHostContractError("linux host contract missing NoNewPrivileges")
+    if (
+        _status_value(status_text, "CapEff") != "0000000000000000"
+        or _status_value(status_text, "CapBnd") != "0000000000000000"
+    ):
+        raise LinuxHostContractError("linux host contract retains capabilities")
+    _require_only_primary_group(
+        list(getattr(os, "getgroups")()),
+        int(getattr(os, "getegid")()),
+    )
+    _verify_ancestor_chain(
+        repository, service_uid=effective_uid, name="repository root"
+    )
+    _verify_ancestor_chain(state.parent, service_uid=effective_uid, name="state root")
+
+    repository_metadata = _directory_nonsymlink(repository, "repository root")
+    state_metadata = _directory_nonsymlink(state, "state root")
+    _reject_group_or_world_write(repository_metadata, "repository root")
+    _reject_group_or_world_write(state_metadata, "state root")
+    if repository_metadata.st_uid == effective_uid:
+        raise LinuxHostContractError(
+            "linux host contract source checkout is service-owned"
+        )
+    if (
+        state_metadata.st_uid != effective_uid
+        or stat.S_IMODE(state_metadata.st_mode) != 0o700
+    ):
+        raise LinuxHostContractError(
+            "linux host contract state root ownership or mode differs"
+        )
+    _verify_nested_source_tree(repository, service_uid=effective_uid)
+    if not _mount_is_readonly_bind(mountinfo_text, repository):
+        raise LinuxHostContractError(
+            "linux host contract repository root is not read-only"
+        )
+
+    credential = repository / ".env"
+    credential_metadata = _regular_nonsymlink(credential, "bound credential")
+    credential_mode = stat.S_IMODE(credential_metadata.st_mode)
+    if credential_metadata.st_uid != 0 or credential_mode not in {0o600, 0o640}:
+        raise LinuxHostContractError(
+            "linux host contract credential ownership or mode differs"
+        )
+    if not os.access(credential, os.R_OK):
+        raise LinuxHostContractError(
+            "linux host contract service account cannot read credential"
+        )
+    executable = Path(sys.executable)
+    if not executable.is_absolute() or not _is_under(executable, repository / ".venv"):
+        raise LinuxHostContractError(
+            "linux host contract interpreter is outside repository virtualenv"
+        )
+    _verify_ancestor_chain(
+        executable.parent, service_uid=effective_uid, name="virtualenv interpreter"
+    )
+    try:
+        executable_target = executable.resolve(strict=True)
+    except OSError as exc:
+        raise LinuxHostContractError(
+            "linux host contract interpreter target is missing"
+        ) from exc
+    target_metadata = _regular_nonsymlink(
+        executable_target, "virtualenv interpreter target"
+    )
+    _verify_ancestor_chain(
+        executable_target.parent, service_uid=effective_uid, name="interpreter target"
+    )
+    if target_metadata.st_uid != 0 or stat.S_IMODE(target_metadata.st_mode) & 0o022:
+        raise LinuxHostContractError(
+            "linux host contract interpreter target ownership differs"
+        )
+
+    if not _mount_is_readonly_bind(mountinfo_text, credential):
+        raise LinuxHostContractError(
+            "linux host contract credential bind mount is not read-only"
+        )
+    _require_linux_installation_receipt(
+        repository=repository,
+        state=state,
+        effective_uid=effective_uid,
+        mountinfo_text=mountinfo_text,
+    )
+    valid_units = {
+        "aab4-bootstrap.service",
+        "aab4-watchdog.service",
+        "aab4-premarket.service",
+        "aab4-session.service",
+        "aab4-session-end.service",
+        "aab4-nightly.service",
+        "aab4-weekly.service",
+    }
+    if expected_unit is not None and expected_unit not in valid_units:
+        raise LinuxHostContractError("linux host contract expected unit is invalid")
+    expected_units = {expected_unit} if expected_unit is not None else valid_units
+    if not any(_cgroup_has_exact_unit(cgroup_text, unit) for unit in expected_units):
+        raise LinuxHostContractError(
+            "linux host contract process is outside an aab4 systemd service"
+        )
+    if expected_unit == "aab4-bootstrap.service" or (
+        expected_unit is None
+        and _cgroup_has_exact_unit(cgroup_text, "aab4-bootstrap.service")
+    ):
+        _require_bootstrap_marker()
+
+
+def _is_under(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False

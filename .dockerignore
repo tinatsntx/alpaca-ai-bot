@@ -1,0 +1,35 @@
+# Private credentials and mutable runtime material never enter a Render build.
+.env
+.env.*
+!.env.example
+x application.txt
+runtime/
+logs/
+databases/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Local tooling and VCS state are not deployment inputs.
+.git/
+.gitattributes
+.githooks/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.pyright/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.aab4-*
+
+# Editor/OS artifacts.
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

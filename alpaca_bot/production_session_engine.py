@@ -13,22 +13,30 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from typing import Mapping, Sequence
 
 from .bar_gap_policy import BAR_GAP_FILL_CONTRACT
 from .autonomous_session import (
     FROZEN_UNIVERSE,
+    MODEL_ID,
     ScheduledPaperSessionEngine,
+    SessionRecord,
+    SessionEngineError,
+    _new_session_strategy_config,
 )
 from .data import (
     DataGapError,
+    MarketBar,
     MarketQuote,
     TimestampIntegrityError,
+    canonical_sha256,
     require_feed,
     require_utc,
 )
 from .evidence_ledgers import EvidenceLedgerKind, ImmutableEvidenceLedger
 from .live_bar_gap_normalization import (
     LiveBarGapError,
+    bar_is_imputed,
     summarize_live_bar_batch,
 )
 from .market_calendar import MarketSession
@@ -42,6 +50,45 @@ from .timestamp_diagnostics import (
 
 
 _SAFE_EXCEPTION_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+COMPACT_BAR_DELTA_SCHEMA = "compact_iex_bar_delta_v3"
+COMPACT_BAR_LINEAGE_SCHEMA = "compact_iex_bar_lineage_v1"
+COMPACT_BAR_REVISION_LINEAGE_SCHEMA = "compact_iex_bar_revision_lineage_v1"
+EMPTY_BAR_LINEAGE_SHA256 = canonical_sha256(
+    {
+        "schema_version": COMPACT_BAR_REVISION_LINEAGE_SCHEMA,
+        "revision": 0,
+        "source_count": 0,
+    }
+)
+
+
+def _source_lineage_sha256(sources: Sequence[Mapping[str, object]]) -> str:
+    lineage = EMPTY_BAR_LINEAGE_SHA256
+    for source in sources:
+        lineage = canonical_sha256(
+            {
+                "schema_version": COMPACT_BAR_LINEAGE_SCHEMA,
+                "previous_lineage_sha256": lineage,
+                "source_identity_sha256": canonical_sha256(source),
+            }
+        )
+    return lineage
+
+
+def _head_value(head: object, name: str) -> object:
+    if isinstance(head, Mapping):
+        return head.get(name)
+    return getattr(head, name, None)
+
+
+def _head_int_value(head: object, name: str) -> int:
+    """Read one serialized durable-head integer without coercion."""
+
+    value = _head_value(head, name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SessionEngineError(f"durable bar evidence head {name} is invalid")
+    return value
 
 
 def _sanitized_exception_class(error: BaseException) -> str:
@@ -64,6 +111,487 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
     """Use actual post-read availability without changing frozen V1 code."""
 
     _quote_completability_lock_in_scan = True
+
+    def _bar_batch_evidence_payload(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        symbol: str,
+        bars: Sequence[MarketBar],
+        observed_at_utc: datetime,
+    ) -> dict[str, object]:
+        """Persist one stable compact decision record for an exact bar set."""
+
+        del observed_at_utc
+        reference_method = getattr(
+            self.data_source,
+            "exact_bar_batch_reference",
+            None,
+        )
+        if not callable(reference_method):
+            raise SessionEngineError(
+                "production bar evidence requires a durable buffer reference"
+            )
+        ordered = tuple(bars)
+        descriptor = reference_method(
+            symbol=symbol,
+            session=session,
+            run_id=run_id,
+            bars=ordered,
+        )
+        if not isinstance(descriptor, Mapping):
+            raise SessionEngineError(
+                "production bar evidence buffer reference is invalid"
+            )
+        descriptor_keys = {
+            "schema_version",
+            "buffer_relative_path",
+            "session_date",
+            "session_checksum",
+            "symbol",
+            "event_ids",
+            "record_sha256s",
+            "reference_sha256",
+        }
+        observed = tuple(bar for bar in ordered if not bar_is_imputed(bar))
+        descriptor_material = {
+            key: value
+            for key, value in descriptor.items()
+            if key != "reference_sha256"
+        }
+        descriptor_event_ids = descriptor.get("event_ids")
+        descriptor_record_sha256s = descriptor.get("record_sha256s")
+        if set(descriptor) != descriptor_keys or (
+            not isinstance(descriptor_event_ids, (list, tuple))
+            or not isinstance(descriptor_record_sha256s, (list, tuple))
+            or descriptor.get("schema_version")
+            != "persistent_iex_bar_reference_v1"
+            or descriptor.get("session_date")
+            != session.session_date.isoformat()
+            or descriptor.get("session_checksum") != session.checksum
+            or descriptor.get("symbol") != symbol
+            or tuple(descriptor_event_ids)
+            != tuple(bar.event_id for bar in observed)
+            or tuple(descriptor_record_sha256s)
+            != tuple(bar.checksum for bar in observed)
+            or descriptor.get("reference_sha256")
+            != canonical_sha256(descriptor_material)
+        ):
+            raise SessionEngineError(
+                "production bar evidence buffer reference differs"
+            )
+        derived_references: list[dict[str, str]] = []
+        for bar in ordered:
+            if not bar_is_imputed(bar):
+                continue
+            digest = self.evidence.append(
+                "derived_bar_record",
+                {
+                    "run_id": run_id,
+                    "session_date": session.session_date.isoformat(),
+                    "symbol": symbol,
+                    "bar": bar,
+                    "record_sha256": bar.checksum,
+                    "bar_gap_fill_contract": BAR_GAP_FILL_CONTRACT,
+                },
+            )
+            derived_references.append(
+                {
+                    "event_id": bar.event_id,
+                    "record_sha256": bar.checksum,
+                    "evidence_sha256": digest,
+                }
+            )
+        batch = summarize_live_bar_batch(ordered)
+        event_ids = tuple(bar.event_id for bar in ordered)
+        record_sha256s = tuple(bar.checksum for bar in ordered)
+        return {
+            "run_id": run_id,
+            "session_date": session.session_date.isoformat(),
+            "symbol": symbol,
+            "feed": batch.feed.value,
+            "bar_gap_fill_contract": batch.contract,
+            "observed_bar_count": batch.observed_bar_count,
+            "imputed_bar_count": batch.imputed_bar_count,
+            "normalized_bar_count": batch.normalized_bar_count,
+            "maximum_consecutive_imputed_bars": (
+                batch.maximum_consecutive_imputed_bars
+            ),
+            "observed_imputed_fraction_bps": batch.observed_imputed_fraction_bps,
+            "imputed_event_ids": batch.imputed_event_ids,
+            "bar_count": len(ordered),
+            "source_event_ids": event_ids,
+            "source_record_sha256s": record_sha256s,
+            "source_lineage_sha256": canonical_sha256(
+                {
+                    "source_event_ids": event_ids,
+                    "source_record_sha256s": record_sha256s,
+                }
+            ),
+            "observed_bar_buffer": dict(descriptor),
+            "derived_bar_references": tuple(derived_references),
+            "full_bar_snapshot_embedded": False,
+        }
+
+    def _append_bar_batch_evidence(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        calendar_sha256: str | None,
+        symbol: str,
+        bars: Sequence[MarketBar],
+        observed_at_utc: datetime,
+    ) -> str:
+        """Emit one v3 revision using only durable cursor deltas."""
+
+        del observed_at_utc
+        selected_calendar_sha256 = (
+            str(calendar_sha256)
+            if calendar_sha256 is not None
+            else canonical_sha256(
+                {
+                    "direct_test_session_checksum": session.checksum,
+                    "calendar_authority": "NOT_TERMINAL_AUTHORITY",
+                }
+            )
+        )
+        if _SHA256.fullmatch(selected_calendar_sha256) is None:
+            raise SessionEngineError("bar evidence calendar lineage is invalid")
+        read_head = getattr(self.data_source, "load_bar_evidence_head_v3", None)
+        plan_delta = getattr(self.data_source, "plan_bar_evidence_delta_v3", None)
+        compare_and_swap = getattr(
+            self.data_source,
+            "compare_and_swap_bar_evidence_head_v3",
+            None,
+        )
+        if not callable(read_head) or (
+            not callable(plan_delta)
+            or not callable(compare_and_swap)
+        ):
+            raise SessionEngineError(
+                "production bar evidence requires a durable v3 delta store"
+            )
+        cache = getattr(self, "_bar_evidence_v3_head_cache", None)
+        if cache is None:
+            cache = {}
+            self._bar_evidence_v3_head_cache = cache
+        cache_key = (run_id, session.checksum, symbol)
+        if cache_key not in cache:
+            loaded_head = read_head(run_id=run_id, symbol=symbol)
+            if loaded_head is not None:
+                loaded_digest = str(_head_value(loaded_head, "head_sha256"))
+                loaded_document = self.evidence.read_document(
+                    "bar_batch",
+                    loaded_digest,
+                )
+                loaded_payload = loaded_document.get("payload")
+                lineage_fields = (
+                    "schema_version",
+                    "previous_lineage_sha256",
+                    "previous_bar_batch_sha256",
+                    "run_id",
+                    "session_date",
+                    "session_checksum",
+                    "calendar_sha256",
+                    "specification_sha256",
+                    "manifest_byte_sha256",
+                    "risk_policy_sha256",
+                    "strategy_id",
+                    "strategy_version",
+                    "model_id",
+                    "symbol",
+                    "feed",
+                    "buffer_relative_path",
+                    "revision",
+                    "base_bar_count",
+                    "replacements",
+                    "appended_sources",
+                    "result_bar_count",
+                )
+                if not isinstance(loaded_payload, Mapping):
+                    raise SessionEngineError("v3 restart head envelope is invalid")
+                loaded_lineage = {
+                    key: loaded_payload.get(key) for key in lineage_fields
+                }
+                if loaded_payload.get(
+                    "compact_schema_version"
+                ) != COMPACT_BAR_DELTA_SCHEMA or (
+                    loaded_payload.get("run_id") != run_id
+                    or loaded_payload.get("session_date")
+                    != session.session_date.isoformat()
+                    or loaded_payload.get("session_checksum") != session.checksum
+                    or loaded_payload.get("calendar_sha256")
+                    != selected_calendar_sha256
+                    or loaded_payload.get("symbol") != symbol
+                    or loaded_payload.get("revision")
+                    != _head_int_value(loaded_head, "revision")
+                    or loaded_payload.get("result_bar_count")
+                    != _head_int_value(loaded_head, "state_count")
+                    or loaded_payload.get("result_lineage_sha256")
+                    != str(_head_value(loaded_head, "state_lineage_sha256"))
+                    or canonical_sha256(loaded_lineage)
+                    != loaded_payload.get("result_lineage_sha256")
+                ):
+                    raise SessionEngineError("v3 restart head envelope differs")
+            cache[cache_key] = loaded_head
+        prior_head = cache[cache_key]
+        planned = plan_delta(
+            run_id=run_id,
+            session=session,
+            symbol=symbol,
+            prior_head=prior_head,
+            bars=bars,
+        )
+        if not isinstance(planned, tuple) or (
+            len(planned) != 2
+            or not isinstance(planned[1], str)
+        ):
+            raise SessionEngineError("v3 bar evidence delta plan is invalid")
+        plan, buffer_relative_path = planned
+        if bool(_head_value(plan, "unchanged")):
+            if prior_head is None:
+                raise SessionEngineError("empty v3 evidence has no durable head")
+            return str(_head_value(prior_head, "head_sha256"))
+
+        def source_for_bar(bar: MarketBar) -> dict[str, object]:
+            if bar_is_imputed(bar):
+                evidence_sha256 = self.evidence.append(
+                    "derived_bar_record",
+                    {
+                        "run_id": run_id,
+                        "session_date": session.session_date.isoformat(),
+                        "symbol": symbol,
+                        "bar": bar,
+                        "record_sha256": bar.checksum,
+                        "bar_gap_fill_contract": BAR_GAP_FILL_CONTRACT,
+                    },
+                )
+                source: dict[str, object] = {
+                    "source_kind": "DERIVED",
+                    "event_id": bar.event_id,
+                    "record_sha256": bar.checksum,
+                    "evidence_sha256": evidence_sha256,
+                }
+            else:
+                source = {
+                    "source_kind": "OBSERVED",
+                    "event_id": bar.event_id,
+                    "record_sha256": bar.checksum,
+                }
+            if any(
+                _SHA256.fullmatch(str(source.get(key, ""))) is None
+                for key in (
+                    ("record_sha256", "evidence_sha256")
+                    if bar_is_imputed(bar)
+                    else ("record_sha256",)
+                )
+            ):
+                raise SessionEngineError("v3 bar source identity digest is invalid")
+            return source
+
+        raw_replacements = _head_value(plan, "replacements")
+        raw_appended_bars = _head_value(plan, "appended_bars")
+        if not isinstance(raw_replacements, (tuple, list)) or not isinstance(
+            raw_appended_bars,
+            (tuple, list),
+        ):
+            raise SessionEngineError("v3 bar evidence delta sources are invalid")
+        replacements: list[dict[str, object]] = []
+        for replacement in raw_replacements:
+            index = _head_int_value(replacement, "index")
+            prior_source_sha256 = str(
+                _head_value(replacement, "prior_source_sha256")
+            )
+            bar = _head_value(replacement, "bar")
+            if not isinstance(bar, MarketBar):
+                raise SessionEngineError("v3 replacement bar is invalid")
+            replacements.append(
+                {
+                    "index": index,
+                    "prior_source_sha256": prior_source_sha256,
+                    "new_source": source_for_bar(bar),
+                }
+            )
+        appended_sources = tuple(
+            source_for_bar(bar)
+            for bar in raw_appended_bars
+            if isinstance(bar, MarketBar)
+        )
+        if len(appended_sources) != len(raw_appended_bars):
+            raise SessionEngineError("v3 appended bar is invalid")
+
+        prior_revision = 0 if prior_head is None else _head_int_value(
+            prior_head,
+            "revision",
+        )
+        prior_sha256 = (
+            None if prior_head is None else str(_head_value(prior_head, "head_sha256"))
+        )
+        prior_lineage = (
+            EMPTY_BAR_LINEAGE_SHA256
+            if prior_head is None
+            else str(_head_value(prior_head, "state_lineage_sha256"))
+        )
+        base_count = 0 if prior_head is None else _head_int_value(
+            prior_head,
+            "state_count",
+        )
+        result_count = base_count + len(appended_sources)
+        strategy = _new_session_strategy_config()
+        lineage_material = {
+            "schema_version": COMPACT_BAR_REVISION_LINEAGE_SCHEMA,
+            "previous_lineage_sha256": prior_lineage,
+            "previous_bar_batch_sha256": prior_sha256,
+            "run_id": run_id,
+            "session_date": session.session_date.isoformat(),
+            "session_checksum": session.checksum,
+            "calendar_sha256": selected_calendar_sha256,
+            "specification_sha256": self.specification_sha256,
+            "manifest_byte_sha256": self.manifest_byte_sha256,
+            "risk_policy_sha256": self.risk_policy.policy_sha256,
+            "strategy_id": strategy.strategy_id,
+            "strategy_version": strategy.strategy_version,
+            "model_id": MODEL_ID,
+            "symbol": symbol,
+            "feed": "iex",
+            "buffer_relative_path": buffer_relative_path,
+            "revision": prior_revision + 1,
+            "base_bar_count": base_count,
+            "replacements": tuple(replacements),
+            "appended_sources": appended_sources,
+            "result_bar_count": result_count,
+        }
+        result_lineage = canonical_sha256(lineage_material)
+        observed_bar_count = _head_int_value(plan, "observed_bar_count")
+        imputed_bar_count = _head_int_value(plan, "imputed_bar_count")
+        maximum_imputed = _head_int_value(
+            plan,
+            "maximum_consecutive_imputed_bars",
+        )
+        payload = {
+            "compact_schema_version": COMPACT_BAR_DELTA_SCHEMA,
+            **lineage_material,
+            "result_lineage_sha256": result_lineage,
+            "bar_gap_fill_contract": BAR_GAP_FILL_CONTRACT,
+            "observed_bar_count": observed_bar_count,
+            "imputed_bar_count": imputed_bar_count,
+            "normalized_bar_count": result_count,
+            "maximum_consecutive_imputed_bars": maximum_imputed,
+            "observed_imputed_fraction_bps": (
+                imputed_bar_count * 10_000 // result_count
+            ),
+            "full_bar_snapshot_embedded": False,
+        }
+        digest = self.evidence.append("bar_batch", payload)
+        advanced = compare_and_swap(
+            run_id=run_id,
+            symbol=symbol,
+            expected_revision=prior_revision,
+            expected_head_sha256=prior_sha256,
+            head_sha256=digest,
+            state_lineage_sha256=result_lineage,
+            observed_rowid_cursor=_head_int_value(plan, "observed_rowid_cursor"),
+            replacements=tuple(replacements),
+            appended_sources=appended_sources,
+            observed_bar_count=observed_bar_count,
+            imputed_bar_count=imputed_bar_count,
+            maximum_consecutive_imputed_bars=maximum_imputed,
+            lineage_material=lineage_material,
+        )
+        advanced_revision = (
+            _head_int_value(advanced, "revision") if advanced is not None else -1
+        )
+        if advanced is None or (
+            advanced_revision != prior_revision + 1
+            or str(_head_value(advanced, "head_sha256")) != digest
+        ):
+            raise SessionEngineError("bar evidence head compare-and-swap failed")
+        cache[cache_key] = advanced
+        return digest
+
+    def _terminal_bar_evidence_references(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: Sequence[str],
+    ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...] | None]:
+        """Replace intermediate delta refs with exact durable terminal heads."""
+
+        read_heads = getattr(self.data_source, "bar_evidence_heads_v3", None)
+        if not callable(read_heads):
+            raise SessionEngineError(
+                "terminal bar evidence requires durable lineage heads"
+            )
+        raw_heads = read_heads(run_id=record.run_id)
+        if not isinstance(raw_heads, (tuple, list)) or len(raw_heads) > len(
+            FROZEN_UNIVERSE
+        ):
+            raise SessionEngineError("terminal bar evidence head set is invalid")
+        by_symbol: dict[str, object] = {}
+        for head in raw_heads:
+            selected_symbol = str(_head_value(head, "symbol"))
+            if selected_symbol not in FROZEN_UNIVERSE or selected_symbol in by_symbol:
+                raise SessionEngineError("terminal bar evidence symbol set differs")
+            by_symbol[selected_symbol] = head
+
+        head_references: list[dict[str, object]] = []
+        head_hashes: list[str] = []
+        for selected_symbol in FROZEN_UNIVERSE:
+            head = by_symbol.get(selected_symbol)
+            if head is None:
+                continue
+            digest = str(_head_value(head, "head_sha256"))
+            revision = _head_int_value(head, "revision")
+            count = _head_int_value(head, "state_count")
+            lineage = str(_head_value(head, "state_lineage_sha256"))
+            materialized_state = _head_value(head, "state")
+            if not isinstance(materialized_state, (tuple, list)) or (
+                len(materialized_state) != count
+            ):
+                raise SessionEngineError(
+                    "terminal v3 bar evidence state was not materialized"
+                )
+            document = self.evidence.read_document("bar_batch", digest)
+            payload = document.get("payload")
+            if not isinstance(payload, Mapping) or (
+                payload.get("compact_schema_version") != COMPACT_BAR_DELTA_SCHEMA
+                or payload.get("run_id") != record.run_id
+                or payload.get("session_date") != record.session_date
+                or payload.get("session_checksum") != session.checksum
+                or payload.get("calendar_sha256") != record.calendar_sha256
+                or payload.get("specification_sha256")
+                != self.specification_sha256
+                or payload.get("manifest_byte_sha256")
+                != self.manifest_byte_sha256
+                or payload.get("risk_policy_sha256") != record.risk_policy_sha256
+                or payload.get("symbol") != selected_symbol
+                or payload.get("revision") != revision
+                or payload.get("result_bar_count") != count
+                or payload.get("result_lineage_sha256") != lineage
+            ):
+                raise SessionEngineError("terminal bar evidence head scope differs")
+            head_hashes.append(digest)
+            head_references.append(
+                {
+                    "symbol": selected_symbol,
+                    "sha256": digest,
+                    "revision": revision,
+                    "result_bar_count": count,
+                    "result_lineage_sha256": lineage,
+                }
+            )
+
+        non_bar_hashes: list[str] = []
+        for reference in self.evidence.references(tuple(dict.fromkeys(evidence_hashes))):
+            if reference["kind"] != "bar_batch":
+                non_bar_hashes.append(reference["sha256"])
+        return (
+            tuple(dict.fromkeys((*non_bar_hashes, *head_hashes))),
+            tuple(head_references),
+        )
 
     def _quote_admission_observed_at(
         self,
@@ -147,6 +675,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         strategy: OpeningRangeMomentumStrategy,
         run_id: str,
         now: datetime,
+        calendar_sha256: str | None = None,
     ) -> tuple[dict[str, QualifyingSignalSelection], tuple[str, ...]]:
         try:
             requested_at = require_utc(now, "universe scan request clock")
@@ -314,28 +843,13 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     max(bar.end_at for bar in bars),
                     max(bar.available_at for bar in bars),
                 )
-            bar_batch_sha256 = self.evidence.append(
-                "bar_batch",
-                {
-                    "run_id": run_id,
-                    "session_date": session.session_date.isoformat(),
-                    "symbol": symbol,
-                    "feed": bar_evidence.feed.value,
-                    "requested_as_of_utc": requested_at,
-                    "observed_at_utc": decision_at,
-                    "bar_gap_fill_contract": bar_evidence.contract,
-                    "observed_bar_count": bar_evidence.observed_bar_count,
-                    "imputed_bar_count": bar_evidence.imputed_bar_count,
-                    "normalized_bar_count": bar_evidence.normalized_bar_count,
-                    "maximum_consecutive_imputed_bars": (
-                        bar_evidence.maximum_consecutive_imputed_bars
-                    ),
-                    "observed_imputed_fraction_bps": (
-                        bar_evidence.observed_imputed_fraction_bps
-                    ),
-                    "imputed_event_ids": bar_evidence.imputed_event_ids,
-                    "bars": bars,
-                },
+            bar_batch_sha256 = self._append_bar_batch_evidence(
+                run_id=run_id,
+                session=session,
+                calendar_sha256=calendar_sha256,
+                symbol=symbol,
+                bars=bars,
+                observed_at_utc=decision_at,
             )
             hashes.append(bar_batch_sha256)
             try:

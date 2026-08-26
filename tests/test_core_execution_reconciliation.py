@@ -537,6 +537,31 @@ class ExecutionAndRecoveryTests(ExecutionFixture):
         self.assertEqual("SPY", details["symbol"])
         self.assertEqual("quote-dispatch-refresh", details["dispatch_quote_event_id"])
 
+    def test_aug21_5204970ms_stale_quote_refreshes_before_dispatch(self) -> None:
+        """Exact-age regression for the zero-submit SPY incident on Aug. 21.
+
+        The decision quote was observed at 15:35:13.077196Z and dispatch was
+        blocked at 15:35:18.282166Z, an age of 5.204970 seconds.  Current
+        source must refresh that quote rather than reject it as quote_stale.
+        """
+
+        intent = self.persist()
+        self.executor.quote_refresher = lambda symbol: self._dispatch_quote()
+        result = self.executor.submit_intent(
+            intent.intent_id,
+            dispatch_context=self.context(
+                quote_observed_at_utc=(
+                    self.now - timedelta(seconds=5, microseconds=204970)
+                ),
+            ),
+            arm_token=self.token,
+        )
+
+        self.assertIsNotNone(result.broker_order)
+        self.assertEqual(1, len(self.broker.submission_history))
+        self.assertFalse(self.store.is_frozen)
+        self.assertEqual(1, len(self.store.audit_events("dispatch_quote_refreshed")))
+
     def test_absent_refresher_keeps_stale_quote_fail_closed(self) -> None:
         self.assertIsNone(self.executor.quote_refresher)
         self.assert_dispatch_risk_rejected(
@@ -1712,20 +1737,29 @@ class ConcreteAdapterContractTests(ExecutionFixture):
             self.assertNotIn(secret, str(factory_guard.exception))
 
         # Structural proof keeps the mutation factory out of test call sites:
-        # its first executable statement must be the same runtime guard tested
-        # above, before rotation, lease, account, credential, or SDK handling.
+        # its first executable statements must prove the Render shutdown and
+        # bootstrap boundary, then the same offline runtime guard tested above,
+        # before rotation, lease, account, credential, or SDK handling.
         factory_tree = ast.parse(
             textwrap.dedent(inspect.getsource(broker_module.create_armed_paper_broker))
         )
         factory = factory_tree.body[0]
         self.assertIsInstance(factory, (ast.FunctionDef, ast.AsyncFunctionDef))
         statements = factory.body  # type: ignore[union-attr]
-        first = statements[1] if isinstance(statements[0], ast.Expr) else statements[0]
-        self.assertIsInstance(first, ast.Expr)
-        self.assertIsInstance(first.value, ast.Call)  # type: ignore[union-attr]
+        executable = statements[1:] if isinstance(statements[0], ast.Expr) else statements
+        first_two = executable[:2]
         self.assertEqual(
-            "_require_credentialed_clients_enabled",
-            first.value.func.id,  # type: ignore[union-attr]
+            [
+                "_require_render_broker_boundary",
+                "_require_credentialed_clients_enabled",
+            ],
+            [
+                statement.value.func.id  # type: ignore[union-attr]
+                for statement in first_two
+                if isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Call)
+                and isinstance(statement.value.func, ast.Name)
+            ],
         )
 
         for value in ("TRUE", "1", " true", "true ", ""):

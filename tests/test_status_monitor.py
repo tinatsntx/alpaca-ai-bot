@@ -902,6 +902,62 @@ class StatusProjectionTests(unittest.TestCase):
             "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES", status.reason_code
         )
 
+    def test_symbol_expiry_with_verified_rest_fallback_is_amber(self) -> None:
+        status = project_compact_status(
+            payload(
+                feed_status="REST_AUTHORITATIVE_FALLBACK",
+                freshness_status="REST_AUTHORITATIVE_FALLBACK",
+                session_reason_codes=(
+                    "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                    "EXPIRED_SYMBOL_IWM",
+                    "SYMBOLS_REMAINING_3",
+                ),
+                session_display=(
+                    "SCANNING — IWM opportunity expired, 3 symbols remaining"
+                ),
+                symbols_remaining=3,
+            ),
+            now_utc=NOW,
+        )
+
+        self.assertEqual(AMBER, status.lamp)
+        self.assertEqual(
+            "SCANNING — IWM opportunity expired, 3 symbols remaining",
+            status.headline,
+        )
+        self.assertEqual(
+            "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES", status.reason_code
+        )
+        self.assertEqual("IEX REST backup is active", status.data)
+
+    def test_symbol_expiry_with_invalid_decision_data_is_red(self) -> None:
+        document = payload(
+            session_reason_codes=(
+                "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES",
+                "EXPIRED_SYMBOL_IWM",
+                "SYMBOLS_REMAINING_3",
+            ),
+            session_display=(
+                "SCANNING — IWM opportunity expired, 3 symbols remaining"
+            ),
+            symbols_remaining=3,
+        )
+        market = document["operator_view"]["market"]  # type: ignore[index]
+        market["stream_status"] = "FAILED"  # type: ignore[index]
+        market["feed_status"] = "HEALTH_EVIDENCE_INVALID"  # type: ignore[index]
+        market["freshness_status"] = "UNKNOWN"  # type: ignore[index]
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual(
+            "SCANNING — IWM opportunity expired, 3 symbols remaining",
+            status.headline,
+        )
+        self.assertEqual("DECISION_DATA_NOT_VERIFIED", status.reason_code)
+        self.assertIn("scanning", status.activity.lower())
+        self.assertEqual("No new strategy order expected", status.trade_status)
+
     def test_infrastructure_retry_is_blocked_but_does_not_show_stopped(self) -> None:
         status = project_compact_status(
             payload(
@@ -1077,6 +1133,49 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual(5, status.last_activity_age_seconds)
         self.assertEqual("UNKNOWN", status.broker)
 
+    def test_later_watchdog_recovery_never_replaces_terminal_session_reason(
+        self,
+    ) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="NO_NEW_ENTRIES",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="WINDOWS_RUNTIME_FAULT_CLEARED",
+            session_phase_status="BLOCKED_SAFE",
+            session_phase_reason="SESSION_CONTROLLER_AUTHORITY_REVOKED",
+            session_phase_age_seconds=600,
+        )
+        autonomy = document["operator_view"]["autonomy"]  # type: ignore[index]
+        autonomy["controller_reason"] = "WINDOWS_RUNTIME_FAULT_CLEARED"  # type: ignore[index]
+        phase_work = document["autonomy"]["phase_work"]  # type: ignore[index]
+        by_phase = phase_work["latest_receipts_by_phase"]  # type: ignore[index]
+        by_phase["watchdog"] = {  # type: ignore[index]
+            "phase": "watchdog",
+            "status": "DUE_WORK_PENDING",
+            "reason_code": "WINDOWS_RUNTIME_FAULT_CLEARED",
+            "observed_at_utc": (NOW - timedelta(seconds=5)).isoformat(),
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual(
+            "SESSION_CONTROLLER_AUTHORITY_REVOKED", status.reason_code
+        )
+        self.assertEqual(
+            "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+            status.session_failure_reason_code,
+        )
+        self.assertEqual("WINDOWS_RUNTIME_FAULT_CLEARED", status.watchdog_reason_code)
+        self.assertEqual("UNKNOWN", status.broker)
+        self.assertIn("does not restore entry authority", status.message)
+        self.assertIn("not inferred", status.data)
+        self.assertIn("not inferred", status.trade_status)
+
     def test_blocked_session_keeps_original_failure_separate_from_replay(self) -> None:
         document = payload(
             age_seconds=2,
@@ -1117,9 +1216,9 @@ class StatusProjectionTests(unittest.TestCase):
 
         self.assertEqual(RED, status.lamp)
         self.assertEqual("STOPPED SAFELY", status.headline)
-        self.assertEqual("WINDOWS_RUNTIME_CONTRACT_FAILED", status.reason_code)
+        self.assertEqual("SESSION_ENGINE_FAILED_CLOSED", status.reason_code)
         self.assertEqual(
-            "WINDOWS_RUNTIME_CONTRACT_FAILED",
+            "SESSION_ENGINE_FAILED_CLOSED",
             status.session_failure_reason_code,
         )
         self.assertEqual(
@@ -1641,6 +1740,62 @@ class StatusProjectionTests(unittest.TestCase):
 
         self.assertEqual(RED, status.lamp)
         self.assertEqual("WINDOWS_TASK_CONTRACT_NOT_PROVEN", status.reason_code)
+
+    def test_verified_linux_systemd_contract_is_not_evaluated_as_windows(self) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="READ_ONLY_PREFLIGHT",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="DUE_WORK_NOT_READY",
+            market_clock=official_clock("PRE_MARKET"),
+        )
+        document["autonomy"]["task_installation"] = {  # type: ignore[index]
+            "status": "INSTALLED",
+            "receipt_valid": True,
+            "task_contract_valid": True,
+            "private_acl_contract_valid": True,
+            "private_acl_reason_code": "LINUX_HOST_CONTRACT_VALID",
+            "platform": "LINUX_SYSTEMD",
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertEqual("READY FOR MARKET OPEN", status.headline)
+        self.assertNotEqual("WINDOWS_TASK_CONTRACT_NOT_PROVEN", status.reason_code)
+
+    def test_malformed_linux_systemd_contract_fails_closed_with_linux_reason(
+        self,
+    ) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="READ_ONLY_PREFLIGHT",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="DUE_WORK_NOT_READY",
+            market_clock=official_clock("PRE_MARKET"),
+        )
+        # A Windows-only field may not be used to pad a Linux proof.
+        document["autonomy"]["task_installation"] = {  # type: ignore[index]
+            "status": "INSTALLED",
+            "receipt_valid": True,
+            "task_contract_valid": True,
+            "private_acl_contract_valid": True,
+            "private_acl_reason_code": "LINUX_HOST_CONTRACT_VALID",
+            "platform": "LINUX_SYSTEMD",
+            "tasks_enabled": True,
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("STOPPED SAFELY", status.headline)
+        self.assertEqual("LINUX_SYSTEMD_CONTRACT_NOT_PROVEN", status.reason_code)
 
     def test_unresolved_reconciliation_is_red(self) -> None:
         status = project_compact_status(

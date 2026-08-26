@@ -47,6 +47,7 @@ from .percent_equity_risk import (
     paper_canary_policy,
     paper_standard_policy,
 )
+from .session_evidence_integrity import verify_promotion_session_evidence
 
 
 UTC = timezone.utc
@@ -157,6 +158,9 @@ R22_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 )
 R23_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260819_r23.json"
+)
+R24_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
 )
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
@@ -303,6 +307,15 @@ PINNED_R22_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R22_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "29efddb25c97ec93cf1482c3138ecc1d016eb02be29bfa32ab924a8ea6b2a5e1"
+)
+# r23 is the immutable predecessor of additive Phase 12 r24.  The r24
+# artifact is in turn authenticated by the out-of-band Windows release-source
+# manifest digest, avoiding a self-referential source-hash fixed point.
+PINNED_R23_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "495aac7c8a0f967ace2b0334504b010db91b098546495cc77dac21b26c9cf9c6"
+)
+PINNED_R23_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "8138c238ac274fba9a8ae550d5ce49b1d5c70ffb66953a1a5aa43d952db88fb4"
 )
 PINNED_PAPER_EXECUTION_AUTHORITY_BYTE_SHA256 = (
     "35c33ce3634d4ee236d49945aecb3b4b77f3dd1a27209256b41fb65a302803aa"
@@ -1090,6 +1103,38 @@ PINNED_R23_DIRECT_VERIFICATION_BINDINGS = (
 PINNED_R23_COMPATIBLE_IMPLEMENTATION_HASHES = (
     "904e320871b699d4168aa6795439b7df3d3848d0df9d06f0fe522cdd19adc379",
     "a834eadca8c56f5b487530a05097011f2db0460f0013b4dc5200f93aeed0f4fb",
+)
+R24_EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
+    (".dockerignore", "RELEASE_CONFIGURATION"),
+    (".github/workflows/ci.yml", "CI"),
+    ("Dockerfile.render", "OPERATIONS"),
+    ("docs/LINUX_SYSTEMD_MIGRATION.md", "DOCUMENTATION"),
+    ("docs/RENDER_BACKGROUND_WORKER_MIGRATION.md", "DOCUMENTATION"),
+    ("docs/WINDOWS_STAGE0_BOOTSTRAP.md", "DOCUMENTATION"),
+    (
+        "docs/codex/PHASE_12_RUNTIME_RELIABILITY_AND_LINUX_MIGRATION.md",
+        "DOCUMENTATION",
+    ),
+    ("docs/codex/reports/PHASE_12_REPORT.md", "DOCUMENTATION"),
+    ("pyproject.toml", "RELEASE_CONFIGURATION"),
+    ("render.yaml", "OPERATIONS"),
+    ("requirements-render.lock", "RELEASE_CONFIGURATION"),
+)
+R24_BOUND_ROOTS: tuple[tuple[str, frozenset[str], str], ...] = (
+    ("alpaca_bot", frozenset({".py"}), "PRODUCTION_SOURCE"),
+    ("artifacts/baselines", frozenset({".json"}), "IMMUTABLE_ARTIFACT"),
+    ("artifacts/research", frozenset({".json"}), "IMMUTABLE_ARTIFACT"),
+    ("ops/autonomy", frozenset({".json", ".ps1"}), "OPERATIONS"),
+    ("ops/linux_systemd", frozenset({".in", ".md", ".py"}), "OPERATIONS"),
+    ("ops/render_worker", frozenset({".py"}), "OPERATIONS"),
+    ("tests", frozenset({".json", ".py"}), "TEST"),
+    ("tools", frozenset({".py"}), "BUILDER"),
+)
+R24_EXCLUDED_BOUND_FILES = frozenset(
+    {
+        R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        "ops/autonomy/windows-release-source-manifest.json",
+    }
 )
 PHASE8_SEALED_FRAMEWORK_BINDINGS = (
     (
@@ -6523,14 +6568,10 @@ def _load_r18_source_binding_amendment(
     effective_framework: Mapping[str, object] = framework
     downstream_framework = successor_framework_bindings.get(framework_path)
     if downstream_framework is not None:
-        if (
-            downstream_framework.get("prior_length_bytes")
-            != framework.get("length_bytes")
-            or downstream_framework.get("prior_sha256") != framework.get("sha256")
-        ):
-            raise TrustedRuntimeError(
-                "framework successor does not descend from r18"
-            )
+        if downstream_framework.get("prior_length_bytes") != framework.get(
+            "length_bytes"
+        ) or downstream_framework.get("prior_sha256") != framework.get("sha256"):
+            raise TrustedRuntimeError("framework successor does not descend from r18")
         effective_framework = downstream_framework
     verify_file(
         framework_path,
@@ -6575,11 +6616,10 @@ def _load_r18_source_binding_amendment(
         effective_companion: Mapping[str, object] = row
         downstream_companion = successor_companion_bindings.get(relative)
         if downstream_companion is not None:
-            if (
-                downstream_companion.get("prior_length_bytes")
-                != row.get("effective_length_bytes")
-                or downstream_companion.get("prior_sha256")
-                != row.get("effective_sha256")
+            if downstream_companion.get("prior_length_bytes") != row.get(
+                "effective_length_bytes"
+            ) or downstream_companion.get("prior_sha256") != row.get(
+                "effective_sha256"
             ):
                 raise TrustedRuntimeError(
                     "companion successor does not descend from r18"
@@ -8108,9 +8148,10 @@ def _verify_r21_verification_companion_bindings(
         current_length: object = length
         current_digest: object = digest
         if downstream is not None:
-            if downstream.get("prior_length_bytes") != length or downstream.get(
-                "prior_sha256"
-            ) != digest:
+            if (
+                downstream.get("prior_length_bytes") != length
+                or downstream.get("prior_sha256") != digest
+            ):
                 raise TrustedRuntimeError(
                     "successor verification companion does not descend from r21"
                 )
@@ -8155,9 +8196,10 @@ def _verify_r21_verification_companion_bindings(
         current_length = length
         current_digest = digest
         if downstream is not None:
-            if downstream.get("prior_length_bytes") != length or downstream.get(
-                "prior_sha256"
-            ) != digest:
+            if (
+                downstream.get("prior_length_bytes") != length
+                or downstream.get("prior_sha256") != digest
+            ):
                 raise TrustedRuntimeError(
                     "successor verification companion does not descend from r21"
                 )
@@ -8798,8 +8840,7 @@ def _load_r22_source_binding_amendment(
         or document.get("manifest_id")
         != "strategy-v1-runtime-v9-source-amendment-20260818-r22"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
-        or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_LEARNING_COHORT_MINIMUM"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_LEARNING_COHORT_MINIMUM"
         or re.fullmatch(
             r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
             str(document.get("approval_timestamp_utc")),
@@ -8955,14 +8996,10 @@ def _load_r22_source_binding_amendment(
         effective_row: Mapping[str, object] = row
         downstream = successor_replacements.get(key)
         if downstream is not None:
-            if (
-                downstream.get("prior_length_bytes")
-                != row.get("effective_length_bytes")
-                or downstream.get("prior_sha256") != row.get("effective_sha256")
-            ):
-                raise TrustedRuntimeError(
-                    "r23 replacement does not descend from r22"
-                )
+            if downstream.get("prior_length_bytes") != row.get(
+                "effective_length_bytes"
+            ) or downstream.get("prior_sha256") != row.get("effective_sha256"):
+                raise TrustedRuntimeError("r23 replacement does not descend from r22")
             effective_row = downstream
         _verify_current_bound_file(
             root,
@@ -9010,11 +9047,10 @@ def _load_r22_source_binding_amendment(
     effective_research: Mapping[str, object] = research_row
     downstream_research = successor_companion_bindings.get(research_path)
     if downstream_research is not None:
-        if (
-            downstream_research.get("prior_length_bytes")
-            != research_row.get("effective_length_bytes")
-            or downstream_research.get("prior_sha256")
-            != research_row.get("effective_sha256")
+        if downstream_research.get("prior_length_bytes") != research_row.get(
+            "effective_length_bytes"
+        ) or downstream_research.get("prior_sha256") != research_row.get(
+            "effective_sha256"
         ):
             raise TrustedRuntimeError(
                 "r23 research companion does not descend from r22"
@@ -9079,7 +9115,9 @@ def _load_r22_source_binding_amendment(
     )
 
 
-def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
+def _load_r23_source_binding_amendment(
+    *, repository_root: Path
+) -> SourceBindingAmendment:
     """Verify additive r23 and its immutable paper-only predecessor DAG."""
 
     root = Path(repository_root).resolve()
@@ -9123,13 +9161,11 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
     )
     reason = document.get("reason")
     if (
-        document.get("schema_version")
-        != "strategy-v1-runtime-v9-source-amendment-v23"
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v23"
         or document.get("manifest_id")
         != "strategy-v1-runtime-v9-source-amendment-20260819-r23"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
-        or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_NIGHTLY_LEARNING_REPAIR"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_NIGHTLY_LEARNING_REPAIR"
         or re.fullmatch(
             r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
             str(document.get("approval_timestamp_utc")),
@@ -9409,8 +9445,7 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
                 not isinstance(row, Mapping)
                 or set(row) != {"path", "length_bytes", "sha256", "scope"}
                 or tuple(
-                    row.get(key)
-                    for key in ("path", "length_bytes", "sha256", "scope")
+                    row.get(key) for key in ("path", "length_bytes", "sha256", "scope")
                 )
                 != expected
             ):
@@ -9553,8 +9588,7 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         != root.joinpath(*PurePosixPath(R22_SOURCE_BINDING_AMENDMENT_MANIFEST).parts)
         or previous.manifest_byte_sha256
         != PINNED_R22_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
-        or previous.content_sha256
-        != PINNED_R22_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+        or previous.content_sha256 != PINNED_R22_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
     ):
         raise TrustedRuntimeError("r23 immutable predecessor chain did not verify")
     merged = dict(previous.replacements)
@@ -9576,6 +9610,346 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
         replacements=merged,
         path=root.joinpath(*PurePosixPath(R23_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
+def _discover_r24_bound_file_roles(root: Path) -> dict[str, str]:
+    """Enumerate the fixed public source closure sealed by additive r24."""
+
+    observed: dict[str, tuple[str, str]] = {}
+
+    def add(relative: str, role: str) -> None:
+        if relative in R24_EXCLUDED_BOUND_FILES:
+            return
+        folded = relative.casefold()
+        if folded in observed:
+            raise TrustedRuntimeError("r24 bound-file closure is ambiguous")
+        observed[folded] = (relative, role)
+
+    for relative, role in R24_EXACT_BOUND_FILES:
+        _read_sealed_public_file(
+            root,
+            relative,
+            maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
+            label="r24 exact bound file",
+        )
+        add(relative, role)
+    for relative_root, suffixes, role in R24_BOUND_ROOTS:
+        directory = root.joinpath(*PurePosixPath(relative_root).parts)
+        try:
+            resolved_root = root.resolve(strict=True)
+            resolved_directory = directory.resolve(strict=True)
+            resolved_directory.relative_to(resolved_root)
+            if (
+                resolved_directory != directory
+                or directory.is_symlink()
+                or not directory.is_dir()
+            ):
+                raise TrustedRuntimeError(
+                    f"r24 {relative_root} closure root is unavailable or unsafe"
+                )
+            candidates = sorted(directory.rglob("*"))
+        except (OSError, ValueError) as exc:
+            raise TrustedRuntimeError(
+                f"r24 {relative_root} closure root is unavailable or unsafe"
+            ) from exc
+        for candidate in candidates:
+            if candidate.suffix not in suffixes:
+                continue
+            try:
+                relative = candidate.relative_to(root).as_posix()
+            except ValueError as exc:
+                raise TrustedRuntimeError(
+                    "r24 bound file escaped the repository"
+                ) from exc
+            _read_sealed_public_file(
+                root,
+                relative,
+                maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
+                label="r24 discovered bound file",
+            )
+            add(relative, role)
+    return {
+        relative: role
+        for relative, role in sorted(observed.values(), key=lambda item: item[0])
+    }
+
+
+def _verify_r24_predecessor_artifact_dag(
+    root: Path,
+    *,
+    relative: str,
+    expected_length: int,
+    expected_byte_sha256: str,
+    expected_content_sha256: str,
+    visited: set[str] | None = None,
+) -> Mapping[str, object]:
+    """Verify immutable amendment artifacts without reapplying superseded bytes."""
+
+    seen = set() if visited is None else visited
+    if relative in seen or len(seen) >= 32:
+        raise TrustedRuntimeError("r24 predecessor artifact DAG is cyclic or too deep")
+    seen.add(relative)
+    revision = re.search(r"_r([0-9]+)\.json$", relative)
+    predecessor_label = (
+        f"r{revision.group(1)} predecessor"
+        if revision is not None
+        else "root source-binding predecessor"
+    )
+    raw = _read_sealed_public_file(
+        root,
+        relative,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label=predecessor_label,
+    )
+    if len(raw) != expected_length or not secrets.compare_digest(
+        hashlib.sha256(raw).hexdigest(), expected_byte_sha256
+    ):
+        raise TrustedRuntimeError(f"{predecessor_label} bytes changed")
+    document = _parse_sealed_json(raw, predecessor_label)
+    _verify_canonical_integrity(
+        document,
+        expected_content_sha256=expected_content_sha256,
+        label=predecessor_label,
+    )
+    predecessor = document.get("immutable_predecessor")
+    if not isinstance(predecessor, Mapping):
+        predecessor = document.get("predecessor")
+    if isinstance(predecessor, Mapping):
+        predecessor_path = predecessor.get("path")
+        predecessor_byte_sha256 = predecessor.get("manifest_byte_sha256")
+        predecessor_content_sha256 = predecessor.get("content_sha256")
+        if (
+            not isinstance(predecessor_path, str)
+            or not isinstance(predecessor_byte_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", predecessor_byte_sha256) is None
+            or not isinstance(predecessor_content_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", predecessor_content_sha256) is None
+        ):
+            raise TrustedRuntimeError("r24 predecessor artifact identity is invalid")
+        predecessor_raw = _read_sealed_public_file(
+            root,
+            predecessor_path,
+            maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+            label="r24 predecessor artifact",
+        )
+        _verify_r24_predecessor_artifact_dag(
+            root,
+            relative=predecessor_path,
+            expected_length=len(predecessor_raw),
+            expected_byte_sha256=predecessor_byte_sha256,
+            expected_content_sha256=predecessor_content_sha256,
+            visited=seen,
+        )
+    return document
+
+
+def _r24_parent_replacements(
+    root: Path,
+    bound_rows: Mapping[str, Mapping[str, object]],
+) -> dict[tuple[str, str, str], Mapping[str, object]]:
+    """Project the full r24 closure onto the two immutable parent manifests."""
+
+    parent_documents: dict[str, Mapping[str, object]] = {}
+    for parent, relative, length, digest in (
+        (
+            "runtime_v9",
+            PRODUCTION_RUNTIME_V9_MANIFEST,
+            3_086,
+            PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256,
+        ),
+        (
+            "strategy_v1",
+            "artifacts/research/strategy_specification_v1_manifest.json",
+            22_294,
+            PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
+        ),
+    ):
+        raw = _read_sealed_public_file(
+            root,
+            relative,
+            maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+            label=f"r24 immutable {parent} parent",
+        )
+        if len(raw) != length or not secrets.compare_digest(
+            hashlib.sha256(raw).hexdigest(), digest
+        ):
+            raise TrustedRuntimeError(f"r24 immutable {parent} parent bytes changed")
+        parent_documents[parent] = _parse_sealed_json(
+            raw, f"r24 immutable {parent} parent"
+        )
+
+    replacements: dict[tuple[str, str, str], Mapping[str, object]] = {}
+    for parent, group, relative in SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS:
+        rows = parent_documents[parent].get(group)
+        if not isinstance(rows, list):
+            raise TrustedRuntimeError("r24 immutable parent binding group is invalid")
+        matches = [
+            row
+            for row in rows
+            if isinstance(row, Mapping) and row.get("path") == relative
+        ]
+        effective = bound_rows.get(relative)
+        if len(matches) != 1 or effective is None:
+            raise TrustedRuntimeError("r24 parent replacement lineage is incomplete")
+        baseline = cast(Mapping[str, object], matches[0])
+        replacements[(parent, group, relative)] = {
+            "parent_manifest": parent,
+            "binding_group": group,
+            "path": relative,
+            "prior_length_bytes": baseline.get("length_bytes"),
+            "prior_sha256": baseline.get("sha256"),
+            "effective_length_bytes": effective.get("length_bytes"),
+            "effective_sha256": effective.get("sha256"),
+            "scope": "PHASE_12_FULL_PUBLIC_SOURCE_CLOSURE_PAPER_ONLY",
+        }
+    return replacements
+
+
+def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
+    """Verify additive Phase 12 r24 and its immutable r23 predecessor DAG."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r24 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r24 source-binding amendment")
+    if set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "authority",
+        "phase12_contract",
+        "bound_files",
+        "private_material",
+        "verification_scope",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r24 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document,
+        expected_content_sha256=None,
+        label="r24 source-binding amendment",
+    )
+    reason = document.get("reason")
+    predecessor = document.get("immutable_predecessor")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v24"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260824-r24"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_PHASE_12_RUNTIME_RELIABILITY"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+        or predecessor
+        != {
+            "path": R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R23_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R23_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+    ):
+        raise TrustedRuntimeError("r24 source-binding amendment identity differs")
+    r23 = _verify_r24_predecessor_artifact_dag(
+        root,
+        relative=R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=16_133,
+        expected_byte_sha256=PINNED_R23_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+        expected_content_sha256=PINNED_R23_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    )
+    if document.get("authority") != r23.get("authority"):
+        raise TrustedRuntimeError("r24 paper-only authority differs")
+    if document.get("phase12_contract") != {
+        "repair_scope": "RUNTIME_RELIABILITY_AND_LINUX_SYSTEMD_MIGRATION",
+        "paper_only": True,
+        "live_money_authority_added": False,
+        "live_endpoint_added": False,
+        "order_submission_authority_expanded": False,
+        "risk_policy_changed": False,
+        "strategy_parameters_changed": False,
+        "production_symbol_universe_changed": False,
+        "cold_evidence_rewritten_or_deleted": False,
+        "windows_recursive_hot_path_acl_scan_removed": True,
+        "cold_evidence_verified_by_content_at_consumption": True,
+        "bounded_unique_bar_evidence": True,
+        "single_owned_stream_per_session_generation": True,
+        "quote_age_limit_widened": False,
+        "terminal_session_and_watchdog_recovery_rendered_separately": True,
+        "linux_service_user_unprivileged": True,
+        "linux_activation_requires_explicit_destination": True,
+        "render_background_worker_added": True,
+        "render_persistent_single_writer_state": True,
+        "render_live_money_authority_added": False,
+        "windows_release_manifest_built_after_r24": True,
+        "windows_release_manifest_self_inclusion": False,
+    }:
+        raise TrustedRuntimeError("r24 Phase 12 contract differs")
+    if document.get("private_material") != {
+        "credential_values_included": False,
+        "private_files_read_or_hashed": False,
+        "raw_provider_payloads_included": False,
+        "excluded_paths": [".env", "x application.txt", "runtime/"],
+    } or document.get("verification_scope") != {
+        "offline_network_free": True,
+        "credential_reads": 0,
+        "broker_clients_created": 0,
+        "order_mutations": 0,
+        "strategy_edge_claimed": False,
+        "ubuntu_runtime_seal_execution": "MANDATORY_CI_PENDING",
+        "live_linux_activation": "OWNER_DESTINATION_REQUIRED",
+    }:
+        raise TrustedRuntimeError("r24 verification policy differs")
+
+    expected_roles = _discover_r24_bound_file_roles(root)
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
+        raise TrustedRuntimeError("r24 bound-file set is invalid")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "role",
+            "length_bytes",
+            "sha256",
+        }:
+            raise TrustedRuntimeError("r24 bound-file row is invalid")
+        relative = row.get("path")
+        role = row.get("role")
+        if (
+            not isinstance(relative, str)
+            or relative in observed
+            or expected_roles.get(relative) != role
+        ):
+            raise TrustedRuntimeError("r24 bound-file set is ambiguous or differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("length_bytes"),
+            expected_sha256=row.get("sha256"),
+            label="r24 bound file",
+        )
+        observed[relative] = row
+    if tuple(observed) != tuple(expected_roles):
+        raise TrustedRuntimeError("r24 bound-file set differs")
+    replacements = _r24_parent_replacements(root, observed)
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=replacements,
+        path=root.joinpath(*PurePosixPath(R24_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
     )
 
 
@@ -10312,118 +10686,87 @@ def _derive_canary_stage_evidence(
             "promotion evidence cutoff",
         )
 
-    evidence_root = Path(state_root) / "autonomy" / "session_evidence"
-    inbox = evidence_root / "nightly_inbox"
     terminals: dict[str, Mapping[str, object]] = {}
-    violations = 0
+    verified_evidence = verify_promotion_session_evidence(
+        state_root,
+        required_risk_stage="PAPER_CANARY",
+        required_risk_policy_sha256=PAPER_CANARY_RISK_POLICY_HASH,
+        eligible_after_utc=eligible_after,
+    )
+    violations = verified_evidence.integrity_violations
     hard_breaches = 0
     specification_unchanged = True
-    complete_reports = True
-    if inbox.is_dir() and not inbox.is_symlink():
-        for pointer in sorted(inbox.glob("*.json")):
+    complete_reports = verified_evidence.complete
+    for verified_receipt in verified_evidence.receipts:
+        try:
+            receipt = verified_receipt.payload
+            if not isinstance(receipt, Mapping):
+                raise TrustedRuntimeError("session receipt payload is invalid")
+            session_date = receipt.get("session_date")
+            status = receipt.get("status")
+            reasons = receipt.get("reason_codes")
+            if (
+                not isinstance(session_date, str)
+                or not isinstance(reasons, list)
+                or any(not isinstance(value, str) for value in reasons)
+            ):
+                raise TrustedRuntimeError("session receipt fields are invalid")
+            recorded_at_value = receipt.get("recorded_at_utc")
+            if isinstance(recorded_at_value, Mapping) and set(recorded_at_value) == {
+                "$datetime_utc"
+            }:
+                recorded_at_raw = recorded_at_value["$datetime_utc"]
+            else:
+                recorded_at_raw = recorded_at_value
+            if not isinstance(recorded_at_raw, str):
+                raise TrustedRuntimeError(
+                    "session receipt recorded timestamp is invalid"
+                )
             try:
-                if (
-                    pointer.is_symlink()
-                    or pointer.stat().st_size > MAX_STRATEGY_MANIFEST_BYTES
-                ):
-                    raise TrustedRuntimeError("session receipt pointer is unsafe")
-                pointer_value = json.loads(pointer.read_text(encoding="utf-8"))
-                if not isinstance(pointer_value, dict):
-                    raise TrustedRuntimeError("session receipt pointer is invalid")
-                digest = pointer_value.get("session_receipt_sha256")
-                if (
-                    pointer_value.get("schema_version")
-                    != "autonomous_paper_session_evidence_v1"
-                    or not isinstance(digest, str)
-                    or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-                    or pointer.stem != digest
-                ):
-                    raise TrustedRuntimeError("session receipt pointer is invalid")
-                source = (
-                    evidence_root / "session_receipt" / digest[:2] / f"{digest}.json"
+                recorded_at = _require_utc(
+                    datetime.fromisoformat(recorded_at_raw.replace("Z", "+00:00")),
+                    "session receipt recorded timestamp",
                 )
-                body = source.read_bytes()
-                if (
-                    source.is_symlink()
-                    or len(body) > MAX_STRATEGY_MANIFEST_BYTES
-                    or hashlib.sha256(body).hexdigest() != digest
-                ):
-                    raise TrustedRuntimeError("session receipt content hash is invalid")
-                envelope = json.loads(body.decode("utf-8"))
-                if not isinstance(envelope, dict):
-                    raise TrustedRuntimeError("session receipt envelope is invalid")
-                receipt = envelope.get("payload")
-                if (
-                    envelope.get("schema_version")
-                    != "autonomous_paper_session_evidence_v1"
-                    or envelope.get("kind") != "session_receipt"
-                    or envelope.get("live_money_authority") != LIVE_MONEY_AUTHORITY
-                    or not isinstance(receipt, dict)
-                ):
-                    raise TrustedRuntimeError("session receipt envelope is invalid")
-                session_date = receipt.get("session_date")
-                status = receipt.get("status")
-                reasons = receipt.get("reason_codes")
-                if (
-                    not isinstance(session_date, str)
-                    or not isinstance(reasons, list)
-                    or any(not isinstance(value, str) for value in reasons)
-                ):
-                    raise TrustedRuntimeError("session receipt fields are invalid")
-                recorded_at_raw = receipt.get("recorded_at_utc")
-                if not isinstance(recorded_at_raw, str):
-                    raise TrustedRuntimeError(
-                        "session receipt recorded timestamp is invalid"
-                    )
-                try:
-                    recorded_at = _require_utc(
-                        datetime.fromisoformat(recorded_at_raw.replace("Z", "+00:00")),
-                        "session receipt recorded timestamp",
-                    )
-                except (TypeError, ValueError):
-                    raise TrustedRuntimeError(
-                        "session receipt recorded timestamp is invalid"
-                    ) from None
-                receipt_stage = receipt.get("active_risk_stage")
-                receipt_policy_sha256 = receipt.get("risk_policy_sha256")
-                registered_policy_sha256 = (
-                    _REGISTERED_DAY_RISK_POLICIES.get(receipt_stage)
-                    if isinstance(receipt_stage, str)
-                    else None
+            except (TypeError, ValueError):
+                raise TrustedRuntimeError(
+                    "session receipt recorded timestamp is invalid"
+                ) from None
+            receipt_stage = receipt.get("active_risk_stage")
+            receipt_policy_sha256 = receipt.get("risk_policy_sha256")
+            registered_policy_sha256 = (
+                _REGISTERED_DAY_RISK_POLICIES.get(receipt_stage)
+                if isinstance(receipt_stage, str)
+                else None
+            )
+            if (
+                registered_policy_sha256 is None
+                or receipt_policy_sha256 != registered_policy_sha256
+            ):
+                raise TrustedRuntimeError(
+                    "session receipt risk stage binding is invalid"
                 )
-                if (
-                    registered_policy_sha256 is None
-                    or receipt_policy_sha256 != registered_policy_sha256
-                ):
-                    raise TrustedRuntimeError(
-                        "session receipt risk stage binding is invalid"
-                    )
-                if (
-                    receipt_stage != "PAPER_CANARY"
-                    or receipt_policy_sha256 != PAPER_CANARY_RISK_POLICY_HASH
-                    or (eligible_after is not None and recorded_at <= eligible_after)
-                ):
-                    continue
-                if "HARD_DAILY_LOSS_LIMIT" in reasons:
-                    hard_breaches += 1
-                if receipt.get("specification_sha256") != specification_sha256:
-                    specification_unchanged = False
-                if status not in {"COMPLETE", "NO_TRADE"}:
-                    violations += 1
-                    continue
-                if receipt.get("official_context_session_date") != session_date:
-                    raise TrustedRuntimeError("session receipt official date differs")
-                prior = terminals.get(session_date)
-                if prior is not None and prior.get("status") != status:
-                    raise TrustedRuntimeError(
-                        "session has conflicting terminal receipts"
-                    )
-                terminals[session_date] = receipt
-            except Exception:
+            if (
+                receipt_stage != "PAPER_CANARY"
+                or receipt_policy_sha256 != PAPER_CANARY_RISK_POLICY_HASH
+                or (eligible_after is not None and recorded_at <= eligible_after)
+            ):
+                continue
+            if "HARD_DAILY_LOSS_LIMIT" in reasons:
+                hard_breaches += 1
+            if receipt.get("specification_sha256") != specification_sha256:
+                specification_unchanged = False
+            if status not in {"COMPLETE", "NO_TRADE"}:
                 violations += 1
-                complete_reports = False
-    else:
-        complete_reports = False
+                continue
+            if receipt.get("official_context_session_date") != session_date:
+                raise TrustedRuntimeError("session receipt official date differs")
+            prior = terminals.get(session_date)
+            if prior is not None and prior.get("status") != status:
+                raise TrustedRuntimeError("session has conflicting terminal receipts")
+            terminals[session_date] = receipt
+        except Exception:
+            violations += 1
+            complete_reports = False
 
     stressed_shadow_retained = False
     report_path = Path(state_root) / "research" / "latest_report.json"
@@ -10505,14 +10848,15 @@ class WorkflowSubprocessDiagnostic:
         ):
             raise TrustedRuntimeError("exited workflow diagnostic needs an exit code")
         if self.outcome == "TIMED_OUT" and self.process_exit_code is not None:
-            raise TrustedRuntimeError("timed-out workflow diagnostic cannot claim an exit code")
+            raise TrustedRuntimeError(
+                "timed-out workflow diagnostic cannot claim an exit code"
+            )
         for name in ("stdout_bytes", "stderr_bytes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise TrustedRuntimeError("workflow diagnostic byte count is invalid")
-        if (
-            not isinstance(self.stdout_truncated_or_redacted, bool)
-            or not isinstance(self.stderr_truncated_or_redacted, bool)
+        if not isinstance(self.stdout_truncated_or_redacted, bool) or not isinstance(
+            self.stderr_truncated_or_redacted, bool
         ):
             raise TrustedRuntimeError("workflow diagnostic redaction flag is invalid")
         _validate_workflow_stdout_excerpt(self.stdout_excerpt)
@@ -10603,16 +10947,23 @@ _WORKFLOW_DIAGNOSTIC_SAFE_KEYS = frozenset(
 
 
 def _validate_workflow_stdout_excerpt(excerpt: str) -> None:
-    if not isinstance(excerpt, str) or len(excerpt) > MAX_WORKFLOW_DIAGNOSTIC_EXCERPT_CHARS:
+    if (
+        not isinstance(excerpt, str)
+        or len(excerpt) > MAX_WORKFLOW_DIAGNOSTIC_EXCERPT_CHARS
+    ):
         raise TrustedRuntimeError("workflow stdout diagnostic exceeds its bound")
     if excerpt in _WORKFLOW_DIAGNOSTIC_MARKERS:
         return
     try:
         document = json.loads(excerpt)
     except json.JSONDecodeError as exc:
-        raise TrustedRuntimeError("workflow stdout diagnostic is not sanitized JSON") from exc
-    if not isinstance(document, dict) or not document or not set(document).issubset(
-        _WORKFLOW_DIAGNOSTIC_SAFE_KEYS
+        raise TrustedRuntimeError(
+            "workflow stdout diagnostic is not sanitized JSON"
+        ) from exc
+    if (
+        not isinstance(document, dict)
+        or not document
+        or not set(document).issubset(_WORKFLOW_DIAGNOSTIC_SAFE_KEYS)
     ):
         raise TrustedRuntimeError("workflow stdout diagnostic fields are invalid")
     if json.dumps(document, sort_keys=True, separators=(",", ":")) != excerpt:
@@ -10620,7 +10971,9 @@ def _validate_workflow_stdout_excerpt(excerpt: str) -> None:
     for key, value in document.items():
         if key in _WORKFLOW_DIAGNOSTIC_BOOLEAN_KEYS:
             if value is not False:
-                raise TrustedRuntimeError("workflow stdout diagnostic boolean is invalid")
+                raise TrustedRuntimeError(
+                    "workflow stdout diagnostic boolean is invalid"
+                )
         elif key in _WORKFLOW_DIAGNOSTIC_INTEGER_VALUES:
             if (
                 isinstance(value, bool)
@@ -10630,7 +10983,9 @@ def _validate_workflow_stdout_excerpt(excerpt: str) -> None:
                 raise TrustedRuntimeError("workflow stdout diagnostic count is invalid")
         elif key == "message":
             if value != _WORKFLOW_DIAGNOSTIC_SAFE_MESSAGE:
-                raise TrustedRuntimeError("workflow stdout diagnostic message is not allowlisted")
+                raise TrustedRuntimeError(
+                    "workflow stdout diagnostic message is not allowlisted"
+                )
         elif key in _WORKFLOW_DIAGNOSTIC_IDENTIFIER_VALUES:
             if not isinstance(value, str) or value not in {
                 *_WORKFLOW_DIAGNOSTIC_IDENTIFIER_VALUES[key],
@@ -10675,7 +11030,9 @@ def _sanitized_workflow_stdout_excerpt(stdout: bytes) -> tuple[str, bool]:
     if not projected:
         return "[MACHINE_OUTPUT_INVALID_OR_OUT_OF_BOUNDS]", True
     excerpt = json.dumps(projected, sort_keys=True, separators=(",", ":"))
-    return excerpt, len(projected) != len(payload) or len(excerpt) != len(stdout.strip())
+    return excerpt, len(projected) != len(payload) or len(excerpt) != len(
+        stdout.strip()
+    )
 
 
 def _workflow_subprocess_diagnostic(
@@ -10738,16 +11095,16 @@ class _OwnedSessionEngine:
         return method(max_iterations=max_iterations)
 
     def close(self) -> None:
-        first_error: Exception | None = None
         for close in reversed(self.close_resources):
             try:
                 close()
-            except Exception as exc:
-                first_error = first_error or exc
-        if first_error is not None:
-            raise TrustedRuntimeError(
-                "session resources did not close cleanly"
-            ) from None
+            except Exception:
+                # Resources are ordered by dependency.  A downstream cleanup
+                # failure must retain every upstream resource for a safe retry
+                # (notably the CoreStore backing a still-held stream lease).
+                raise TrustedRuntimeError(
+                    "session resources did not close cleanly"
+                ) from None
 
 
 class FixedCliWorkflowInvoker:
@@ -10857,18 +11214,53 @@ class FixedCliWorkflowInvoker:
         # needs normal Python/Windows runtime variables.  Trading credentials
         # are nevertheless read only from the explicit repository-local file.
         try:
-            completed = subprocess.run(
-                command,
-                cwd=self.repository_root,
-                check=False,
-                capture_output=True,
-                text=False,
-                timeout=(
-                    int(normalized_arguments[11]) + 60
-                    if workflow == "capture-history"
-                    else MAX_WORKFLOW_SECONDS
-                ),
+            from .render_host_contract import is_render_background_worker
+
+            timeout_seconds = (
+                int(normalized_arguments[11]) + 60
+                if workflow == "capture-history"
+                else MAX_WORKFLOW_SECONDS
             )
+            if is_render_background_worker():
+                from .render_shutdown import nested_render_child
+
+                with nested_render_child() as child:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=self.repository_root,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=False,
+                    )
+                    child.started(process.pid)
+                    try:
+                        stdout, stderr = process.communicate(timeout=timeout_seconds)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        stdout, stderr = process.communicate()
+                        raise subprocess.TimeoutExpired(
+                            command,
+                            timeout_seconds,
+                            output=stdout,
+                            stderr=stderr,
+                        ) from None
+                    finally:
+                        child.finished(process.pid)
+                    completed = subprocess.CompletedProcess(
+                        command,
+                        process.returncode,
+                        stdout,
+                        stderr,
+                    )
+            else:
+                completed = subprocess.run(
+                    command,
+                    cwd=self.repository_root,
+                    check=False,
+                    capture_output=True,
+                    text=False,
+                    timeout=timeout_seconds,
+                )
         except subprocess.TimeoutExpired as exc:
             if (
                 workflow in {"nightly", "weekly"}
@@ -12278,9 +12670,7 @@ class ProductionPhaseRunner:
                 for event in blocked
             ):
                 return False
-            retired = _windowed(
-                store.audit_events("controller_revoked_entry_retired")
-            )
+            retired = _windowed(store.audit_events("controller_revoked_entry_retired"))
             if not retired or any(
                 event.details.get("broker_order_confirmed_absent") is not True
                 or event.details.get("submission_attempts") != 0
@@ -12299,8 +12689,7 @@ class ProductionPhaseRunner:
             if not unfrozen:
                 return False
             if any(
-                item.state not in TERMINAL_ORDER_STATES
-                for item in store.list_intents()
+                item.state not in TERMINAL_ORDER_STATES for item in store.list_intents()
             ):
                 return False
             account = read_client.get_account()
@@ -12532,6 +12921,50 @@ class ProductionPhaseRunner:
         now: datetime,
         max_iterations: int | None,
     ) -> TrustedPhaseResult:
+        def interrupted_result() -> TrustedPhaseResult | None:
+            from .render_host_contract import is_render_background_worker
+            from .render_shutdown import (
+                render_shutdown_requested,
+                write_render_shutdown_receipt,
+            )
+
+            if not is_render_background_worker() or not render_shutdown_requested():
+                return None
+            if self.controller is not None:
+                self.controller.set_runtime_entry_authority(
+                    verified=False,
+                    reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                )
+            write_render_shutdown_receipt(
+                self.state_root,
+                phase=phase,
+                source="production_phase_runner",
+                orders_submitted=None,
+            )
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                observed_at_utc=now,
+                source_state=state,
+                safety_trip=state
+                in {
+                    AutonomyState.DETERMINISTIC_CANARY_READY,
+                    AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                    AutonomyState.ADAPTIVE_SHADOW_ACTIVE,
+                    AutonomyState.ADAPTIVE_CANARY_ACTIVE,
+                    AutonomyState.BOUNDED_ADAPTIVE_CHAMPION,
+                },
+                workflow="autonomous-paper-session",
+                credentials_read=True,
+                broker_clients_created=None,
+                orders_submitted=None,
+                execution_profile=INITIAL_CANARY_PROFILE_ID,
+            )
+
+        interrupted = interrupted_result()
+        if interrupted is not None:
+            return interrupted
         if self._session_engine_factory is None and self.controller is None:
             return self._persist_due(
                 phase=phase,
@@ -12554,7 +12987,12 @@ class ProductionPhaseRunner:
             try:
                 self.invoker.invoke("swing-run", ())
             except Exception:
-                pass
+                interrupted = interrupted_result()
+                if interrupted is not None:
+                    return interrupted
+            interrupted = interrupted_result()
+            if interrupted is not None:
+                return interrupted
         try:
             engine = (
                 self._session_engine_factory()
@@ -12574,6 +13012,9 @@ class ProductionPhaseRunner:
                 close = getattr(engine, "close", None)
                 if callable(close):
                     close()
+            interrupted = interrupted_result()
+            if interrupted is not None:
+                return interrupted
             return self._trusted_session_result(
                 phase=phase,
                 state=state,
@@ -12582,6 +13023,9 @@ class ProductionPhaseRunner:
                 session_result=session_result,
             )
         except Exception:
+            interrupted = interrupted_result()
+            if interrupted is not None:
+                return interrupted
             current_state = (
                 self.controller.status().state if self.controller is not None else state
             )
@@ -12806,7 +13250,7 @@ class ProductionPhaseRunner:
         from .production_risk import ProductionPaperRiskSnapshotSource
         from .production_session_engine import ProductionCausalSessionEngine
         from .session_stream_supervisor import BarCallback, BlockingSessionStream
-        from .storage import CoreStore
+        from .storage import CoreStore, SQLiteLease
 
         frozen_v1_manifest = load_frozen_strategy_manifest_binding(
             repository_root=self.repository_root
@@ -12898,6 +13342,15 @@ class ProductionPhaseRunner:
                 clock=self._now,
             )
 
+        def stream_lease_factory(run_id: str) -> SQLiteLease:
+            return SQLiteLease(
+                risk_store,
+                owner_id=run_id,
+                name="session_market_data_stream",
+                ttl=timedelta(seconds=15),
+                clock=self._now,
+            )
+
         data_coordinator = ProductionSessionMarketDataCoordinator(
             rest_source=rest_data_source,
             risk_source=risk_source,
@@ -12910,6 +13363,7 @@ class ProductionPhaseRunner:
             model_id=MODEL_ID,
             symbols=FROZEN_UNIVERSE,
             clock=self._now,
+            stream_lease_factory=stream_lease_factory,
         )
         trade_updates = BoundedPaperTradeUpdatePoller(
             AlpacaPaperTradeUpdatesObserver(
@@ -14183,6 +14637,7 @@ def compose_production_canary_stack(
                 arm_token=token,
                 credentials_rotated="true",
                 timeout_seconds=10,
+                render_recovery_only=cleanup_only,
             )
         executor = OrderExecutor(
             store=store,

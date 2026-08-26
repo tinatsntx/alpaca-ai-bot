@@ -767,7 +767,16 @@ class DynamicCohortCaptureTests(unittest.TestCase):
         self.assertIn("if ($phaseExit -eq 0)", premarket)
         self.assertIn("if ($captureExit -ne 0)", premarket)
         self.assertIn("exit $phaseExit", premarket)
-        self.assertIn("alpaca_bot.dynamic_cohort_capture", helper)
+        # The capture lane must enter through the same sealed Stage-0
+        # boundary as the scheduled autonomy lanes.  The selector, rather
+        # than a module string, is resolved only after Stage-0 validates the
+        # protected interpreter/source/dependency closure.
+        self.assertIn('"-I", "-S", "-B", $env:AAB4_TRUSTED_ENTRYPOINT', helper)
+        self.assertIn('"DYNAMIC_COHORT_CAPTURE"', helper)
+        self.assertIn('$env:AAB4_TRUSTED_SOURCE_MAP', helper)
+        self.assertIn('$env:AAB4_TRUSTED_DEPENDENCY_ENTRIES', helper)
+        self.assertIn('$env:AAB4_TRUSTED_IMAGE_INVENTORY', helper)
+        self.assertNotIn("alpaca_bot.dynamic_cohort_capture", helper)
         self.assertIn('"--env-file", $envFile', helper)
         self.assertNotIn("ALPACA_API_KEY", helper)
         self.assertNotIn("ALPACA_SECRET_KEY", helper)

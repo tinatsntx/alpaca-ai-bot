@@ -13,8 +13,8 @@ import inspect
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from enum import StrEnum
@@ -52,6 +52,10 @@ class SessionStreamEnded(SessionStreamSupervisorError):
     """The blocking stream returned without a stop request."""
 
 
+class SessionStreamConnectionLimitExhausted(SessionStreamSupervisorError):
+    """The provider refused another stream because its owner limit was exhausted."""
+
+
 class SessionStreamStatus(StrEnum):
     CREATED = "CREATED"
     BOOTSTRAPPING = "BOOTSTRAPPING"
@@ -73,6 +77,25 @@ class BlockingSessionStream(Protocol):
     def run(self) -> None: ...
 
     def stop(self) -> None | Awaitable[None]: ...
+
+    def join(self, timeout_seconds: float) -> None: ...
+
+    def is_alive(self) -> bool: ...
+
+
+class StreamOwnershipLease(Protocol):
+    """Durable, generation-token lease used to exclude a second supervisor."""
+
+    @property
+    def acquired(self) -> bool: ...
+
+    def acquire(self) -> bool: ...
+
+    def heartbeat(self) -> bool: ...
+
+    def require_held(self) -> None: ...
+
+    def release(self) -> bool: ...
 
 
 StreamAdapterFactory = Callable[
@@ -343,6 +366,63 @@ async def _await_stop(value: Awaitable[None]) -> None:
     await value
 
 
+def _connection_limit_exhausted(exc: BaseException) -> bool:
+    """Recognize the bounded provider rejection without retaining its payload.
+
+    Alpaca currently reports this as a WebSocket error envelope (normally code
+    406) wrapped by the SDK in a generic exception.  Classification is used
+    only to stop reconnecting; a false positive therefore remains fail closed.
+    Neither the exception message nor the provider envelope is persisted.
+    """
+
+    pending: list[object] = [exc]
+    seen: set[int] = set()
+    inspected = 0
+    while pending and inspected < 32:
+        value = pending.pop()
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        inspected += 1
+        if isinstance(value, str):
+            if "connection limit exceeded" in value.casefold()[:512]:
+                return True
+            continue
+        if isinstance(value, Mapping):
+            for key in ("msg", "message", "error", "detail"):
+                if key in value:
+                    pending.append(value[key])
+            continue
+        if isinstance(value, (list, tuple)):
+            pending.extend(value[:8])
+            continue
+        if isinstance(value, BaseException):
+            pending.extend(value.args[:4])
+            if value.__cause__ is not None:
+                pending.append(value.__cause__)
+            if value.__context__ is not None:
+                pending.append(value.__context__)
+    return False
+
+
+@dataclass(slots=True)
+class _OwnedAdapter:
+    """One adapter generation plus its one-shot bounded cleanup state."""
+
+    adapter: BlockingSessionStream
+    generation_token: object
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    callback_gate: threading.Lock = field(default_factory=threading.Lock)
+    cleanup_started: bool = False
+    cleanup_finished: threading.Event = field(default_factory=threading.Event)
+    cleanup_thread: threading.Thread | None = None
+    cleanup_error: BaseException | None = None
+    stop_started: bool = False
+    stop_finished: threading.Event = field(default_factory=threading.Event)
+    run_started: bool = False
+
+
 class SessionStreamSupervisor:
     """Own exactly one bounded worker around a caller-supplied stream factory."""
 
@@ -361,6 +441,8 @@ class SessionStreamSupervisor:
         required_event_kinds: Sequence[str] = ("bar", "quote"),
         bar_freshness_max_age: timedelta = timedelta(seconds=90),
         quote_freshness_max_age: timedelta = timedelta(seconds=10),
+        ownership_lease: StreamOwnershipLease | None = None,
+        ownership_heartbeat_interval: timedelta = timedelta(seconds=5),
     ) -> None:
         normalized_run_id = str(run_id).strip()
         if not normalized_run_id or not re.fullmatch(
@@ -398,6 +480,12 @@ class SessionStreamSupervisor:
             "quote_freshness_max_age",
             timedelta(minutes=1),
         )
+        self._ownership_lease = ownership_lease
+        self._ownership_heartbeat_interval = _positive_duration(
+            ownership_heartbeat_interval,
+            "ownership_heartbeat_interval",
+            timedelta(minutes=1),
+        )
         symbols = tuple(dict.fromkeys(str(item).strip().upper() for item in self.source.symbols))
         if not symbols:
             raise ValueError("stream source must expose at least one symbol")
@@ -409,7 +497,12 @@ class SessionStreamSupervisor:
         self._terminal = threading.Event()
         self._callback_fault = threading.Event()
         self._thread: threading.Thread | None = None
-        self._active_adapter: BlockingSessionStream | None = None
+        self._ownership_stop = threading.Event()
+        self._ownership_thread: threading.Thread | None = None
+        self._ownership_acquired = False
+        self._adapter_lifecycle_unresolved = False
+        self._active_adapter: _OwnedAdapter | None = None
+        self._adapter_instances: list[BlockingSessionStream] = []
         self._status = SessionStreamStatus.CREATED
         self._bootstrap_attempted = False
         self._bootstrap_succeeded = False
@@ -493,6 +586,91 @@ class SessionStreamSupervisor:
         with self._lock:
             self._last_error_code = _error(stage, exc)
 
+    def _record_error_code(self, code: str) -> None:
+        if not _ERROR_CODE.fullmatch(code):
+            raise ValueError("supervisor error code is invalid")
+        with self._lock:
+            self._last_error_code = code
+
+    def _ownership_watchdog_worker(self) -> None:
+        lease = self._ownership_lease
+        if lease is None:
+            return
+        while not self._ownership_stop.wait(
+            self._ownership_heartbeat_interval.total_seconds()
+        ):
+            try:
+                held = lease.heartbeat()
+            except Exception:
+                held = False
+            if held:
+                continue
+            self._record_error_code("STREAM_OWNERSHIP_LEASE_LOST")
+            self._stop_requested.set()
+            self._ready.clear()
+            with self._lock:
+                owner = self._active_adapter
+            if owner is not None:
+                self._start_adapter_cleanup(owner)
+            return
+
+    def _start_ownership_watchdog(self) -> None:
+        if self._ownership_lease is None:
+            return
+        self._ownership_stop.clear()
+        thread = threading.Thread(
+            target=self._ownership_watchdog_worker,
+            name=f"session-stream-lease-{self.run_id[:42]}",
+            daemon=True,
+        )
+        self._ownership_thread = thread
+        thread.start()
+
+    def _release_ownership_if_safe(self) -> bool:
+        """Release durable ownership only after no adapter can still be live."""
+
+        lease = self._ownership_lease
+        if lease is None:
+            return False
+        with self._lock:
+            if (
+                not self._ownership_acquired
+                or self._active_adapter is not None
+                or self._adapter_lifecycle_unresolved
+            ):
+                return False
+            self._ownership_acquired = False
+            watchdog = self._ownership_thread
+            self._ownership_stop.set()
+        if watchdog is not None and watchdog is not threading.current_thread():
+            watchdog.join(min(2.0, self.stop_timeout.total_seconds()))
+        try:
+            return lease.release()
+        except Exception:
+            with self._lock:
+                self._ownership_acquired = True
+            raise
+
+    @staticmethod
+    def _adapter_lifecycle_is_bounded(adapter: object) -> bool:
+        """Require the complete bounded owner contract before stream startup."""
+
+        required_calls = (
+            ("run", ()),
+            ("stop", ()),
+            ("join", (0.0,)),
+            ("is_alive", ()),
+        )
+        for name, arguments in required_calls:
+            method = getattr(adapter, name, None)
+            if not callable(method):
+                return False
+            try:
+                inspect.signature(method).bind(*arguments)
+            except (TypeError, ValueError):
+                return False
+        return True
+
     def start(self) -> None:
         """Start the single worker once; readiness is exposed separately."""
 
@@ -501,6 +679,32 @@ class SessionStreamSupervisor:
                 raise SessionStreamSupervisorError(
                     "a session stream supervisor can be started only once"
                 )
+            lease = self._ownership_lease
+            if lease is not None:
+                try:
+                    acquired = lease.acquire()
+                except Exception:
+                    self._record_error_code("STREAM_OWNERSHIP_LEASE_ACQUIRE_FAILED")
+                    self._set_status(SessionStreamStatus.FAILED)
+                    raise SessionStreamSupervisorError(
+                        "durable stream ownership lease could not be acquired"
+                    ) from None
+                if not acquired:
+                    self._record_error_code("STREAM_OWNERSHIP_LEASE_UNAVAILABLE")
+                    self._set_status(SessionStreamStatus.FAILED)
+                    raise SessionStreamSupervisorError(
+                        "durable stream ownership lease is unavailable"
+                    )
+                self._ownership_acquired = True
+                try:
+                    self._start_ownership_watchdog()
+                except Exception:
+                    self._record_error_code("STREAM_OWNERSHIP_WATCHDOG_START_FAILED")
+                    self._set_status(SessionStreamStatus.FAILED)
+                    self._release_ownership_if_safe()
+                    raise SessionStreamSupervisorError(
+                        "durable stream ownership watchdog could not start"
+                    ) from None
             self._started_at = self._now()
             thread = threading.Thread(
                 target=self._worker,
@@ -513,51 +717,226 @@ class SessionStreamSupervisor:
             except Exception as exc:
                 self._record_failure("THREAD_START", exc)
                 self._set_status(SessionStreamStatus.FAILED)
+                self._release_ownership_if_safe()
                 raise SessionStreamSupervisorError(
                     "session stream worker could not start"
                 ) from None
 
     async def on_stream_bar(self, bar: MarketBar) -> None:
-        try:
-            self.source.ingest_stream_bar(bar)
-        except Exception as exc:
-            await self._callback_failed("BAR_CALLBACK", exc)
-            raise SessionStreamCallbackError("bar callback failed closed") from None
         with self._lock:
-            self._bars_received += 1
-            observed = self._now()
-            self._last_event_at = observed
-            self._last_bar_at[bar.symbol] = observed
-            self._refresh_ready_locked(observed)
+            owner = self._active_adapter
+        if owner is None:
+            raise SessionStreamCallbackError(
+                "bar callback has no active adapter generation"
+            )
+        await self._on_stream_bar_for_generation(
+            owner.generation_token, bar
+        )
 
     async def on_stream_quote(self, quote: MarketQuote) -> None:
-        try:
-            self.source.ingest_stream_quote(quote)
-        except Exception as exc:
-            await self._callback_failed("QUOTE_CALLBACK", exc)
-            raise SessionStreamCallbackError("quote callback failed closed") from None
         with self._lock:
-            self._quotes_received += 1
-            observed = self._now()
-            self._last_event_at = observed
-            self._last_quote_at[quote.symbol] = observed
-            self._refresh_ready_locked(observed)
+            owner = self._active_adapter
+        if owner is None:
+            raise SessionStreamCallbackError(
+                "quote callback has no active adapter generation"
+            )
+        await self._on_stream_quote_for_generation(
+            owner.generation_token, quote
+        )
 
-    async def _callback_failed(self, stage: str, exc: BaseException) -> None:
+    def _owner_for_generation(self, generation_token: object) -> _OwnedAdapter:
         with self._lock:
-            self._callback_failures += 1
-            self._last_error_code = _error(stage, exc)
-            self._callback_fault.set()
-            self._ready.clear()
-            adapter = self._active_adapter
-        if adapter is None:
+            owner = self._active_adapter
+        if owner is None or owner.generation_token is not generation_token:
+            raise SessionStreamCallbackError(
+                "callback adapter generation is no longer active"
+            )
+        return owner
+
+    def _require_callback_ownership(self, owner: _OwnedAdapter) -> None:
+        lease = self._ownership_lease
+        if lease is None:
             return
         try:
-            stopped = adapter.stop()
-            if inspect.isawaitable(stopped):
-                await stopped
+            lease.require_held()
         except Exception:
+            with self._lock:
+                if self._active_adapter is not owner:
+                    raise SessionStreamCallbackError(
+                        "callback adapter generation is no longer active"
+                    ) from None
+                if not self._callback_fault.is_set():
+                    self._callback_failures += 1
+                    self._last_error_code = "STREAM_OWNERSHIP_LEASE_LOST"
+                    self._callback_fault.set()
+                self._ready.clear()
+            self._start_adapter_cleanup(owner)
+            raise SessionStreamCallbackError(
+                "stream ownership lease was lost before callback admission"
+            ) from None
+
+    async def _on_stream_bar_for_generation(
+        self, generation_token: object, bar: MarketBar
+    ) -> None:
+        owner = self._owner_for_generation(generation_token)
+        callback_failed = False
+        with owner.callback_gate:
+            self._owner_for_generation(generation_token)
+            self._require_callback_ownership(owner)
+            if self._callback_fault.is_set():
+                callback_failed = True
+            else:
+                try:
+                    self.source.ingest_stream_bar(bar)
+                except Exception as exc:
+                    self._capture_callback_failure(owner, "BAR_CALLBACK", exc)
+                    callback_failed = True
+                else:
+                    with self._lock:
+                        if self._active_adapter is not owner:
+                            raise SessionStreamCallbackError(
+                                "bar callback adapter generation was retired"
+                            )
+                        self._bars_received += 1
+                        observed = self._now()
+                        self._last_event_at = observed
+                        self._last_bar_at[bar.symbol] = observed
+                        self._refresh_ready_locked(observed)
+        if callback_failed:
+            await self._await_callback_cleanup(owner)
+            raise SessionStreamCallbackError("bar callback failed closed") from None
+
+    async def _on_stream_quote_for_generation(
+        self, generation_token: object, quote: MarketQuote
+    ) -> None:
+        owner = self._owner_for_generation(generation_token)
+        callback_failed = False
+        with owner.callback_gate:
+            self._owner_for_generation(generation_token)
+            self._require_callback_ownership(owner)
+            if self._callback_fault.is_set():
+                callback_failed = True
+            else:
+                try:
+                    self.source.ingest_stream_quote(quote)
+                except Exception as exc:
+                    self._capture_callback_failure(owner, "QUOTE_CALLBACK", exc)
+                    callback_failed = True
+                else:
+                    with self._lock:
+                        if self._active_adapter is not owner:
+                            raise SessionStreamCallbackError(
+                                "quote callback adapter generation was retired"
+                            )
+                        self._quotes_received += 1
+                        observed = self._now()
+                        self._last_event_at = observed
+                        self._last_quote_at[quote.symbol] = observed
+                        self._refresh_ready_locked(observed)
+        if callback_failed:
+            await self._await_callback_cleanup(owner)
+            raise SessionStreamCallbackError(
+                "quote callback failed closed"
+            ) from None
+
+    def _capture_callback_failure(
+        self,
+        owner: _OwnedAdapter,
+        stage: str,
+        exc: BaseException,
+    ) -> None:
+        with self._lock:
+            if self._active_adapter is not owner:
+                return
+            if not self._callback_fault.is_set():
+                self._callback_failures += 1
+                self._last_error_code = _error(stage, exc)
+                self._callback_fault.set()
+            self._ready.clear()
+        self._start_adapter_cleanup(owner)
+
+    async def _await_callback_cleanup(self, owner: _OwnedAdapter) -> None:
+        await asyncio.to_thread(
+            owner.stop_finished.wait,
+            self.stop_timeout.total_seconds(),
+        )
+
+    def _start_adapter_cleanup(self, owner: _OwnedAdapter) -> threading.Thread:
+        """Start exactly one stop/join sequence for an adapter generation."""
+
+        with owner.lock:
+            if owner.cleanup_started:
+                assert owner.cleanup_thread is not None
+                return owner.cleanup_thread
+            owner.cleanup_started = True
+
+            def clean() -> None:
+                try:
+                    with owner.lock:
+                        if owner.stop_started:
+                            raise SessionStreamSupervisorError(
+                                "adapter stop ownership was claimed twice"
+                            )
+                        owner.stop_started = True
+                    try:
+                        self._stop_adapter_sync(owner.adapter)
+                    finally:
+                        owner.stop_finished.set()
+                    if owner.run_started:
+                        owner.adapter.join(self.stop_timeout.total_seconds())
+                        if owner.adapter.is_alive():
+                            raise SessionStreamStopTimeout(
+                                "stream adapter remained alive after join"
+                            )
+                except BaseException as exc:
+                    owner.cleanup_error = exc
+                finally:
+                    owner.cleanup_finished.set()
+                    if owner.cleanup_error is None:
+                        self._clear_released_adapter(owner)
+                        if self._terminal.is_set() or self._stop_requested.is_set():
+                            try:
+                                self._release_ownership_if_safe()
+                            except Exception as exc:
+                                self._record_failure(
+                                    "STREAM_OWNERSHIP_RELEASE", exc
+                                )
+
+            cleanup_thread = threading.Thread(
+                target=clean,
+                name=f"session-stream-cleanup-{self.run_id[:40]}",
+                daemon=True,
+            )
+            owner.cleanup_thread = cleanup_thread
+            cleanup_thread.start()
+            return cleanup_thread
+
+    def _release_adapter_before_deadline(
+        self,
+        owner: _OwnedAdapter,
+        *,
+        deadline: float,
+    ) -> None:
+        """Prove stop/join completed before relinquishing adapter ownership."""
+
+        cleanup_thread = self._start_adapter_cleanup(owner)
+        remaining = max(0.0, deadline - time.monotonic())
+        cleanup_thread.join(remaining)
+        if cleanup_thread.is_alive() or not owner.cleanup_finished.is_set():
+            raise SessionStreamStopTimeout(
+                "stream adapter cleanup exceeded its bounded deadline"
+            )
+        if owner.cleanup_error is not None:
+            raise SessionStreamSupervisorError(
+                "stream adapter cleanup failed closed"
+            ) from owner.cleanup_error
+
+    def _clear_released_adapter(self, owner: _OwnedAdapter) -> None:
+        if not owner.cleanup_finished.is_set() or owner.cleanup_error is not None:
             return
+        with owner.callback_gate, self._lock:
+            if self._active_adapter is owner:
+                self._active_adapter = None
 
     def _worker(self) -> None:
         try:
@@ -594,26 +973,79 @@ class SessionStreamSupervisor:
                         return
                     with self._lock:
                         self._next_retry_at = None
+                    if self._stop_requested.is_set():
+                        self._set_status(SessionStreamStatus.STOPPED)
+                        return
 
-                self._set_status(SessionStreamStatus.CONNECTING)
                 with self._lock:
+                    self._last_event_at = None
+                    for symbol in self._symbols:
+                        self._last_bar_at[symbol] = None
+                        self._last_quote_at[symbol] = None
+                    self._ready.clear()
                     self._stream_attempts += 1
+                self._set_status(SessionStreamStatus.CONNECTING)
+                generation_token = object()
+
+                async def generation_bar_callback(
+                    bar: MarketBar,
+                    _generation_token: object = generation_token,
+                ) -> None:
+                    await self._on_stream_bar_for_generation(
+                        _generation_token, bar
+                    )
+
+                async def generation_quote_callback(
+                    quote: MarketQuote,
+                    _generation_token: object = generation_token,
+                ) -> None:
+                    await self._on_stream_quote_for_generation(
+                        _generation_token, quote
+                    )
+
                 try:
                     adapter = self.stream_factory(
-                        self.on_stream_bar, self.on_stream_quote
+                        generation_bar_callback, generation_quote_callback
                     )
                 except Exception as exc:
+                    if _connection_limit_exhausted(exc):
+                        self._record_error_code(
+                            "STREAM_CONNECTION_LIMIT_EXHAUSTED"
+                        )
+                        self._set_status(SessionStreamStatus.FAILED)
+                        return
                     self._record_failure("STREAM_FACTORY", exc)
                     if attempt == self.backoff_policy.max_reconnects:
                         self._set_status(SessionStreamStatus.FAILED)
                         return
                     continue
+                if not self._adapter_lifecycle_is_bounded(adapter):
+                    with self._lock:
+                        self._adapter_lifecycle_unresolved = True
+                    self._record_error_code(
+                        "STREAM_ADAPTER_LIFECYCLE_UNSUPPORTED"
+                    )
+                    self._set_status(SessionStreamStatus.FAILED)
+                    return
                 with self._lock:
-                    self._active_adapter = adapter
+                    adapter_reused = any(
+                        adapter is prior for prior in self._adapter_instances
+                    )
+                    if not adapter_reused:
+                        self._adapter_instances.append(adapter)
+                if adapter_reused:
+                    self._record_error_code("STREAM_FACTORY_REUSED_ADAPTER")
+                    self._set_status(SessionStreamStatus.FAILED)
+                    return
+                owner = _OwnedAdapter(adapter, generation_token)
+                with self._lock:
+                    self._active_adapter = owner
 
                 attempted = False
                 failure: BaseException | None = None
                 stage = "STREAM_RUN"
+                connection_limit_exhausted = False
+                cleanup_failed = False
                 try:
                     self.source.note_stream_connection_attempt()
                     attempted = True
@@ -650,6 +1082,7 @@ class SessionStreamSupervisor:
                     if self._stop_requested.is_set():
                         return
                     stage = "STREAM_RUN"
+                    owner.run_started = True
                     adapter.run()
                     if not self._stop_requested.is_set():
                         raise SessionStreamEnded(
@@ -661,18 +1094,42 @@ class SessionStreamSupervisor:
                         stage = "SUPERVISOR_STOP"
                     elif self._callback_fault.is_set():
                         stage = "CALLBACK_FAULT"
+                    elif _connection_limit_exhausted(exc):
+                        stage = "STREAM_CONNECTION_LIMIT"
+                        connection_limit_exhausted = True
+                        self._record_error_code(
+                            "STREAM_CONNECTION_LIMIT_EXHAUSTED"
+                        )
                     if (
                         not self._callback_fault.is_set()
                         and not self._stop_requested.is_set()
+                        and not connection_limit_exhausted
                     ):
                         self._record_failure(stage, exc)
                 finally:
                     self._ready.clear()
+                    try:
+                        self._release_adapter_before_deadline(
+                            owner,
+                            deadline=time.monotonic()
+                            + self.stop_timeout.total_seconds(),
+                        )
+                    except Exception as exc:
+                        failure = exc
+                        stage = "ADAPTER_CLEANUP"
+                        cleanup_failed = True
+                        self._record_failure(stage, exc)
                     if attempted:
                         reason = (
                             "supervisor_stop"
                             if self._stop_requested.is_set()
-                            else _error(stage, failure or SessionStreamEnded()).lower()
+                            else (
+                                "stream_connection_limit_exhausted"
+                                if connection_limit_exhausted
+                                else _error(
+                                    stage, failure or SessionStreamEnded()
+                                ).lower()
+                            )
                         )
                         try:
                             self.source.note_stream_disconnected(reason)
@@ -682,13 +1139,17 @@ class SessionStreamSupervisor:
                             failure = exc
                             stage = "DISCONNECT_EVIDENCE"
                             self._record_failure(stage, exc)
-                    with self._lock:
-                        self._active_adapter = None
+                    self._clear_released_adapter(owner)
 
                 if self._stop_requested.is_set():
                     self._set_status(SessionStreamStatus.STOPPED)
                     return
-                if self._callback_fault.is_set() or stage == "DISCONNECT_EVIDENCE":
+                if (
+                    self._callback_fault.is_set()
+                    or stage == "DISCONNECT_EVIDENCE"
+                    or cleanup_failed
+                    or connection_limit_exhausted
+                ):
                     self._set_status(SessionStreamStatus.FAILED)
                     return
                 if attempt == self.backoff_policy.max_reconnects:
@@ -705,6 +1166,10 @@ class SessionStreamSupervisor:
                     if self._stop_requested.is_set()
                     else SessionStreamStatus.FAILED
                 )
+            try:
+                self._release_ownership_if_safe()
+            except Exception as exc:
+                self._record_failure("STREAM_OWNERSHIP_RELEASE", exc)
 
     def wait_until_ready(self, timeout_seconds: float) -> bool:
         if isinstance(timeout_seconds, bool) or timeout_seconds < 0:
@@ -723,7 +1188,7 @@ class SessionStreamSupervisor:
             raise ValueError("timeout_seconds must be nonnegative")
         return self._terminal.wait(timeout_seconds)
 
-    def _begin_stop(self) -> tuple[BlockingSessionStream | None, threading.Thread | None]:
+    def _begin_stop(self) -> tuple[_OwnedAdapter | None, threading.Thread | None]:
         self._stop_requested.set()
         self._ready.clear()
         with self._lock:
@@ -753,8 +1218,16 @@ class SessionStreamSupervisor:
         limit = self.stop_timeout if timeout is None else _positive_duration(
             timeout, "stop timeout", timedelta(minutes=1)
         )
-        adapter, thread = self._begin_stop()
+        owner, thread = self._begin_stop()
         deadline = time.monotonic() + limit.total_seconds()
+        cleanup_error: Exception | None = None
+        if owner is not None:
+            try:
+                self._release_adapter_before_deadline(owner, deadline=deadline)
+                self._clear_released_adapter(owner)
+            except Exception as exc:
+                cleanup_error = exc
+                self._record_failure("STOP_ADAPTER_CLEANUP", exc)
         while (
             thread is not None
             and thread is not threading.current_thread()
@@ -762,12 +1235,17 @@ class SessionStreamSupervisor:
             and time.monotonic() < deadline
         ):
             with self._lock:
-                adapter = self._active_adapter or adapter
-            if adapter is not None:
+                owner = self._active_adapter or owner
+            if owner is not None:
                 try:
-                    self._stop_adapter_sync(adapter)
+                    self._release_adapter_before_deadline(
+                        owner, deadline=deadline
+                    )
+                    self._clear_released_adapter(owner)
+                    cleanup_error = None
                 except Exception as exc:
-                    self._record_failure("STOP_ADAPTER", exc)
+                    cleanup_error = exc
+                    self._record_failure("STOP_ADAPTER_CLEANUP", exc)
             remaining = max(0.0, deadline - time.monotonic())
             thread.join(min(0.05, remaining))
         if thread is not None and thread.is_alive():
@@ -776,6 +1254,35 @@ class SessionStreamSupervisor:
             )
             self._record_failure("STOP_TIMEOUT", timeout_error)
             raise timeout_error
+        with self._lock:
+            unresolved = self._active_adapter
+        if unresolved is not None:
+            try:
+                self._release_adapter_before_deadline(
+                    unresolved, deadline=deadline
+                )
+                self._clear_released_adapter(unresolved)
+                cleanup_error = None
+            except Exception as exc:
+                cleanup_error = exc
+                self._record_failure("STOP_ADAPTER_CLEANUP", exc)
+        if cleanup_error is not None:
+            raise SessionStreamSupervisorError(
+                "stream adapter cleanup failed during supervisor stop"
+            ) from cleanup_error
+        with self._lock:
+            lifecycle_unresolved = self._adapter_lifecycle_unresolved
+        if lifecycle_unresolved:
+            raise SessionStreamSupervisorError(
+                "stream adapter lacks the bounded lifecycle contract"
+            )
+        try:
+            self._release_ownership_if_safe()
+        except Exception as exc:
+            self._record_failure("STREAM_OWNERSHIP_RELEASE", exc)
+            raise SessionStreamSupervisorError(
+                "durable stream ownership lease could not be released"
+            ) from exc
         return self.health()
 
     async def astop(
@@ -786,18 +1293,35 @@ class SessionStreamSupervisor:
         limit = self.stop_timeout if timeout is None else _positive_duration(
             timeout, "stop timeout", timedelta(minutes=1)
         )
-        adapter, thread = self._begin_stop()
+        owner, thread = self._begin_stop()
         deadline = time.monotonic() + limit.total_seconds()
+        cleanup_error: Exception | None = None
+        if owner is not None:
+            try:
+                await asyncio.to_thread(
+                    self._release_adapter_before_deadline,
+                    owner,
+                    deadline=deadline,
+                )
+                self._clear_released_adapter(owner)
+            except Exception as exc:
+                cleanup_error = exc
+                self._record_failure("STOP_ADAPTER_CLEANUP", exc)
         while thread is not None and thread.is_alive() and time.monotonic() < deadline:
             with self._lock:
-                adapter = self._active_adapter or adapter
-            if adapter is not None:
+                owner = self._active_adapter or owner
+            if owner is not None:
                 try:
-                    stopped = adapter.stop()
-                    if inspect.isawaitable(stopped):
-                        await stopped
+                    await asyncio.to_thread(
+                        self._release_adapter_before_deadline,
+                        owner,
+                        deadline=deadline,
+                    )
+                    self._clear_released_adapter(owner)
+                    cleanup_error = None
                 except Exception as exc:
-                    self._record_failure("STOP_ADAPTER", exc)
+                    cleanup_error = exc
+                    self._record_failure("STOP_ADAPTER_CLEANUP", exc)
             await asyncio.sleep(0.01)
         if thread is not None and thread.is_alive():
             timeout_error = SessionStreamStopTimeout(
@@ -805,6 +1329,37 @@ class SessionStreamSupervisor:
             )
             self._record_failure("STOP_TIMEOUT", timeout_error)
             raise timeout_error
+        with self._lock:
+            unresolved = self._active_adapter
+        if unresolved is not None:
+            try:
+                await asyncio.to_thread(
+                    self._release_adapter_before_deadline,
+                    unresolved,
+                    deadline=deadline,
+                )
+                self._clear_released_adapter(unresolved)
+                cleanup_error = None
+            except Exception as exc:
+                cleanup_error = exc
+                self._record_failure("STOP_ADAPTER_CLEANUP", exc)
+        if cleanup_error is not None:
+            raise SessionStreamSupervisorError(
+                "stream adapter cleanup failed during supervisor stop"
+            ) from cleanup_error
+        with self._lock:
+            lifecycle_unresolved = self._adapter_lifecycle_unresolved
+        if lifecycle_unresolved:
+            raise SessionStreamSupervisorError(
+                "stream adapter lacks the bounded lifecycle contract"
+            )
+        try:
+            await asyncio.to_thread(self._release_ownership_if_safe)
+        except Exception as exc:
+            self._record_failure("STREAM_OWNERSHIP_RELEASE", exc)
+            raise SessionStreamSupervisorError(
+                "durable stream ownership lease could not be released"
+            ) from exc
         return self.health()
 
     def health(self) -> SessionStreamHealthEvidence:
@@ -877,6 +1432,7 @@ __all__ = [
     "ReconnectBackoffPolicy",
     "SUPERVISOR_SCHEMA_VERSION",
     "SessionStreamCallbackError",
+    "SessionStreamConnectionLimitExhausted",
     "SessionStreamEnded",
     "SessionStreamHealthEvidence",
     "SessionStreamStatus",
@@ -885,4 +1441,5 @@ __all__ = [
     "SessionStreamSupervisorError",
     "StreamSymbolFreshnessEvidence",
     "StreamAdapterFactory",
+    "StreamOwnershipLease",
 ]

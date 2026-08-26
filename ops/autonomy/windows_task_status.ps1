@@ -2,6 +2,9 @@ param([string]$RepositoryRoot = "")
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Owner-invoked, read-only diagnostics are deliberately outside the sealed
+# scheduled-phase launcher.  This script cannot register, start, stop, disable,
+# or remove a task and is not an allowlisted bootstrap task identity.
 if (-not $RepositoryRoot) {
     $RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 } else {
@@ -27,8 +30,18 @@ $expectedTimes = @{
     Weekly = "18:30"
 }
 $identitySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$systemCmd = Join-Path ([Environment]::SystemDirectory) "cmd.exe"
+$bootstrapRoot = "C:\ProgramData\AlpacaAdaptivePaperV4\BootstrapV1"
+$bootstrapLauncher = Join-Path $bootstrapRoot "Invoke-TrustedAutonomyBootstrap.ps1"
+$bootstrapContract = Join-Path $bootstrapRoot "runtime-contract.json"
+$nativeLauncher = Join-Path $bootstrapRoot "Launch-TrustedAutonomy.cmd"
+$bootstrapContractSha256 = if (Test-Path -LiteralPath $bootstrapContract -PathType Leaf) {
+    (Get-FileHash -LiteralPath $bootstrapContract -Algorithm SHA256).Hash.ToLowerInvariant()
+} else { "" }
 $allTasks = @(Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue)
+$taskScheduler = New-Object -ComObject "Schedule.Service"
+$taskScheduler.Connect()
+$taskFolder = $taskScheduler.GetFolder($taskPath)
 
 function Resolve-PrincipalSid {
     param([string]$Principal)
@@ -131,19 +144,52 @@ function Test-TriggerContract {
         [int]$trigger.DaysInterval -eq 1
 }
 
+function Test-TaskSecurityContract {
+    param([string]$Name)
+    try {
+        $registered = $taskFolder.GetTask($Name)
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
+            [string]$registered.GetSecurityDescriptor(7)
+        )
+        if (($descriptor.ControlFlags -band
+            [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0 -or
+            $descriptor.Owner.Value -ne "S-1-5-32-544") {
+            return $false
+        }
+        $expected = @{
+            "S-1-5-18" = [uint32]0x10000000
+            "S-1-5-32-544" = [uint32]0x10000000
+            $identitySid = [uint32]0xA0000000
+        }
+        $aces = @($descriptor.DiscretionaryAcl)
+        if ($aces.Count -ne $expected.Count) { return $false }
+        foreach ($ace in $aces) {
+            if ($ace.IsInherited -or
+                $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+                -not $expected.ContainsKey($ace.SecurityIdentifier.Value) -or
+                [uint32]$ace.AccessMask -ne $expected[$ace.SecurityIdentifier.Value]) {
+                return $false
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 $tasks = foreach ($taskName in $taskNames) {
     $task = @($allTasks | Where-Object { $_.TaskName -eq $taskName }) | Select-Object -First 1
     if ($null -eq $task) {
         [ordered]@{ name = $taskName; installed = $false; state = "NOT_INSTALLED" }
     } else {
         $actions = @($task.Actions)
-        $wrapperPath = Join-Path $PSScriptRoot $wrappers[$taskName]
-        $expectedArguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$wrapperPath`""
+        $expectedArguments = "/D /Q /V:OFF /C " +
+            "`"`"$nativeLauncher`" `"$taskName`" `"$bootstrapContractSha256`" `"`"`""
         $action = if ($actions.Count -eq 1) { $actions[0] } else { $null }
         $actionContract = $actions.Count -eq 1 -and
-            [string]$action.Execute -ieq $powershell -and
+            [string]$action.Execute -ieq $systemCmd -and
             [string]$action.Arguments -ceq $expectedArguments -and
-            [string]$action.WorkingDirectory -ieq $RepositoryRoot
+            [string]$action.WorkingDirectory -ieq $bootstrapRoot
         $settingsContract = [string]$task.Settings.MultipleInstances -ieq "IgnoreNew" -and
             [int]$task.Settings.RestartCount -eq 3 -and
             (Get-DurationSeconds $task.Settings.RestartInterval) -eq 60 -and
@@ -164,6 +210,7 @@ $tasks = foreach ($taskName in $taskNames) {
             run_level = [string]$task.Principal.RunLevel
             action_count = $actions.Count
             action_contract_valid = $actionContract
+            task_security_contract_valid = (Test-TaskSecurityContract -Name $taskName)
             trigger_count = @($task.Triggers).Count
             trigger_contract_valid = (Test-TriggerContract -Name $taskName -Task $task)
             settings_contract_valid = $settingsContract

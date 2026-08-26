@@ -1,0 +1,239 @@
+#define _GNU_SOURCE
+#define _XOPEN_SOURCE 700
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define INSTALLATION "@INSTALLATION_FILE@"
+#define SOURCE_ROOT "@REPOSITORY_ROOT@"
+#define VENV_INTERPRETER "@PYTHON_PATH@"
+#define OS_INTERPRETER "@OS_INTERPRETER_PATH@"
+#define STDLIB_ROOT "@STDLIB_ROOT@"
+#define DEPENDENCY_ROOT "@DEPENDENCY_ROOT@"
+#define SOURCE_MANIFEST "/etc/aab4/runtime.source.sha256"
+#define RUNTIME_MANIFEST "/etc/aab4/runtime.sha256"
+#define SEAL_RECEIPT "/etc/aab4/runtime-seal.receipt"
+#define SEAL_WRAPPER "/usr/local/sbin/aab4-seal-runtime"
+#define SEAL_PROGRAM "/usr/local/libexec/aab4-runtime-seal.py"
+#define VERIFY_PROGRAM "/usr/local/libexec/aab4-verify-runtime"
+#define NATIVE_GRAPH "/etc/aab4/runtime.elf.json"
+#define VERIFY_SOURCE "/usr/local/libexec/aab4-runtime-gate.c"
+#define MARKER "/etc/aab4/linux-bootstrap-approved"
+#define LOADER_PRELOAD "/etc/ld.so.preload"
+#define MAX_RECEIPT_BYTES 16384
+#define MAX_MANIFEST_LINE 8192
+#define MAX_MANIFEST_BYTES (128U * 1024U * 1024U)
+#define MAX_TREE_ENTRIES 100000
+
+typedef struct { uint32_t h[8]; uint64_t bits; unsigned char block[64]; size_t used; } sha256_ctx;
+static const uint32_t K[64] = {
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+static uint32_t rr(uint32_t x, unsigned n){ return (x>>n)|(x<<(32-n)); }
+static void transform(sha256_ctx *c,const unsigned char *b){
+  uint32_t w[64],a,d,e,f,g,h,x,y;
+  uint32_t bb,cc;
+  for(int i=0;i<16;i++) w[i]=((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];
+  for(int i=16;i<64;i++){ x=rr(w[i-15],7)^rr(w[i-15],18)^(w[i-15]>>3); y=rr(w[i-2],17)^rr(w[i-2],19)^(w[i-2]>>10); w[i]=w[i-16]+x+w[i-7]+y; }
+  a=c->h[0]; bb=c->h[1]; cc=c->h[2]; d=c->h[3]; e=c->h[4]; f=c->h[5]; g=c->h[6]; h=c->h[7];
+  for(int i=0;i<64;i++){ x=h+(rr(e,6)^rr(e,11)^rr(e,25))+((e&f)^((~e)&g))+K[i]+w[i]; y=(rr(a,2)^rr(a,13)^rr(a,22))+((a&bb)^(a&cc)^(bb&cc)); h=g;g=f;f=e;e=d+x;d=cc;cc=bb;bb=a;a=x+y; }
+  c->h[0]+=a;c->h[1]+=bb;c->h[2]+=cc;c->h[3]+=d;c->h[4]+=e;c->h[5]+=f;c->h[6]+=g;c->h[7]+=h;
+}
+static void sha_init(sha256_ctx *c){ uint32_t v[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}; memcpy(c->h,v,sizeof(v));c->bits=0;c->used=0; }
+static void sha_update(sha256_ctx *c,const unsigned char *p,size_t n){ c->bits+=(uint64_t)n*8; while(n){ size_t take=64-c->used; if(take>n)take=n; memcpy(c->block+c->used,p,take);c->used+=take;p+=take;n-=take;if(c->used==64){transform(c,c->block);c->used=0;} } }
+static void sha_final(sha256_ctx *c,unsigned char out[32]){ c->block[c->used++]=0x80; if(c->used>56){while(c->used<64)c->block[c->used++]=0;transform(c,c->block);c->used=0;} while(c->used<56)c->block[c->used++]=0; for(int i=7;i>=0;i--)c->block[c->used++]=(unsigned char)(c->bits>>(i*8));transform(c,c->block);for(int i=0;i<8;i++){out[i*4]=c->h[i]>>24;out[i*4+1]=c->h[i]>>16;out[i*4+2]=c->h[i]>>8;out[i*4+3]=c->h[i];} }
+static void hex32(const unsigned char in[32],char out[65]){ static const char h[]="0123456789abcdef";for(int i=0;i<32;i++){out[i*2]=h[in[i]>>4];out[i*2+1]=h[in[i]&15];}out[64]=0; }
+
+static const char *receipt_keys[] = {
+  "schema","installation_receipt_sha256","runtime_sealer_sha256",
+  "runtime_seal_program_sha256","runtime_verify_program_sha256",
+  "runtime_verify_source_sha256","source_manifest_sha256",
+  "runtime_manifest_sha256","runtime_manifest_count","source_manifest_count",
+  "dependency_file_count","dependency_directory_count","stdlib_file_count",
+  "stdlib_directory_count","native_file_count","native_graph_sha256",
+  "native_graph_count","loader_input_count","loader_config_file_count",
+  "loader_config_directory_count","repository_python_count","package_file_count",
+  "package_directory_count","linux_file_count","linux_directory_count",
+  "artifact_file_count","artifact_directory_count","source_root",
+  "venv_interpreter_path","interpreter_path","pyvenv_config_path",
+  "stdlib_root","dependency_root","loader_config_root"
+};
+#define RECEIPT_FIELDS (sizeof(receipt_keys)/sizeof(receipt_keys[0]))
+static char values[RECEIPT_FIELDS][4096];
+static char seal_file_sha[65];
+
+static int ishex(const char *s){
+  if(!s||strlen(s)!=64)return 0;
+  for(size_t i=0;i<64;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return 0;
+  return 1;
+}
+static int safe_absolute(const char *p){
+  size_t n;if(!p||p[0]!='/'||strstr(p,"//")||strstr(p,"/./")||strstr(p,"/../")||strchr(p,' ')||strchr(p,'\n')||strchr(p,'\r'))return 0;
+  n=strlen(p);return !(n>=2&&!strcmp(p+n-2,"/."))&&!(n>=3&&!strcmp(p+n-3,"/.."));
+}
+static int same_stat(const struct stat *a,const struct stat *b){
+  return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
+    a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_nlink==b->st_nlink&&
+    a->st_size==b->st_size&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&
+    a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&a->st_ctim.tv_sec==b->st_ctim.tv_sec&&
+    a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+static int trusted_ancestors(const char *path){
+  char copy[4096];struct stat s;
+  if(!safe_absolute(path)||strlen(path)>=sizeof(copy))return -1;
+  if(lstat("/",&s)||!S_ISDIR(s.st_mode)||s.st_uid||s.st_gid||(s.st_mode&0022))return -1;
+  strcpy(copy,path);
+  for(char *p=strchr(copy+1,'/');p;p=strchr(p+1,'/')){
+    *p=0;
+    if(lstat(copy,&s)||!S_ISDIR(s.st_mode)||s.st_uid||s.st_gid||(s.st_mode&0022)){*p='/';return -1;}
+    *p='/';
+  }
+  return 0;
+}
+static int regular_stat(const struct stat *s,mode_t exact){
+  return S_ISREG(s->st_mode)&&s->st_uid==0&&s->st_gid==0&&s->st_nlink==1&&
+    !(s->st_mode&07022)&&(!exact||(s->st_mode&07777)==exact);
+}
+static int read_regular(const char *path,mode_t exact,size_t maximum,unsigned char **out,size_t *length,char digest[65]){
+  struct stat before,opened,after,final;int fd=-1;unsigned char *buf=NULL,extra;size_t used=0;ssize_t got;sha256_ctx c;unsigned char raw[32];
+  if(trusted_ancestors(path)||lstat(path,&before)||!regular_stat(&before,exact)||before.st_size<0||(uintmax_t)before.st_size>maximum)return -1;
+  fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0||fstat(fd,&opened)||!same_stat(&before,&opened))goto bad;
+  buf=malloc((size_t)before.st_size+1);if(!buf)goto bad;
+  while(used<(size_t)before.st_size){got=read(fd,buf+used,(size_t)before.st_size-used);if(got<=0)goto bad;used+=(size_t)got;}
+  if(read(fd,&extra,1)!=0||fstat(fd,&after)||!same_stat(&opened,&after)||lstat(path,&final)||!same_stat(&before,&final))goto bad;
+  close(fd);buf[used]=0;sha_init(&c);sha_update(&c,buf,used);sha_final(&c,raw);hex32(raw,digest);*out=buf;*length=used;return 0;
+bad: if(fd>=0)close(fd);free(buf);return -1;
+}
+static int hash_regular(const char *path,mode_t exact,uid_t uid,gid_t gid,nlink_t links,mode_t mode,char out[65]){
+  struct stat before,opened,after,final;int fd=-1;unsigned char buf[65536],raw[32];ssize_t got;sha256_ctx c;
+  if(trusted_ancestors(path)||lstat(path,&before)||!regular_stat(&before,exact)||before.st_uid!=uid||before.st_gid!=gid||before.st_nlink!=links||(before.st_mode&07777)!=mode)return -1;
+  fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0||fstat(fd,&opened)||!same_stat(&before,&opened))goto bad;
+  sha_init(&c);while((got=read(fd,buf,sizeof(buf)))>0)sha_update(&c,buf,(size_t)got);
+  if(got<0||fstat(fd,&after)||!same_stat(&opened,&after)||lstat(path,&final)||!same_stat(&before,&final))goto bad;
+  close(fd);sha_final(&c,raw);hex32(raw,out);return 0;
+bad: if(fd>=0)close(fd);return -1;
+}
+static int hash_link(const char *path,uid_t uid,gid_t gid,nlink_t links,mode_t mode,char out[65]){
+  struct stat before,after;char target[4096];ssize_t n;sha256_ctx c;unsigned char raw[32];
+  if(trusted_ancestors(path)||lstat(path,&before)||!S_ISLNK(before.st_mode)||before.st_uid!=uid||before.st_gid!=gid||before.st_nlink!=links||(before.st_mode&07777)!=mode)return -1;
+  n=readlink(path,target,sizeof(target));if(n<=0||n>=(ssize_t)sizeof(target)||lstat(path,&after)||!same_stat(&before,&after))return -1;
+  sha_init(&c);sha_update(&c,(unsigned char*)target,(size_t)n);sha_final(&c,raw);hex32(raw,out);return 0;
+}
+static int hash_directory(const char *path,uid_t uid,gid_t gid,nlink_t links,mode_t mode,char out[65]){
+  struct stat before,opened,after,final;int fd=-1;sha256_ctx c;unsigned char raw[32];
+  if(trusted_ancestors(path)||lstat(path,&before)||!S_ISDIR(before.st_mode)||before.st_uid!=uid||before.st_gid!=gid||before.st_nlink!=links||(before.st_mode&07777)!=mode)return -1;
+  fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_DIRECTORY);if(fd<0||fstat(fd,&opened)||!same_stat(&before,&opened))goto bad;
+  if(fstat(fd,&after)||!same_stat(&opened,&after)||lstat(path,&final)||!same_stat(&before,&final))goto bad;
+  close(fd);sha_init(&c);sha_final(&c,raw);hex32(raw,out);return 0;
+bad: if(fd>=0)close(fd);return -1;
+}
+static int verify_regular_hash(const char *path,const char *expected,mode_t exact){
+  char actual[65];struct stat s;
+  if(!ishex(expected)||lstat(path,&s))return -1;
+  return hash_regular(path,exact,0,0,1,(s.st_mode&07777),actual)||strcmp(actual,expected);
+}
+static int parse_bound(const char *text,unsigned long *out){
+  char *end;unsigned long value;if(!text||!*text||strlen(text)>10)return -1;errno=0;value=strtoul(text,&end,10);
+  if(errno==ERANGE||*end||value==0||value>MAX_TREE_ENTRIES)return -1;*out=value;return 0;
+}
+static int parse_nonnegative(const char *text,unsigned long *out){
+  char *end;unsigned long value;if(!text||!*text||strlen(text)>10)return -1;errno=0;value=strtoul(text,&end,10);
+  if(errno==ERANGE||*end||value>MAX_TREE_ENTRIES)return -1;*out=value;return 0;
+}
+static int parse_token(const char *text,int base,unsigned long maximum,unsigned long *out){
+  char *end;unsigned long value;if(!text||!*text)return -1;errno=0;value=strtoul(text,&end,base);
+  if(errno==ERANGE||*end||value>maximum)return -1;*out=value;return 0;
+}
+static int read_receipt(void){
+  unsigned char *buf=NULL,raw[32];size_t len=0,pos=0,body_end=0;char digest[65];sha256_ctx c;
+  if(RECEIPT_FIELDS!=34||read_regular(SEAL_RECEIPT,0444,MAX_RECEIPT_BYTES,&buf,&len,seal_file_sha)||memchr(buf,0,len))goto bad;
+  for(size_t i=0;i<RECEIPT_FIELDS;i++){
+    unsigned char *nl=memchr(buf+pos,'\n',len-pos);size_t keylen=strlen(receipt_keys[i]),linelen,value_len;
+    if(!nl)goto bad;linelen=(size_t)(nl-(buf+pos));if(linelen<=keylen+1||memcmp(buf+pos,receipt_keys[i],keylen)||buf[pos+keylen]!='=')goto bad;
+    value_len=linelen-keylen-1;if(value_len>=sizeof(values[i]))goto bad;
+    for(size_t j=0;j<value_len;j++){unsigned char ch=buf[pos+keylen+1+j];if(ch<33||ch>126||ch=='='||ch==' ')goto bad;}
+    memcpy(values[i],buf+pos+keylen+1,value_len);values[i][value_len]=0;pos=(size_t)(nl-buf)+1;
+  }
+  body_end=pos;if(len-pos!=80||memcmp(buf+pos,"content_sha256=",15)||buf[len-1]!='\n')goto bad;
+  char claimed[65];memcpy(claimed,buf+pos+15,64);claimed[64]=0;if(!ishex(claimed))goto bad;
+  sha_init(&c);sha_update(&c,buf,body_end);sha_final(&c,raw);hex32(raw,digest);if(strcmp(digest,claimed))goto bad;
+  free(buf);return 0;
+bad: free(buf);return -1;
+}
+static const char *getf(const char *key){for(size_t i=0;i<RECEIPT_FIELDS;i++)if(!strcmp(receipt_keys[i],key))return values[i];return NULL;}
+static int verify_line_file(const char *path,const char *expected,const char *count){
+  unsigned char *buf=NULL;size_t len=0,lines=0;char digest[65];unsigned long wanted;
+  if(!ishex(expected)||parse_bound(count,&wanted)||read_regular(path,0444,MAX_MANIFEST_BYTES,&buf,&len,digest)||strcmp(digest,expected)||!len||buf[len-1]!='\n'||memchr(buf,0,len)){free(buf);return -1;}
+  for(size_t i=0;i<len;i++)if(buf[i]=='\n')lines++;free(buf);return lines==wanted?0:-1;
+}
+static int verify_graph(void){
+  unsigned char *buf=NULL;size_t len=0,count=0;char digest[65];unsigned long wanted;
+  if(!ishex(getf("native_graph_sha256"))||parse_bound(getf("native_graph_count"),&wanted)||read_regular(NATIVE_GRAPH,0444,MAX_MANIFEST_BYTES,&buf,&len,digest)||strcmp(digest,getf("native_graph_sha256"))){free(buf);return -1;}
+  const char needle[]="\"path\":\"";for(size_t i=0;i+sizeof(needle)-1<=len;i++)if(!memcmp(buf+i,needle,sizeof(needle)-1))count++;
+  free(buf);return count==wanted?0:-1;
+}
+static int verify_manifest(void){
+  unsigned char *buf=NULL;size_t len=0,pos=0,seen=0;char digest[65],previous[4096]={0};unsigned long wanted;int required=0;
+  if(!ishex(getf("runtime_manifest_sha256"))||parse_bound(getf("runtime_manifest_count"),&wanted)||read_regular(RUNTIME_MANIFEST,0444,MAX_MANIFEST_BYTES,&buf,&len,digest)||strcmp(digest,getf("runtime_manifest_sha256"))||memchr(buf,0,len))goto bad;
+  while(pos<len){
+    unsigned char *nl=memchr(buf+pos,'\n',len-pos);char line[MAX_MANIFEST_LINE],expected[65],*save=NULL,*kind,*mode_text,*uid_text,*gid_text,*links_text,*path,*extra,*end;unsigned long mode,uid,gid,links;char actual[65];size_t n;
+    if(!nl||(n=(size_t)(nl-(buf+pos)))>=sizeof(line)||n<70)goto bad;memcpy(line,buf+pos,n);line[n]=0;pos=(size_t)(nl-buf)+1;
+    if(line[64]!=' '||line[65]!=' '){goto bad;}memcpy(expected,line,64);expected[64]=0;if(!ishex(expected))goto bad;
+    kind=strtok_r(line+66," ",&save);mode_text=strtok_r(NULL," ",&save);uid_text=strtok_r(NULL," ",&save);gid_text=strtok_r(NULL," ",&save);links_text=strtok_r(NULL," ",&save);path=strtok_r(NULL," ",&save);extra=strtok_r(NULL," ",&save);
+    if(!kind||strlen(kind)!=1||!mode_text||strlen(mode_text)!=4||!uid_text||!gid_text||!links_text||!path||extra||!safe_absolute(path)||strlen(path)>=sizeof(previous)||strcmp(previous,path)>=0)goto bad;
+    (void)end;if(parse_token(mode_text,8,07777,&mode)||parse_token(uid_text,10,UINT32_MAX,&uid)||parse_token(gid_text,10,UINT32_MAX,&gid)||parse_token(links_text,10,UINT32_MAX,&links)||!links||uid||gid)goto bad;
+    if(kind[0]=='f'){if(links!=1||(mode&07022)||hash_regular(path,(mode_t)mode,(uid_t)uid,(gid_t)gid,(nlink_t)links,(mode_t)mode,actual))goto bad;}
+    else if(kind[0]=='l'){if(links!=1||mode!=0777||hash_link(path,(uid_t)uid,(gid_t)gid,(nlink_t)links,(mode_t)mode,actual))goto bad;}
+    else if(kind[0]=='d'){if((mode&07022)||hash_directory(path,(uid_t)uid,(gid_t)gid,(nlink_t)links,(mode_t)mode,actual))goto bad;}
+    else goto bad;
+    if(strcmp(actual,expected))goto bad;strcpy(previous,path);seen++;
+    if(!strcmp(path,getf("pyvenv_config_path")))required|=1;
+    else if(!strcmp(path,getf("venv_interpreter_path")))required|=2;
+    else if(!strcmp(path,getf("interpreter_path")))required|=4;
+    else if(!strcmp(path,"/etc/ld.so.cache"))required|=8;
+    else if(!strcmp(path,"/etc/ld.so.conf"))required|=16;
+    else if(!strcmp(path,NATIVE_GRAPH))required|=32;
+    else if(!strcmp(path,VERIFY_SOURCE))required|=64;
+    else if(!strcmp(path,SEAL_PROGRAM))required|=128;
+    else if(!strcmp(path,SEAL_WRAPPER))required|=256;
+    else if(!strcmp(path,VERIFY_PROGRAM))required|=512;
+  }
+  free(buf);return seen==wanted&&required==1023?0:-1;
+bad: free(buf);return -1;
+}
+
+static unsigned long tree_files,tree_dirs;static int tree_bad,tree_allow_links;
+static int tree_cb(const char *p,const struct stat *s,int type,struct FTW *f){(void)p;(void)f;if(s->st_uid||s->st_gid){tree_bad=1;return 1;}if(type==FTW_SL){if(!tree_allow_links||s->st_nlink!=1||(s->st_mode&07777)!=0777){tree_bad=1;return 1;}tree_files++;}else if(s->st_mode&07022){tree_bad=1;return 1;}else if(type==FTW_F){if(s->st_nlink!=1){tree_bad=1;return 1;}tree_files++;}else if(type==FTW_D)tree_dirs++;else{tree_bad=1;return 1;}if(tree_files+tree_dirs>MAX_TREE_ENTRIES){tree_bad=1;return 1;}return 0;}
+static int tree_exact(const char *root,const char *ef,const char *ed,int allow_links){unsigned long f,d;if(parse_nonnegative(ef,&f)||parse_bound(ed,&d)||trusted_ancestors(root))return -1;tree_files=tree_dirs=0;tree_bad=0;tree_allow_links=allow_links;if(nftw(root,tree_cb,32,FTW_PHYS)||tree_bad)return -1;return tree_files==f&&tree_dirs==d?0:-1;}
+static int top_python_exact(const char *root,const char *expected){unsigned long wanted,count=0;if(parse_nonnegative(expected,&wanted)||trusted_ancestors(root))return -1;DIR *d=opendir(root);if(!d)return -1;struct dirent *e;while((e=readdir(d))){size_t n=strlen(e->d_name);if(n>3&&!strcmp(e->d_name+n-3,".py")){struct stat s;if(fstatat(dirfd(d),e->d_name,&s,AT_SYMLINK_NOFOLLOW)||!regular_stat(&s,0)){closedir(d);return -1;}count++;}}closedir(d);return count==wanted?0:-1;}
+static int verify_link(void){const char *path=getf("venv_interpreter_path"),*target=getf("interpreter_path");char buf[4096];struct stat before,after;if(strcmp(path,VENV_INTERPRETER)||strcmp(target,OS_INTERPRETER)||trusted_ancestors(path)||lstat(path,&before)||!S_ISLNK(before.st_mode)||before.st_uid||before.st_gid||before.st_nlink!=1)return -1;ssize_t n=readlink(path,buf,sizeof(buf)-1);if(n<=0||lstat(path,&after)||!same_stat(&before,&after))return -1;buf[n]=0;return strcmp(buf,target);}
+static int verify_marker(void){unsigned char *buf=NULL;size_t len=0;char digest[65],expected[512];int n=snprintf(expected,sizeof(expected),"AAB4_LINUX_BOOTSTRAP_APPROVED_V2\nruntime_seal_receipt_sha256=%s\n",seal_file_sha);if(n<=0||(size_t)n>=sizeof(expected)||read_regular(MARKER,0400,sizeof(expected),&buf,&len,digest))return -1;int result=len!=(size_t)n||memcmp(buf,expected,len);free(buf);return result;}
+static int preload_absent(void){struct stat s;if(trusted_ancestors(LOADER_PRELOAD))return -1;return lstat(LOADER_PRELOAD,&s)==-1&&errno==ENOENT?0:-1;}
+
+int main(int argc,char **argv){
+  (void)argv;unsigned long native_files,native_graph,loader_inputs,loader_files;char pyvenv[4096],package[4096],linuxdir[4096],artifacts[4096];
+  if(argc!=1||geteuid()!=0||read_receipt()||strcmp(getf("schema"),"AAB4_RUNTIME_SEAL_V1"))return 2;
+  if(strcmp(getf("source_root"),SOURCE_ROOT)||strcmp(getf("venv_interpreter_path"),VENV_INTERPRETER)||strcmp(getf("interpreter_path"),OS_INTERPRETER)||strcmp(getf("stdlib_root"),STDLIB_ROOT)||strcmp(getf("dependency_root"),DEPENDENCY_ROOT)||strcmp(getf("loader_config_root"),"/etc/ld.so.conf.d"))return 2;
+  if(snprintf(pyvenv,sizeof(pyvenv),"%s/.venv/pyvenv.cfg",SOURCE_ROOT)>=(int)sizeof(pyvenv)||strcmp(getf("pyvenv_config_path"),pyvenv))return 2;
+  if(verify_regular_hash(INSTALLATION,getf("installation_receipt_sha256"),0644)||verify_regular_hash(SEAL_WRAPPER,getf("runtime_sealer_sha256"),0555)||verify_regular_hash(SEAL_PROGRAM,getf("runtime_seal_program_sha256"),0444)||verify_regular_hash(VERIFY_PROGRAM,getf("runtime_verify_program_sha256"),0555)||verify_regular_hash(VERIFY_SOURCE,getf("runtime_verify_source_sha256"),0444))return 2;
+  if(verify_line_file(SOURCE_MANIFEST,getf("source_manifest_sha256"),getf("source_manifest_count"))||verify_graph()||verify_manifest()||verify_link()||verify_marker()||preload_absent())return 2;
+  if(parse_bound(getf("native_file_count"),&native_files)||parse_bound(getf("native_graph_count"),&native_graph)||native_files!=native_graph||parse_bound(getf("loader_input_count"),&loader_inputs)||parse_nonnegative(getf("loader_config_file_count"),&loader_files)||loader_inputs!=loader_files+2)return 2;
+  if(snprintf(package,sizeof(package),"%s/alpaca_bot",SOURCE_ROOT)>=(int)sizeof(package)||snprintf(linuxdir,sizeof(linuxdir),"%s/ops/linux_systemd",SOURCE_ROOT)>=(int)sizeof(linuxdir)||snprintf(artifacts,sizeof(artifacts),"%s/artifacts",SOURCE_ROOT)>=(int)sizeof(artifacts))return 2;
+  if(top_python_exact(SOURCE_ROOT,getf("repository_python_count"))||tree_exact(package,getf("package_file_count"),getf("package_directory_count"),0)||tree_exact(linuxdir,getf("linux_file_count"),getf("linux_directory_count"),0)||tree_exact(artifacts,getf("artifact_file_count"),getf("artifact_directory_count"),0)||tree_exact(DEPENDENCY_ROOT,getf("dependency_file_count"),getf("dependency_directory_count"),1)||tree_exact(STDLIB_ROOT,getf("stdlib_file_count"),getf("stdlib_directory_count"),1)||tree_exact("/etc/ld.so.conf.d",getf("loader_config_file_count"),getf("loader_config_directory_count"),0))return 2;
+  return 0;
+}

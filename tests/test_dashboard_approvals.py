@@ -331,24 +331,106 @@ class ApprovalsRouteTests(unittest.TestCase):
 
     def test_post_rejects_non_form_bodies(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
-        result: urllib.error.HTTPError | urllib.response.addinfourl | None = None
         try:
-            request = urllib.request.Request(
-                server.base + "/api/draft-approvals",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                result = _OPENER.open(request, timeout=2)
-            except urllib.error.HTTPError as exc:
-                result = exc
-            self.assertIsNotNone(result)
-            assert result is not None
-            self.assertEqual(415, result.code)
+            for _ in range(50):
+                request = urllib.request.Request(
+                    server.base + "/api/draft-approvals",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    result = _OPENER.open(request, timeout=2)
+                except urllib.error.HTTPError as exc:
+                    result = exc
+                with closing(result):
+                    self.assertEqual(415, result.code)
+                    self.assertEqual(
+                        {"error": "content_type"}, json.loads(result.read())
+                    )
         finally:
-            if result is not None:
-                result.close()
+            server.close()
+
+    def test_post_rejects_an_incomplete_bounded_body(self) -> None:
+        server = _Server(self._backend(), allow_controls=True)
+
+        class _Connection:
+            timeout: float | None = None
+
+            def gettimeout(self) -> float | None:
+                return self.timeout
+
+            def settimeout(self, value: float | None) -> None:
+                self.timeout = value
+
+        try:
+            handler = object.__new__(  # type: ignore[arg-type]
+                server.server.RequestHandlerClass
+            )
+            handler.headers = {
+                "Host": f"127.0.0.1:{server.server.server_port}",
+                "Content-Length": "2",
+                "Content-Type": "application/json",
+            }
+            handler.connection = _Connection()
+            handler.rfile = io.BytesIO(b"{")
+            responses: list[tuple[HTTPStatus, dict[str, str]]] = []
+            handler._send_json = lambda status, payload: responses.append(  # type: ignore[method-assign]
+                (status, payload)
+            )
+            handler._handle_draft_approval()
+        finally:
+            server.close()
+        self.assertEqual(
+            [(HTTPStatus.BAD_REQUEST, {"error": "body_incomplete"})], responses
+        )
+
+    def test_post_rejects_a_form_media_type_prefix_collision(self) -> None:
+        backend = self._backend()
+        server = _Server(backend, allow_controls=True)
+        try:
+            with closing(
+                server.post(
+                    {
+                        "csrf": server.csrf,
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "apply",
+                    },
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencodedevil"
+                    },
+                )
+            ) as result:
+                self.assertEqual(415, result.code)
+                self.assertEqual(
+                    {"error": "content_type"}, json.loads(result.read())
+                )
+            self.assertEqual((), tuple(backend.list_jobs()))
+        finally:
+            server.close()
+
+    def test_post_accepts_case_insensitive_parameterized_form_media_type(self) -> None:
+        server = _Server(self._backend(), allow_controls=True)
+        try:
+            with closing(
+                server.post(
+                    {
+                        "csrf": server.csrf,
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "apply",
+                    },
+                    headers={
+                        "Content-Type": (
+                            "Application/X-WWW-Form-Urlencoded; Charset=UTF-8"
+                        )
+                    },
+                )
+            ) as result:
+                self.assertEqual(303, result.code)
+                self.assertTrue(
+                    result.headers["Location"].startswith("/approvals/job?id=")
+                )
+        finally:
             server.close()
 
     def test_post_rejects_a_noninteger_content_length(self) -> None:

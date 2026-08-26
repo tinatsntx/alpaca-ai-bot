@@ -84,6 +84,16 @@ _BLOCKED_PHASE_STATUSES = {
     "SAFE_DISABLED",
 }
 _WATCHDOG_FRESHNESS_SECONDS = 15 * 60
+_LINUX_SYSTEMD_INSTALLATION_KEYS = frozenset(
+    {
+        "status",
+        "receipt_valid",
+        "task_contract_valid",
+        "private_acl_contract_valid",
+        "private_acl_reason_code",
+        "platform",
+    }
+)
 _NIGHTLY_DUE_HOUR_CHICAGO = 18
 _NIGHTLY_START_GRACE_SECONDS = 5 * 60
 _NIGHTLY_PROVEN_SUCCESS_REASONS = frozenset(
@@ -418,9 +428,22 @@ def _window_size(
     )
 
 
-def _task_contract_valid(raw_autonomy: Mapping[str, object]) -> bool:
+def _task_contract_failure_reason(raw_autonomy: Mapping[str, object]) -> str | None:
+    """Validate one platform's fixed installation proof without cross-trust."""
+
     task = _mapping(raw_autonomy.get("task_installation"))
-    return bool(
+    if task.get("platform") == "LINUX_SYSTEMD":
+        linux_valid = (
+            set(task) == _LINUX_SYSTEMD_INSTALLATION_KEYS
+            and task.get("status") == "INSTALLED"
+            and task.get("receipt_valid") is True
+            and task.get("task_contract_valid") is True
+            and task.get("private_acl_contract_valid") is True
+            and task.get("private_acl_reason_code")
+            == "LINUX_HOST_CONTRACT_VALID"
+        )
+        return None if linux_valid else "LINUX_SYSTEMD_CONTRACT_NOT_PROVEN"
+    windows_valid = bool(
         task.get("status") == "INSTALLED"
         and task.get("receipt_valid") is True
         and task.get("task_contract_valid") is True
@@ -428,6 +451,11 @@ def _task_contract_valid(raw_autonomy: Mapping[str, object]) -> bool:
         and task.get("tasks_enabled") is True
         and task.get("task_count") == 6
     )
+    return None if windows_valid else "WINDOWS_TASK_CONTRACT_NOT_PROVEN"
+
+
+def _task_contract_valid(raw_autonomy: Mapping[str, object]) -> bool:
+    return _task_contract_failure_reason(raw_autonomy) is None
 
 
 def _broker_text(reconciliation: Mapping[str, object]) -> str:
@@ -586,6 +614,7 @@ def project_compact_status(
     control_plane = _label(autonomy.get("control_plane"), "NOT ACTIVE")
     feed_status = _label(market.get("feed_status"), "UNKNOWN")
     freshness = _label(market.get("freshness_status"), "UNKNOWN")
+    stream_status = _label(market.get("stream_status"), "UNKNOWN")
     worker_active = executor_worker.get("active") is True
     scheduler_heartbeat = _mapping(raw_autonomy.get("scheduler_heartbeat"))
     scheduler_heartbeat_at = scheduler_heartbeat.get("observed_at_utc")
@@ -636,9 +665,13 @@ def project_compact_status(
     )
     controller_reason = _reason_code(autonomy.get("controller_reason"))
     dangerous_state = any(part in state for part in _DANGEROUS_STATE_PARTS)
+    # A Watchdog recovery can update the controller's latest reason after a
+    # terminal session receipt was written.  The terminal receipt remains the
+    # authoritative explanation of that session attempt; the newer Watchdog
+    # fact is rendered separately below and never restores entry authority.
     session_failure_reason = (
-        controller_reason
-        or session_receipt_reason
+        session_receipt_reason
+        or controller_reason
         or "SESSION_ATTEMPT_FAILED"
     )
     session_observed_at = _past_timestamp(
@@ -675,8 +708,9 @@ def project_compact_status(
         hard_failures.append("LIVE_MONEY_LOCK_NOT_PROVEN")
     if safety.get("kill_switch") is True:
         hard_failures.append("KILL_SWITCH_ACTIVE")
-    if not _task_contract_valid(raw_autonomy):
-        hard_failures.append("WINDOWS_TASK_CONTRACT_NOT_PROVEN")
+    task_contract_failure = _task_contract_failure_reason(raw_autonomy)
+    if task_contract_failure is not None:
+        hard_failures.append(task_contract_failure)
     if blocked_session_candidate and (
         session_receipt_phase != "SESSION" or session_observed_at is None
     ):
@@ -959,6 +993,42 @@ def project_compact_status(
                 age_seconds=age,
                 reason_code="SESSION_ACTIVITY_STALE",
             )
+        fresh_stream = bool(
+            stream_status == "RUNNING"
+            and feed_status == "STREAM_ASSISTED"
+            and freshness == "STREAM_FRESH"
+        )
+        verified_rest_fallback = bool(
+            feed_status == "REST_AUTHORITATIVE_FALLBACK"
+            and freshness == "REST_AUTHORITATIVE_FALLBACK"
+            and _label(market.get("decision_authority"))
+            == "FIXED_ORIGIN_IEX_REST"
+            and _label(market.get("quote_authority"))
+            == "FIXED_ORIGIN_IEX_REST"
+        )
+        if not fresh_stream and not verified_rest_fallback:
+            scanning = "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES" in session_reasons
+            return _status(
+                RED,
+                session_display if scanning else "STOPPED OR STALE",
+                (
+                    "Current decision-grade market data is not verified; "
+                    "the scanning detail is retained without entry authority."
+                    if scanning
+                    else "Current decision-grade market data is not verified."
+                ),
+                activity=(
+                    "Autonomous session worker is scanning without verified decision data"
+                    if scanning
+                    else "Session worker is present"
+                ),
+                data=feed_status.replace("_", " ").title(),
+                broker=broker,
+                trade_status="No new strategy order expected",
+                last_verified=observed_at,
+                age_seconds=age,
+                reason_code="DECISION_DATA_NOT_VERIFIED",
+            )
         if "INFRASTRUCTURE_RETRY_IN_PROGRESS" in session_reasons:
             return _status(
                 AMBER,
@@ -976,11 +1046,19 @@ def project_compact_status(
             )
         if "SYMBOL_OPPORTUNITY_EXPIRED_SCAN_CONTINUES" in session_reasons:
             return _status(
-                GREEN,
+                GREEN if fresh_stream else AMBER,
                 session_display,
-                "The expired symbol is exhausted; remaining frozen symbols are scanning.",
+                (
+                    "The expired symbol is exhausted; remaining frozen symbols are scanning."
+                    if fresh_stream
+                    else "The expired symbol is exhausted; remaining frozen symbols are scanning through the verified REST fallback."
+                ),
                 activity="Autonomous session worker is scanning",
-                data=feed_status.replace("_", " ").title(),
+                data=(
+                    "Live IEX stream is fresh"
+                    if fresh_stream
+                    else "IEX REST backup is active"
+                ),
                 broker=broker,
                 trade_status="Waiting for a qualifying setup on an untried symbol",
                 last_verified=session_resilience.get("recorded_at_utc") or observed_at,
@@ -994,7 +1072,7 @@ def project_compact_status(
             if canary == "RUNNING_AWAITING_CANDIDATE"
             else "Qualified setup is being managed"
         )
-        if feed_status == "STREAM_ASSISTED" and freshness == "STREAM_FRESH":
+        if fresh_stream:
             return _status(
                 GREEN,
                 "WORKING",
@@ -1007,13 +1085,7 @@ def project_compact_status(
                 age_seconds=age,
                 reason_code="ACTIVE_SESSION_STREAM_HEALTHY",
             )
-        if (
-            feed_status == "REST_AUTHORITATIVE_FALLBACK"
-            and _label(market.get("decision_authority"))
-            == "FIXED_ORIGIN_IEX_REST"
-            and _label(market.get("quote_authority"))
-            == "FIXED_ORIGIN_IEX_REST"
-        ):
+        if verified_rest_fallback:
             return _status(
                 AMBER,
                 "WORKING WITH BACKUP DATA",
@@ -1467,7 +1539,7 @@ class _StatusWindow:
         if status.watchdog_reason_code is not None and watchdog_age is not None:
             self._row_labels["data"].set("Watchdog replay / heartbeat")
             self._row_values["data"].set(
-                f"Fresh — {status.watchdog_reason_code} — "
+                f"Observed separately — {status.watchdog_reason_code} — "
                 f"{watchdog_age} second(s) ago"
             )
         else:
@@ -1476,6 +1548,12 @@ class _StatusWindow:
         self._row_values["trade"].set(status.trade_status)
         self._row_values["broker"].set(status.broker)
         age = status.last_activity_age_seconds
+        self._row_labels["verified"].set(
+            "Watchdog observed"
+            if status.session_failure_reason_code is not None
+            and status.watchdog_reason_code is not None
+            else "Last verified"
+        )
         self._row_values["verified"].set(
             "Unknown" if age is None else f"{age} second(s) ago"
         )

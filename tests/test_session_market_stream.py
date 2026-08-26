@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -16,13 +17,21 @@ from alpaca_bot.data import (
     MarketQuote,
     StaleDataError,
     TimestampIntegrityError,
+    canonical_sha256,
 )
 from alpaca_bot.market_calendar import (
     OfficialSessionCalendar,
     session_from_eastern,
 )
 from alpaca_bot.market_data_adapter import EventBatch
+from alpaca_bot.live_bar_gap_normalization import (
+    bar_is_imputed,
+    normalize_live_closed_bars,
+)
 from alpaca_bot.session_market_stream import (
+    BAR_EVIDENCE_LINEAGE_SCHEMA_VERSION,
+    BAR_EVIDENCE_REVISION_LINEAGE_SCHEMA_VERSION,
+    BarEvidenceSource,
     IngestDisposition,
     PersistentIexEventBuffer,
     RestBatchStatus,
@@ -53,6 +62,26 @@ LINEAGE = SessionMarketLineage(
     strategy_id="opening_range_v1",
     model_id="deterministic_rules_v1",
 )
+
+
+def bar_evidence_state_lineage(
+    sources: tuple[dict[str, str], ...],
+) -> str:
+    lineage = canonical_sha256(
+        {
+            "schema_version": BAR_EVIDENCE_LINEAGE_SCHEMA_VERSION,
+            "source_count": 0,
+        }
+    )
+    for source in sources:
+        lineage = canonical_sha256(
+            {
+                "schema_version": BAR_EVIDENCE_LINEAGE_SCHEMA_VERSION,
+                "previous_lineage_sha256": lineage,
+                "source_identity_sha256": canonical_sha256(source),
+            }
+        )
+    return lineage
 
 
 class MutableClock:
@@ -161,7 +190,9 @@ class FakeMarketDataRest:
         self.fail_bars = False
 
     @staticmethod
-    def _batch(events: tuple[MarketBar | MarketQuote, ...], endpoint: str) -> EventBatch:
+    def _batch(
+        events: tuple[MarketBar | MarketQuote, ...], endpoint: str
+    ) -> EventBatch:
         return EventBatch(
             events=cast(tuple[EventEnvelope, ...], events),
             pages_read=1,
@@ -202,8 +233,7 @@ class FakeMarketDataRest:
         events = tuple(
             quote
             for quote in self.quotes
-            if quote.symbol == symbol
-            and start_at_utc <= quote.event_at <= end_at_utc
+            if quote.symbol == symbol and start_at_utc <= quote.event_at <= end_at_utc
         )
         return self._batch(events, "fake-quotes")
 
@@ -267,6 +297,410 @@ def make_source(
 
 
 class PersistentIexEventBufferTests(unittest.TestCase):
+    def test_v3_delta_store_is_incremental_repairable_and_restart_safe(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=8))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "session.sqlite3"
+            buffer = PersistentIexEventBuffer(
+                path,
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            observed_bars = tuple(make_bar(index) for index in (0, 1, 2, 3, 5, 6))
+            for bar in observed_bars:
+                buffer.ingest_bar(bar)
+            normalized = normalize_live_closed_bars(
+                observed_bars,
+                symbol="SPY",
+                session=SESSION,
+                as_of_utc=clock(),
+                expected_feed=Feed.IEX,
+            ).bars
+            plan = buffer.plan_bar_evidence_delta_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                prior_head=None,
+                bars=normalized,
+            )
+            self.assertEqual(7, len(plan.appended_bars))
+            self.assertEqual(
+                (6, 1, 1),
+                (
+                    plan.observed_bar_count,
+                    plan.imputed_bar_count,
+                    plan.maximum_consecutive_imputed_bars,
+                ),
+            )
+
+            appended = tuple(
+                (
+                    {
+                        "source_kind": "DERIVED",
+                        "event_id": bar.event_id,
+                        "record_sha256": bar.checksum,
+                        "evidence_sha256": "e" * 64,
+                    }
+                    if bar_is_imputed(bar)
+                    else {
+                        "source_kind": "OBSERVED",
+                        "event_id": bar.event_id,
+                        "record_sha256": bar.checksum,
+                    }
+                )
+                for bar in plan.appended_bars
+            )
+            empty = canonical_sha256(
+                {
+                    "schema_version": BAR_EVIDENCE_REVISION_LINEAGE_SCHEMA_VERSION,
+                    "revision": 0,
+                    "source_count": 0,
+                }
+            )
+            lineage_material: dict[str, object] = {
+                "schema_version": BAR_EVIDENCE_REVISION_LINEAGE_SCHEMA_VERSION,
+                "previous_lineage_sha256": empty,
+                "previous_bar_batch_sha256": None,
+                "run_id": "v3-head-run",
+                "session_date": SESSION_DATE.isoformat(),
+                "session_checksum": SESSION.checksum,
+                "calendar_sha256": "d" * 64,
+                "specification_sha256": SPECIFICATION_SHA256,
+                "manifest_byte_sha256": MANIFEST_BYTE_SHA256,
+                "risk_policy_sha256": RISK_POLICY_SHA256,
+                "strategy_id": LINEAGE.strategy_id,
+                "strategy_version": "1.0.0",
+                "model_id": LINEAGE.model_id,
+                "symbol": "SPY",
+                "feed": "iex",
+                "buffer_relative_path": "buffers/session.sqlite3",
+                "revision": 1,
+                "base_bar_count": 0,
+                "replacements": (),
+                "appended_sources": appended,
+                "result_bar_count": 7,
+            }
+            first_lineage = canonical_sha256(lineage_material)
+            first = buffer.compare_and_swap_bar_evidence_head_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                expected_revision=0,
+                expected_head_sha256=None,
+                head_sha256="a" * 64,
+                state_lineage_sha256=first_lineage,
+                observed_rowid_cursor=plan.observed_rowid_cursor,
+                replacements=(),
+                appended_sources=appended,
+                observed_bar_count=6,
+                imputed_bar_count=1,
+                maximum_consecutive_imputed_bars=1,
+                lineage_material=lineage_material,
+            )
+            self.assertIsNone(first.state)
+
+            bar_four = make_bar(4)
+            buffer.ingest_bar(bar_four)
+            repaired = tuple(make_bar(index) for index in range(7))
+            repair_plan = buffer.plan_bar_evidence_delta_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                prior_head=first,
+                bars=repaired,
+            )
+            self.assertEqual(
+                (4,),
+                tuple(replacement.index for replacement in repair_plan.replacements),
+            )
+            replacement_source = {
+                "source_kind": "OBSERVED",
+                "event_id": bar_four.event_id,
+                "record_sha256": bar_four.checksum,
+            }
+            replacements = (
+                {
+                    "index": 4,
+                    "prior_source_sha256": (
+                        repair_plan.replacements[0].prior_source_sha256
+                    ),
+                    "new_source": replacement_source,
+                },
+            )
+            successor_material = {
+                **lineage_material,
+                "previous_lineage_sha256": first_lineage,
+                "previous_bar_batch_sha256": first.head_sha256,
+                "revision": 2,
+                "base_bar_count": 7,
+                "replacements": replacements,
+                "appended_sources": (),
+            }
+            second_lineage = canonical_sha256(successor_material)
+            second = buffer.compare_and_swap_bar_evidence_head_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                expected_revision=1,
+                expected_head_sha256=first.head_sha256,
+                head_sha256="b" * 64,
+                state_lineage_sha256=second_lineage,
+                observed_rowid_cursor=repair_plan.observed_rowid_cursor,
+                replacements=replacements,
+                appended_sources=(),
+                observed_bar_count=7,
+                imputed_bar_count=0,
+                maximum_consecutive_imputed_bars=0,
+                lineage_material=successor_material,
+            )
+            unchanged = buffer.plan_bar_evidence_delta_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                prior_head=second,
+                bars=repaired,
+            )
+            self.assertTrue(unchanged.unchanged)
+            buffer.ingest_bar(make_bar(9))
+            unchanged_before_future_cutoff = buffer.plan_bar_evidence_delta_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                prior_head=second,
+                bars=repaired,
+            )
+            self.assertTrue(unchanged_before_future_cutoff.unchanged)
+            self.assertEqual(
+                second.observed_rowid_cursor,
+                unchanged_before_future_cutoff.observed_rowid_cursor,
+            )
+            terminal = buffer.bar_evidence_heads_v3(run_id="v3-head-run")
+            self.assertEqual(7, len(terminal[0].state or ()))
+            buffer.close()
+
+            reopened = PersistentIexEventBuffer(
+                path,
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            reopened_head = reopened.load_bar_evidence_head_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+            )
+            self.assertEqual(second, reopened_head)
+            reopened_unchanged = reopened.plan_bar_evidence_delta_v3(
+                run_id="v3-head-run",
+                symbol="SPY",
+                prior_head=reopened_head,
+                bars=repaired,
+            )
+            self.assertTrue(reopened_unchanged.unchanged)
+            reopened.close()
+
+    def test_v3_observed_cursor_index_rejects_restart_tamper(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=3))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "session.sqlite3"
+            buffer = PersistentIexEventBuffer(
+                path,
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            buffer.ingest_bar(make_bar(0))
+            buffer.ingest_bar(make_bar(1))
+            buffer.close()
+
+            connection = sqlite3.connect(path)
+            try:
+                connection.execute(
+                    "UPDATE bar_observed_cursors_v3 "
+                    "SET cursor_record_sha256=? WHERE cutoff_start_at=?",
+                    (
+                        "f" * 64,
+                        make_bar(1).start_at.isoformat().replace("+00:00", "Z"),
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.assertRaisesRegex(
+                SessionMarketConflict,
+                "observed cursor index integrity differs",
+            ):
+                PersistentIexEventBuffer(
+                    path,
+                    symbols=("SPY",),
+                    lineage=LINEAGE,
+                    clock=clock,
+                )
+
+    def test_bar_evidence_head_cas_is_bounded_canonical_and_restart_safe(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=3))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "session.sqlite3"
+            buffer = PersistentIexEventBuffer(
+                path,
+                symbols=("SPY", "QQQ"),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            observed = BarEvidenceSource(
+                source_kind="OBSERVED",
+                event_id="bar-SPY-0",
+                record_sha256="1" * 64,
+            )
+            first_state = (observed,)
+            first_sources = tuple(item.material() for item in first_state)
+            first = buffer.compare_and_swap_bar_evidence_head(
+                run_id="head-run",
+                symbol="SPY",
+                expected_revision=0,
+                expected_head_sha256=None,
+                head_sha256="a" * 64,
+                state_count=1,
+                state_lineage_sha256=bar_evidence_state_lineage(first_sources),
+                state=first_state,
+            )
+            self.assertEqual(1, first.revision)
+            self.assertEqual(first_sources, first.state)
+            self.assertEqual(
+                first, buffer.load_bar_evidence_head(run_id="head-run", symbol="SPY")
+            )
+
+            derived = BarEvidenceSource(
+                source_kind="DERIVED",
+                event_id="imputed-SPY-1",
+                record_sha256="2" * 64,
+                evidence_sha256="3" * 64,
+            )
+            second_state = (observed, derived)
+            second_sources = tuple(item.material() for item in second_state)
+            second = buffer.compare_and_swap_bar_evidence_head(
+                run_id="head-run",
+                symbol="SPY",
+                expected_revision=1,
+                expected_head_sha256=first.head_sha256,
+                head_sha256="b" * 64,
+                state_count=2,
+                state_lineage_sha256=bar_evidence_state_lineage(second_sources),
+                state=second_state,
+            )
+            self.assertEqual(2, second.revision)
+            with self.assertRaisesRegex(SessionMarketConflict, "predecessor"):
+                buffer.compare_and_swap_bar_evidence_head(
+                    run_id="head-run",
+                    symbol="SPY",
+                    expected_revision=1,
+                    expected_head_sha256=first.head_sha256,
+                    head_sha256="c" * 64,
+                    state_count=2,
+                    state_lineage_sha256=bar_evidence_state_lineage(second_sources),
+                    state=second_state,
+                )
+            self.assertEqual((second,), buffer.bar_evidence_heads(run_id="head-run"))
+            buffer.close()
+
+            reopened = PersistentIexEventBuffer(
+                path,
+                symbols=("SPY", "QQQ"),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            self.assertEqual(
+                second, reopened.load_bar_evidence_head(run_id="head-run", symbol="SPY")
+            )
+            with self.assertRaisesRegex(ValueError, "500 sources"):
+                reopened.compare_and_swap_bar_evidence_head(
+                    run_id="head-run",
+                    symbol="QQQ",
+                    expected_revision=0,
+                    expected_head_sha256=None,
+                    head_sha256="d" * 64,
+                    state_count=501,
+                    state_lineage_sha256="e" * 64,
+                    state=tuple(
+                        {
+                            "source_kind": "OBSERVED",
+                            "event_id": f"event-{index}",
+                            "record_sha256": "f" * 64,
+                        }
+                        for index in range(501)
+                    ),
+                )
+            reopened.close()
+
+    def test_bar_evidence_head_rejects_tampered_canonical_state_on_read(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=3))
+        with TemporaryDirectory() as temporary:
+            buffer = PersistentIexEventBuffer(
+                Path(temporary) / "session.sqlite3",
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            source = BarEvidenceSource(
+                source_kind="OBSERVED",
+                event_id="bar-SPY-0",
+                record_sha256="1" * 64,
+            )
+            buffer.compare_and_swap_bar_evidence_head(
+                run_id="tamper-run",
+                symbol="SPY",
+                expected_revision=0,
+                expected_head_sha256=None,
+                head_sha256="a" * 64,
+                state_count=1,
+                state_lineage_sha256=bar_evidence_state_lineage((source.material(),)),
+                state=(source,),
+            )
+            with buffer._connection:  # noqa: SLF001
+                buffer._connection.execute(  # noqa: SLF001
+                    "UPDATE bar_evidence_heads SET state_count=0"
+                )
+            with self.assertRaisesRegex(SessionMarketConflict, "head is invalid"):
+                buffer.load_bar_evidence_head(run_id="tamper-run", symbol="SPY")
+            buffer.close()
+
+    def test_exact_bar_reference_rehashes_ordered_retained_rows(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=3))
+        with TemporaryDirectory() as temporary:
+            buffer = PersistentIexEventBuffer(
+                Path(temporary) / "session.sqlite3",
+                symbols=("SPY",),
+                lineage=LINEAGE,
+                clock=clock,
+            )
+            bars = (make_bar(0), make_bar(1))
+            for bar in bars:
+                buffer.ingest_bar(bar)
+
+            reference = buffer.exact_bar_reference("SPY", bars)
+            material = {
+                key: value
+                for key, value in reference.items()
+                if key != "reference_sha256"
+            }
+            self.assertEqual(
+                "persistent_iex_bar_reference_v1", reference["schema_version"]
+            )
+            self.assertEqual(SESSION_DATE.isoformat(), reference["session_date"])
+            self.assertEqual(SESSION.checksum, reference["session_checksum"])
+            self.assertEqual(
+                tuple(bar.event_id for bar in bars), reference["event_ids"]
+            )
+            self.assertEqual(
+                tuple(bar.checksum for bar in bars),
+                reference["record_sha256s"],
+            )
+            self.assertEqual(canonical_sha256(material), reference["reference_sha256"])
+
+            with self.assertRaisesRegex(SessionMarketConflict, "order"):
+                buffer.exact_bar_reference("SPY", tuple(reversed(bars)))
+            with self.assertRaisesRegex(SessionMarketConflict, "differs"):
+                buffer.exact_bar_reference(
+                    "SPY",
+                    (bars[0], replace(bars[1], close=Decimal("100.6"))),
+                )
+            buffer.close()
+
     def test_multi_symbol_cache_is_bounded_deduplicated_and_persistent(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=1))
         with TemporaryDirectory() as temporary:
@@ -280,9 +714,7 @@ class PersistentIexEventBufferTests(unittest.TestCase):
             )
             spy_quotes = tuple(make_quote(index, symbol="SPY") for index in range(3))
             for quote in spy_quotes:
-                self.assertIs(
-                    IngestDisposition.INSERTED, buffer.ingest_quote(quote)
-                )
+                self.assertIs(IngestDisposition.INSERTED, buffer.ingest_quote(quote))
             qqq_quote = make_quote(0, symbol="QQQ")
             buffer.ingest_quote(qqq_quote)
             self.assertIs(
@@ -294,7 +726,9 @@ class PersistentIexEventBufferTests(unittest.TestCase):
             self.assertEqual(3, evidence.retained_quote_count)
             self.assertEqual(1, evidence.duplicate_quote_count)
             self.assertEqual(1, evidence.evicted_quote_count)
-            self.assertEqual(spy_quotes[-1], buffer.latest_quote("SPY", as_of_utc=clock()))
+            self.assertEqual(
+                spy_quotes[-1], buffer.latest_quote("SPY", as_of_utc=clock())
+            )
             snapshot = evidence.snapshot_sha256
             buffer.close()
 
@@ -356,7 +790,9 @@ class PersistentIexEventBufferTests(unittest.TestCase):
             self.assertEqual(second, buffer.latest_quote("SPY", as_of_utc=clock()))
             buffer.close()
 
-    def test_temporal_gap_is_durable_and_resolves_when_missing_bar_arrives(self) -> None:
+    def test_temporal_gap_is_durable_and_resolves_when_missing_bar_arrives(
+        self,
+    ) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=3, seconds=2))
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / "session.sqlite3"
@@ -509,6 +945,7 @@ class PersistentIexEventBufferTests(unittest.TestCase):
                 open=Decimal("340"),
                 sequence=None,
             )
+
             class ConcurrentStreamMarketDataRest(FakeMarketDataRest):
                 def historical_bar_batch(
                     self,
@@ -538,7 +975,9 @@ class PersistentIexEventBufferTests(unittest.TestCase):
             self.assertEqual(0, batch.inserted_bars)
             self.assertEqual(1, batch.duplicate_bars)
             retained = buffer.bars("SPY", as_of_utc=clock())
-            self.assertEqual((streamed.event_id,), tuple(bar.event_id for bar in retained))
+            self.assertEqual(
+                (streamed.event_id,), tuple(bar.event_id for bar in retained)
+            )
             self.assertEqual(streamed.checksum, retained[0].checksum)
             buffer.close()
 

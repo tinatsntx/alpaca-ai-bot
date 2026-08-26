@@ -1,0 +1,656 @@
+"""Offline contract tests for the fixed Render paper-only worker."""
+
+from __future__ import annotations
+
+import gc
+import io
+import json
+import os
+import signal
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from unittest.mock import Mock, patch
+
+import alpaca_bot.autonomy_service as autonomy_service_module
+import alpaca_bot.broker as broker_module
+import alpaca_bot.cli as cli_module
+import alpaca_bot.render_host_contract as render_host_contract_module
+import alpaca_bot.render_worker as render_worker_module
+from alpaca_bot.autonomy import AutonomyState
+from alpaca_bot.autonomy_runtime import ProductionPhaseRunner
+from alpaca_bot.autonomy_service import AutonomyService, AutonomyServiceError
+from alpaca_bot.config import ConfigurationError
+from alpaca_bot.render_host_contract import (
+    RENDER_SECRET_GROUP_ID,
+    RENDER_SERVICE_NAME,
+    RenderHostContractError,
+    _require_dependency_image,
+    validate_render_environment,
+    validate_render_process_status,
+    validate_render_state_mount,
+)
+from alpaca_bot.render_shutdown import (
+    nested_render_child,
+    render_shutdown_requested,
+    request_render_shutdown,
+    require_render_shutdown_fence,
+    reset_render_shutdown_for_test,
+    resolve_render_shutdown_fence,
+)
+from tools import build_render_dependency_manifest
+from alpaca_bot.render_worker import (
+    CHICAGO,
+    PhaseProcess,
+    RENDER_ENROLLMENT_CONFIRMATION,
+    ScheduleLedger,
+    ScheduledPhase,
+    RenderWorkerError,
+    enroll_paper_account,
+    scheduled_phases_due,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def render_environment() -> dict[str, str]:
+    """Return only fixed, non-secret Render identity evidence."""
+
+    return {
+        "RENDER": "true",
+        "RENDER_SERVICE_TYPE": "worker",
+        "RENDER_SERVICE_NAME": RENDER_SERVICE_NAME,
+        "RENDER_GIT_REPO_SLUG": "tinatsntx/alpaca-ai-bot",
+        "RENDER_GIT_BRANCH": "main",
+        "IS_PULL_REQUEST": "false",
+        "RENDER_GIT_COMMIT": "a" * 40,
+        "RENDER_SERVICE_ID": "srv-render-worker-123456",
+        "RENDER_INSTANCE_ID": "instance-render-worker-123456",
+        "AAB4_RENDER_CUTOVER_EPOCH": "0123456789abcdef0123456789abcdef",
+    }
+
+
+def proc_status(*, uid: int = 10001, gid: int = 10001) -> str:
+    return "\n".join(
+        (
+            "Name:\tpython",
+            "Umask:\t0077",
+            f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}",
+            f"Gid:\t{gid}\t{gid}\t{gid}\t{gid}",
+            "CapInh:\t0000000000000000",
+            "CapPrm:\t0000000000000000",
+            "CapEff:\t0000000000000000",
+            "CapBnd:\t0000000000000000",
+            "CapAmb:\t0000000000000000",
+            "NoNewPrivs:\t1",
+        )
+    )
+
+
+class RenderHostEnvironmentTests(unittest.TestCase):
+    def test_exact_render_identity_is_accepted(self) -> None:
+        environment = render_environment()
+        environment["RENDER_EXTERNAL_URL"] = ""
+        environment["RENDER_EXTERNAL_HOSTNAME"] = ""
+        validate_render_environment(environment)
+
+    def test_identity_and_exposure_deviations_are_rejected(self) -> None:
+        cases = (
+            ("RENDER_SERVICE_NAME", "other-worker"),
+            ("RENDER_SERVICE_TYPE", "web"),
+            ("RENDER_GIT_BRANCH", "feature"),
+            ("RENDER_GIT_REPO_SLUG", "other/repository"),
+            ("RENDER_EXTERNAL_URL", "https://public.example"),
+            ("AAB4_RENDER_CUTOVER_EPOCH", "not-a-generation-fence"),
+            ("ALPACA_API_BASE_URL", "https://api.alpaca.markets"),
+            ("HTTPS_PROXY", "http://proxy.invalid"),
+            ("ALPACA_API_KEY", "never-a-real-value"),
+        )
+        for key, value in cases:
+            with self.subTest(key=key):
+                environment = render_environment()
+                environment[key] = value
+                with self.assertRaises(RenderHostContractError):
+                    validate_render_environment(environment)
+
+    def test_process_requires_zero_capabilities_and_exact_groups(self) -> None:
+        validate_render_process_status(
+            proc_status(),
+            effective_uid=10001,
+            effective_gid=10001,
+            supplementary_groups=(RENDER_SECRET_GROUP_ID,),
+        )
+        for status, groups in (
+            (proc_status().replace("CapEff:\t0000000000000000", "CapEff:\t0000000000000001"), (10001, 1000)),
+            (proc_status(), (10001,)),
+            (proc_status(), (0, 10001, 1000)),
+        ):
+            with self.subTest(groups=groups, status=status):
+                with self.assertRaises(RenderHostContractError):
+                    validate_render_process_status(
+                        status,
+                        effective_uid=10001,
+                        effective_gid=10001,
+                        supplementary_groups=groups,
+                    )
+
+    def test_state_mount_requires_one_exact_read_write_mount(self) -> None:
+        mount = "36 25 0:32 / /var/lib/aab4 rw,nosuid,nodev - ext4 /dev/vdb rw"
+        state_root = PurePosixPath("/var/lib/aab4")
+        validate_render_state_mount(mount, state_root)
+        for invalid in (
+            mount.replace(" rw,nosuid", " ro,nosuid"),
+            mount.replace("/var/lib/aab4", "/var/lib/not-aab4"),
+            f"{mount}\n{mount}",
+        ):
+            with self.subTest(mountinfo=invalid):
+                with self.assertRaises(RenderHostContractError):
+                    validate_render_state_mount(invalid, state_root)
+
+    def test_root_owned_image_marker_detects_render_when_environment_is_removed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / ".aab4-render-image"
+            marker.write_bytes(b"AAB4_RENDER_BACKGROUND_WORKER_IMAGE_V1\n")
+            marker.chmod(0o444)
+            with (
+                patch.object(render_host_contract_module, "RENDER_IMAGE_MARKER", marker),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                self.assertTrue(
+                    render_host_contract_module.is_render_background_worker()
+                )
+
+    def test_checkout_marker_cannot_misclassify_systemd_as_render(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository_marker = Path(temporary) / ".aab4-render-image"
+            repository_marker.write_bytes(
+                b"AAB4_RENDER_BACKGROUND_WORKER_IMAGE_V1\n"
+            )
+            repository_marker.chmod(0o444)
+            external_marker = Path(temporary) / "etc" / "aab4-render-image"
+            with (
+                patch.object(
+                    render_host_contract_module,
+                    "RENDER_IMAGE_MARKER",
+                    external_marker,
+                ),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                self.assertFalse(
+                    render_host_contract_module.is_render_background_worker()
+                )
+
+
+class RenderScheduleTests(unittest.TestCase):
+    def test_chicago_schedule_handles_weekday_sunday_and_dst(self) -> None:
+        # Friday 07:50 CDT: premarket only (and watchdog), with the fixed 07:45 slot.
+        friday = datetime(2026, 7, 24, 12, 50, tzinfo=UTC)
+        due = scheduled_phases_due(friday)
+        self.assertEqual("premarket", due[0].phase)
+        self.assertEqual(datetime(2026, 7, 24, 12, 45, tzinfo=UTC), due[0].scheduled_for_utc)
+        self.assertEqual("watchdog", due[-1].phase)
+
+        # Sunday 18:35 CST after the November DST change retains the Chicago wall time.
+        sunday = datetime(2026, 11, 9, 0, 35, tzinfo=UTC)
+        weekly = [item for item in scheduled_phases_due(sunday) if item.phase == "weekly"]
+        self.assertEqual([datetime(2026, 11, 9, 0, 30, tzinfo=UTC)], [item.scheduled_for_utc for item in weekly])
+        self.assertEqual("America/Chicago", str(CHICAGO))
+
+    def test_old_session_is_never_replayed(self) -> None:
+        # A new Monday must not make Friday's expired session eligible.
+        monday = datetime(2026, 7, 27, 23, 0, tzinfo=UTC)
+        self.assertNotIn("session", [item.phase for item in scheduled_phases_due(monday)])
+
+    def test_ledger_is_idempotent_and_has_bounded_retries(self) -> None:
+        item = ScheduledPhase("watchdog", datetime(2026, 7, 24, 12, 45, tzinfo=UTC))
+        now = item.scheduled_for_utc + timedelta(seconds=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = ScheduleLedger(Path(temporary) / "schedule.sqlite3")
+            self.assertTrue(ledger.claim(item, now=now))
+            ledger.finish(item, status="completed", now=now)
+            self.assertFalse(ledger.claim(item, now=now))
+
+            retry = ScheduledPhase("premarket", item.scheduled_for_utc)
+            for attempt in range(3):
+                self.assertTrue(ledger.claim(retry, now=now + timedelta(seconds=attempt)))
+                ledger.finish(retry, status="failed", now=now)
+            self.assertFalse(ledger.claim(retry, now=now))
+            # sqlite's connection finalization can otherwise lag on Windows.
+            del ledger
+            gc.collect()
+
+    def test_phase_termination_waits_for_the_entire_process_group(self) -> None:
+        phase = PhaseProcess()
+        process = Mock(pid=321, returncode=143)
+        process.poll.return_value = None
+        phase._process = process
+        zero_checks = 0
+
+        def kill_group(_pid: int, requested_signal: int) -> None:
+            nonlocal zero_checks
+            if requested_signal == 0:
+                zero_checks += 1
+                if zero_checks > 1:
+                    raise ProcessLookupError
+
+        with (
+            patch.object(
+                render_worker_module.os,
+                "killpg",
+                side_effect=kill_group,
+                create=True,
+            ) as killpg,
+            patch.object(render_worker_module.time, "sleep"),
+        ):
+            phase.terminate()
+        process.wait.assert_called_once_with(timeout=1)
+        self.assertGreaterEqual(zero_checks, 2)
+        self.assertIn(
+            signal.SIGTERM,
+            [call.args[1] for call in killpg.call_args_list],
+        )
+
+
+class RenderPackageTests(unittest.TestCase):
+    def test_blueprint_is_a_single_private_fixed_worker(self) -> None:
+        blueprint = (ROOT / "render.yaml").read_text(encoding="utf-8")
+        self.assertIn("type: worker", blueprint)
+        self.assertNotIn("type: web", blueprint)
+        self.assertIn("name: alpaca-paper-worker", blueprint)
+        self.assertIn("plan: starter", blueprint)
+        self.assertIn("autoDeployTrigger: off", blueprint)
+        self.assertIn("numInstances: 1", blueprint)
+        self.assertIn("key: AAB4_RENDER_CUTOVER_EPOCH", blueprint)
+        self.assertIn("sync: false", blueprint)
+        self.assertIn("mountPath: /var/lib/aab4", blueprint)
+        self.assertIn("sizeGB: 1", blueprint)
+        self.assertIn("dockerCommand: python -I -B /opt/aab4/ops/render_worker/isolated_launcher.py", blueprint)
+        self.assertNotIn("ALPACA_API_KEY", blueprint)
+        self.assertNotIn("api.alpaca.markets", blueprint)
+
+    def test_worker_never_synthesizes_owner_bootstrap(self) -> None:
+        worker = (ROOT / "alpaca_bot/render_worker.py").read_text(encoding="utf-8")
+        launcher = (ROOT / "ops/render_worker/isolated_launcher.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("_bootstrap(processes", worker)
+        self.assertIn("AAB4_RENDER_OWNER_BOOTSTRAP_REQUIRED", worker)
+        self.assertIn("--authorize-bootstrap", launcher)
+        self.assertIn("--acknowledgement", launcher)
+        self.assertIn("--enroll-paper-account", launcher)
+        self.assertIn("--confirmation", launcher)
+        self.assertIn("bootstrap requires an explicit owner command", launcher)
+        self.assertIn("nested_render_child_active", launcher)
+        self.assertIn("write_render_shutdown_receipt", launcher)
+
+    def test_read_only_enrollment_is_explicit_and_precedes_bootstrap(self) -> None:
+        binding = Mock(account_hash="a" * 64, safe_suffix="1234")
+        with (
+            patch.object(render_worker_module, "require_render_runtime_contract"),
+            patch.object(render_worker_module, "require_render_paper_secret_contents"),
+            patch.object(render_worker_module, "_DISK_IDENTITY") as disk,
+            patch.object(render_worker_module, "_BOOTSTRAP_APPROVAL") as approval,
+            patch("alpaca_bot.cli._command_enroll", return_value=0) as command,
+            patch.object(
+                render_worker_module,
+                "_require_dedicated_account_binding",
+                return_value=binding,
+            ),
+        ):
+            disk.exists.return_value = False
+            approval.exists.return_value = False
+            payload = enroll_paper_account(RENDER_ENROLLMENT_CONFIRMATION)
+        command.assert_called_once()
+        self.assertEqual("RENDER_PAPER_ACCOUNT_ENROLLED_READ_ONLY", payload["status"])
+        self.assertEqual(0, payload["orders_submitted"])
+
+    def test_read_only_enrollment_rejects_implicit_or_post_bootstrap_use(self) -> None:
+        with self.assertRaises(RenderWorkerError):
+            enroll_paper_account("not-the-exact-owner-confirmation")
+        with (
+            patch.object(render_worker_module, "require_render_runtime_contract"),
+            patch.object(render_worker_module, "require_render_paper_secret_contents"),
+            patch.object(render_worker_module, "_DISK_IDENTITY") as disk,
+            patch.object(render_worker_module, "_BOOTSTRAP_APPROVAL") as approval,
+        ):
+            disk.exists.return_value = True
+            approval.exists.return_value = False
+            with self.assertRaises(RenderWorkerError):
+                enroll_paper_account(RENDER_ENROLLMENT_CONFIRMATION)
+
+    def test_interrupted_session_receipt_never_infers_flatness(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(render_host_contract_module.os, "geteuid", return_value=0, create=True),
+            patch.object(render_host_contract_module.os, "getegid", return_value=0, create=True),
+        ):
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": 1}
+            )
+            document = json.loads(receipt.read_text(encoding="utf-8"))
+            with (
+                patch("alpaca_bot.render_shutdown.os.geteuid", return_value=receipt.stat().st_uid, create=True),
+                patch("alpaca_bot.render_shutdown.os.getegid", return_value=receipt.stat().st_gid, create=True),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                fenced = require_render_shutdown_fence(root)
+                recovered = resolve_render_shutdown_fence(
+                    root,
+                    trusted_recovery_receipt_sha256="b" * 64,
+                )
+                self.assertFalse(
+                    (root / "render-shutdown" / "latest.json").exists()
+                )
+        self.assertEqual("RECONCILIATION_REQUIRED", document["status"])
+        self.assertIs(document["flatness_inferred"], False)
+        self.assertIs(document["owner_scoped_reconciliation_required"], True)
+        self.assertEqual(1, document["orders_submitted"])
+        self.assertEqual(document, fenced)
+        self.assertEqual("RECOVERY_PROVEN", recovered["status"])
+
+    def test_termination_after_swing_prevents_day_engine_construction(self) -> None:
+        runner = object.__new__(ProductionPhaseRunner)
+        runner.state_root = Path(tempfile.mkdtemp())
+        runner.controller = Mock()
+        runner._session_engine_factory = Mock()
+        runner.invoker = Mock()
+        runner.invoker.invoke.side_effect = lambda *_args: request_render_shutdown()
+        reset_render_shutdown_for_test()
+        try:
+            with patch.dict(os.environ, {"RENDER": "true"}, clear=True):
+                result = runner._run_autonomous_session(
+                    phase="session",
+                    state=AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                    scheduled=datetime(2026, 7, 24, 13, 31, tzinfo=UTC),
+                    now=datetime(2026, 7, 24, 13, 31, tzinfo=UTC),
+                    max_iterations=None,
+                )
+            self.assertTrue(render_shutdown_requested())
+            self.assertEqual(
+                "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED", result.reason_code
+            )
+            runner._session_engine_factory.assert_not_called()
+        finally:
+            reset_render_shutdown_for_test()
+
+    def test_termination_inside_day_engine_closes_and_fences(self) -> None:
+        runner = object.__new__(ProductionPhaseRunner)
+        runner.state_root = Path(tempfile.mkdtemp())
+        runner.controller = Mock()
+        engine = Mock()
+
+        def stop_engine(*, max_iterations: int | None = None) -> None:
+            del max_iterations
+            request_render_shutdown()
+            raise RuntimeError("simulated Render SIGTERM")
+
+        engine.run.side_effect = stop_engine
+        runner._session_engine_factory = Mock(return_value=engine)
+        runner.invoker = Mock()
+        reset_render_shutdown_for_test()
+        try:
+            with patch.dict(os.environ, {"RENDER": "true"}, clear=True):
+                result = runner._run_autonomous_session(
+                    phase="watchdog",
+                    state=AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
+                    scheduled=datetime(2026, 7, 24, 13, 35, tzinfo=UTC),
+                    now=datetime(2026, 7, 24, 13, 35, tzinfo=UTC),
+                    max_iterations=None,
+                )
+            engine.close.assert_called_once_with()
+            self.assertEqual(
+                "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED", result.reason_code
+            )
+        finally:
+            reset_render_shutdown_for_test()
+
+    def test_render_dependency_lock_is_hash_complete(self) -> None:
+        lines = [
+            line
+            for line in (ROOT / "requirements-render.lock")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line and not line.startswith("#")
+        ]
+        self.assertEqual(31, len(lines))
+        self.assertTrue(all("==" in line and " --hash=sha256:" in line for line in lines))
+
+    def test_dependency_manifest_detects_installed_byte_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packages = root / "site-packages"
+            packages.mkdir()
+            package_file = packages / "fixed_dependency.py"
+            package_file.write_text("VALUE = 1\n", encoding="utf-8")
+            package_file.chmod(0o444)
+            executable = root / "python3.12"
+            executable.write_bytes(b"fixed-test-interpreter")
+            executable.chmod(0o444)
+            with (
+                patch.object(
+                    build_render_dependency_manifest.site,
+                    "getsitepackages",
+                    return_value=[str(packages)],
+                ),
+                patch.object(
+                    build_render_dependency_manifest.sys,
+                    "executable",
+                    str(executable),
+                ),
+            ):
+                document = build_render_dependency_manifest.build_manifest()
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="ascii",
+            )
+            manifest.chmod(0o444)
+            version = str(document["python_version"])
+            _require_dependency_image(
+                manifest_path=manifest,
+                site_packages_root=packages,
+                executable_path=executable,
+                expected_python_version=version,
+            )
+            package_file.chmod(0o644)
+            package_file.write_text("VALUE = 2\n", encoding="utf-8")
+            package_file.chmod(0o444)
+            with self.assertRaises(RenderHostContractError):
+                _require_dependency_image(
+                    manifest_path=manifest,
+                    site_packages_root=packages,
+                    executable_path=executable,
+                    expected_python_version=version,
+                )
+
+    def test_dockerfile_keeps_source_root_owned_and_worker_nonroot(self) -> None:
+        dockerfile = (ROOT / "Dockerfile.render").read_text(encoding="utf-8")
+        self.assertIn("useradd --uid 10001", dockerfile)
+        self.assertIn("USER aab4", dockerfile)
+        self.assertIn("COPY --chown=root:root . /opt/aab4", dockerfile)
+        self.assertIn("chmod 0444 /etc/aab4-render-image", dockerfile)
+        self.assertIn("--require-hashes", dockerfile)
+        self.assertIn(
+            "@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+            dockerfile,
+        )
+        self.assertIn("ln --symbolic /etc/secrets/paper.env /opt/aab4/.env", dockerfile)
+        self.assertNotIn("ENV ALPACA_", dockerfile)
+
+
+class RenderAutonomySelectionTests(unittest.TestCase):
+    def test_render_host_proof_precedes_controller_or_storage(self) -> None:
+        from alpaca_bot.render_host_contract import RenderHostContractError
+
+        state_root = Path(tempfile.gettempdir()) / "aab4-render-test-state"
+        environment = render_environment()
+        with (
+            patch.object(autonomy_service_module.sys, "platform", "linux"),
+            patch.dict(os.environ, environment, clear=True),
+            patch(
+                "alpaca_bot.render_host_contract.require_render_runtime_contract",
+                side_effect=RenderHostContractError("simulated tamper"),
+            ) as render_proof,
+            patch(
+                "alpaca_bot.linux_host_contract.require_linux_runtime_contract"
+            ) as linux_proof,
+            patch.object(autonomy_service_module, "AutonomyController") as controller,
+            patch.object(autonomy_service_module, "LocalScheduler") as scheduler,
+        ):
+            with self.assertRaisesRegex(AutonomyServiceError, "Render runtime host contract"):
+                AutonomyService(state_root)
+
+        render_proof.assert_called_once_with(state_root)
+        linux_proof.assert_not_called()
+        controller.assert_not_called()
+        scheduler.assert_not_called()
+
+    def test_direct_render_phase_requires_owner_approval(self) -> None:
+        service = object.__new__(AutonomyService)
+        with (
+            patch.dict(os.environ, {"RENDER": "true"}, clear=True),
+            patch(
+                "alpaca_bot.render_worker.require_bootstrap_approval",
+                side_effect=RenderWorkerError("missing"),
+            ) as approval,
+        ):
+            with self.assertRaisesRegex(
+                AutonomyServiceError, "Render owner bootstrap approval"
+            ):
+                service.run_phase("session")
+        approval.assert_called_once_with()
+
+    def test_direct_render_bootstrap_and_enrollment_cli_are_rejected(self) -> None:
+        service = Mock()
+        with (
+            patch.dict(os.environ, {"RENDER": "true"}, clear=True),
+            patch.object(autonomy_service_module, "AutonomyService", return_value=service),
+            redirect_stdout(io.StringIO()),
+        ):
+            result = autonomy_service_module.main(
+                [
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "acknowledge-bootstrap",
+                    "--acknowledgement",
+                    "ignored",
+                ]
+            )
+        self.assertNotEqual(0, result)
+        service.acknowledge_bootstrap.assert_not_called()
+        with (
+            patch.dict(os.environ, {"RENDER": "true"}, clear=True),
+            redirect_stdout(io.StringIO()),
+        ):
+            result = cli_module.main(
+                [
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "enroll-paper-account",
+                    "--read-only",
+                ]
+            )
+        self.assertEqual(cli_module.EXIT_BLOCKED, result)
+
+    def test_render_broker_factory_requires_approval_before_other_inputs(self) -> None:
+        with (
+            patch.dict(os.environ, {"RENDER": "true"}, clear=True),
+            patch(
+                "alpaca_bot.render_worker.require_bootstrap_approval",
+                side_effect=RenderWorkerError("missing"),
+            ) as approval,
+        ):
+            with self.assertRaisesRegex(ConfigurationError, "Render owner bootstrap"):
+                broker_module._require_render_broker_boundary(
+                    safety_guard=None,  # type: ignore[arg-type]
+                    render_recovery_only=False,
+                )
+        approval.assert_called_once_with()
+
+    def test_render_broker_factory_rejects_persistent_shutdown_fence(self) -> None:
+        with (
+            patch.dict(os.environ, {"RENDER": "true"}, clear=True),
+            patch(
+                "alpaca_bot.render_worker.require_bootstrap_approval",
+                return_value={"status": "approved"},
+            ),
+            patch(
+                "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+                return_value={"status": "RECONCILIATION_REQUIRED"},
+            ),
+        ):
+            with self.assertRaisesRegex(ConfigurationError, "owner-scoped recovery"):
+                broker_module._require_render_broker_boundary(
+                    safety_guard=None,  # type: ignore[arg-type]
+                    render_recovery_only=False,
+                )
+
+    def test_nested_child_spawn_race_delivers_pending_sigterm(self) -> None:
+        reset_render_shutdown_for_test()
+        try:
+            with patch("alpaca_bot.render_shutdown.os.kill") as kill:
+                with nested_render_child() as child:
+                    request_render_shutdown()
+                    child.started(4321)
+                    child.finished(4321)
+            kill.assert_called_once_with(4321, signal.SIGTERM)
+        finally:
+            reset_render_shutdown_for_test()
+
+    def test_unsetting_render_cannot_bypass_direct_swing_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / ".aab4-render-image"
+            marker.write_bytes(b"AAB4_RENDER_BACKGROUND_WORKER_IMAGE_V1\n")
+            marker.chmod(0o444)
+            with (
+                patch.object(render_host_contract_module, "RENDER_IMAGE_MARKER", marker),
+                patch.object(render_host_contract_module, "RENDER_STATE_ROOT", Path(temporary)),
+                patch.dict(os.environ, {}, clear=True),
+                patch(
+                    "alpaca_bot.render_worker.require_bootstrap_approval",
+                    side_effect=RenderWorkerError("missing"),
+                ) as approval,
+                patch.object(cli_module, "_require_rotated_credentials") as secret_read,
+                redirect_stdout(io.StringIO()),
+            ):
+                result = cli_module.main(
+                    ["--state-root", temporary, "swing-run"]
+                )
+        self.assertEqual(cli_module.EXIT_BLOCKED, result)
+        approval.assert_called_once_with()
+        secret_read.assert_not_called()
+
+    def test_direct_swing_is_blocked_by_persistent_shutdown_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary)
+            marker = state_root / ".aab4-render-image"
+            marker.write_bytes(b"AAB4_RENDER_BACKGROUND_WORKER_IMAGE_V1\n")
+            marker.chmod(0o444)
+            with (
+                patch.object(render_host_contract_module, "RENDER_IMAGE_MARKER", marker),
+                patch.object(render_host_contract_module, "RENDER_STATE_ROOT", state_root),
+                patch.dict(os.environ, {}, clear=True),
+                patch(
+                    "alpaca_bot.render_worker.require_bootstrap_approval",
+                    return_value={"status": "approved"},
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+                    return_value={"status": "RECONCILIATION_REQUIRED"},
+                ),
+                patch.object(cli_module, "_require_rotated_credentials") as secret_read,
+                redirect_stdout(io.StringIO()),
+            ):
+                result = cli_module.main(["--state-root", temporary, "swing-run"])
+        self.assertEqual(cli_module.EXIT_BLOCKED, result)
+        secret_read.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

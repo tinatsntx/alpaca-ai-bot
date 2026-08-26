@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -91,6 +92,7 @@ from .percent_equity_risk import (
     paper_standard_policy,
     size_percent_equity_entry,
 )
+from .path_identity import canonical_path, path_has_link_component
 from .production_risk import ProductionRiskError
 from .safety import PaperArmToken, RiskContext
 from .strategy import (
@@ -1238,8 +1240,65 @@ class ImmutableSessionEvidence:
     """Append-only, content-addressed evidence used by nightly research."""
 
     def __init__(self, root: Path) -> None:
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        selected = canonical_path(root)
+        if path_has_link_component(selected):
+            raise SessionEngineError(
+                "session evidence root contains a link or reparse point"
+            )
+        selected.mkdir(parents=True, exist_ok=True)
+        if path_has_link_component(selected) or not selected.is_dir():
+            raise SessionEngineError("session evidence root is unavailable or unsafe")
+        self.root = selected
+        self._kind_by_sha256: dict[str, str] = {}
+
+    def _safe_directory(self, path: Path, *, parent: Path) -> Path:
+        selected = canonical_path(path)
+        if selected.parent != parent or path_has_link_component(selected):
+            raise SessionEngineError(
+                "session evidence directory escaped or contains a link"
+            )
+        selected.mkdir(exist_ok=True)
+        if path_has_link_component(selected) or not selected.is_dir():
+            raise SessionEngineError("session evidence directory is unsafe")
+        return selected
+
+    @staticmethod
+    def _read_regular_file(path: Path) -> bytes:
+        flags = os.O_RDONLY | int(getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(path, flags)
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise SessionEngineError("session evidence leaf is not a regular file")
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                return handle.read()
+        finally:
+            os.close(descriptor)
+
+    def _write_once(self, path: Path, encoded: bytes) -> None:
+        if path_has_link_component(path):
+            raise SessionEngineError("session evidence path contains a link")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | int(getattr(os, "O_NOFOLLOW", 0))
+        )
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except FileExistsError:
+            if path_has_link_component(path) or self._read_regular_file(path) != encoded:
+                raise SessionEngineError("content-addressed evidence was altered") from None
+            return
+        try:
+            with os.fdopen(descriptor, "wb", closefd=False) as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            os.close(descriptor)
+        if path_has_link_component(path):
+            raise SessionEngineError("session evidence path changed after write")
 
     def append(self, kind: str, payload: object) -> str:
         if not re.fullmatch(r"[a-z][a-z0-9_]{2,47}", kind):
@@ -1252,23 +1311,116 @@ class ImmutableSessionEvidence:
         }
         encoded = canonical_json(document).encode("utf-8") + b"\n"
         digest = hashlib.sha256(encoded).hexdigest()
-        directory = self.root / kind / digest[:2]
-        directory.mkdir(parents=True, exist_ok=True)
+        kind_root = self._safe_directory(self.root / kind, parent=self.root)
+        directory = self._safe_directory(kind_root / digest[:2], parent=kind_root)
         path = directory / f"{digest}.json"
-        try:
-            with path.open("xb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            if path.read_bytes() != encoded:
-                raise SessionEngineError("content-addressed evidence was altered")
+        if canonical_path(path).parent != directory:
+            raise SessionEngineError("session evidence leaf escaped its shard")
+        self._write_once(path, encoded)
+        self._kind_by_sha256[digest] = kind
         return digest
+
+    def references(self, digests: Sequence[str]) -> tuple[dict[str, str], ...]:
+        """Resolve exact kind/digest pairs without recursive evidence traversal."""
+
+        selected = tuple(dict.fromkeys(digests))
+        if any(not isinstance(item, str) or _SHA256.fullmatch(item) is None for item in selected):
+            raise SessionEngineError("session evidence reference digest is invalid")
+        references: list[dict[str, str]] = []
+        for digest in selected:
+            kind = self._kind_by_sha256.get(digest)
+            if kind is None:
+                kind = self._recover_kind(digest)
+            references.append({"kind": kind, "sha256": digest})
+        return tuple(references)
+
+    def read_document(self, kind: str, digest: str) -> Mapping[str, object]:
+        """Read one exact content-addressed document without directory discovery."""
+
+        if re.fullmatch(r"[a-z][a-z0-9_]{2,47}", kind) is None:
+            raise SessionEngineError("session evidence kind is invalid")
+        if _SHA256.fullmatch(digest) is None:
+            raise SessionEngineError("session evidence digest is invalid")
+        kind_root = canonical_path(self.root / kind)
+        shard = canonical_path(kind_root / digest[:2])
+        path = canonical_path(shard / f"{digest}.json")
+        if (
+            kind_root.parent != self.root
+            or shard.parent != kind_root
+            or path.parent != shard
+            or path_has_link_component(path)
+        ):
+            raise SessionEngineError("session evidence read escaped its exact shard")
+        raw = self._read_regular_file(path)
+        if len(raw) > 4 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != digest:
+            raise SessionEngineError("session evidence content hash differs")
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SessionEngineError("session evidence is not strict JSON") from exc
+        if (
+            not isinstance(document, Mapping)
+            or document.get("schema_version") != SESSION_EVIDENCE_SCHEMA
+            or document.get("kind") != kind
+            or document.get("live_money_authority") != LIVE_MONEY_AUTHORITY
+        ):
+            raise SessionEngineError("session evidence envelope differs")
+        return document
+
+    def _recover_kind(self, digest: str) -> str:
+        entries = 0
+        match: str | None = None
+        with os.scandir(self.root) as children:
+            for child in children:
+                entries += 1
+                if entries > 128:
+                    raise SessionEngineError(
+                        "session evidence kind recovery exceeds its fixed bound"
+                    )
+                kind = child.name
+                if re.fullmatch(r"[a-z][a-z0-9_]{2,47}", kind) is None:
+                    continue
+                kind_root = canonical_path(self.root / kind)
+                candidate = canonical_path(
+                    kind_root / digest[:2] / f"{digest}.json"
+                )
+                if (
+                    kind_root.parent != self.root
+                    or path_has_link_component(candidate)
+                    or not candidate.is_file()
+                ):
+                    continue
+                raw = self._read_regular_file(candidate)
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise SessionEngineError(
+                        "session evidence reference content hash differs"
+                    )
+                try:
+                    document = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise SessionEngineError(
+                        "session evidence reference is not strict JSON"
+                    ) from exc
+                if not isinstance(document, dict) or document.get("kind") != kind:
+                    raise SessionEngineError(
+                        "session evidence reference kind differs"
+                    )
+                if match is not None:
+                    raise SessionEngineError(
+                        "session evidence digest maps to multiple kinds"
+                    )
+                match = kind
+        if match is None:
+            raise SessionEngineError("session evidence reference is unavailable")
+        self._kind_by_sha256[digest] = match
+        return match
 
     def append_receipt(self, payload: object) -> str:
         digest = self.append("session_receipt", payload)
-        inbox = self.root / "nightly_inbox"
-        inbox.mkdir(parents=True, exist_ok=True)
+        inbox = self._safe_directory(
+            self.root / "nightly_inbox",
+            parent=self.root,
+        )
         pointer = inbox / f"{digest}.json"
         body = (
             json.dumps(
@@ -1281,14 +1433,9 @@ class ImmutableSessionEvidence:
             ).encode("utf-8")
             + b"\n"
         )
-        try:
-            with pointer.open("xb") as handle:
-                handle.write(body)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            if pointer.read_bytes() != body:
-                raise SessionEngineError("nightly evidence pointer was altered")
+        if canonical_path(pointer).parent != inbox:
+            raise SessionEngineError("nightly evidence pointer escaped its inbox")
+        self._write_once(pointer, body)
         return digest
 
 
@@ -1527,6 +1674,61 @@ class ScheduledPaperSessionEngine:
 
     def _clock(self) -> datetime:
         return require_utc(self._now(), "session engine clock")
+
+    def _bar_batch_evidence_payload(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        symbol: str,
+        bars: Sequence[MarketBar],
+        observed_at_utc: datetime,
+    ) -> dict[str, object]:
+        """Return the generic replay payload; production overrides this hook."""
+
+        return {
+            "run_id": run_id,
+            "session_date": session.session_date.isoformat(),
+            "symbol": symbol,
+            "observed_at_utc": observed_at_utc,
+            "bars": tuple(bars),
+        }
+
+    def _append_bar_batch_evidence(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        calendar_sha256: str | None,
+        symbol: str,
+        bars: Sequence[MarketBar],
+        observed_at_utc: datetime,
+    ) -> str:
+        """Append generic replay evidence; production overrides this boundary."""
+
+        del calendar_sha256
+        return self.evidence.append(
+            "bar_batch",
+            self._bar_batch_evidence_payload(
+                run_id=run_id,
+                session=session,
+                symbol=symbol,
+                bars=bars,
+                observed_at_utc=observed_at_utc,
+            ),
+        )
+
+    def _terminal_bar_evidence_references(
+        self,
+        *,
+        record: SessionRecord,
+        session: MarketSession,
+        evidence_hashes: Sequence[str],
+    ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...] | None]:
+        """Generic engines retain their exact evidence list unchanged."""
+
+        del record, session
+        return tuple(dict.fromkeys(evidence_hashes)), None
 
     def _strategy_lineage(
         self,
@@ -2561,6 +2763,7 @@ class ScheduledPaperSessionEngine:
                         strategy=strategy,
                         run_id=record.run_id,
                         now=now,
+                        calendar_sha256=record.calendar_sha256,
                     )
                     evidence_hashes.extend(batches)
                     eligible = tuple(
@@ -2642,15 +2845,13 @@ class ScheduledPaperSessionEngine:
                 )
                 bars_observed_at = max(now, self._clock())
                 evidence_hashes.append(
-                    self.evidence.append(
-                        "bar_batch",
-                        {
-                            "run_id": record.run_id,
-                            "session_date": record.session_date,
-                            "symbol": symbol,
-                            "observed_at_utc": bars_observed_at,
-                            "bars": bars,
-                        },
+                    self._append_bar_batch_evidence(
+                        run_id=record.run_id,
+                        session=session,
+                        calendar_sha256=record.calendar_sha256,
+                        symbol=symbol,
+                        bars=bars,
+                        observed_at_utc=bars_observed_at,
                     )
                 )
                 if not _gap_free(bars, session):
@@ -4190,6 +4391,7 @@ class ScheduledPaperSessionEngine:
         strategy: OpeningRangeMomentumStrategy,
         run_id: str,
         now: datetime,
+        calendar_sha256: str | None = None,
     ) -> tuple[dict[str, QualifyingSignalSelection], tuple[str, ...]]:
         selections: dict[str, QualifyingSignalSelection] = {}
         hashes: list[str] = []
@@ -4202,15 +4404,13 @@ class ScheduledPaperSessionEngine:
             )
             bars_observed_at = max(now, self._clock())
             hashes.append(
-                self.evidence.append(
-                    "bar_batch",
-                    {
-                        "run_id": run_id,
-                        "session_date": session.session_date.isoformat(),
-                        "symbol": symbol,
-                        "observed_at_utc": bars_observed_at,
-                        "bars": bars,
-                    },
+                self._append_bar_batch_evidence(
+                    run_id=run_id,
+                    session=session,
+                    calendar_sha256=calendar_sha256,
+                    symbol=symbol,
+                    bars=bars,
+                    observed_at_utc=bars_observed_at,
                 )
             )
             if bars and not _gap_free(bars, session):
@@ -4855,6 +5055,13 @@ class ScheduledPaperSessionEngine:
         stack: CanarySessionStack | None = None,
     ) -> ScheduledSessionResult:
         now = self._clock()
+        unique_evidence_hashes, bar_batch_lineage_heads = (
+            self._terminal_bar_evidence_references(
+                record=record,
+                session=session,
+                evidence_hashes=evidence_hashes,
+            )
+        )
         percentage_authority = all(
             value is not None
             for value in (
@@ -4873,6 +5080,7 @@ class ScheduledPaperSessionEngine:
             "engine_version": SESSION_ENGINE_VERSION,
             "run_id": record.run_id,
             "session_date": record.session_date,
+            "session_checksum": session.checksum,
             "official_context_session_date": session.session_date.isoformat(),
             "official_open_utc": session.open_utc,
             "official_close_utc": session.close_utc,
@@ -4890,7 +5098,10 @@ class ScheduledPaperSessionEngine:
             "status": status.value,
             "reason_codes": reasons,
             "broker_mutations": broker_mutations,
-            "evidence_sha256s": tuple(dict.fromkeys(evidence_hashes)),
+            "evidence_sha256s": unique_evidence_hashes,
+            "evidence_references": self.evidence.references(
+                unique_evidence_hashes
+            ),
             "specification_sha256": specification_sha256,
             "manifest_byte_sha256": manifest_byte_sha256,
             "strategy_id": strategy_config.strategy_id,
@@ -4928,6 +5139,8 @@ class ScheduledPaperSessionEngine:
             "live_money_authority": LIVE_MONEY_AUTHORITY,
             "recorded_at_utc": now,
         }
+        if bar_batch_lineage_heads is not None:
+            receipt["bar_batch_lineage_heads"] = bar_batch_lineage_heads
         receipt_hash = self.evidence.append_receipt(receipt)
         ImmutableEvidenceLedger(
             self.state_root, EvidenceLedgerKind.PAPER_OPERATIONS

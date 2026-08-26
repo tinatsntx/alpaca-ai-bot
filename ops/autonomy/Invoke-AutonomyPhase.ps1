@@ -9,10 +9,22 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$python = Join-Path $repoRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    throw "Create the documented Python 3.12 virtual environment first."
+$trustedNames = @(
+    "AAB4_TRUSTED_PYTHON", "AAB4_TRUSTED_ENTRYPOINT", "AAB4_TRUSTED_STDLIB",
+    "AAB4_TRUSTED_DLLS", "AAB4_TRUSTED_SITE_PACKAGES",
+    "AAB4_TRUSTED_SOURCE_ROOT", "AAB4_TRUSTED_SOURCE_MAP",
+    "AAB4_TRUSTED_DEPENDENCY_ENTRIES", "AAB4_TRUSTED_IMAGE_INVENTORY"
+)
+if ($env:AAB4_TRUSTED_BOUNDARY_V1 -cnotmatch "^[0-9a-f]{64}$") {
+    throw "The verified pre-Python boundary token is unavailable."
 }
+foreach ($name in $trustedNames) {
+    if (-not [Environment]::GetEnvironmentVariable($name, "Process")) {
+        throw "The protected Python image contract is incomplete."
+    }
+}
+$python = $env:AAB4_TRUSTED_PYTHON
+$entrypoint = $env:AAB4_TRUSTED_ENTRYPOINT
 
 $stateRoot = Join-Path $repoRoot "runtime"
 $autonomyRoot = Join-Path $stateRoot "autonomy"
@@ -40,7 +52,15 @@ Remove-ExpiredAutonomyLogs -Directory $logRoot -Prefix $Phase
 $stamp = [DateTimeOffset]::UtcNow.ToString("yyyyMMddTHHmmssZ")
 $logPath = Join-Path $logRoot "$Phase-$stamp.log"
 $arguments = @(
-    "-m", "alpaca_bot.autonomy_service",
+    "-I", "-S", "-B", $entrypoint,
+    $env:AAB4_TRUSTED_STDLIB,
+    $env:AAB4_TRUSTED_DLLS,
+    $env:AAB4_TRUSTED_SITE_PACKAGES,
+    $env:AAB4_TRUSTED_SOURCE_ROOT,
+    $env:AAB4_TRUSTED_SOURCE_MAP,
+    $env:AAB4_TRUSTED_DEPENDENCY_ENTRIES,
+    $env:AAB4_TRUSTED_IMAGE_INVENTORY,
+    "AUTONOMY_SERVICE",
     "--state-root", $stateRoot,
     "run-phase", "--phase", $Phase,
     "--scheduled-for-utc", $ScheduledForUtc

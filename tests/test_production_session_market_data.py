@@ -12,7 +12,13 @@ from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest.mock import patch
 
-from alpaca_bot.data import EventEnvelope, Feed, MarketBar, MarketQuote
+from alpaca_bot.data import (
+    EventEnvelope,
+    Feed,
+    MarketBar,
+    MarketQuote,
+    canonical_sha256,
+)
 from alpaca_bot.market_calendar import (
     MarketSession,
     OfficialSessionCalendar,
@@ -37,6 +43,12 @@ from alpaca_bot.production_session_market_data import (
     ProductionSessionMarketDataError,
     load_verified_hybrid_health,
 )
+from alpaca_bot.session_market_stream import (
+    BAR_EVIDENCE_LINEAGE_SCHEMA_VERSION,
+    BarEvidenceSource,
+    PersistentIexEventBuffer,
+)
+from alpaca_bot.session_stream_supervisor import SessionStreamSupervisorError
 
 
 UTC = timezone.utc
@@ -51,6 +63,26 @@ SPECIFICATION_SHA256 = "a" * 64
 MANIFEST_BYTE_SHA256 = "b" * 64
 STRATEGY_ID = "ORB_30M_EXPIRY_5M_V1"
 MODEL_ID = "CONTEXT_GATED_ORB_FROZEN_V1"
+
+
+def bar_evidence_state_lineage(
+    sources: tuple[dict[str, str], ...],
+) -> str:
+    lineage = canonical_sha256(
+        {
+            "schema_version": BAR_EVIDENCE_LINEAGE_SCHEMA_VERSION,
+            "source_count": 0,
+        }
+    )
+    for source in sources:
+        lineage = canonical_sha256(
+            {
+                "schema_version": BAR_EVIDENCE_LINEAGE_SCHEMA_VERSION,
+                "previous_lineage_sha256": lineage,
+                "source_identity_sha256": canonical_sha256(source),
+            }
+        )
+    return lineage
 
 
 class MutableClock:
@@ -215,6 +247,7 @@ class FakeMarketDataRest:
     def __init__(self) -> None:
         self.bar_calls = 0
         self.quote_batch_calls = 0
+        self.bars_value: tuple[MarketBar, ...] | None = None
 
     def historical_bar_batch(
         self,
@@ -225,11 +258,17 @@ class FakeMarketDataRest:
         **_kwargs: Any,
     ) -> EventBatch:
         self.bar_calls += 1
+        candidates = (
+            tuple(make_bar(index, symbol) for index in range(2))
+            if self.bars_value is None
+            else self.bars_value
+        )
         values = tuple(
-            make_bar(index, symbol)
-            for index in range(2)
-            if start_at_utc <= make_bar(index, symbol).start_at
-            and make_bar(index, symbol).end_at <= end_at_utc
+            bar
+            for bar in candidates
+            if bar.symbol == symbol
+            and start_at_utc <= bar.start_at
+            and bar.end_at <= end_at_utc
         )
         return EventBatch(
             events=cast(tuple[EventEnvelope, ...], values),
@@ -258,15 +297,25 @@ class ControlledBarAdapter:
         self.on_bar = on_bar
         self.running = threading.Event()
         self.stop_event = threading.Event()
+        self.run_finished = threading.Event()
         self.stop_calls = 0
 
     def run(self) -> None:
         self.running.set()
-        self.stop_event.wait(5)
+        try:
+            self.stop_event.wait(5)
+        finally:
+            self.run_finished.set()
 
     def stop(self) -> None:
         self.stop_calls += 1
         self.stop_event.set()
+
+    def join(self, timeout_seconds: float) -> None:
+        self.run_finished.wait(timeout_seconds)
+
+    def is_alive(self) -> bool:
+        return not self.run_finished.is_set()
 
     def emit_all(self, index: int = 1) -> None:
         for symbol in FROZEN_STREAM_UNIVERSE:
@@ -280,6 +329,45 @@ class FakeBarStreamFactory:
 
     def __call__(self, on_bar) -> ControlledBarAdapter:
         adapter = ControlledBarAdapter(on_bar)
+        self.adapters.append(adapter)
+        self.created.set()
+        return adapter
+
+
+class BlockingCleanupBarAdapter:
+    def __init__(self) -> None:
+        self.running = threading.Event()
+        self.stop_entered = threading.Event()
+        self.allow_stop = threading.Event()
+        self.run_finished = threading.Event()
+        self.stop_calls = 0
+
+    def run(self) -> None:
+        self.running.set()
+        try:
+            raise TimeoutError("socket receive timed out")
+        finally:
+            self.run_finished.set()
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.stop_entered.set()
+        self.allow_stop.wait(3)
+
+    def join(self, timeout_seconds: float) -> None:
+        self.run_finished.wait(timeout_seconds)
+
+    def is_alive(self) -> bool:
+        return not self.run_finished.is_set()
+
+
+class BlockingCleanupBarStreamFactory:
+    def __init__(self) -> None:
+        self.adapters: list[BlockingCleanupBarAdapter] = []
+        self.created = threading.Event()
+
+    def __call__(self, _on_bar) -> BlockingCleanupBarAdapter:
+        adapter = BlockingCleanupBarAdapter()
         self.adapters.append(adapter)
         self.created.set()
         return adapter
@@ -319,12 +407,127 @@ def make_coordinator(
 
 
 class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
+    def test_bar_evidence_head_methods_require_and_forward_exact_run_buffer(
+        self,
+    ) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
+        with TemporaryDirectory() as temporary:
+            coordinator, _rest, _risk, market, _streams = make_coordinator(
+                Path(temporary), clock
+            )
+            with self.assertRaisesRegex(
+                ProductionSessionMarketDataError,
+                "exact active session buffer",
+            ):
+                coordinator.load_bar_evidence_head(
+                    run_id="head-forward-run",
+                    symbol="SPY",
+                )
+
+            market.bars_value = ()
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
+            bars = coordinator.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=clock(),
+                run_id="head-forward-run",
+            )
+            source = BarEvidenceSource(
+                source_kind="OBSERVED",
+                event_id=bars[0].event_id,
+                record_sha256=bars[0].checksum,
+            )
+            state = (source.material(),)
+            head = coordinator.compare_and_swap_bar_evidence_head(
+                run_id="head-forward-run",
+                symbol="SPY",
+                expected_revision=0,
+                expected_head_sha256=None,
+                head_sha256="a" * 64,
+                state_count=1,
+                state_lineage_sha256=bar_evidence_state_lineage(state),
+                state=state,
+            )
+            self.assertEqual(1, head.revision)
+            self.assertEqual(
+                head,
+                coordinator.load_bar_evidence_head(
+                    run_id="head-forward-run",
+                    symbol="SPY",
+                ),
+            )
+            self.assertEqual(
+                (head,),
+                coordinator.bar_evidence_heads(run_id="head-forward-run"),
+            )
+            with self.assertRaisesRegex(
+                ProductionSessionMarketDataError,
+                "exact active session buffer",
+            ):
+                coordinator.bar_evidence_heads(run_id="different-run")
+            coordinator.close()
+
+    def test_rest_fallback_reference_resolves_after_buffer_reopen(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            coordinator, _rest, _risk, market, _streams = make_coordinator(
+                root, clock
+            )
+            market.bars_value = ()
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
+            bars = coordinator.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=clock(),
+                run_id="durable-reference-run",
+            )
+            reference = coordinator.exact_bar_batch_reference(
+                symbol="SPY",
+                session=SESSION,
+                run_id="durable-reference-run",
+                bars=bars,
+            )
+            generation = coordinator._generation
+            assert generation is not None
+            lineage = generation.binding.lineage
+            relative = Path(str(reference["buffer_relative_path"]))
+            coordinator.close()
+
+            reopened = PersistentIexEventBuffer(
+                root / relative,
+                symbols=FROZEN_STREAM_UNIVERSE,
+                lineage=lineage,
+                max_quotes_per_symbol=1,
+                clock=clock,
+            )
+            try:
+                exact = reopened.exact_bar_reference("SPY", bars)
+                material = {
+                    key: value
+                    for key, value in exact.items()
+                    if key != "reference_sha256"
+                }
+                material["buffer_relative_path"] = relative.as_posix()
+                self.assertEqual(
+                    reference["reference_sha256"],
+                    canonical_sha256(material),
+                )
+                self.assertEqual(reference["event_ids"], exact["event_ids"])
+                self.assertEqual(
+                    reference["record_sha256s"], exact["record_sha256s"]
+                )
+            finally:
+                reopened.close()
+
     def test_rest_bars_use_causal_post_fetch_observation_time(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:
-            coordinator, rest, _risk, _market, _streams = make_coordinator(
+            coordinator, rest, _risk, market, _streams = make_coordinator(
                 Path(temporary), clock
             )
+            market.bars_value = ()
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
             requested_as_of = clock()
             rest.bar_fetch_latency = timedelta(milliseconds=250)
             rest.stamp_availability_at_fetch = True
@@ -345,9 +548,11 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
     def test_gap_bound_failure_is_latched_for_the_symbol_session(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=14))
         with TemporaryDirectory() as temporary:
-            coordinator, rest, _risk, _market, _streams = make_coordinator(
+            coordinator, rest, _risk, market, _streams = make_coordinator(
                 Path(temporary), clock
             )
+            market.bars_value = ()
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
             rest.bars_value = (make_bar(0, "SPY"), make_bar(12, "SPY"))
 
             with self.assertRaisesRegex(LiveBarGapError, "consecutive bound"):
@@ -371,9 +576,11 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
     def test_rest_gap_is_normalized_before_strategy_with_imputed_identity(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=5))
         with TemporaryDirectory() as temporary:
-            coordinator, rest, _risk, _market, _streams = make_coordinator(
+            coordinator, rest, _risk, market, _streams = make_coordinator(
                 Path(temporary), clock
             )
+            market.bars_value = ()
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
             rest.bars_value = (
                 make_bar(0, "SPY"),
                 make_bar(2, "SPY"),
@@ -394,7 +601,7 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             self.assertEqual(Feed.IEX, bars[1].feed)
             coordinator.close()
 
-    def test_pre_anchor_calendar_bars_and_quotes_remain_rest_only(self) -> None:
+    def test_pre_anchor_bars_fail_closed_without_durable_session_buffer(self) -> None:
         clock = MutableClock(OPEN + timedelta(minutes=2, seconds=1))
         with TemporaryDirectory() as temporary:
             coordinator, rest, _risk, _market, streams = make_coordinator(
@@ -406,23 +613,29 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
                 SESSION_DATE,
                 deadline_at_utc=clock() + timedelta(seconds=5),
             )
-            bars = coordinator.closed_bars(
-                "SPY",
-                session=SESSION,
-                as_of_utc=clock(),
-                run_id="pre_anchor_run",
-            )
+            with self.assertRaisesRegex(
+                ProductionSessionMarketDataError,
+                "durable session buffer",
+            ):
+                coordinator.closed_bars(
+                    "SPY",
+                    session=SESSION,
+                    as_of_utc=clock(),
+                    run_id="pre_anchor_run",
+                )
             quote = coordinator.latest_quote(
                 "SPY", deadline_at_utc=clock() + timedelta(seconds=5)
             )
 
             self.assertEqual(1, rest.calendar_calls)
-            self.assertEqual(1, rest.bar_calls)
+            self.assertEqual(0, rest.bar_calls)
             self.assertEqual(1, rest.quote_calls)
-            self.assertEqual((make_bar(0, "SPY"),), bars)
             self.assertEqual("SPY", quote.symbol)
             self.assertEqual([], streams.adapters)
-            self.assertEqual(REST_AUTHORITY, coordinator.health().decision_authority)
+            self.assertEqual(
+                "DURABLE_SESSION_BUFFER_UNAVAILABLE",
+                coordinator.health().degraded_reason,
+            )
             coordinator.close()
 
     def test_startup_uses_returned_policy_and_defers_stream_until_real_run_id(
@@ -703,6 +916,53 @@ class ProductionSessionMarketDataCoordinatorTests(unittest.TestCase):
             coordinator.close()
 
             self.assertGreaterEqual(streams.adapters[0].stop_calls, 1)
+            self.assertTrue(generation.buffer_closed)
+
+    def test_unresolved_stream_cleanup_keeps_generation_buffer_open(self) -> None:
+        clock = MutableClock(OPEN + timedelta(minutes=2, seconds=3))
+        with TemporaryDirectory() as temporary:
+            rest = FakeRestSessionSource(clock)
+            risk = FakeRiskSource(clock)
+            market = FakeMarketDataRest()
+            streams = BlockingCleanupBarStreamFactory()
+            coordinator = ProductionSessionMarketDataCoordinator(
+                rest_source=rest,
+                risk_source=risk,
+                market_data_rest=market,
+                bar_stream_factory=streams,
+                state_root=Path(temporary),
+                specification_sha256=SPECIFICATION_SHA256,
+                manifest_byte_sha256=MANIFEST_BYTE_SHA256,
+                strategy_id=STRATEGY_ID,
+                model_id=MODEL_ID,
+                symbols=FROZEN_STREAM_UNIVERSE,
+                clock=clock,
+                stop_timeout=timedelta(milliseconds=50),
+            )
+            coordinator.capture_and_persist_startup(SESSION, paper_canary_policy())
+            coordinator.closed_bars(
+                "SPY",
+                session=SESSION,
+                as_of_utc=clock(),
+                run_id="blocking_cleanup_run",
+            )
+            self.assertTrue(streams.created.wait(1))
+            adapter = streams.adapters[0]
+            self.assertTrue(adapter.stop_entered.wait(1))
+            generation = coordinator._generation
+            assert generation is not None
+            self.assertTrue(generation.supervisor.wait_until_terminal(1))
+
+            with self.assertRaises(SessionStreamSupervisorError):
+                coordinator.close()
+
+            self.assertIs(generation, coordinator._generation)
+            self.assertFalse(generation.buffer_closed)
+            self.assertEqual(1, len(streams.adapters))
+            self.assertEqual(1, adapter.stop_calls)
+
+            adapter.allow_stop.set()
+            coordinator.close()
             self.assertTrue(generation.buffer_closed)
 
     def test_close_persists_health_without_querying_closed_buffer(self) -> None:

@@ -1,0 +1,767 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import os
+import re
+import stat
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path, PurePosixPath
+from typing import Any, cast
+from unittest.mock import patch
+
+from ops.linux_systemd import linux_systemd, run_phase
+from alpaca_bot import linux_host_contract
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _config() -> linux_systemd.LinuxSystemdConfig:
+    return linux_systemd.LinuxSystemdConfig(
+        repository_root="/opt/aab4",
+        state_root="/var/lib/aab4",
+        service_user="aab4",
+        python_path="/opt/aab4/.venv/bin/python",
+        credential_file="/etc/aab4/paper.env",
+    )
+
+
+def _private_staging_directory() -> tempfile.TemporaryDirectory[str]:
+    """Linux renderer intentionally refuses shared `/tmp` ancestry."""
+    return tempfile.TemporaryDirectory(dir=Path.home() if os.name == "posix" else None)
+
+
+class LinuxSystemdMigrationTests(unittest.TestCase):
+    def test_rendered_contract_has_exact_services_timers_and_hardening(self) -> None:
+        units = linux_systemd.render_units(_config())
+        self.assertEqual(
+            set(units),
+            {
+                "aab4-watchdog.service",
+                "aab4-bootstrap.service",
+                "aab4-premarket.service",
+                "aab4-premarket.timer",
+                "aab4-session.service",
+                "aab4-session.timer",
+                "aab4-session-end.service",
+                "aab4-session-end.timer",
+                "aab4-nightly.service",
+                "aab4-nightly.timer",
+                "aab4-weekly.service",
+                "aab4-weekly.timer",
+            },
+        )
+        watchdog = units["aab4-watchdog.service"].decode("utf-8")
+        self.assertIn("--phase watchdog --loop-seconds 300", watchdog)
+        self.assertIn("User=aab4", watchdog)
+        self.assertIn("UMask=0077", watchdog)
+        self.assertIn("NoNewPrivileges=true", watchdog)
+        self.assertIn("Restart=on-failure", watchdog)
+        self.assertIn("RestartSec=60", watchdog)
+        self.assertIn("StartLimitBurst=3", watchdog)
+        self.assertIn("ReadOnlyPaths=/opt/aab4", watchdog)
+        self.assertIn("ReadWritePaths=/var/lib/aab4", watchdog)
+        self.assertIn("BindReadOnlyPaths=/etc/aab4/paper.env:/opt/aab4/.env", watchdog)
+        self.assertIn(
+            "UnsetEnvironment=PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT PYTHONWARNINGS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG GLIBC_TUNABLES GCONV_PATH LOCPATH SSLKEYLOGFILE HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy ALPACA_API_BASE_URL",
+            watchdog,
+        )
+        self.assertNotIn("EnvironmentFile=", watchdog)
+        self.assertNotIn("Environment=ALPACA_API_BASE_URL=", watchdog)
+        self.assertNotIn("EnvironmentFile=", watchdog)
+        self.assertIn(
+            "OnCalendar=Mon..Fri *-*-* 07:45:00 America/Chicago",
+            units["aab4-premarket.timer"].decode("utf-8"),
+        )
+        self.assertIn(
+            "OnCalendar=Sun *-*-* 18:30:00 America/Chicago",
+            units["aab4-weekly.timer"].decode("utf-8"),
+        )
+        unit_section = watchdog.split("[Service]", maxsplit=1)[0]
+        self.assertIn("StartLimitIntervalSec=3600", unit_section)
+        self.assertIn("StartLimitBurst=3", unit_section)
+        self.assertIn("ExecCondition=+/usr/local/libexec/aab4-verify-runtime", watchdog)
+        self.assertIn("ExecStartPre=+/usr/local/libexec/aab4-verify-runtime", watchdog)
+        self.assertIn(
+            " -I -S -B /opt/aab4/ops/linux_systemd/isolated_launcher.py", watchdog
+        )
+        session = units["aab4-session.service"].decode("utf-8")
+        self.assertIn("BindsTo=aab4-watchdog.service", session)
+        bootstrap = units["aab4-bootstrap.service"].decode("utf-8")
+        self.assertIn(
+            "ConditionPathExists=/etc/aab4/linux-bootstrap-approved", bootstrap
+        )
+        self.assertNotIn("[Install]\n", bootstrap)
+
+    def test_preflight_rejects_root_user_nonfixed_python_and_state_in_checkout(
+        self,
+    ) -> None:
+        parser = linux_systemd.build_parser()
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "non-root"):
+            linux_systemd.build_config(
+                parser.parse_args(
+                    [
+                        "preflight",
+                        "--repository-root",
+                        "/opt/aab4",
+                        "--state-root",
+                        "/var/lib/aab4",
+                        "--service-user",
+                        "root",
+                        "--python-path",
+                        "/opt/aab4/.venv/bin/python",
+                        "--credential-file",
+                        "/etc/aab4/paper.env",
+                    ]
+                )
+            )
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "outside"):
+            linux_systemd.build_config(
+                parser.parse_args(
+                    [
+                        "preflight",
+                        "--repository-root",
+                        "/opt/aab4",
+                        "--state-root",
+                        "/opt/aab4/runtime",
+                        "--service-user",
+                        "aab4",
+                        "--python-path",
+                        "/opt/aab4/.venv/bin/python",
+                        "--credential-file",
+                        "/etc/aab4/paper.env",
+                    ]
+                )
+            )
+        with self.assertRaisesRegex(
+            linux_systemd.LinuxSystemdError, "fixed repository"
+        ):
+            linux_systemd.build_config(
+                parser.parse_args(
+                    [
+                        "preflight",
+                        "--repository-root",
+                        "/opt/aab4",
+                        "--state-root",
+                        "/var/lib/aab4",
+                        "--service-user",
+                        "aab4",
+                        "--python-path",
+                        "/usr/bin/python3",
+                        "--credential-file",
+                        "/etc/aab4/paper.env",
+                    ]
+                )
+            )
+
+    def test_preflight_rejects_directive_injection_characters(self) -> None:
+        parser = linux_systemd.build_parser()
+        for unsafe_value in ("/opt/aab4\nUser=root", "/opt/aab4%N", "/opt/aab4 bad"):
+            with self.subTest(unsafe_value=unsafe_value):
+                with self.assertRaisesRegex(
+                    linux_systemd.LinuxSystemdError, "unsafe|absolute"
+                ):
+                    linux_systemd.build_config(
+                        parser.parse_args(
+                            [
+                                "preflight",
+                                "--repository-root",
+                                unsafe_value,
+                                "--state-root",
+                                "/var/lib/aab4",
+                                "--service-user",
+                                "aab4",
+                                "--python-path",
+                                "/opt/aab4/.venv/bin/python",
+                                "--credential-file",
+                                "/etc/aab4/paper.env",
+                            ]
+                        )
+                    )
+
+    def test_direct_config_construction_cannot_bypass_path_validation(self) -> None:
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "unsafe"):
+            linux_systemd.LinuxSystemdConfig(
+                repository_root="/opt/aab4\nUser=root",
+                state_root="/var/lib/aab4",
+                service_user="aab4",
+                python_path="/opt/aab4/.venv/bin/python",
+                credential_file="/etc/aab4/paper.env",
+            )
+
+    def test_build_config_honors_installation_file(self) -> None:
+        parser = linux_systemd.build_parser()
+        config = linux_systemd.build_config(
+            parser.parse_args(
+                [
+                    "preflight",
+                    "--repository-root",
+                    "/opt/aab4",
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "--service-user",
+                    "aab4",
+                    "--python-path",
+                    "/opt/aab4/.venv/bin/python",
+                    "--credential-file",
+                    "/etc/aab4/paper.env",
+                    "--installation-file",
+                    "/etc/aab4/reviewed-receipt.json",
+                ]
+            )
+        )
+        self.assertEqual("/etc/aab4/reviewed-receipt.json", config.installation_file)
+        self.assertIn(
+            "BindReadOnlyPaths=/etc/aab4/reviewed-receipt.json:/opt/aab4/.aab4-linux-installation.json",
+            linux_systemd.render_units(config)["aab4-watchdog.service"].decode("utf-8"),
+        )
+
+    def test_render_is_idempotent_and_verify_detects_tampering(self) -> None:
+        with _private_staging_directory() as directory:
+            output = Path(directory)
+            first = linux_systemd.render_to_directory(_config(), output)
+            second = linux_systemd.render_to_directory(_config(), output)
+            self.assertEqual(first, second)
+            self.assertEqual(
+                "VERIFIED", linux_systemd.verify_directory(_config(), output)["status"]
+            )
+            self.assertEqual(
+                "INSTALLED_UNIT_BYTES_VERIFIED_NOT_ENABLED",
+                linux_systemd.verify_installed_units(_config(), output)["status"],
+            )
+            (output / "aab4-session.service").write_text("tampered", encoding="utf-8")
+            with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "differs"):
+                linux_systemd.verify_directory(_config(), output)
+
+    def test_dry_run_inventory_is_hash_only_and_excludes_runtime_and_credentials(
+        self,
+    ) -> None:
+        inventory = linux_systemd.build_dry_run_inventory(REPOSITORY_ROOT)
+        self.assertEqual("DRY_RUN_INVENTORY_ONLY", inventory["mode"])
+        self.assertFalse(inventory["copy_performed"])
+        self.assertFalse(inventory["service_enablement_performed"])
+        self.assertFalse(inventory["credential_file_read"])
+        files = cast(list[dict[str, Any]], inventory["files"])
+        paths = {entry["path"] for entry in files}
+        self.assertIn("ops/linux_systemd/run_phase.py", paths)
+        self.assertIn("requirements-ci.lock", paths)
+        self.assertIn(
+            "artifacts/baselines/production_paper_runtime_v9_manifest.json", paths
+        )
+        self.assertIn(
+            "artifacts/research/strategy_specification_v1_manifest.json", paths
+        )
+        self.assertTrue(
+            {
+                "docs/BRAIN_WIKI.md",
+                "tests/test_cli.py",
+                "tests/test_autonomy_runtime.py",
+                "tools/repository_preflight.py",
+            }.issubset(paths)
+        )
+        binding_dag_inputs = set(
+            re.findall(
+                r"tests/test_[A-Za-z0-9_]+\.py",
+                (REPOSITORY_ROOT / "alpaca_bot" / "autonomy_runtime.py").read_text(
+                    encoding="utf-8"
+                ),
+            )
+        )
+        self.assertTrue(binding_dag_inputs.issubset(paths))
+        binding_tools = set(
+            re.findall(
+                r"tools/build_[A-Za-z0-9_]+\.py",
+                (REPOSITORY_ROOT / "alpaca_bot" / "autonomy_runtime.py").read_text(
+                    encoding="utf-8"
+                ),
+            )
+        )
+        self.assertTrue(binding_tools.issubset(paths))
+        self.assertIn("docs/BRAIN_OPERATOR_RUNBOOK.md", paths)
+        self.assertTrue(linux_host_contract.REQUIRED_R24_RELEASE_INPUTS.issubset(paths))
+        self.assertIn(linux_host_contract.R8_SOURCE_SUCCESSOR_ARTIFACT, paths)
+        self.assertIn(linux_host_contract.R9_SOURCE_SUCCESSOR_ARTIFACT, paths)
+        self.assertTrue(
+            set(linux_host_contract.r24_bound_paths(REPOSITORY_ROOT)).issubset(paths)
+        )
+        self.assertIn(linux_host_contract.R24_SOURCE_MANIFEST, paths)
+        self.assertIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, paths)
+        release_document = json.loads(
+            (
+                REPOSITORY_ROOT / linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST
+            ).read_text(encoding="utf-8")
+        )
+        release_members = {
+            row["relative_path"]
+            for row in cast(list[dict[str, str]], release_document["files"])
+        }
+        self.assertTrue(release_members.issubset(paths))
+        ordered_paths = [entry["path"] for entry in files]
+        self.assertEqual(sorted(ordered_paths), ordered_paths)
+        self.assertEqual(len(ordered_paths), len(paths))
+        self.assertEqual(
+            inventory,
+            linux_host_contract._build_runtime_inventory(REPOSITORY_ROOT),
+        )
+        self.assertFalse(
+            any(path == ".env" or path.startswith("runtime/") for path in paths)
+        )
+        self.assertTrue(all(len(entry["sha256"]) == 64 for entry in files))
+        self.assertEqual(64, len(cast(str, inventory["manifest_sha256"])))
+        receipt = linux_systemd.build_installation_receipt(_config())
+        self.assertEqual("/opt/aab4", receipt["source_inventory_root"])
+        self.assertEqual(
+            inventory["manifest_sha256"], receipt["source_inventory_manifest_sha256"]
+        )
+        self.assertEqual(inventory, receipt["source_inventory"])
+        self.assertTrue(
+            linux_systemd._forbidden_inventory_parts(("artifacts", "runtime", "x.json"))
+        )
+        self.assertTrue(
+            linux_systemd._forbidden_inventory_parts(
+                ("artifacts", "credentials", "x.json")
+            )
+        )
+        self.assertTrue(
+            linux_systemd._forbidden_inventory_parts(
+                ("artifacts", "databases", "state.json")
+            )
+        )
+        self.assertTrue(
+            linux_systemd._forbidden_inventory_parts(("artifacts", "credentials.json"))
+        )
+        self.assertTrue(
+            linux_systemd._forbidden_inventory_parts(
+                ("artifacts", "session_database.json")
+            )
+        )
+        verified = linux_systemd.verify_dry_run_inventory(REPOSITORY_ROOT, inventory)
+        self.assertEqual("INVENTORY_VERIFIED", verified["status"])
+        tampered = dict(inventory)
+        tampered["manifest_sha256"] = "0" * 64
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "differs"):
+            linux_systemd.verify_dry_run_inventory(REPOSITORY_ROOT, tampered)
+        missing = dict(inventory)
+        missing["files"] = list(files)[1:]
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "differs"):
+            linux_systemd.verify_dry_run_inventory(REPOSITORY_ROOT, missing)
+        extra = dict(inventory)
+        extra["files"] = list(files) + [
+            {"path": "runtime/forbidden.json", "bytes": 0, "sha256": "0" * 64}
+        ]
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "differs"):
+            linux_systemd.verify_dry_run_inventory(REPOSITORY_ROOT, extra)
+        file_tampered = dict(inventory)
+        entries = list(files)
+        entries[0] = {**entries[0], "sha256": "0" * 64}
+        file_tampered["files"] = entries
+        with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "differs"):
+            linux_systemd.verify_dry_run_inventory(REPOSITORY_ROOT, file_tampered)
+
+    def test_r24_topology_is_authenticated_and_omissions_fail_closed(self) -> None:
+        manifest = json.loads(
+            (REPOSITORY_ROOT / linux_host_contract.R24_SOURCE_MANIFEST).read_text(
+                encoding="utf-8"
+            )
+        )
+        bound = set(linux_host_contract.r24_bound_paths_from_document(manifest))
+        self.assertTrue(linux_host_contract.REQUIRED_R24_RELEASE_INPUTS.issubset(bound))
+        self.assertTrue(linux_host_contract.REQUIRED_R24_CONTENT_PINS.issubset(bound))
+        self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
+        self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
+
+        omitted = dict(manifest)
+        omitted["bound_files"] = [
+            row
+            for row in cast(list[dict[str, object]], manifest["bound_files"])
+            if row["path"] != "tools/build_runtime_source_successor_r24.py"
+        ]
+        omitted_material = {
+            key: value for key, value in omitted.items() if key != "integrity"
+        }
+        omitted["integrity"] = {
+            **cast(dict[str, object], manifest["integrity"]),
+            "content_sha256": hashlib.sha256(
+                linux_host_contract._canonical_content(omitted_material)
+            ).hexdigest(),
+        }
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxSourceClosureError,
+            "integrity|release input closure",
+        ):
+            linux_host_contract.r24_bound_paths_from_document(omitted)
+
+        tampered = dict(manifest)
+        tampered["integrity"] = {
+            **cast(dict[str, object], manifest["integrity"]),
+            "content_sha256": "0" * 64,
+        }
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxSourceClosureError,
+            "integrity",
+        ):
+            linux_host_contract.r24_bound_paths_from_document(tampered)
+
+        body_tampered = dict(manifest)
+        body_tampered["reason"] = "coordinated body drift without a new integrity claim"
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxSourceClosureError,
+            "integrity",
+        ):
+            linux_host_contract.r24_bound_paths_from_document(body_tampered)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            member = root / "member.py"
+            member.write_bytes(b"VALUE = 1\n")
+            content = member.read_bytes()
+            pin_document: dict[str, object] = {
+                "bound_files": [
+                    {
+                        "path": "member.py",
+                        "length_bytes": len(content),
+                        "sha256": hashlib.sha256(content).hexdigest(),
+                    }
+                ]
+            }
+            with patch.object(
+                linux_host_contract,
+                "REQUIRED_R24_CONTENT_PINS",
+                frozenset({"member.py"}),
+            ):
+                linux_host_contract._verify_required_r24_content_pins(
+                    root, pin_document
+                )
+                member.write_bytes(content + b"# drift\n")
+                with self.assertRaisesRegex(
+                    linux_host_contract.LinuxSourceClosureError,
+                    "content pin differs",
+                ):
+                    linux_host_contract._verify_required_r24_content_pins(
+                        root, pin_document
+                    )
+
+    def test_r24_topology_rejects_unreviewed_python_additions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "reviewed.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (tools / "sqlite3.py").write_text("VALUE = 2\n", encoding="utf-8")
+            with (
+                patch.object(
+                    linux_host_contract,
+                    "_R24_DISCOVERY_ROOTS",
+                    (("tools", frozenset({".py"})),),
+                ),
+                patch.object(
+                    linux_host_contract, "_POST_R24_SUPPLEMENTAL_FILES", frozenset()
+                ),
+                self.assertRaisesRegex(
+                    linux_host_contract.LinuxSourceClosureError,
+                    "topology differs",
+                ),
+            ):
+                linux_host_contract._policy_topology(root, {"tools/reviewed.py"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "reviewed.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "sqlite3.py").write_text("VALUE = 2\n", encoding="utf-8")
+            with (
+                patch.object(
+                    linux_host_contract, "_ROOT_PYTHON_FILES", {"reviewed.py"}
+                ),
+                self.assertRaisesRegex(
+                    linux_host_contract.LinuxSourceClosureError,
+                    "root Python topology differs",
+                ),
+            ):
+                linux_host_contract._root_python_topology(root)
+
+    def test_phase_runner_emits_no_child_payload_or_error_text(self) -> None:
+        summary = run_phase._sanitized_summary("watchdog", exit_code=1, timed_out=False)
+        self.assertEqual("REDACTED", summary["child_output"])
+        self.assertNotIn("secret", json.dumps(summary))
+        self.assertNotIn("bad", json.dumps(summary))
+        self.assertEqual("OUTPUT_REDACTED", summary["status"])
+        timeout_summary = run_phase._sanitized_summary(
+            "watchdog", exit_code=124, timed_out=True
+        )
+        self.assertEqual("TIMEOUT", timeout_summary["status"])
+
+    def test_phase_runner_has_fixed_deadlines_and_discards_child_output(self) -> None:
+        self.assertEqual(240, run_phase._PHASE_TIMEOUT_SECONDS["watchdog"])
+        self.assertLess(run_phase._PHASE_TIMEOUT_SECONDS["watchdog"], 300)
+        source = (REPOSITORY_ROOT / "ops" / "linux_systemd" / "run_phase.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("stdout=subprocess.DEVNULL", source)
+        self.assertIn("stderr=subprocess.DEVNULL", source)
+        self.assertIn("start_new_session=True", source)
+        self.assertIn("env=_CHILD_ENV", source)
+        self.assertIn('expected_unit=f"aab4-{phase}.service"', source)
+        self.assertEqual(
+            {"PATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "PYTHONNOUSERSITE"},
+            set(run_phase._CHILD_ENV),
+        )
+
+    def test_isolated_entries_check_receipt_before_any_application_import(self) -> None:
+        launcher = (
+            REPOSITORY_ROOT / "ops" / "linux_systemd" / "isolated_launcher.py"
+        ).read_text(encoding="utf-8")
+        phase = (
+            REPOSITORY_ROOT / "ops" / "linux_systemd" / "isolated_phase.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("receipt.stat(follow_symlinks=False)", launcher)
+        self.assertIn('"-I",', launcher)
+        self.assertIn('"-S",', launcher)
+        self.assertIn('"-B",', launcher)
+        self.assertLess(
+            phase.index("_verify(repository)"), phase.index("from alpaca_bot")
+        )
+        self.assertIn(
+            '"--autonomy-phase",',
+            (REPOSITORY_ROOT / "ops" / "linux_systemd" / "run_phase.py").read_text(
+                encoding="utf-8"
+            ),
+        )
+        sealer = (
+            REPOSITORY_ROOT
+            / "ops"
+            / "linux_systemd"
+            / "templates"
+            / "aab4-seal-runtime.sh.in"
+        ).read_text(encoding="utf-8")
+        self.assertIn('test "$(/usr/bin/id -u)" -eq 0', sealer)
+        self.assertIn("/usr/bin/env -i", sealer)
+        self.assertIn("@OS_INTERPRETER_PATH@", sealer)
+        self.assertNotIn("sysconfig.get_path", sealer)
+        self.assertNotIn("target=$(readlink", sealer)
+        self.assertIn("runtime.source.sha256", sealer)
+        self.assertIn("runtime-seal.receipt", sealer)
+        self.assertIn("runtime.elf.json", sealer)
+
+    def test_seal_receipt_and_native_gate_bind_exact_runtime_classes(self) -> None:
+        from ops.linux_systemd import runtime_seal
+
+        fields = set(runtime_seal._RECEIPT_FIELDS)
+        self.assertEqual(
+            runtime_seal._RECEIPT_FIELDS, linux_host_contract._RUNTIME_SEAL_FIELDS
+        )
+        self.assertTrue(
+            {
+                "installation_receipt_sha256",
+                "runtime_sealer_sha256",
+                "runtime_seal_program_sha256",
+                "runtime_verify_program_sha256",
+                "runtime_verify_source_sha256",
+                "source_manifest_sha256",
+                "runtime_manifest_sha256",
+                "runtime_manifest_count",
+                "native_graph_sha256",
+                "native_graph_count",
+                "source_root",
+                "venv_interpreter_path",
+                "interpreter_path",
+                "pyvenv_config_path",
+                "stdlib_root",
+                "dependency_root",
+            }.issubset(fields)
+        )
+        native_source = linux_systemd.render_runtime_verifier(_config()).decode("utf-8")
+        self.assertIn("O_NOFOLLOW", native_source)
+        self.assertIn("runtime_manifest_sha256", native_source)
+        self.assertIn("runtime_seal_receipt_sha256", native_source)
+        self.assertIn("readlink(path", native_source)
+        self.assertIn("nftw(root", native_source)
+        self.assertIn("/etc/ld.so.preload", native_source)
+        self.assertIn("receipt_keys[]", native_source)
+        self.assertIn("same_stat", native_source)
+        self.assertIn("read_regular", native_source)
+        self.assertIn("runtime_verify_source_sha256", native_source)
+        self.assertIn("FTW_SL", native_source)
+        self.assertIn("tree_allow_links", native_source)
+        self.assertNotIn("fopen(", native_source)
+        self.assertNotIn("system(", native_source)
+        self.assertNotIn("popen(", native_source)
+        self.assertNotIn("ldd", native_source)
+
+    def test_root_sealer_never_executes_project_or_venv_python(self) -> None:
+        wrapper = linux_systemd.render_runtime_sealer(_config()).decode("utf-8")
+        program = linux_systemd.render_runtime_seal_program().decode("utf-8")
+        self.assertIn("/usr/bin/python3.12", wrapper)
+        self.assertIn("-I -S -B", wrapper)
+        self.assertNotIn("@PYTHON_PATH@", wrapper)
+        self.assertNotIn('.venv/bin/python" -I', wrapper)
+        self.assertIn("_TOOL_ENV", program)
+        self.assertIn("/usr/bin/readelf", wrapper)
+        self.assertIn("/usr/sbin/ldconfig", wrapper)
+        self.assertIn("_resolve_with_links", program)
+        self.assertIn("_read_trusted_link", program)
+        self.assertIn("/etc/ld.so.preload", program)
+        self.assertIn("_manifest_record", program)
+        self.assertIn("allow_links=True", program)
+        self.assertIn("tree_link_targets", program)
+        self.assertNotIn("ldd", program)
+
+    def test_isolated_loader_replaces_ambient_paths_and_has_no_repo_insertion(
+        self,
+    ) -> None:
+        phase = (
+            REPOSITORY_ROOT / "ops" / "linux_systemd" / "isolated_phase.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "sys.path[:] = [str(stdlib), str(dynload), str(dependency_path)]", phase
+        )
+        self.assertIn(".aab4-runtime-seal.receipt", phase)
+        self.assertIn("_ExactSourceFinder", phase)
+        self.assertNotIn("sys.path.insert", phase)
+        self.assertNotIn("sys.path.append", phase)
+
+    def test_unverified_linux_host_blocks_before_child_process_creation(self) -> None:
+        with _private_staging_directory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(
+                    run_phase,
+                    "require_linux_runtime_contract",
+                    side_effect=run_phase.LinuxHostContractError("blocked"),
+                ),
+                patch.object(run_phase.subprocess, "Popen") as child,
+            ):
+                self.assertEqual(
+                    2,
+                    run_phase.run_once(
+                        repository_root=root,
+                        state_root=root,
+                        phase="watchdog",
+                    ),
+                )
+            child.assert_not_called()
+
+    def test_host_proof_helpers_reject_mount_cgroup_mode_and_receipt_tampering(
+        self,
+    ) -> None:
+        mountinfo = "42 1 0:42 / /opt/aab4 ro,relatime - ext4 /dev/vda ro"
+        self.assertTrue(
+            linux_host_contract._mount_is_readonly_bind(
+                mountinfo, PurePosixPath("/opt/aab4")
+            )
+        )
+        self.assertFalse(
+            linux_host_contract._mount_is_readonly_bind(
+                mountinfo.replace("ro", "rw"), PurePosixPath("/opt/aab4")
+            )
+        )
+        self.assertTrue(
+            linux_host_contract._cgroup_has_exact_unit(
+                "0::/system.slice/aab4-session.service", "aab4-session.service"
+            )
+        )
+        self.assertFalse(
+            linux_host_contract._cgroup_has_exact_unit(
+                "0::/system.slice/aab4-session.service.evil", "aab4-session.service"
+            )
+        )
+        with self.assertRaisesRegex(linux_host_contract.LinuxHostContractError, "root"):
+            linux_host_contract._require_unprivileged_uid(0)
+        linux_host_contract._require_only_primary_group([], 100)
+        linux_host_contract._require_only_primary_group([100], 100)
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxHostContractError, "supplementary"
+        ):
+            linux_host_contract._require_only_primary_group([100, 101], 100)
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxHostContractError, "writable"
+        ):
+            linux_host_contract._reject_group_or_world_write(
+                cast(
+                    os.stat_result,
+                    type("Metadata", (), {"st_mode": stat.S_IFREG | 0o664})(),
+                ),
+                "source",
+            )
+        receipt = {
+            "schema_version": 1,
+            "content_sha256": "0" * 64,
+        }
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxHostContractError, "hash differs"
+        ):
+            linux_host_contract._receipt_content_sha256(receipt)
+        marker_metadata = type(
+            "Metadata", (), {"st_uid": 0, "st_gid": 0, "st_mode": stat.S_IFREG | 0o400}
+        )()
+        linux_host_contract._validate_bootstrap_marker(
+            cast(os.stat_result, marker_metadata)
+        )
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxHostContractError, "ownership"
+        ):
+            linux_host_contract._validate_bootstrap_marker(
+                cast(
+                    os.stat_result,
+                    type(
+                        "Metadata",
+                        (),
+                        {"st_uid": 0, "st_gid": 100, "st_mode": stat.S_IFREG | 0o400},
+                    )(),
+                )
+            )
+        override_paths = {
+            str(path).replace("\\", "/")
+            for path in linux_host_contract._effective_override_paths(
+                "aab4-session-end.service"
+            )
+        }
+        self.assertIn("/run/systemd/transient/aab4-session-end.service", override_paths)
+        self.assertIn("/etc/systemd/system.control/service.d", override_paths)
+        self.assertIn(
+            "/usr/local/lib/systemd/system/aab4-session-end.service", override_paths
+        )
+        self.assertIn("/etc/systemd/system.attached/service.d", override_paths)
+        self.assertIn(
+            "/run/systemd/system.attached/aab4-session-.service.d", override_paths
+        )
+        self.assertIn("/run/systemd/system/aab4-.service.d", override_paths)
+        self.assertIn("/run/systemd/system/aab4-session-.service.d", override_paths)
+
+    def test_package_never_uses_systemctl_or_copies_private_material(self) -> None:
+        text = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (REPOSITORY_ROOT / "ops" / "linux_systemd").rglob("*")
+            if path.is_file() and path.suffix in {".py", ".in"}
+        )
+        self.assertNotIn("systemctl(", text)
+        self.assertNotIn("shutil.copy", text)
+        self.assertNotIn("copytree", text)
+
+    @unittest.skipUnless(
+        shutil.which("systemd-analyze"), "systemd-analyze is unavailable"
+    )
+    def test_rendered_units_pass_systemd_syntax_verifier_when_available(self) -> None:
+        with _private_staging_directory() as directory:
+            output = Path(directory)
+            linux_systemd.render_to_directory(_config(), output)
+            result = subprocess.run(
+                [
+                    "systemd-analyze",
+                    "verify",
+                    *(str(path) for path in sorted(output.glob("*.service"))),
+                    *(str(path) for path in sorted(output.glob("*.timer"))),
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

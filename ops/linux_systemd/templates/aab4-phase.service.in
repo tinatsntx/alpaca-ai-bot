@@ -1,0 +1,50 @@
+[Unit]
+Description=AAB4 paper-only @PHASE@ phase
+After=network-online.target aab4-watchdog.service
+Requisite=aab4-watchdog.service
+BindsTo=aab4-watchdog.service
+Wants=network-online.target
+AssertPathIsDirectory=@STATE_ROOT@
+
+[Service]
+Type=oneshot
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+WorkingDirectory=@REPOSITORY_ROOT@
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+UnsetEnvironment=PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT PYTHONWARNINGS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG GLIBC_TUNABLES GCONV_PATH LOCPATH SSLKEYLOGFILE HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy ALPACA_API_BASE_URL
+BindReadOnlyPaths=@CREDENTIAL_FILE@:@REPOSITORY_ROOT@/.env
+BindReadOnlyPaths=@INSTALLATION_FILE@:@REPOSITORY_ROOT@/.aab4-linux-installation.json
+BindReadOnlyPaths=/etc/aab4/runtime-seal.receipt:@REPOSITORY_ROOT@/.aab4-runtime-seal.receipt
+ExecCondition=+/usr/local/libexec/aab4-verify-runtime
+ExecStartPre=+/usr/local/libexec/aab4-verify-runtime
+ExecStart=@PYTHON_PATH@ -I -S -B @REPOSITORY_ROOT@/ops/linux_systemd/isolated_launcher.py --repository-root @REPOSITORY_ROOT@ --state-root @STATE_ROOT@ --phase @PHASE@
+TimeoutStartSec=28800
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+ReadOnlyPaths=@REPOSITORY_ROOT@
+ReadWritePaths=@STATE_ROOT@
+StandardOutput=journal
+StandardError=journal

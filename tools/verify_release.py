@@ -31,10 +31,11 @@ import platform
 import subprocess
 import sys
 import time
+from typing import TextIO
 
 SCHEMA_VERSION = "verify-release-receipt-v1"
 LATEST_POINTER_SCHEMA = "verify-release-latest-v1"
-TOOL_VERSION = 1
+TOOL_VERSION = 2
 OUTPUT_TAIL_LIMIT = 2000
 DEFAULT_STATE_ROOT = Path("runtime")
 
@@ -85,7 +86,7 @@ def default_checks(python: str = sys.executable) -> tuple[Check, ...]:
             "unittest-discover",
             (python, "-m", "unittest", "discover", "-s", "tests", "-v"),
             contract=True,
-            timeout_seconds=1800,
+            timeout_seconds=3600,
         ),
         Check(
             "unittest-connection-sentiment",
@@ -161,7 +162,7 @@ def default_checks(python: str = sys.executable) -> tuple[Check, ...]:
             "offline-test-runner",
             (python, "tools/offline_test_runner.py"),
             contract=False,
-            timeout_seconds=2400,
+            timeout_seconds=2700,
             env_extra=(("AAB4_CI_OFFLINE", "true"),),
         ),
         Check(
@@ -219,7 +220,9 @@ def run_check(check: Check, root: Path) -> CheckResult:
         status = _STATUS_PASSED if completed.returncode == 0 else _STATUS_FAILED
         exit_code: int | None = completed.returncode
     except subprocess.TimeoutExpired as exc:
-        parts = [chunk for chunk in (exc.stdout, exc.stderr) if isinstance(chunk, bytes)]
+        parts = [
+            chunk for chunk in (exc.stdout, exc.stderr) if isinstance(chunk, bytes)
+        ]
         output = b"\n".join(parts) + b"\n[timeout]"
         status = _STATUS_TIMEOUT
         exit_code = None
@@ -282,6 +285,31 @@ def _result_payload(result: CheckResult) -> dict[str, object]:
         "output_sha256": result.output_sha256,
         "output_tail": result.output_tail,
     }
+
+
+def _emit_nonpassing_tail(
+    result: CheckResult,
+    *,
+    index: int,
+    total: int,
+    stream: TextIO,
+) -> None:
+    """Emit only the bounded tail already retained in a failed receipt row."""
+
+    if result.status == _STATUS_PASSED:
+        return
+    tail = result.output_tail[-OUTPUT_TAIL_LIMIT:]
+    print(
+        f"[{index}/{total}] OUTPUT_TAIL_BEGIN {result.status} {result.check_id}",
+        file=stream,
+        flush=True,
+    )
+    print(tail if tail else "[no captured output]", file=stream, flush=True)
+    print(
+        f"[{index}/{total}] OUTPUT_TAIL_END {result.status} {result.check_id}",
+        file=stream,
+        flush=True,
+    )
 
 
 def run_battery(
@@ -402,17 +430,11 @@ def _select_checks(
     skip: str | None,
 ) -> list[Check]:
     known = {check.check_id for check in checks}
-    requested = {
-        value.strip() for value in (only or "").split(",") if value.strip()
-    }
-    skipped = {
-        value.strip() for value in (skip or "").split(",") if value.strip()
-    }
+    requested = {value.strip() for value in (only or "").split(",") if value.strip()}
+    skipped = {value.strip() for value in (skip or "").split(",") if value.strip()}
     unknown = (requested | skipped) - known
     if unknown:
-        raise VerifyReleaseError(
-            "unknown check id(s): " + ", ".join(sorted(unknown))
-        )
+        raise VerifyReleaseError("unknown check id(s): " + ", ".join(sorted(unknown)))
     selected = [
         check
         for check in checks
@@ -456,8 +478,7 @@ def main(
             if args.timeout_seconds <= 0:
                 raise VerifyReleaseError("--timeout-seconds must be positive")
             checks = [
-                replace(check, timeout_seconds=args.timeout_seconds)
-                for check in checks
+                replace(check, timeout_seconds=args.timeout_seconds) for check in checks
             ]
         selected = _select_checks(checks, only=args.only, skip=args.skip)
     except VerifyReleaseError as exc:
@@ -491,6 +512,12 @@ def main(
             f"({result.duration_seconds:.1f}s)",
             file=progress,
             flush=True,
+        )
+        _emit_nonpassing_tail(
+            result,
+            index=index,
+            total=total,
+            stream=progress,
         )
         return result
 

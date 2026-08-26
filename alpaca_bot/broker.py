@@ -1155,6 +1155,48 @@ def _mutation_factory_authorized(
     )
 
 
+def _require_render_broker_boundary(
+    *,
+    safety_guard: PaperSafetyGuard | None,
+    render_recovery_only: bool,
+) -> None:
+    """Reject Render broker construction before any credentialed client exists."""
+
+    from .render_host_contract import is_render_background_worker
+
+    if not is_render_background_worker():
+        return
+    from .render_host_contract import RENDER_STATE_ROOT
+    from .render_worker import require_bootstrap_approval
+    from .render_shutdown import (
+        render_shutdown_requested,
+        require_render_shutdown_fence,
+    )
+
+    if render_shutdown_requested():
+        raise ConfigurationError("Render shutdown forbids new broker construction")
+    try:
+        require_bootstrap_approval()
+    except Exception:
+        raise ConfigurationError(
+            "Render owner bootstrap approval is required for broker mutation"
+        ) from None
+    try:
+        shutdown_fence = require_render_shutdown_fence(RENDER_STATE_ROOT)
+    except Exception:
+        raise ConfigurationError(
+            "Render shutdown reconciliation evidence did not verify"
+        ) from None
+    if shutdown_fence is not None and not (
+        render_recovery_only
+        and safety_guard is not None
+        and _frozen_durable_cleanup_authority(safety_guard.store)
+    ):
+        raise ConfigurationError(
+            "Render shutdown requires owner-scoped recovery before broker entry"
+        )
+
+
 def create_armed_paper_broker(
     *,
     api_key: str,
@@ -1164,9 +1206,14 @@ def create_armed_paper_broker(
     arm_token: PaperArmToken,
     credentials_rotated: str,
     timeout_seconds: float = 10.0,
+    render_recovery_only: bool = False,
 ) -> EndpointGuardedBroker:
     """Create the sole credentialed mutation transport after all capabilities pass."""
 
+    _require_render_broker_boundary(
+        safety_guard=safety_guard,
+        render_recovery_only=render_recovery_only,
+    )
     _require_credentialed_clients_enabled()
     _require_credentials_rotated(credentials_rotated)
     if safety_guard.config.mode is not RuntimeMode.PAPER_ARMED:
