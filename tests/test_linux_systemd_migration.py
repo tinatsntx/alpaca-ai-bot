@@ -294,6 +294,185 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             with self.assertRaisesRegex(linux_systemd.LinuxSystemdError, "differs"):
                 linux_systemd.verify_directory(_config(), output)
 
+    def test_verify_installed_emits_fixed_unit_reason_without_exception_text(
+        self,
+    ) -> None:
+        with _private_staging_directory() as directory, contextlib.redirect_stdout(
+            output := io.StringIO()
+        ):
+            exit_code = linux_systemd.main(
+                [
+                    "verify-installed",
+                    "--repository-root",
+                    "/opt/aab4",
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "--service-user",
+                    "aab4",
+                    "--python-path",
+                    "/opt/aab4/.venv/bin/python",
+                    "--credential-file",
+                    "/etc/aab4/paper.env",
+                    "--unit-directory",
+                    directory,
+                ]
+            )
+        self.assertEqual(2, exit_code)
+        self.assertEqual(
+            {
+                "error_type": "LinuxSystemdError",
+                "reason_code": "LINUX_SYSTEMD_INSTALLED_UNIT_CONTRACT_FAILED",
+                "status": "BLOCKED_SAFELY",
+            },
+            json.loads(output.getvalue()),
+        )
+
+    def test_verify_installed_reason_cannot_be_spoofed_by_patched_caller(
+        self,
+    ) -> None:
+        def forged_verifier(*args: object, **kwargs: object) -> dict[str, object]:
+            del args, kwargs
+            raise linux_systemd.LinuxSystemdError(
+                "ALPACA_SECRET_KEY=canary installed unit set differs"
+            )
+
+        with _private_staging_directory() as directory, patch.object(
+            linux_systemd, "verify_installed_units", forged_verifier
+        ), contextlib.redirect_stdout(output := io.StringIO()):
+            exit_code = linux_systemd.main(
+                [
+                    "verify-installed",
+                    "--repository-root",
+                    "/opt/aab4",
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "--service-user",
+                    "aab4",
+                    "--python-path",
+                    "/opt/aab4/.venv/bin/python",
+                    "--credential-file",
+                    "/etc/aab4/paper.env",
+                    "--unit-directory",
+                    directory,
+                ]
+            )
+        self.assertEqual(2, exit_code)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(
+            "LINUX_SYSTEMD_VERIFY_INSTALLED_UNCLASSIFIED", payload["reason_code"]
+        )
+        self.assertNotIn("canary", output.getvalue())
+
+    def test_verify_installed_reason_rejects_rebound_module_global_code(
+        self,
+    ) -> None:
+        def foreign_verifier(*args: object, **kwargs: object) -> dict[str, object]:
+            del args, kwargs
+            error_class = globals()["LinuxSystemdError"]
+            raise error_class("installed unit set differs")
+
+        rebound = FunctionType(foreign_verifier.__code__, linux_systemd.__dict__)
+        with _private_staging_directory() as directory, patch.object(
+            linux_systemd, "verify_installed_units", rebound
+        ), contextlib.redirect_stdout(output := io.StringIO()):
+            exit_code = linux_systemd.main(
+                [
+                    "verify-installed",
+                    "--repository-root",
+                    "/opt/aab4",
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "--service-user",
+                    "aab4",
+                    "--python-path",
+                    "/opt/aab4/.venv/bin/python",
+                    "--credential-file",
+                    "/etc/aab4/paper.env",
+                    "--unit-directory",
+                    directory,
+                ]
+            )
+        self.assertEqual(2, exit_code)
+        self.assertEqual(
+            "LINUX_SYSTEMD_VERIFY_INSTALLED_UNCLASSIFIED",
+            json.loads(output.getvalue())["reason_code"],
+        )
+
+    def test_verify_installed_runtime_reason_rejects_rebound_code(self) -> None:
+        def units_ok(*args: object, **kwargs: object) -> dict[str, object]:
+            del args, kwargs
+            return {"status": "TEST_ONLY"}
+
+        def foreign_runtime(*args: object, **kwargs: object) -> dict[str, object]:
+            del args, kwargs
+            error_class = globals()["LinuxSystemdError"]
+            raise error_class(
+                "installed runtime seal root identity differs"
+            )
+
+        rebound = FunctionType(foreign_runtime.__code__, linux_systemd.__dict__)
+        with _private_staging_directory() as directory, patch.object(
+            linux_systemd, "verify_installed_units", units_ok
+        ), patch.object(
+            linux_systemd, "verify_runtime_seal_installation", rebound
+        ), contextlib.redirect_stdout(output := io.StringIO()):
+            exit_code = linux_systemd.main(
+                [
+                    "verify-installed",
+                    "--repository-root",
+                    "/opt/aab4",
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "--service-user",
+                    "aab4",
+                    "--python-path",
+                    "/opt/aab4/.venv/bin/python",
+                    "--credential-file",
+                    "/etc/aab4/paper.env",
+                    "--unit-directory",
+                    directory,
+                ]
+            )
+        self.assertEqual(2, exit_code)
+        self.assertEqual(
+            "LINUX_SYSTEMD_VERIFY_INSTALLED_UNCLASSIFIED",
+            json.loads(output.getvalue())["reason_code"],
+        )
+
+    def test_verify_installed_hides_forged_exception_class_name(self) -> None:
+        canary_error = type(
+            "ALPACA_SECRET_KEY_canary", (linux_systemd.LinuxSystemdError,), {}
+        )
+
+        def forged_verifier(*args: object, **kwargs: object) -> dict[str, object]:
+            del args, kwargs
+            raise canary_error("hidden")
+
+        with _private_staging_directory() as directory, patch.object(
+            linux_systemd, "verify_installed_units", forged_verifier
+        ), contextlib.redirect_stdout(output := io.StringIO()):
+            exit_code = linux_systemd.main(
+                [
+                    "verify-installed",
+                    "--repository-root",
+                    "/opt/aab4",
+                    "--state-root",
+                    "/var/lib/aab4",
+                    "--service-user",
+                    "aab4",
+                    "--python-path",
+                    "/opt/aab4/.venv/bin/python",
+                    "--credential-file",
+                    "/etc/aab4/paper.env",
+                    "--unit-directory",
+                    directory,
+                ]
+            )
+        self.assertEqual(2, exit_code)
+        payload = json.loads(output.getvalue())
+        self.assertEqual("LinuxSystemdError", payload["error_type"])
+        self.assertNotIn("canary", output.getvalue())
+
     def test_dry_run_inventory_is_hash_only_and_excludes_runtime_and_credentials(
         self,
     ) -> None:

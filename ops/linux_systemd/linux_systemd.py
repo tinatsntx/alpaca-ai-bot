@@ -19,6 +19,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from types import CodeType, MappingProxyType
 from typing import Iterable, Mapping, Sequence
 
 from alpaca_bot.linux_host_contract import (
@@ -61,6 +62,28 @@ _RUNTIME_VERIFY_PROGRAM = "/usr/local/libexec/aab4-verify-runtime"
 _TARGET_PYTHON_VERSION = "3.12"
 _OS_INTERPRETER_PATH = "/usr/bin/python3.12"
 _STDLIB_ROOT = "/usr/lib/python3.12"
+_VERIFY_INSTALLED_UNCLASSIFIED = "LINUX_SYSTEMD_VERIFY_INSTALLED_UNCLASSIFIED"
+_VERIFY_INSTALLED_UNITS = "LINUX_SYSTEMD_INSTALLED_UNIT_CONTRACT_FAILED"
+_VERIFY_INSTALLED_METADATA = "LINUX_SYSTEMD_RUNTIME_METADATA_FAILED"
+_VERIFY_INSTALLED_SEAL_RECEIPT = "LINUX_SYSTEMD_SEAL_RECEIPT_FAILED"
+_VERIFY_INSTALLED_INSTALLATION_RECEIPT = (
+    "LINUX_SYSTEMD_INSTALLATION_RECEIPT_REBUILD_FAILED"
+)
+_VERIFY_INSTALLED_NATIVE_GRAPH = "LINUX_SYSTEMD_NATIVE_GRAPH_REVALIDATION_FAILED"
+_VERIFY_INSTALLED_HASH_BINDING = "LINUX_SYSTEMD_SEAL_HASH_BINDING_FAILED"
+_VERIFY_INSTALLED_SOURCE_REBUILD = "LINUX_SYSTEMD_SOURCE_MANIFEST_REBUILD_FAILED"
+_VERIFY_INSTALLED_SEALER_SOURCE = "LINUX_SYSTEMD_SEALER_SOURCE_REBUILD_FAILED"
+_VERIFY_INSTALLED_VERIFIER_SOURCE = "LINUX_SYSTEMD_VERIFIER_SOURCE_REBUILD_FAILED"
+_VERIFY_INSTALLED_STATIC_VERIFIER = "LINUX_SYSTEMD_STATIC_VERIFIER_RECHECK_FAILED"
+_VERIFY_INSTALLED_RUNTIME_MANIFEST = "LINUX_SYSTEMD_RUNTIME_MANIFEST_RECHECK_FAILED"
+_VERIFY_INSTALLED_ROOT_IDENTITY = "LINUX_SYSTEMD_RUNTIME_ROOT_IDENTITY_FAILED"
+_VERIFY_INSTALLED_TREE_COUNTS = "LINUX_SYSTEMD_RUNTIME_TREE_COUNTS_FAILED"
+_VERIFY_INSTALLED_INTERPRETER = "LINUX_SYSTEMD_RUNTIME_INTERPRETER_RECHECK_FAILED"
+_VERIFY_INSTALLED_REQUIRED_PATHS = "LINUX_SYSTEMD_REQUIRED_RUNTIME_PATHS_FAILED"
+_VERIFY_INSTALLED_LOADER = "LINUX_SYSTEMD_RUNTIME_LOADER_RECHECK_FAILED"
+_VERIFY_INSTALLED_SUMMARY_COUNTS = "LINUX_SYSTEMD_RUNTIME_SUMMARY_COUNTS_FAILED"
+_VERIFY_INSTALLED_RUNTIME_DIRECT = "__TRUSTED_RUNTIME_DIRECT__"
+_VERIFY_INSTALLED_REASON_BY_CODE: Mapping[CodeType, str]
 
 
 class LinuxSystemdError(ValueError):
@@ -1151,6 +1174,75 @@ def verify_runtime_seal_installation(config: LinuxSystemdConfig) -> dict[str, ob
     }
 
 
+def _verify_installed_failure_reason_code(error: LinuxSystemdError) -> str:
+    """Classify only failures raised by exact trusted verifier code objects."""
+    traceback = error.__traceback__
+    frames = []
+    while traceback is not None:
+        frames.append(traceback.tb_frame)
+        traceback = traceback.tb_next
+    if not frames or frames[-1].f_globals is not globals():
+        return _VERIFY_INSTALLED_UNCLASSIFIED
+    leaf_code = frames[-1].f_code
+    mapped = _VERIFY_INSTALLED_REASON_BY_CODE.get(leaf_code)
+    if mapped is None:
+        return _VERIFY_INSTALLED_UNCLASSIFIED
+    if mapped != _VERIFY_INSTALLED_RUNTIME_DIRECT:
+        return mapped
+    message = str(error)
+    exact_reasons = {
+        "installed runtime receipt or native graph is malformed": (
+            _VERIFY_INSTALLED_NATIVE_GRAPH
+        ),
+        "installed runtime receipt differs from reviewed contract": (
+            _VERIFY_INSTALLED_INSTALLATION_RECEIPT
+        ),
+        "installed native dependency graph differs": _VERIFY_INSTALLED_NATIVE_GRAPH,
+        "runtime seal receipt hash binding differs": _VERIFY_INSTALLED_HASH_BINDING,
+        "installed source manifest differs from reviewed source": (
+            _VERIFY_INSTALLED_SOURCE_REBUILD
+        ),
+        "installed runtime sealer differs from reviewed source": (
+            _VERIFY_INSTALLED_SEALER_SOURCE
+        ),
+        "installed native verifier source differs": (
+            _VERIFY_INSTALLED_VERIFIER_SOURCE
+        ),
+        "installed native verifier is not a static executable": (
+            _VERIFY_INSTALLED_STATIC_VERIFIER
+        ),
+        "installed runtime seal root identity differs": _VERIFY_INSTALLED_ROOT_IDENTITY,
+        "sealed virtualenv interpreter link differs": _VERIFY_INSTALLED_INTERPRETER,
+        "final runtime manifest omits a required target": (
+            _VERIFY_INSTALLED_REQUIRED_PATHS
+        ),
+        "dynamic-loader preload configuration must be absent": (
+            _VERIFY_INSTALLED_LOADER
+        ),
+        "source manifest count differs": _VERIFY_INSTALLED_SUMMARY_COUNTS,
+        "native graph/file count differs": _VERIFY_INSTALLED_SUMMARY_COUNTS,
+        "dynamic-loader input count differs": _VERIFY_INSTALLED_SUMMARY_COUNTS,
+    }
+    if message in exact_reasons:
+        return exact_reasons[message]
+    if message in {
+        "final runtime manifest count differs",
+        "final runtime manifest line differs",
+        "final runtime target metadata differs",
+        "final runtime target hash differs",
+        "final runtime manifest ordering differs",
+    }:
+        return _VERIFY_INSTALLED_RUNTIME_MANIFEST
+    if (
+        message.startswith("sealed ")
+        and message.endswith(" tree count differs")
+        and message.removeprefix("sealed ").removesuffix(" tree count differs")
+        in {"dependency", "stdlib", "package", "linux", "artifact", "loader_config"}
+    ):
+        return _VERIFY_INSTALLED_TREE_COUNTS
+    return _VERIFY_INSTALLED_UNCLASSIFIED
+
+
 def _effective_override_paths(name: str) -> tuple[Path, ...]:
     roots = (
         Path("/etc/systemd/system"),
@@ -1348,9 +1440,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 _emit(verify_directory(config, output_dir))
     except (LinuxSystemdError, OSError) as exc:
-        _emit({"status": "BLOCKED_SAFELY", "error_type": type(exc).__name__})
+        failure: dict[str, object] = {
+            "status": "BLOCKED_SAFELY",
+            "error_type": (
+                "LinuxSystemdError"
+                if isinstance(exc, LinuxSystemdError)
+                else "OSError"
+            ),
+        }
+        if args.command == "verify-installed" and isinstance(exc, LinuxSystemdError):
+            failure["reason_code"] = _verify_installed_failure_reason_code(exc)
+        _emit(failure)
         return 2
     return 0
+
+
+_VERIFY_INSTALLED_REASON_BY_CODE = MappingProxyType(
+    {
+        verify_installed_units.__code__: _VERIFY_INSTALLED_UNITS,
+        _host_regular_nonsymlink.__code__: _VERIFY_INSTALLED_METADATA,
+        _installed_root_ancestors.__code__: _VERIFY_INSTALLED_METADATA,
+        _installed_root_file.__code__: _VERIFY_INSTALLED_METADATA,
+        _installed_root_link.__code__: _VERIFY_INSTALLED_METADATA,
+        _installed_root_directory.__code__: _VERIFY_INSTALLED_METADATA,
+        _parse_runtime_seal_receipt.__code__: _VERIFY_INSTALLED_SEAL_RECEIPT,
+        _exact_tree_counts.__code__: _VERIFY_INSTALLED_TREE_COUNTS,
+        verify_runtime_seal_installation.__code__: _VERIFY_INSTALLED_RUNTIME_DIRECT,
+    }
+)
 
 
 if __name__ == "__main__":
