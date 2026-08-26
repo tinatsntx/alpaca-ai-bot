@@ -469,6 +469,38 @@ class RenderPackageTests(unittest.TestCase):
                     expected_python_version=version,
                 )
 
+    def test_dependency_manifest_uses_verifier_relative_path_order(self) -> None:
+        """Dist-info and package directories expose Path-vs-string ordering."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packages = root / "site-packages"
+            (packages / "package").mkdir(parents=True)
+            dist_info = packages / "package-1.0.dist-info"
+            dist_info.mkdir()
+            (packages / "package" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (dist_info / "METADATA").write_text("Name: package\n", encoding="utf-8")
+            executable = root / "python3.12"
+            executable.write_bytes(b"fixed-test-interpreter")
+            with (
+                patch.object(
+                    build_render_dependency_manifest.site,
+                    "getsitepackages",
+                    return_value=[str(packages)],
+                ),
+                patch.object(
+                    build_render_dependency_manifest.sys,
+                    "executable",
+                    str(executable),
+                ),
+            ):
+                document = build_render_dependency_manifest.build_manifest()
+
+        self.assertEqual(
+            ["package-1.0.dist-info/METADATA", "package/module.py"],
+            [row["path"] for row in document["files"]],
+        )
+
     def test_dockerfile_keeps_source_root_owned_and_worker_nonroot(self) -> None:
         dockerfile = (ROOT / "Dockerfile.render").read_text(encoding="utf-8")
         self.assertIn("useradd --uid 10001", dockerfile)

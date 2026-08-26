@@ -94,9 +94,6 @@ jobs:
           sudo install -d -o root -g root -m 0755 /etc/aab4
           sudo install -o root -g aab4 -m 0640 /dev/null /etc/aab4/paper.env
 
-      - name: Render, receipt, watchdog dependency, and runner contract
-        run: python -m unittest tests.test_linux_systemd_migration -v
-
       - name: Render and install exact target package without activation
         run: |
           test -x /usr/bin/systemd-analyze
@@ -106,7 +103,6 @@ jobs:
             --repository-root /opt/aab4 --state-root /var/lib/aab4 \
             --service-user aab4 --python-path /opt/aab4/.venv/bin/python \
             --credential-file /etc/aab4/paper.env --output-dir "$stage"
-          systemd-analyze verify "$stage"/*.service "$stage"/*.timer
           for unit in "$stage"/*.service "$stage"/*.timer; do
             sudo install -o root -g root -m 0644 "$unit" "/etc/systemd/system/$(basename "$unit")"
           done
@@ -120,6 +116,10 @@ jobs:
           sudo chown root:root /usr/local/libexec/aab4-verify-runtime
           sudo chmod 0555 /usr/local/libexec/aab4-verify-runtime
           test -z "$(/usr/bin/readelf -l /usr/local/libexec/aab4-verify-runtime | grep 'Requesting program interpreter' || true)"
+          systemd-analyze verify "$stage"/*.service "$stage"/*.timer
+
+      - name: Render, receipt, watchdog dependency, and runner contract
+        run: python -m unittest tests.test_linux_systemd_migration -v
 
       - name: Seal exact runtime and verify preactivation receipt
         run: |

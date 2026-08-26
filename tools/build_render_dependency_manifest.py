@@ -39,7 +39,12 @@ def build_manifest() -> dict[str, object]:
         raise RenderDependencyManifestError("dependency site-packages root differs")
     root = roots[0].resolve(strict=True)
     rows: list[dict[str, object]] = []
-    for path in sorted(root.rglob("*")):
+    # Compare the exact portable manifest spelling, not pathlib's component
+    # ordering.  For example, ``package-1.0.dist-info/METADATA`` sorts before
+    # ``package/module.py`` as strings, while Path ordering compares the
+    # ``package`` directory component first.  The verifier intentionally
+    # checks this canonical string order before hashing any dependencies.
+    for path in sorted(root.rglob("*"), key=lambda candidate: candidate.relative_to(root).as_posix()):
         metadata = path.lstat()
         if stat.S_ISLNK(metadata.st_mode):
             raise RenderDependencyManifestError("dependency image contains a link")
