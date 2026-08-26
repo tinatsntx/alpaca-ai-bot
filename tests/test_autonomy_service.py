@@ -1463,36 +1463,76 @@ class AutonomyServiceTests(unittest.TestCase):
         self.assertNotIn("Get-ChildItem", scripts[2])
         self.assertNotIn("Test-Path", scripts[2])
         self.assertNotIn("Security.Principal.NTAccount", scripts[2])
-        parser = (
-            "$source=[Console]::In.ReadToEnd();$tokens=$null;$errors=$null;"
-            "[void][Management.Automation.Language.Parser]::ParseInput("
-            "$source,[ref]$tokens,[ref]$errors);"
-            "if($errors.Count){$errors|ForEach-Object{$_.Message};exit 1}"
+        parser_harness = """
+$ErrorActionPreference = 'Stop'
+$failed = $false
+$scriptPaths = @((ConvertFrom-Json -InputObject $env:AAB4_TEST_PARSER_INPUTS))
+foreach ($scriptPath in $scriptPaths) {
+    $source = [IO.File]::ReadAllText(
+        $scriptPath,
+        [Text.UTF8Encoding]::new($false)
+    )
+    $tokens = $null
+    $parseErrors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput(
+        $source,
+        [ref]$tokens,
+        [ref]$parseErrors
+    )
+    foreach ($parseError in @($parseErrors)) {
+        [Console]::Error.WriteLine(
+            ('{0}: {1}' -f $scriptPath, $parseError.Message)
         )
+        $failed = $true
+    }
+}
+if ($failed) { exit 1 }
+"""
         powershell = autonomy_service_module._windows_system_directory() / (
             "WindowsPowerShell/v1.0/powershell.exe"
         )
-        for index, script in enumerate(scripts):
-            with self.subTest(script=index):
-                completed = subprocess.run(
-                    [
-                        str(powershell),
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        parser,
-                    ],
-                    input=script,
-                    capture_output=True,
-                    text=True,
-                    # Hosted Windows runners can take well over ten seconds to
-                    # cold-start Windows PowerShell while the full suite is
-                    # under load. Parsing remains bounded, but the timeout must
-                    # cover process startup as well as ParseInput.
-                    timeout=60,
-                    check=False,
-                )
-                self.assertEqual(0, completed.returncode, completed.stdout)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script_paths: list[Path] = []
+            for index, script in enumerate(scripts):
+                script_path = root / f"generated-{index}.ps1"
+                script_path.write_text(script, encoding="utf-8")
+                script_paths.append(script_path)
+            parser_environment = os.environ.copy()
+            parser_environment["AAB4_TEST_PARSER_INPUTS"] = json.dumps(
+                [str(path) for path in script_paths]
+            )
+            parser_command = [
+                str(powershell),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                parser_harness,
+            ]
+            completed: subprocess.CompletedProcess[str] | None = None
+            for attempt in range(2):
+                try:
+                    completed = subprocess.run(
+                        parser_command,
+                        capture_output=True,
+                        env=parser_environment,
+                        text=True,
+                        # Use one bounded parser process and files instead of
+                        # three stdin transports. Hosted Windows runners can
+                        # still rarely stall during PowerShell 5.1 startup, so
+                        # retry only that timeout once. Parser failures do not
+                        # retry and remain fail-closed.
+                        timeout=60,
+                        check=False,
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    if attempt == 1:
+                        raise
+            self.assertIsNotNone(completed)
+            assert completed is not None
+            self.assertEqual(0, completed.returncode, completed.stderr)
 
     def test_private_acl_verifier_keeps_fixed_handle_security_contract(
         self,
