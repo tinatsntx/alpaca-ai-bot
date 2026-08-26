@@ -13,7 +13,6 @@ databases/
 
 # Local tooling and VCS state are not deployment inputs.
 .git/
-.gitattributes
 .githooks/
 .ruff_cache/
 .mypy_cache/

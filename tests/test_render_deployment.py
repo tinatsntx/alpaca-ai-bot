@@ -503,6 +503,7 @@ class RenderPackageTests(unittest.TestCase):
 
     def test_dockerfile_keeps_source_root_owned_and_worker_nonroot(self) -> None:
         dockerfile = (ROOT / "Dockerfile.render").read_text(encoding="utf-8")
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
         self.assertIn("useradd --uid 10001", dockerfile)
         self.assertIn("USER aab4", dockerfile)
         self.assertIn("COPY --chown=root:root . /opt/aab4", dockerfile)
@@ -514,6 +515,7 @@ class RenderPackageTests(unittest.TestCase):
         )
         self.assertIn("ln --symbolic /etc/secrets/paper.env /opt/aab4/.env", dockerfile)
         self.assertNotIn("ENV ALPACA_", dockerfile)
+        self.assertNotIn("\n.gitattributes\n", f"\n{dockerignore}")
 
 
 class RenderAutonomySelectionTests(unittest.TestCase):
