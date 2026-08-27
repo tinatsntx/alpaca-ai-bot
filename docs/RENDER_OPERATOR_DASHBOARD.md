@@ -17,10 +17,12 @@ owner-decision receipt only. It cannot apply a draft, modify source, use Git,
 deploy, construct a broker client, or submit/cancel an order. Live money remains
 structurally forbidden.
 
-Render stores only the dedicated `AAB4_SITES_RELAY_TOKEN` environment secret.
-The in-process relay removes it from the phase-child environment, never writes
-it to disk or logs, rejects redirects, and treats every Site/network failure as
-dashboard-only degradation.
+Render stores two dedicated dashboard-only secrets: `AAB4_SITES_BYPASS_TOKEN`
+authenticates the worker to the owner-only Sites dispatcher, while
+`AAB4_SITES_RELAY_TOKEN` independently authenticates the payload to the relay
+route. The in-process relay removes both from the phase-child environment,
+never writes either to disk or logs, rejects redirects, and treats every
+Site/network failure as dashboard-only degradation.
 
 ## Local SSH fallback
 

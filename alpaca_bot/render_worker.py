@@ -284,6 +284,7 @@ class PhaseProcess:
         ]
         child_environment = dict(os.environ)
         child_environment.pop("AAB4_SITES_RELAY_TOKEN", None)
+        child_environment.pop("AAB4_SITES_BYPASS_TOKEN", None)
         process = subprocess.Popen(
             arguments,
             cwd=RENDER_REPOSITORY_ROOT,
@@ -576,6 +577,7 @@ def run_worker() -> int:
     # The relay token belongs only to the in-process observability companion.
     # Remove it before any phase subprocess inherits the worker environment.
     sites_relay_token = os.environ.pop("AAB4_SITES_RELAY_TOKEN", None)
+    sites_bypass_token = os.environ.pop("AAB4_SITES_BYPASS_TOKEN", None)
     import fcntl
 
     singleton_path = RENDER_STATE_ROOT / "render_worker.lock"
@@ -661,6 +663,7 @@ def run_worker() -> int:
             state_root=RENDER_STATE_ROOT,
             event_sink=_emit,
             token=sites_relay_token,
+            bypass_token=sites_bypass_token,
             runtime_evidence_loader=lambda: {
                 "active_phase": scheduled_process.active_phase,
                 "watchdog_active": watchdog_process.active_phase == "watchdog",

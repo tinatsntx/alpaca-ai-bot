@@ -23,6 +23,8 @@ services:
       # Dedicated observability-only bearer shared with the private ChatGPT Site.
       - key: AAB4_SITES_RELAY_TOKEN
         sync: false
+      - key: AAB4_SITES_BYPASS_TOKEN
+        sync: false
     disk:
       name: alpaca-paper-state
       mountPath: /var/lib/aab4

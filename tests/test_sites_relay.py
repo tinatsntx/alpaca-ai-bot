@@ -26,6 +26,7 @@ from alpaca_bot.render_worker import PhaseProcess, ScheduledPhase
 
 T0 = datetime(2026, 8, 27, 14, 30, tzinfo=UTC)
 TOKEN = "A" * 64
+BYPASS_TOKEN = "B" * 64
 
 
 class _State:
@@ -227,10 +228,15 @@ class StatusProjectionTests(unittest.TestCase):
 
 class ClientTests(unittest.TestCase):
     def test_client_builds_exact_envelope_and_accepts_duplicate(self) -> None:
-        calls: list[tuple[bytes, str, float]] = []
+        calls: list[tuple[bytes, str, str, float]] = []
 
-        def transport(body: bytes, token: str, timeout: float) -> tuple[int, bytes]:
-            calls.append((body, token, timeout))
+        def transport(
+            body: bytes,
+            token: str,
+            bypass_token: str,
+            timeout: float,
+        ) -> tuple[int, bytes]:
+            calls.append((body, token, bypass_token, timeout))
             envelope = json.loads(body)
             response = {
                 "content_sha256": envelope["content_sha256"],
@@ -239,7 +245,7 @@ class ClientTests(unittest.TestCase):
             return 200, json.dumps(response).encode()
 
         content = json.dumps({"schema_version": STATUS_SCHEMA}, sort_keys=True)
-        digest = SitesRelayClient(TOKEN, transport=transport).post(
+        digest = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transport).post(
             kind="status",
             observed_at="2026-08-27T14:30:00Z",
             content_json=content,
@@ -258,6 +264,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(RELAY_SCHEMA, envelope["schema_version"])
         self.assertEqual(hashlib.sha256(content.encode()).hexdigest(), digest)
         self.assertEqual(TOKEN, calls[0][1])
+        self.assertEqual(BYPASS_TOKEN, calls[0][2])
         self.assertEqual(
             "https://alpaca-operator-dashboard.tinatsntx.chatgpt.site/api/relay",
             SITES_RELAY_ENDPOINT,
@@ -265,7 +272,9 @@ class ClientTests(unittest.TestCase):
 
     def test_invalid_token_fails_without_transport(self) -> None:
         with self.assertRaises(SitesRelayError):
-            SitesRelayClient("short")
+            SitesRelayClient("short", BYPASS_TOKEN)
+        with self.assertRaises(SitesRelayError):
+            SitesRelayClient(TOKEN, "short")
 
     def test_malformed_or_wrong_acknowledgement_fails_closed(self) -> None:
         content = json.dumps({"schema_version": STATUS_SCHEMA}, sort_keys=True)
@@ -277,6 +286,7 @@ class ClientTests(unittest.TestCase):
             with self.subTest(response=response):
                 client = SitesRelayClient(
                     TOKEN,
+                    BYPASS_TOKEN,
                     transport=lambda *_args, response=response: (201, response),
                 )
                 with self.assertRaises(SitesRelayError):
@@ -294,6 +304,7 @@ class SupervisorTests(unittest.TestCase):
             state_root=Path("unused"),
             event_sink=lambda event, **fields: events.append((event, fields)),
             token=None,
+            bypass_token=None,
         )
         with patch.dict("os.environ", {}, clear=True):
             self.assertFalse(relay.start())
@@ -303,7 +314,9 @@ class SupervisorTests(unittest.TestCase):
     def test_valid_draft_raw_bytes_are_relayed_without_mutation(self) -> None:
         calls: list[dict[str, object]] = []
 
-        def transport(body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def transport(
+            body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             envelope = json.loads(body)
             calls.append(envelope)
             response = {
@@ -323,9 +336,10 @@ class SupervisorTests(unittest.TestCase):
                 state_root=state_root,
                 event_sink=lambda *_args, **_kwargs: None,
                 token=TOKEN,
+                bypass_token=BYPASS_TOKEN,
                 transport=transport,
             )
-            relay._client = SitesRelayClient(TOKEN, transport=transport)
+            relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transport)
             with patch(
                 "alpaca_bot.sites_relay.build_live_state",
                 return_value=_State(_operator_payload()),
@@ -341,7 +355,9 @@ class SupervisorTests(unittest.TestCase):
     def test_status_projection_failure_does_not_block_valid_draft(self) -> None:
         calls: list[dict[str, object]] = []
 
-        def transport(body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def transport(
+            body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             envelope = json.loads(body)
             calls.append(envelope)
             return 201, json.dumps(
@@ -361,9 +377,10 @@ class SupervisorTests(unittest.TestCase):
                 state_root=state_root,
                 event_sink=lambda *_args, **_kwargs: None,
                 token=TOKEN,
+                bypass_token=BYPASS_TOKEN,
                 transport=transport,
             )
-            relay._client = SitesRelayClient(TOKEN, transport=transport)
+            relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transport)
             with patch(
                 "alpaca_bot.sites_relay.build_status_document",
                 side_effect=SitesRelayError("unknown order count"),
@@ -376,7 +393,9 @@ class SupervisorTests(unittest.TestCase):
     def test_credential_shaped_draft_is_not_transmitted(self) -> None:
         calls: list[dict[str, object]] = []
 
-        def transport(body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def transport(
+            body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             envelope = json.loads(body)
             calls.append(envelope)
             return 201, json.dumps(
@@ -401,8 +420,13 @@ class SupervisorTests(unittest.TestCase):
             drafts = state_root / "brain" / "drafts"
             drafts.mkdir(parents=True)
             (drafts / f"{hashlib.sha256(raw).hexdigest()}.json").write_bytes(raw)
-            relay = SitesRelaySupervisor(state_root=state_root, token=TOKEN, transport=transport)
-            relay._client = SitesRelayClient(TOKEN, transport=transport)
+            relay = SitesRelaySupervisor(
+                state_root=state_root,
+                token=TOKEN,
+                bypass_token=BYPASS_TOKEN,
+                transport=transport,
+            )
+            relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transport)
             with patch(
                 "alpaca_bot.sites_relay.build_live_state",
                 return_value=_State(_operator_payload()),
@@ -415,16 +439,19 @@ class SupervisorTests(unittest.TestCase):
     def test_transport_failure_is_dashboard_only_and_never_leaks_token(self) -> None:
         events: list[tuple[str, dict[str, object]]] = []
 
-        def transport(_body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def transport(
+            _body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             raise OSError(TOKEN)
 
         relay = SitesRelaySupervisor(
             state_root=Path("unused"),
             event_sink=lambda event, **fields: events.append((event, fields)),
             token=TOKEN,
+            bypass_token=BYPASS_TOKEN,
             transport=transport,
         )
-        relay._client = SitesRelayClient(TOKEN, transport=transport)
+        relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transport)
         relay._stop = threading.Event()
         with patch(
             "alpaca_bot.sites_relay.build_live_state",
@@ -441,7 +468,9 @@ class SupervisorTests(unittest.TestCase):
         responses = [503, 429, 201]
         calls = 0
 
-        def transient(body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def transient(
+            body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             nonlocal calls
             calls += 1
             status = responses.pop(0)
@@ -453,8 +482,10 @@ class SupervisorTests(unittest.TestCase):
                 }
             ).encode()
 
-        relay = SitesRelaySupervisor(token=TOKEN, transport=transient)
-        relay._client = SitesRelayClient(TOKEN, transport=transient)
+        relay = SitesRelaySupervisor(
+            token=TOKEN, bypass_token=BYPASS_TOKEN, transport=transient
+        )
+        relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transient)
         with patch.object(relay._stop, "wait", return_value=False):
             self.assertTrue(
                 relay._post_with_retry(
@@ -467,12 +498,14 @@ class SupervisorTests(unittest.TestCase):
 
         permanent_calls = 0
 
-        def permanent(_body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def permanent(
+            _body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             nonlocal permanent_calls
             permanent_calls += 1
             return 400, b'{}'
 
-        relay._client = SitesRelayClient(TOKEN, transport=permanent)
+        relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=permanent)
         self.assertFalse(
             relay._post_with_retry(
                 kind="status",
@@ -485,7 +518,9 @@ class SupervisorTests(unittest.TestCase):
     def test_acknowledged_draft_is_not_reposted_in_same_process(self) -> None:
         calls: list[dict[str, object]] = []
 
-        def transport(body: bytes, _token: str, _timeout: float) -> tuple[int, bytes]:
+        def transport(
+            body: bytes, _token: str, _bypass_token: str, _timeout: float
+        ) -> tuple[int, bytes]:
             envelope = json.loads(body)
             calls.append(envelope)
             return 201, json.dumps(
@@ -501,8 +536,13 @@ class SupervisorTests(unittest.TestCase):
             drafts = state_root / "brain" / "drafts"
             drafts.mkdir(parents=True)
             (drafts / f"{hashlib.sha256(raw).hexdigest()}.json").write_bytes(raw)
-            relay = SitesRelaySupervisor(state_root=state_root, token=TOKEN, transport=transport)
-            relay._client = SitesRelayClient(TOKEN, transport=transport)
+            relay = SitesRelaySupervisor(
+                state_root=state_root,
+                token=TOKEN,
+                bypass_token=BYPASS_TOKEN,
+                transport=transport,
+            )
+            relay._client = SitesRelayClient(TOKEN, BYPASS_TOKEN, transport=transport)
             with patch(
                 "alpaca_bot.sites_relay.build_live_state",
                 return_value=_State(_operator_payload()),
@@ -518,12 +558,19 @@ class WorkerIsolationTests(unittest.TestCase):
         process = Mock(returncode=0)
         process.poll.return_value = 0
         item = ScheduledPhase("watchdog", T0)
-        with patch.dict(os.environ, {"AAB4_SITES_RELAY_TOKEN": TOKEN}), patch(
+        with patch.dict(
+            os.environ,
+            {
+                "AAB4_SITES_RELAY_TOKEN": TOKEN,
+                "AAB4_SITES_BYPASS_TOKEN": BYPASS_TOKEN,
+            },
+        ), patch(
             "alpaca_bot.render_worker.subprocess.Popen", return_value=process
         ) as popen:
             self.assertEqual(0, PhaseProcess().run(item, threading.Event()))
         child_environment = popen.call_args.kwargs["env"]
         self.assertNotIn("AAB4_SITES_RELAY_TOKEN", child_environment)
+        self.assertNotIn("AAB4_SITES_BYPASS_TOKEN", child_environment)
 
 
 if __name__ == "__main__":

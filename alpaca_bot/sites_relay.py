@@ -30,6 +30,7 @@ SITES_RELAY_ENDPOINT = (
     "https://alpaca-operator-dashboard.tinatsntx.chatgpt.site/api/relay"
 )
 SITES_RELAY_TOKEN_ENV = "AAB4_SITES_RELAY_TOKEN"
+SITES_BYPASS_TOKEN_ENV = "AAB4_SITES_BYPASS_TOKEN"
 RELAY_SCHEMA = "alpaca-sites-relay-v1"
 STATUS_SCHEMA = "alpaca-dashboard-status-v1"
 STATUS_INTERVAL_SECONDS = 60.0
@@ -71,7 +72,7 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
 )
 
 RelayEventSink = Callable[..., object]
-RelayTransport = Callable[[bytes, str, float], tuple[int, bytes]]
+RelayTransport = Callable[[bytes, str, str, float], tuple[int, bytes]]
 RuntimeEvidenceLoader = Callable[[], Mapping[str, object]]
 
 
@@ -342,7 +343,12 @@ def build_status_document(
     return document
 
 
-def _default_transport(body: bytes, token: str, timeout: float) -> tuple[int, bytes]:
+def _default_transport(
+    body: bytes,
+    relay_token: str,
+    bypass_token: str,
+    timeout: float,
+) -> tuple[int, bytes]:
     class _RejectRedirects(HTTPRedirectHandler):
         def redirect_request(
             self,
@@ -361,9 +367,13 @@ def _default_transport(body: bytes, token: str, timeout: float) -> tuple[int, by
         method="POST",
         headers={
             "Accept": "application/json",
-            "Authorization": f"Bearer {token}",
+            # The Sites dispatcher authenticates this non-browser request with
+            # its machine-only SIWC bypass token.  The application still
+            # independently authenticates the payload with a separate secret.
+            "Authorization": f"Bearer {bypass_token}",
             "Content-Type": "application/json",
             "User-Agent": "aab4-sites-relay/1",
+            "X-Alpaca-Relay-Token": relay_token,
         },
     )
     try:
@@ -377,12 +387,15 @@ def _default_transport(body: bytes, token: str, timeout: float) -> tuple[int, by
 @dataclass(frozen=True, slots=True)
 class SitesRelayClient:
     token: str
+    bypass_token: str
     transport: RelayTransport = _default_transport
     timeout_seconds: float = REQUEST_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         if _TOKEN_RE.fullmatch(self.token) is None:
             raise SitesRelayError("Sites relay token is absent or invalid")
+        if _TOKEN_RE.fullmatch(self.bypass_token) is None:
+            raise SitesRelayError("Sites bypass token is absent or invalid")
         if not 1.0 <= self.timeout_seconds <= 30.0:
             raise SitesRelayError("Sites relay timeout is invalid")
 
@@ -404,7 +417,12 @@ class SitesRelayClient:
         body = _canonical_json(envelope).encode("utf-8")
         if len(body) > MAX_ENVELOPE_BYTES:
             raise SitesRelayError("Sites relay envelope size is invalid")
-        status_code, response = self.transport(body, self.token, self.timeout_seconds)
+        status_code, response = self.transport(
+            body,
+            self.token,
+            self.bypass_token,
+            self.timeout_seconds,
+        )
         if status_code not in {200, 201}:
             raise SitesRelayResponseError(status_code)
         try:
@@ -436,6 +454,7 @@ class SitesRelaySupervisor:
     state_root: Path = RENDER_STATE_ROOT
     event_sink: RelayEventSink = print
     token: str | None = None
+    bypass_token: str | None = None
     transport: RelayTransport = _default_transport
     interval_seconds: float = STATUS_INTERVAL_SECONDS
     runtime_evidence_loader: RuntimeEvidenceLoader = lambda: {}
@@ -450,7 +469,15 @@ class SitesRelaySupervisor:
 
     def start(self) -> bool:
         selected_token = self.token or os.environ.get(SITES_RELAY_TOKEN_ENV)
-        if selected_token is None or _TOKEN_RE.fullmatch(selected_token) is None:
+        selected_bypass_token = self.bypass_token or os.environ.get(
+            SITES_BYPASS_TOKEN_ENV
+        )
+        if (
+            selected_token is None
+            or _TOKEN_RE.fullmatch(selected_token) is None
+            or selected_bypass_token is None
+            or _TOKEN_RE.fullmatch(selected_bypass_token) is None
+        ):
             _safe_event(
                 self.event_sink,
                 "AAB4_SITES_RELAY_DISABLED",
@@ -463,7 +490,11 @@ class SitesRelaySupervisor:
             raise SitesRelayError("Sites relay interval is invalid")
         if self._thread is not None and self._thread.is_alive():
             return False
-        self._client = SitesRelayClient(token=selected_token, transport=self.transport)
+        self._client = SitesRelayClient(
+            token=selected_token,
+            bypass_token=selected_bypass_token,
+            transport=self.transport,
+        )
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run,
