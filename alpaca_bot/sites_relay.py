@@ -370,8 +370,8 @@ def _default_transport(
             # The Sites dispatcher authenticates this non-browser request with
             # its machine-only SIWC bypass token.  The application still
             # independently authenticates the payload with a separate secret.
-            "Authorization": f"Bearer {bypass_token}",
             "Content-Type": "application/json",
+            "OAI-Sites-Authorization": f"Bearer {bypass_token}",
             "User-Agent": "aab4-sites-relay/1",
             "X-Alpaca-Relay-Token": relay_token,
         },
