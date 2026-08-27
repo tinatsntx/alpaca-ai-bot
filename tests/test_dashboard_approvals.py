@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 from alpaca_bot.brain_operator import seal_operator_document
+from alpaca_bot import dashboard as dashboard_module
 from alpaca_bot.dashboard import DashboardState, build_server, render_approvals_page
 from alpaca_bot.draft_approvals import (
     EXPECTED_AUTHORITY,
@@ -478,6 +479,209 @@ class ApprovalsRouteTests(unittest.TestCase):
             self.assertEqual(8, server.server.request_thread_limit)
         finally:
             server.close()
+
+    def test_draft_transport_helpers_reject_ambiguous_input_and_preserve_json(self) -> None:
+        for host in (None, "", " localhost", "localhost\n", "[::1]", "localhost:"):
+            with self.subTest(host=host):
+                self.assertFalse(
+                    dashboard_module._valid_loopback_host_header(host)  # type: ignore[arg-type]
+                )
+        self.assertFalse(dashboard_module._draft_selector_from_path("/wrong/" + "a" * 64))
+        self.assertFalse(dashboard_module._draft_selector_from_path("/api/drafts/"))
+
+        mapping = {"draft_id": "draft-helper", "nested": {"safe": True}}
+        canonical = (
+            json.dumps(
+                mapping,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+        selector = hashlib.sha256(canonical).hexdigest()
+        self.assertEqual(
+            canonical, dashboard_module._coerce_exported_draft(mapping, selector)
+        )
+        self.assertEqual(
+            canonical,
+            dashboard_module._coerce_exported_draft(bytearray(canonical), selector),
+        )
+        self.assertEqual(
+            canonical,
+            dashboard_module._coerce_exported_draft(canonical.decode("utf-8"), selector),
+        )
+        self.assertIsNone(
+            dashboard_module._coerce_exported_draft({"bad": float("nan")}, "0" * 64)
+        )
+        self.assertIsNone(dashboard_module._coerce_exported_draft(object(), "0" * 64))
+        self.assertIsNone(dashboard_module._coerce_exported_draft(b"", "0" * 64))
+        self.assertIsNone(
+            dashboard_module._coerce_exported_draft(canonical, "0" * 64)
+        )
+        invalid_utf8 = b"\xff"
+        self.assertIsNone(
+            dashboard_module._coerce_exported_draft(
+                invalid_utf8, hashlib.sha256(invalid_utf8).hexdigest()
+            )
+        )
+        array_json = b"[]"
+        self.assertIsNone(
+            dashboard_module._coerce_exported_draft(
+                array_json, hashlib.sha256(array_json).hexdigest()
+            )
+        )
+
+        for value in (None, "", "x" * 4, "bad\ntext"):
+            with self.subTest(value=value):
+                self.assertIsNone(dashboard_module._safe_queue_text(value, maximum=3))
+        malformed = QueueEntry(
+            draft_id="bad id",
+            file="safe.json",
+            verdict="UNTRUSTED",
+            requires_reseal=False,
+            file_count=True,  # type: ignore[arg-type]
+            safety_critical_files=("../secret", "/absolute", "safe.py"),
+            summary="summary",
+            error=None,
+        )
+        projected = dashboard_module._draft_queue_entry_payload(malformed)
+        self.assertIsNone(projected["draft_id"])
+        self.assertEqual("UNKNOWN", projected["verdict"])
+        self.assertEqual(0, projected["file_count"])
+        self.assertEqual(("safe.py",), projected["safety_critical_files"])
+
+    def test_draft_renderer_rejects_unknown_confirmation_and_links_exact_detail(self) -> None:
+        entry = QueueEntry(
+            draft_id="draft detail",
+            file="detail.json",
+            verdict="ROUTINE",
+            requires_reseal=False,
+            file_count=1,
+            safety_critical_files=(),
+            summary="Review detail",
+            error=None,
+        )
+        with self.assertRaisesRegex(ValueError, "confirmation word"):
+            render_approvals_page(
+                {"schema_version": 1},
+                queue=(entry,),
+                jobs=(),
+                csrf_token="unused",
+                controls_enabled=False,
+                error=None,
+                confirmation_word="execute",
+            )
+        page = render_approvals_page(
+            {"schema_version": 1},
+            queue=(entry,),
+            jobs=(),
+            csrf_token="unused",
+            controls_enabled=False,
+            error=None,
+            draft_detail_route="/api/draft?id=",
+            confirmation_word="approve",
+        ).decode("utf-8")
+        self.assertIn("/api/draft?id=draft%20detail", page)
+
+    def test_server_rejects_invalid_construction_and_unrecognized_routes(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid dashboard port"):
+            build_server(DashboardState({}), port=-1)
+        with self.assertRaisesRegex(ValueError, "only one draft export"):
+            build_server(
+                DashboardState({}),
+                port=0,
+                draft_exporter=lambda _: None,
+                draft_loader=lambda _: None,
+            )
+
+        backend = self._backend()
+        server = _Server(
+            backend,
+            allow_controls=False,
+            draft_exporter=lambda _: None,
+        )
+        try:
+            for path in ("/not-found", "/approvals?error=not-recognized"):
+                request = urllib.request.Request(server.base + path)
+                try:
+                    with urllib.request.urlopen(request, timeout=2) as response:
+                        body = response.read().decode("utf-8")
+                        status = response.status
+                except urllib.error.HTTPError as exc:
+                    with closing(exc):
+                        body = exc.read().decode("utf-8")
+                        status = exc.code
+                if path == "/not-found":
+                    self.assertEqual(404, status)
+                    self.assertIn("not_found", body)
+                else:
+                    self.assertEqual(200, status)
+                    self.assertIn("could not be approved", body)
+
+            foreign = urllib.request.Request(
+                server.base + "/api/status", headers={"Host": "rebound.example"}
+            )
+            with self.assertRaises(urllib.error.HTTPError) as rejected:
+                urllib.request.urlopen(foreign, timeout=2)
+            with closing(rejected.exception):
+                self.assertEqual(403, rejected.exception.code)
+
+            unknown_post = urllib.request.Request(
+                server.base + "/api/not-found", data=b"", method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as rejected_post:
+                urllib.request.urlopen(unknown_post, timeout=2)
+            with closing(rejected_post.exception):
+                self.assertEqual(404, rejected_post.exception.code)
+        finally:
+            server.close()
+
+        unavailable = _Server(
+            None,
+            allow_controls=False,
+            draft_queue_loader=lambda: (_ for _ in ()).throw(RuntimeError("private")),
+        )
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as unavailable_queue:
+                urllib.request.urlopen(unavailable.base + "/api/drafts", timeout=2)
+            with closing(unavailable_queue.exception):
+                self.assertEqual(503, unavailable_queue.exception.code)
+                self.assertEqual(
+                    {"error": "draft_queue_unavailable"},
+                    json.loads(unavailable_queue.exception.read()),
+                )
+
+            options = urllib.request.Request(unavailable.base + "/", method="OPTIONS")
+            with self.assertRaises(urllib.error.HTTPError) as rejected_options:
+                urllib.request.urlopen(options, timeout=2)
+            with closing(rejected_options.exception):
+                self.assertEqual(405, rejected_options.exception.code)
+        finally:
+            unavailable.close()
+
+        killed: list[bool] = []
+        kill_server = _Server(
+            None,
+            allow_controls=False,
+            allow_kill_switch=True,
+            on_kill=lambda: killed.append(True),
+        )
+        try:
+            request = urllib.request.Request(
+                kill_server.base + "/api/kill-switch",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {kill_server.auth}",
+                    "X-CSRF-Token": kill_server.csrf,
+                },
+            )
+            with urllib.request.urlopen(request, timeout=2) as response:
+                self.assertEqual(200, response.status)
+            self.assertEqual([True], killed)
+        finally:
+            kill_server.close()
 
     def test_renderer_explains_invalid_critical_read_only_and_empty_states(self) -> None:
         entries = (
