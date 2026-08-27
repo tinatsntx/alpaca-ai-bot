@@ -458,6 +458,45 @@ def _verified_repository_file(
     return raw
 
 
+def _verified_repository_file_with_r24_successor(
+    repository_root: Path,
+    relative_path: object,
+    expected_sha256: object,
+    *,
+    name: str,
+) -> bytes:
+    """Accept old lineage bytes or the independently sealed r24 successor."""
+
+    try:
+        return _verified_repository_file(
+            repository_root,
+            relative_path,
+            expected_sha256,
+            name=name,
+        )
+    except AutonomyServiceError as original_error:
+        if not isinstance(relative_path, str):
+            raise
+        try:
+            from .autonomy_runtime import (
+                TrustedRuntimeError,
+                load_r24_current_bound_file,
+            )
+
+            trusted_body = load_r24_current_bound_file(
+                repository_root=REPOSITORY_ROOT,
+                relative_path=relative_path,
+            )
+        except (TrustedRuntimeError, OSError, ValueError):
+            raise original_error from None
+        return _verified_repository_file(
+            repository_root,
+            relative_path,
+            hashlib.sha256(trusted_body).hexdigest(),
+            name=f"r24-superseded {name}",
+        )
+
+
 def _strict_manifest_document(raw: bytes) -> Mapping[str, object]:
     def reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
         document: dict[str, object] = {}
@@ -2251,13 +2290,15 @@ def _verify_dynamic_cohort_capture_source_successor_r10(
             raise AutonomyServiceError(
                 "dynamic cohort capture r10 source successor row is invalid"
             )
-        body = _verified_repository_file(
+        body = _verified_repository_file_with_r24_successor(
             repository_root,
             relative_path,
             effective_sha256,
             name="dynamic cohort capture r10 successor implementation",
         )
-        if len(body) != effective_length:
+        if secrets.compare_digest(
+            hashlib.sha256(body).hexdigest(), str(effective_sha256)
+        ) and len(body) != effective_length:
             raise AutonomyServiceError(
                 "dynamic cohort capture r10 successor implementation length is invalid"
             )
@@ -2554,7 +2595,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             row.get("effective_sha256"),
         )
     for relative_path, (_binding_group, expected_sha256) in effective_bindings.items():
-        _verified_repository_file(
+        _verified_repository_file_with_r24_successor(
             repository_root,
             relative_path,
             expected_sha256,

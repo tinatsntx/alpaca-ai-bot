@@ -87,13 +87,19 @@ class _FakeProcess:
 
 
 class _Server:
-    def __init__(self, backend: DraftApprovalBackend | None, allow_controls: bool) -> None:
+    def __init__(
+        self,
+        backend: DraftApprovalBackend | None,
+        allow_controls: bool,
+        **capabilities: object,
+    ) -> None:
         self.state = DashboardState({"schema_version": 1})
         self.server, self.auth, self.csrf = build_server(
             self.state,
             port=0,
             allow_controls=allow_controls,
             approvals=backend,
+            **capabilities,
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -163,6 +169,8 @@ class ApprovalsRouteTests(unittest.TestCase):
                 {
                     "approvals_route": True,
                     "controls_enabled": False,
+                    "draft_application_enabled": False,
+                    "kill_switch_enabled": False,
                     "protocol": "AAB4_DASHBOARD_HEALTH_V1",
                     "read_only": True,
                     "status": "ok",
@@ -174,6 +182,125 @@ class ApprovalsRouteTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def test_capabilities_are_independent_and_health_reports_each_one(self) -> None:
+        server = _Server(
+            self._backend(),
+            allow_controls=False,
+            allow_draft_application=True,
+            allow_kill_switch=False,
+        )
+        try:
+            status, body = server.get("/api/health")
+            health = json.loads(body)
+            self.assertEqual(200, status)
+            self.assertTrue(health["controls_enabled"])
+            self.assertTrue(health["draft_application_enabled"])
+            self.assertFalse(health["kill_switch_enabled"])
+            self.assertFalse(health["read_only"])
+
+            _, approvals_body = server.get("/approvals")
+            self.assertIn("Approve", approvals_body)
+
+            request = urllib.request.Request(
+                server.base + "/api/kill-switch",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {server.auth}",
+                    "X-CSRF-Token": server.csrf,
+                },
+            )
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=2)
+            try:
+                self.assertEqual(403, raised.exception.code)
+                self.assertIn("read_only", raised.exception.read().decode("utf-8"))
+            finally:
+                raised.exception.close()
+        finally:
+            server.close()
+
+    def test_explicit_kill_switch_does_not_enable_draft_application(self) -> None:
+        server = _Server(
+            self._backend(),
+            allow_controls=False,
+            allow_draft_application=False,
+            allow_kill_switch=True,
+        )
+        try:
+            with closing(
+                server.post(
+                    {
+                        "csrf": server.csrf,
+                        "draft_id": "draft-20260805-beta",
+                        "confirm": "apply",
+                    }
+                )
+            ) as result:
+                self.assertEqual(403, result.code)
+                self.assertIn("read_only", result.read().decode("utf-8"))
+
+            request = urllib.request.Request(
+                server.base + "/api/kill-switch",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {server.auth}",
+                    "X-CSRF-Token": server.csrf,
+                },
+            )
+            with urllib.request.urlopen(request, timeout=2) as result:
+                self.assertEqual(200, result.status)
+            self.assertTrue(server.state.killed)
+        finally:
+            server.close()
+
+    def test_kill_switch_rejects_a_nonexact_loopback_host(self) -> None:
+        server = _Server(
+            None,
+            allow_controls=False,
+            allow_draft_application=False,
+            allow_kill_switch=True,
+        )
+        request = urllib.request.Request(
+            server.base + "/api/kill-switch",
+            method="POST",
+            headers={
+                "Host": "localhost.example",
+                "Authorization": f"Bearer {server.auth}",
+                "X-CSRF-Token": server.csrf,
+            },
+        )
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=2)
+            try:
+                self.assertEqual(403, raised.exception.code)
+                self.assertEqual(
+                    {"error": "host_rejected"},
+                    json.loads(raised.exception.read()),
+                )
+            finally:
+                raised.exception.close()
+            self.assertFalse(server.state.killed)
+        finally:
+            server.close()
+
+    def test_read_only_allows_every_get_surface(self) -> None:
+        server = _Server(self._backend(), allow_controls=False)
+        try:
+            for path in (
+                "/",
+                "/brain",
+                "/approvals",
+                "/approvals/job?id=" + "0" * 16,
+                "/api/status",
+                "/api/health",
+            ):
+                with self.subTest(path=path):
+                    status, _ = server.get(path)
+                    self.assertEqual(200, status)
+        finally:
+            server.close()
 
     @unittest.skipUnless(os.name == "nt", "Windows exclusive bind contract")
     def test_dashboard_port_cannot_be_shared_by_two_processes(self) -> None:
@@ -214,6 +341,143 @@ class ApprovalsRouteTests(unittest.TestCase):
             server.close()
         self.assertEqual(200, status)
         self.assertIn("backend is unavailable", body)
+
+    def test_content_addressed_draft_export_returns_exact_bounded_bytes(self) -> None:
+        staged = _stage(self.state_root)
+        raw = staged.read_bytes()
+        selector = staged.stem
+        calls: list[str] = []
+
+        def export(requested: str) -> bytes | None:
+            calls.append(requested)
+            return raw if requested == selector else None
+
+        server = _Server(
+            None,
+            allow_controls=False,
+            draft_exporter=export,
+        )
+        try:
+            with urllib.request.urlopen(
+                server.base + "/api/drafts/" + selector,
+                timeout=2,
+            ) as response:
+                self.assertEqual(200, response.status)
+                self.assertEqual("application/json; charset=utf-8", response.headers["Content-Type"])
+                self.assertEqual(raw, response.read())
+            with urllib.request.urlopen(
+                server.base + "/api/drafts/" + selector + ".json",
+                timeout=2,
+            ) as response:
+                self.assertEqual(raw, response.read())
+            self.assertEqual([selector, selector], calls)
+        finally:
+            server.close()
+
+    def test_machine_readable_draft_queue_is_allowlisted_and_bounded(self) -> None:
+        entry = QueueEntry(
+            draft_id="draft-queue",
+            file=r"C:\private\runtime\draft.json",
+            verdict="ROUTINE",
+            requires_reseal=False,
+            file_count=1,
+            safety_critical_files=("docs/OPERATIONS_RUNBOOK.md",),
+            summary="queue summary",
+            error=r"invalid: C:\private\runtime\draft.json",
+        )
+        server = _Server(
+            None,
+            allow_controls=False,
+            draft_queue_loader=lambda: (entry,),
+        )
+        try:
+            with urllib.request.urlopen(server.base + "/api/drafts", timeout=2) as response:
+                self.assertEqual(200, response.status)
+                payload = json.loads(response.read())
+            self.assertEqual(
+                {
+                    "draft_id": "draft-queue",
+                    "error": "invalid draft",
+                    "file": "invalid.json",
+                    "file_count": 1,
+                    "requires_reseal": False,
+                    "safety_critical_files": ["docs/OPERATIONS_RUNBOOK.md"],
+                    "summary": "queue summary",
+                    "verdict": "ROUTINE",
+                },
+                payload["drafts"][0],
+            )
+            self.assertNotIn("private", json.dumps(payload))
+        finally:
+            server.close()
+
+    def test_draft_export_requires_exact_selector_and_hides_callback_failures(self) -> None:
+        staged = _stage(self.state_root)
+        selector = staged.stem
+        leaked_path = str(staged)
+
+        def export(_: str) -> bytes:
+            raise RuntimeError(leaked_path)
+
+        server = _Server(None, allow_controls=False, draft_exporter=export)
+        try:
+            for path in (
+                "/api/drafts/not-a-sha",
+                "/api/drafts/" + selector.upper(),
+                "/api/drafts/%2e%2e%2f" + selector,
+            ):
+                with self.subTest(path=path):
+                    request = urllib.request.Request(server.base + path)
+                    try:
+                        urllib.request.urlopen(request, timeout=2)
+                    except urllib.error.HTTPError as exc:
+                        with closing(exc):
+                            body = exc.read().decode("utf-8")
+                            self.assertEqual(400, exc.code)
+                            self.assertIn("invalid_selector", body)
+                            self.assertNotIn(leaked_path, body)
+                    else:  # pragma: no cover - a valid response is a failure
+                        self.fail("invalid selector unexpectedly succeeded")
+
+            request = urllib.request.Request(
+                server.base + "/api/drafts/" + selector,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=2)
+            try:
+                self.assertEqual(404, raised.exception.code)
+                body = raised.exception.read().decode("utf-8")
+                self.assertIn("draft_not_found", body)
+                self.assertNotIn(leaked_path, body)
+            finally:
+                raised.exception.close()
+        finally:
+            server.close()
+
+    def test_draft_export_route_is_not_exposed_without_explicit_callback(self) -> None:
+        selector = "a" * 64
+        server = _Server(None, allow_controls=False)
+        try:
+            for path in ("/api/drafts", "/api/drafts/" + selector):
+                with self.subTest(path=path):
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(server.base + path, timeout=2)
+                    try:
+                        self.assertEqual(404, raised.exception.code)
+                        self.assertEqual(
+                            {"error": "not_found"}, json.loads(raised.exception.read())
+                        )
+                    finally:
+                        raised.exception.close()
+        finally:
+            server.close()
+
+    def test_dashboard_request_thread_pool_is_bounded(self) -> None:
+        server = _Server(None, allow_controls=False)
+        try:
+            self.assertEqual(8, server.server.request_thread_limit)
+        finally:
+            server.close()
 
     def test_renderer_explains_invalid_critical_read_only_and_empty_states(self) -> None:
         entries = (
@@ -316,18 +580,28 @@ class ApprovalsRouteTests(unittest.TestCase):
     def test_post_rejects_a_foreign_host_header(self) -> None:
         server = _Server(self._backend(), allow_controls=True)
         try:
-            handler = object.__new__(server.server.RequestHandlerClass)
-            handler.headers = {"Host": "evil.example"}
-            responses: list[tuple[HTTPStatus, dict[str, str]]] = []
-            handler._send_json = lambda status, payload: responses.append(  # type: ignore[method-assign]
-                (status, payload)
-            )
-            handler._handle_draft_approval()
+            for host in (
+                "evil.example",
+                "localhost.example",
+                "127.0.0.1.evil",
+                "localhost@evil.example",
+                "localhost:bad-port",
+                "localhost.",
+            ):
+                with self.subTest(host=host):
+                    handler = object.__new__(server.server.RequestHandlerClass)
+                    handler.headers = {"Host": host}
+                    responses: list[tuple[HTTPStatus, dict[str, str]]] = []
+                    handler._send_json = lambda status, payload: responses.append(  # type: ignore[method-assign]
+                        (status, payload)
+                    )
+                    handler._handle_draft_approval()
+                    self.assertEqual(
+                        [(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})],
+                        responses,
+                    )
         finally:
             server.close()
-        self.assertEqual(
-            [(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})], responses
-        )
 
     def test_post_rejects_non_form_bodies(self) -> None:
         server = _Server(self._backend(), allow_controls=True)

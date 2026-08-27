@@ -610,6 +610,29 @@ def run_worker() -> int:
         paper_only=True,
         live_money_authority="STRUCTURALLY_FORBIDDEN",
     )
+    # The dashboard is an optional operator view.  Import and start it only
+    # after bootstrap has been re-proved; any dashboard fault is reported as a
+    # degraded view and must never stop the paper execution lane.
+    render_dashboard: object | None = None
+    try:
+        from .render_dashboard import RenderDashboardSupervisor
+
+        render_dashboard = RenderDashboardSupervisor(
+            state_root=RENDER_STATE_ROOT,
+            event_sink=_emit,
+        )
+        render_dashboard.start()
+    except Exception as exc:
+        _emit(
+            "AAB4_RENDER_DASHBOARD_DEGRADED",
+            status="DEGRADED_DASHBOARD_ONLY",
+            reason_code="START_FAILED",
+            error_type=type(exc).__name__,
+            trading_session_affected=False,
+            paper_only=True,
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
+
     def watchdog_loop() -> None:
         try:
             while not stop.is_set():
@@ -653,6 +676,21 @@ def run_worker() -> int:
             stop.wait(POLL_SECONDS)
     finally:
         stop.set()
+        if render_dashboard is not None:
+            stop_dashboard = getattr(render_dashboard, "stop", None)
+            if callable(stop_dashboard):
+                try:
+                    stop_dashboard()
+                except Exception as exc:
+                    _emit(
+                        "AAB4_RENDER_DASHBOARD_DEGRADED",
+                        status="DEGRADED_DASHBOARD_ONLY",
+                        reason_code="STOP_FAILED",
+                        error_type=type(exc).__name__,
+                        trading_session_affected=False,
+                        paper_only=True,
+                        live_money_authority="STRUCTURALLY_FORBIDDEN",
+                    )
         scheduled_process.terminate()
         watchdog_process.terminate()
         watchdog.join(timeout=45)

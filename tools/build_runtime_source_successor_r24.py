@@ -41,6 +41,7 @@ EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
     ("Dockerfile.render", "OPERATIONS"),
     ("docs/LINUX_SYSTEMD_MIGRATION.md", "DOCUMENTATION"),
     ("docs/RENDER_BACKGROUND_WORKER_MIGRATION.md", "DOCUMENTATION"),
+    ("docs/RENDER_OPERATOR_DASHBOARD.md", "DOCUMENTATION"),
     ("docs/WINDOWS_STAGE0_BOOTSTRAP.md", "DOCUMENTATION"),
     (
         "docs/codex/PHASE_12_RUNTIME_RELIABILITY_AND_LINUX_MIGRATION.md",
@@ -48,6 +49,7 @@ EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
     ),
     ("docs/codex/reports/PHASE_12_REPORT.md", "DOCUMENTATION"),
     ("pyproject.toml", "RELEASE_CONFIGURATION"),
+    ("README.md", "DOCUMENTATION"),
     ("render.yaml", "OPERATIONS"),
     ("requirements-render.lock", "RELEASE_CONFIGURATION"),
 )
@@ -58,6 +60,7 @@ BOUND_ROOTS: tuple[tuple[str, frozenset[str], str], ...] = (
     ("ops/autonomy", frozenset({".json", ".ps1"}), "OPERATIONS"),
     ("ops/linux_systemd", frozenset({".in", ".md", ".py"}), "OPERATIONS"),
     ("ops/render_worker", frozenset({".py"}), "OPERATIONS"),
+    ("ops/render_dashboard", frozenset({".ps1"}), "OPERATIONS"),
     ("tests", frozenset({".json", ".py"}), "TEST"),
     ("tools", frozenset({".py"}), "BUILDER"),
 )
@@ -255,6 +258,12 @@ def build_successor(
             "linux_service_user_unprivileged": True,
             "linux_activation_requires_explicit_destination": True,
             "render_background_worker_added": True,
+            "render_loopback_dashboard_added": True,
+            "render_dashboard_public_endpoint_added": False,
+            "render_dashboard_mutation_authority_added": False,
+            "render_runtime_git_authority_added": False,
+            "local_operator_draft_decision_only": True,
+            "local_operator_auto_apply": False,
             "render_persistent_single_writer_state": True,
             "render_live_money_authority_added": False,
             "windows_release_manifest_built_after_r24": True,

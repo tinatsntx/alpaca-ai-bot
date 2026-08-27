@@ -77,10 +77,15 @@ class RuntimeSourceSuccessorR24BuilderTests(unittest.TestCase):
                 "Dockerfile.render",
                 "render.yaml",
                 "requirements-render.lock",
+                "README.md",
                 "alpaca_bot/render_host_contract.py",
+                "alpaca_bot/render_dashboard.py",
                 "alpaca_bot/render_worker.py",
+                "docs/RENDER_OPERATOR_DASHBOARD.md",
+                "ops/render_dashboard/open_render_dashboard.ps1",
                 "ops/render_worker/isolated_launcher.py",
                 "tests/test_render_deployment.py",
+                "tools/render_operator_dashboard.py",
                 "tools/build_render_dependency_manifest.py",
             }.issubset({row["path"] for row in rows})
         )
@@ -112,6 +117,12 @@ class RuntimeSourceSuccessorR24BuilderTests(unittest.TestCase):
         self.assertFalse(contract["strategy_parameters_changed"])
         self.assertFalse(contract["quote_age_limit_widened"])
         self.assertTrue(contract["render_background_worker_added"])
+        self.assertTrue(contract["render_loopback_dashboard_added"])
+        self.assertFalse(contract["render_dashboard_public_endpoint_added"])
+        self.assertFalse(contract["render_dashboard_mutation_authority_added"])
+        self.assertFalse(contract["render_runtime_git_authority_added"])
+        self.assertTrue(contract["local_operator_draft_decision_only"])
+        self.assertFalse(contract["local_operator_auto_apply"])
         self.assertFalse(contract["render_live_money_authority_added"])
         material = {
             key: value for key, value in successor.items() if key != "integrity"

@@ -167,6 +167,29 @@ class Phase12AutonomyServiceR10CoverageTests(unittest.TestCase):
         document = self._r10_document()
         rows = document["replacements"]
         assert isinstance(rows, list)
+        first_row = rows[0]
+        assert isinstance(first_row, dict)
+        empty_sha256 = hashlib.sha256(b"").hexdigest()
+        first_row["effective_length_bytes"] = 1
+        first_row["effective_sha256"] = empty_sha256
+        content_sha256 = self._reseal_r10(document)
+        replacement_pins = tuple(
+            type(pin)(
+                path=pin.path,
+                binding_group=pin.binding_group,
+                prior_sha256=pin.prior_sha256,
+                effective_length_bytes=(
+                    1 if pin.path == first_row["path"] else pin.effective_length_bytes
+                ),
+                effective_sha256=(
+                    empty_sha256
+                    if pin.path == first_row["path"]
+                    else pin.effective_sha256
+                ),
+                scope=pin.scope,
+            )
+            for pin in service_module.DYNAMIC_CAPTURE_R10_REPLACEMENT_PINS
+        )
         effective_bindings = {
             str(row["path"]): (str(row["binding_group"]), row["prior_sha256"])
             for row in rows
@@ -188,7 +211,21 @@ class Phase12AutonomyServiceR10CoverageTests(unittest.TestCase):
                 "_strict_manifest_document",
                 return_value=document,
             ),
-            patch.object(service_module, "_verified_repository_file", return_value=b""),
+            patch.object(
+                service_module,
+                "DYNAMIC_CAPTURE_R10_ARTIFACT_CONTENT_SHA256",
+                content_sha256,
+            ),
+            patch.object(
+                service_module,
+                "DYNAMIC_CAPTURE_R10_REPLACEMENT_PINS",
+                replacement_pins,
+            ),
+            patch.object(
+                service_module,
+                "_verified_repository_file_with_r24_successor",
+                return_value=b"",
+            ),
             self.assertRaisesRegex(AutonomyServiceError, "length is invalid"),
         ):
             service_module._verify_dynamic_cohort_capture_source_successor_r10(

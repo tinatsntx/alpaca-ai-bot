@@ -28,6 +28,7 @@ single-writer state.
 | Process user | `aab4` (UID/GID 10001) | The application process never runs as root. |
 | Shutdown handling | Persistent-disk service default | Render forbids a custom maximum shutdown delay on disk-backed services; the child enters fail-closed recovery on SIGTERM within the platform window. |
 | Deployment policy | Manual (`autoDeployTrigger: off`) | Every source release is deliberately deployed after verification. |
+| Operator dashboard | `127.0.0.1:8765` inside the worker | Full read-only view over an authenticated SSH tunnel; never a public or private-network service endpoint. |
 
 The Docker image adds `aab4` to Render's secret-file group (GID 1000) solely
 so the worker can read `/etc/secrets/paper.env`. It does not copy the secret
@@ -163,6 +164,15 @@ trusted `OWNER_SCOPED_LIFECYCLE_COMPLETE` receipt with durable lifecycle and
 state-integrity proof; that recovery may perform owned-only cancel/exit if
 broker truth requires it. A missing shutdown receipt is never treated as proof
 of a clean stop.
+
+## Private operator dashboard
+
+After bootstrap, the worker also serves the complete sanitized dashboard on
+its own loopback interface. Render does not route traffic to that listener.
+Use the pinned SSH tunnel and local approval companion documented in
+`docs/RENDER_OPERATOR_DASHBOARD.md`. The remote dashboard has no POST control,
+broker, order, source-write, Git, or deployment authority; draft application
+runs only from the clean local development checkout.
 
 ## Explicit exclusions
 

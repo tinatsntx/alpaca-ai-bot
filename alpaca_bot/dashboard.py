@@ -20,9 +20,9 @@ from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock
-from typing import Callable, Iterable, Mapping, Sequence
-from urllib.parse import parse_qs, urlsplit
+from threading import BoundedSemaphore, RLock
+from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .draft_approvals import (
     ApprovalJob,
@@ -34,6 +34,11 @@ from .draft_approvals import (
 
 _DASHBOARD_HEALTH_PROTOCOL = "AAB4_DASHBOARD_HEALTH_V1"
 _APPROVAL_BODY_READ_TIMEOUT_SECONDS = 2.0
+_MAX_DRAFT_EXPORT_BYTES = 512 * 1024
+_MAX_DRAFT_QUEUE_BYTES = 256 * 1024
+_MAX_DRAFT_QUEUE_ITEMS = 128
+_DRAFT_SELECTOR_LENGTH = 64
+_DASHBOARD_REQUEST_THREAD_LIMIT = 8
 _WINDOWS_SOL_SOCKET = 0xFFFF
 _WINDOWS_SO_EXCLUSIVEADDRUSE = -5
 
@@ -43,6 +48,46 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = False
     allow_reuse_port = False
+    daemon_threads = True
+    request_thread_limit = _DASHBOARD_REQUEST_THREAD_LIMIT
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._request_slots = BoundedSemaphore(self.request_thread_limit)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Keep slow or bursty dashboard clients from consuming the worker.
+
+        The dashboard is an operator convenience, so a bounded, fail-closed
+        request pool is preferable to allowing unbounded request threads.  A
+        client that arrives while all slots are occupied receives a minimal
+        response directly on the accepted socket and is disconnected.
+        """
+
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                request.sendall(  # type: ignore[attr-defined]
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n"
+                    b"\r\n"
+                )
+            except OSError:
+                pass
+            finally:
+                request.close()  # type: ignore[attr-defined]
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_bind(self) -> None:
         if os.name == "nt":
@@ -1558,6 +1603,160 @@ def validate_bind(host: str) -> str:
     return "127.0.0.1"
 
 
+DraftExportCallback = Callable[
+    [str], bytes | bytearray | str | Mapping[str, object] | None
+]
+DraftQueueCallback = Callable[[], Sequence[QueueEntry]]
+
+
+def _valid_loopback_host_header(value: str) -> bool:
+    """Accept only an exact loopback host with an optional numeric port."""
+
+    if not isinstance(value, str) or not value or len(value) > 256:
+        return False
+    # Host is a host[:port] authority, not a URL.  Reject whitespace, userinfo,
+    # paths, and bracketed IPv6 forms before consulting ``hostname``.
+    if value != value.strip() or any(character.isspace() for character in value):
+        return False
+    if value.startswith("["):
+        return False
+    try:
+        parsed = urlsplit("//" + value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        hostname not in {"127.0.0.1", "localhost"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", None}
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    # A present port must be numeric and in range.  ``urlsplit`` performs the
+    # range check when ``.port`` is accessed above.
+    if ":" in value and port is None:
+        return False
+    return True
+
+
+def _draft_selector_from_path(path: str) -> str | None:
+    """Extract one exact content-address selector from the export route."""
+
+    prefix = "/api/drafts/"
+    if not path.startswith(prefix):
+        return None
+    encoded = path[len(prefix) :]
+    if not encoded or "/" in encoded:
+        return None
+    try:
+        selector = unquote(encoded)
+    except (TypeError, ValueError):
+        return None
+    if selector.endswith(".json"):
+        selector = selector[: -len(".json")]
+    if (
+        len(selector) != _DRAFT_SELECTOR_LENGTH
+        or any(character not in "0123456789abcdef" for character in selector)
+    ):
+        return None
+    return selector
+
+
+def _coerce_exported_draft(value: object, selector: str) -> bytes | None:
+    """Return bounded, valid JSON whose bytes match the requested SHA-256."""
+
+    if isinstance(value, bytes):
+        raw = value
+    elif isinstance(value, bytearray):
+        raw = bytes(value)
+    elif isinstance(value, str):
+        raw = value.encode("utf-8")
+    elif isinstance(value, Mapping):
+        try:
+            raw = (
+                json.dumps(
+                    value,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError):
+            return None
+    else:
+        return None
+    if not raw or len(raw) > _MAX_DRAFT_EXPORT_BYTES:
+        return None
+    if hashlib.sha256(raw).hexdigest() != selector:
+        return None
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(document, Mapping):
+        return None
+    return raw
+
+
+def _safe_queue_text(value: object, *, maximum: int) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > maximum:
+        return None
+    if any(character in value for character in ("\x00", "\r", "\n")):
+        return None
+    return value
+
+
+def _draft_queue_entry_payload(entry: QueueEntry) -> dict[str, object]:
+    """Project queue metadata without exposing local state-root paths."""
+
+    file_name = _safe_queue_text(entry.file, maximum=128)
+    if file_name is None or "/" in file_name or "\\" in file_name:
+        file_name = "invalid.json"
+    draft_id = _safe_queue_text(entry.draft_id, maximum=256)
+    if draft_id is not None and any(
+        not (character.isalnum() or character in "._-") for character in draft_id
+    ):
+        draft_id = None
+    verdict = entry.verdict if entry.verdict in {"ROUTINE", "SAFETY_CRITICAL"} else "UNKNOWN"
+    summary = _safe_queue_text(entry.summary, maximum=512) or ""
+    critical = tuple(
+        path
+        for path in entry.safety_critical_files[:32]
+        if isinstance(path, str)
+        and 0 < len(path) <= 256
+        and "\x00" not in path
+        and not Path(path).is_absolute()
+        and ".." not in Path(path).parts
+        and "/" not in path[:1]
+        and "\\" not in path[:1]
+    )
+    error = _safe_queue_text(entry.error, maximum=256)
+    if error is not None and ("/" in error or "\\" in error or ":" in error):
+        error = "invalid draft"
+    file_count = (
+        entry.file_count
+        if isinstance(entry.file_count, int)
+        and not isinstance(entry.file_count, bool)
+        and 0 <= entry.file_count <= 4096
+        else 0
+    )
+    return {
+        "file": file_name,
+        "draft_id": draft_id,
+        "summary": summary,
+        "verdict": verdict,
+        "requires_reseal": bool(entry.requires_reseal),
+        "file_count": file_count,
+        "safety_critical_files": critical,
+        "error": error,
+    }
+
+
 def _display(value: object, *, unknown: str = "Unknown") -> str:
     if value is None or value == _UNKNOWN:
         return unknown
@@ -1803,8 +2002,12 @@ def render_approvals_page(
     csrf_token: str,
     controls_enabled: bool,
     error: str | None,
+    draft_detail_route: str | None = None,
+    confirmation_word: str = "apply",
 ) -> bytes:
     """Render the pending-drafts queue with human-gated approval forms."""
+    if confirmation_word not in {"apply", "approve"}:
+        raise ValueError("approval confirmation word is invalid")
     cards: list[str] = []
     if queue is not None:
         for entry in queue:
@@ -1824,7 +2027,9 @@ def render_approvals_page(
                     + _safe(csrf_token)
                     + "'><input type='hidden' name='draft_id' value='"
                     + _safe(entry.draft_id or "")
-                    + "'><label>type <code>apply</code> to approve "
+                    + "'><label>type <code>"
+                    + _safe(confirmation_word)
+                    + "</code> to approve "
                     + "<input name='confirm' autocomplete='off' required></label>"
                     + "<button type='submit'>Approve</button></form>"
                 )
@@ -1837,6 +2042,13 @@ def render_approvals_page(
                     + _safe(", ".join(entry.safety_critical_files))
                     + "</p>"
                 )
+            detail = ""
+            if draft_detail_route is not None and entry.draft_id is not None:
+                detail = (
+                    "<p><a href='"
+                    + _safe(draft_detail_route + quote(entry.draft_id, safe=""))
+                    + "'>Review complete verified draft JSON</a></p>"
+                )
             cards.append(
                 "<section class='card'><h2>"
                 + title
@@ -1847,6 +2059,7 @@ def render_approvals_page(
                 + _safe(entry.summary)
                 + "</p>"
                 + critical
+                + detail
                 + action
                 + "</section>"
             )
@@ -2140,14 +2353,29 @@ def build_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     allow_controls: bool = False,
+    allow_draft_application: bool | None = None,
+    allow_kill_switch: bool | None = None,
     auth_token: str | None = None,
     csrf_token: str | None = None,
     on_kill: Callable[[], None] | None = None,
     approvals: DraftApprovalBackend | None = None,
+    draft_exporter: DraftExportCallback | None = None,
+    draft_loader: DraftExportCallback | None = None,
+    draft_queue_loader: DraftQueueCallback | None = None,
 ) -> tuple[ThreadingHTTPServer, str, str]:
     bind_host = validate_bind(host)
     if not 0 <= port <= 65535:
         raise ValueError("invalid dashboard port")
+    if draft_exporter is not None and draft_loader is not None:
+        raise ValueError("supply only one draft export callback")
+    if allow_draft_application is None:
+        allow_draft_application = bool(allow_controls)
+    if allow_kill_switch is None:
+        allow_kill_switch = bool(allow_controls)
+    export_callback = draft_exporter or draft_loader
+    queue_callback = draft_queue_loader
+    if queue_callback is None and export_callback is not None and approvals is not None:
+        queue_callback = approvals.queue
     auth = auth_token or secrets.token_urlsafe(32)
     csrf = csrf_token or secrets.token_urlsafe(32)
 
@@ -2169,20 +2397,112 @@ def build_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_draft_export(self, selector: str) -> None:
+            if export_callback is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            try:
+                exported = export_callback(selector)
+            except Exception:
+                # The callback is operator-owned local state.  Never disclose
+                # its exception text, source paths, or provider details.
+                exported = None
+            body = _coerce_exported_draft(exported, selector)
+            if body is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "draft_not_found"})
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_draft_queue(self) -> None:
+            if queue_callback is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            try:
+                projected: list[dict[str, object]] = []
+                for entry in queue_callback():
+                    if len(projected) >= _MAX_DRAFT_QUEUE_ITEMS:
+                        break
+                    if isinstance(entry, QueueEntry):
+                        projected.append(_draft_queue_entry_payload(entry))
+            except Exception:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "draft_queue_unavailable"},
+                )
+                return
+            while True:
+                body = json.dumps(
+                    {"drafts": projected},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                if len(body) <= _MAX_DRAFT_QUEUE_BYTES or not projected:
+                    break
+                projected.pop()
+            if len(body) > _MAX_DRAFT_QUEUE_BYTES:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "draft_queue_too_large"},
+                )
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_OPTIONS(self) -> None:
             self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
             self.end_headers()
 
         def do_GET(self) -> None:
+            if not _valid_loopback_host_header(self.headers.get("Host", "")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})
+                return
             path = urlsplit(self.path).path
+            if path in {"/api/drafts", "/api/drafts/"}:
+                self._send_draft_queue()
+                return
+            if path.startswith("/api/drafts/"):
+                selector = _draft_selector_from_path(path)
+                if export_callback is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                elif selector is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"error": "invalid_selector"}
+                    )
+                else:
+                    self._send_draft_export(selector)
+                return
             if path == "/api/health":
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "approvals_route": approvals is not None,
-                        "controls_enabled": bool(allow_controls),
+                        "controls_enabled": bool(
+                            allow_draft_application or allow_kill_switch
+                        ),
+                        "draft_application_enabled": bool(allow_draft_application),
+                        "kill_switch_enabled": bool(allow_kill_switch),
                         "protocol": _DASHBOARD_HEALTH_PROTOCOL,
-                        "read_only": not allow_controls,
+                        "read_only": not (
+                            allow_draft_application or allow_kill_switch
+                        ),
                         "status": "ok",
                     },
                 )
@@ -2204,7 +2524,9 @@ def build_server(
                     queue=None if approvals is None else approvals.queue(),
                     jobs=() if approvals is None else tuple(approvals.list_jobs()),
                     csrf_token=csrf,
-                    controls_enabled=bool(allow_controls and approvals is not None),
+                    controls_enabled=bool(
+                        allow_draft_application and approvals is not None
+                    ),
                     error=error,
                 )
             elif path == "/approvals/job":
@@ -2236,11 +2558,11 @@ def build_server(
             self.end_headers()
 
         def _handle_draft_approval(self) -> None:
-            if not allow_controls or approvals is None:
+            if not allow_draft_application or approvals is None:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "read_only"})
                 return
             host_header = self.headers.get("Host", "")
-            if not host_header.startswith(("127.0.0.1", "localhost")):
+            if not _valid_loopback_host_header(host_header):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})
                 return
             try:
@@ -2304,8 +2626,11 @@ def build_server(
             if path != "/api/kill-switch":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
-            if not allow_controls:
+            if not allow_kill_switch:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "read_only"})
+                return
+            if not _valid_loopback_host_header(self.headers.get("Host", "")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "host_rejected"})
                 return
             supplied_auth = self.headers.get("Authorization", "")
             supplied_csrf = self.headers.get("X-CSRF-Token", "")

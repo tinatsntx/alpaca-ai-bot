@@ -10,6 +10,7 @@ from alpaca_bot.autonomy_runtime import (
     PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
     load_frozen_strategy_manifest_binding,
     load_production_runtime_v9_binding,
+    load_r24_current_bound_file,
 )
 from alpaca_bot.dynamic_capture_r7_pins import (
     DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256,
@@ -143,6 +144,13 @@ CAPTURE_SOURCE_R9_GLOB = (
 CAPTURE_SOURCE_R10_GLOB = (
     "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260825_r10-*.json"
 )
+R24_SUPERSEDED_DYNAMIC_PATHS = frozenset(
+    {
+        "alpaca_bot/autonomy_service.py",
+        "alpaca_bot/dashboard.py",
+        "pyproject.toml",
+    }
+)
 
 
 def canonical(value: object) -> bytes:
@@ -156,6 +164,19 @@ def canonical(value: object) -> bytes:
 
 
 class DynamicWatchlistManifestTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.r24_current_files = {
+            path: load_r24_current_bound_file(
+                repository_root=ROOT,
+                relative_path=path,
+            )
+            for path in sorted(R24_SUPERSEDED_DYNAMIC_PATHS)
+        }
+        if set(cls.r24_current_files) != R24_SUPERSEDED_DYNAMIC_PATHS:
+            raise AssertionError("r24 superseded dynamic path set differs")
+
     def setUp(self) -> None:
         self.document = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.capture_manifest = json.loads(CAPTURE_MANIFEST.read_text(encoding="utf-8"))
@@ -286,6 +307,22 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
             effective_sha256 = str(replacement["effective_sha256"])
         return effective_sha256
 
+    def _assert_current_or_historical_binding(
+        self,
+        *,
+        path: str,
+        historical_sha256: str,
+        historical_length: int | None = None,
+    ) -> None:
+        raw = (ROOT / path).read_bytes()
+        r24_current = self.r24_current_files.get(path)
+        if r24_current is not None:
+            self.assertEqual(r24_current, raw)
+            return
+        if historical_length is not None:
+            self.assertEqual(historical_length, len(raw))
+        self.assertEqual(historical_sha256, hashlib.sha256(raw).hexdigest())
+
     def test_manifest_has_expected_registered_identity_and_no_authority(self) -> None:
         self.assertEqual(
             "LIQUID_CATALYST_GAPUP_ORB30_LONG_V1", self.document["strategy_id"]
@@ -357,7 +394,6 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
             *self.document["document_bindings"],
         ):
             with self.subTest(path=binding["path"]):
-                raw = (ROOT / binding["path"]).read_bytes()
                 effective_sha256 = self._apply_replacement_chain(
                     path=binding["path"],
                     initial_sha256=binding["sha256"],
@@ -371,9 +407,9 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         r10_replacements,
                     ),
                 )
-                self.assertEqual(
-                    effective_sha256,
-                    hashlib.sha256(raw).hexdigest(),
+                self._assert_current_or_historical_binding(
+                    path=binding["path"],
+                    historical_sha256=effective_sha256,
                 )
 
     def test_additive_capture_manifest_is_content_addressed_and_bound(self) -> None:
@@ -433,9 +469,9 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         r10_replacements,
                     ),
                 )
-                self.assertEqual(
-                    effective_sha256,
-                    hashlib.sha256((ROOT / binding["path"]).read_bytes()).hexdigest(),
+                self._assert_current_or_historical_binding(
+                    path=binding["path"],
+                    historical_sha256=effective_sha256,
                 )
         self.assertEqual(
             "HUMAN_DIRECTED_BROADENING_WITH_ENGINEERING_FIXED_COHORT",
@@ -562,14 +598,10 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         downstream_replacement["prior_sha256"],
                     )
                     effective_replacement = downstream_replacement
-                raw_source = (ROOT / path).read_bytes()
-                self.assertEqual(
-                    effective_replacement["effective_length_bytes"],
-                    len(raw_source),
-                )
-                self.assertEqual(
-                    effective_replacement["effective_sha256"],
-                    hashlib.sha256(raw_source).hexdigest(),
+                self._assert_current_or_historical_binding(
+                    path=path,
+                    historical_length=effective_replacement["effective_length_bytes"],
+                    historical_sha256=effective_replacement["effective_sha256"],
                 )
         authority = self.capture_source_successor["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])
@@ -639,7 +671,6 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                     r5_replacements[path]["effective_sha256"],
                     replacement["prior_sha256"],
                 )
-                raw_source = (ROOT / path).read_bytes()
                 effective_replacement = replacement
                 for downstream in (
                     r7_replacements,
@@ -655,13 +686,10 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         downstream_replacement["prior_sha256"],
                     )
                     effective_replacement = downstream_replacement
-                self.assertEqual(
-                    effective_replacement["effective_length_bytes"],
-                    len(raw_source),
-                )
-                self.assertEqual(
-                    effective_replacement["effective_sha256"],
-                    hashlib.sha256(raw_source).hexdigest(),
+                self._assert_current_or_historical_binding(
+                    path=path,
+                    historical_length=effective_replacement["effective_length_bytes"],
+                    historical_sha256=effective_replacement["effective_sha256"],
                 )
         authority = self.capture_source_r6["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])
@@ -778,7 +806,6 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         }
         for path, replacement in replacements.items():
             with self.subTest(path=path):
-                raw_source = (ROOT / path).read_bytes()
                 self.assertEqual(expected_priors[path], replacement["prior_sha256"])
                 effective_replacement = replacement
                 r8_replacement = r8_replacements.get(path)
@@ -802,13 +829,10 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         r10_replacement["prior_sha256"],
                     )
                     effective_replacement = r10_replacement
-                self.assertEqual(
-                    len(raw_source),
-                    effective_replacement["effective_length_bytes"],
-                )
-                self.assertEqual(
-                    hashlib.sha256(raw_source).hexdigest(),
-                    effective_replacement["effective_sha256"],
+                self._assert_current_or_historical_binding(
+                    path=path,
+                    historical_length=effective_replacement["effective_length_bytes"],
+                    historical_sha256=effective_replacement["effective_sha256"],
                 )
                 self.assertEqual(
                     "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE",
@@ -950,7 +974,6 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         }
         for path, replacement in replacements.items():
             with self.subTest(path=path):
-                raw_source = (ROOT / path).read_bytes()
                 self.assertEqual(expected_priors[path], replacement["prior_sha256"])
                 effective_replacement = replacement
                 r9_replacement = r9_replacements.get(path)
@@ -967,12 +990,10 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         r10_replacement["prior_sha256"],
                     )
                     effective_replacement = r10_replacement
-                self.assertEqual(
-                    len(raw_source), effective_replacement["effective_length_bytes"]
-                )
-                self.assertEqual(
-                    hashlib.sha256(raw_source).hexdigest(),
-                    effective_replacement["effective_sha256"],
+                self._assert_current_or_historical_binding(
+                    path=path,
+                    historical_length=effective_replacement["effective_length_bytes"],
+                    historical_sha256=effective_replacement["effective_sha256"],
                 )
                 self.assertEqual(
                     "SOURCE_BINDING_ONLY_NO_STRATEGY_RISK_CAPTURE_PARAMETER_OR_AUTHORITY_CHANGE",
@@ -1088,10 +1109,10 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         self.assertEqual(
             replacement["effective_sha256"], r10_service["prior_sha256"]
         )
-        service = (ROOT / "alpaca_bot" / "autonomy_service.py").read_bytes()
-        self.assertEqual(len(service), r10_service["effective_length_bytes"])
-        self.assertEqual(
-            hashlib.sha256(service).hexdigest(), r10_service["effective_sha256"]
+        self._assert_current_or_historical_binding(
+            path="alpaca_bot/autonomy_service.py",
+            historical_length=r10_service["effective_length_bytes"],
+            historical_sha256=r10_service["effective_sha256"],
         )
         authority = self.capture_source_r9["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])
@@ -1218,12 +1239,11 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         }
         for path, replacement in replacements.items():
             with self.subTest(path=path):
-                raw_source = (ROOT / path).read_bytes()
                 self.assertEqual(expected_priors[path], replacement["prior_sha256"])
-                self.assertEqual(len(raw_source), replacement["effective_length_bytes"])
-                self.assertEqual(
-                    hashlib.sha256(raw_source).hexdigest(),
-                    replacement["effective_sha256"],
+                self._assert_current_or_historical_binding(
+                    path=path,
+                    historical_length=replacement["effective_length_bytes"],
+                    historical_sha256=replacement["effective_sha256"],
                 )
         authority = self.capture_source_r10["authority"]
         self.assertFalse(authority["strategy_parameters_changed"])

@@ -1111,6 +1111,7 @@ R24_EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
     ("Dockerfile.render", "OPERATIONS"),
     ("docs/LINUX_SYSTEMD_MIGRATION.md", "DOCUMENTATION"),
     ("docs/RENDER_BACKGROUND_WORKER_MIGRATION.md", "DOCUMENTATION"),
+    ("docs/RENDER_OPERATOR_DASHBOARD.md", "DOCUMENTATION"),
     ("docs/WINDOWS_STAGE0_BOOTSTRAP.md", "DOCUMENTATION"),
     (
         "docs/codex/PHASE_12_RUNTIME_RELIABILITY_AND_LINUX_MIGRATION.md",
@@ -1118,6 +1119,7 @@ R24_EXACT_BOUND_FILES: tuple[tuple[str, str], ...] = (
     ),
     ("docs/codex/reports/PHASE_12_REPORT.md", "DOCUMENTATION"),
     ("pyproject.toml", "RELEASE_CONFIGURATION"),
+    ("README.md", "DOCUMENTATION"),
     ("render.yaml", "OPERATIONS"),
     ("requirements-render.lock", "RELEASE_CONFIGURATION"),
 )
@@ -1128,6 +1130,7 @@ R24_BOUND_ROOTS: tuple[tuple[str, frozenset[str], str], ...] = (
     ("ops/autonomy", frozenset({".json", ".ps1"}), "OPERATIONS"),
     ("ops/linux_systemd", frozenset({".in", ".md", ".py"}), "OPERATIONS"),
     ("ops/render_worker", frozenset({".py"}), "OPERATIONS"),
+    ("ops/render_dashboard", frozenset({".ps1"}), "OPERATIONS"),
     ("tests", frozenset({".json", ".py"}), "TEST"),
     ("tools", frozenset({".py"}), "BUILDER"),
 )
@@ -9892,6 +9895,12 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         "linux_service_user_unprivileged": True,
         "linux_activation_requires_explicit_destination": True,
         "render_background_worker_added": True,
+        "render_loopback_dashboard_added": True,
+        "render_dashboard_public_endpoint_added": False,
+        "render_dashboard_mutation_authority_added": False,
+        "render_runtime_git_authority_added": False,
+        "local_operator_draft_decision_only": True,
+        "local_operator_auto_apply": False,
         "render_persistent_single_writer_state": True,
         "render_live_money_authority_added": False,
         "windows_release_manifest_built_after_r24": True,
@@ -9952,6 +9961,62 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         replacements=replacements,
         path=root.joinpath(*PurePosixPath(R24_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
     )
+
+
+def load_r24_current_bound_file(
+    *,
+    repository_root: Path,
+    relative_path: str,
+) -> bytes:
+    """Return one current file only after the complete r24 closure verifies.
+
+    Older research manifests still authenticate their immutable lineage, but
+    a later additive runtime seal can legitimately supersede a file they once
+    treated as current.  This helper supplies that narrow bridge without
+    accepting a self-computed hash: r24's complete fixed closure and every
+    current byte are verified first, then this exact row is checked again.
+    """
+
+    root = Path(repository_root).resolve()
+    _load_source_binding_amendment(repository_root=root)
+    manifest_raw = _read_sealed_public_file(
+        root,
+        R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r24 source-binding amendment",
+    )
+    document = _parse_sealed_json(manifest_raw, "r24 source-binding amendment")
+    rows = document.get("bound_files")
+    matches = (
+        [
+            row
+            for row in rows
+            if isinstance(row, Mapping) and row.get("path") == relative_path
+        ]
+        if isinstance(rows, list)
+        else []
+    )
+    if len(matches) != 1:
+        raise TrustedRuntimeError("r24 requested bound file is unavailable")
+    row = matches[0]
+    raw = _read_sealed_public_file(
+        root,
+        relative_path,
+        maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
+        label="r24 requested bound file",
+    )
+    expected_length = row.get("length_bytes")
+    expected_sha256 = row.get("sha256")
+    if (
+        isinstance(expected_length, bool)
+        or not isinstance(expected_length, int)
+        or len(raw) != expected_length
+        or not isinstance(expected_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
+        or not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256)
+    ):
+        raise TrustedRuntimeError("r24 requested bound file integrity differs")
+    return raw
 
 
 def load_production_runtime_v9_binding(
