@@ -259,6 +259,16 @@ class PhaseProcess:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
+        self._active_phase: str | None = None
+
+    @property
+    def active_phase(self) -> str | None:
+        """Return only the live child phase name, never child output or identity."""
+
+        with self._lock:
+            process = self._process
+            phase = self._active_phase
+        return phase if process is not None and process.poll() is None else None
 
     def run(self, item: ScheduledPhase, stop: threading.Event) -> int:
         phase = item.phase
@@ -272,6 +282,8 @@ class PhaseProcess:
             "--scheduled-for-utc",
             _utc(item.scheduled_for_utc).isoformat(),
         ]
+        child_environment = dict(os.environ)
+        child_environment.pop("AAB4_SITES_RELAY_TOKEN", None)
         process = subprocess.Popen(
             arguments,
             cwd=RENDER_REPOSITORY_ROOT,
@@ -279,10 +291,11 @@ class PhaseProcess:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            env=dict(os.environ),
+            env=child_environment,
         )
         with self._lock:
             self._process = process
+            self._active_phase = phase
         deadline = time.monotonic() + _PHASE_TIMEOUT_SECONDS[phase]
         try:
             while process.poll() is None:
@@ -296,6 +309,7 @@ class PhaseProcess:
         finally:
             with self._lock:
                 self._process = None
+                self._active_phase = None
 
     def terminate(self) -> None:
         with self._lock:
@@ -559,6 +573,9 @@ def require_bootstrap_approval() -> dict[str, object]:
 def run_worker() -> int:
     os.umask(0o077)
     prepare_render_state_root()
+    # The relay token belongs only to the in-process observability companion.
+    # Remove it before any phase subprocess inherits the worker environment.
+    sites_relay_token = os.environ.pop("AAB4_SITES_RELAY_TOKEN", None)
     import fcntl
 
     singleton_path = RENDER_STATE_ROOT / "render_worker.lock"
@@ -633,6 +650,34 @@ def run_worker() -> int:
             live_money_authority="STRUCTURALLY_FORBIDDEN",
         )
 
+    # The private Site relay is also observability-only.  It inherits only its
+    # dedicated bearer token from Render and sends sanitized status plus inert,
+    # content-addressed review drafts.  Its lifecycle cannot stop the worker.
+    sites_relay: object | None = None
+    try:
+        from .sites_relay import SitesRelaySupervisor
+
+        sites_relay = SitesRelaySupervisor(
+            state_root=RENDER_STATE_ROOT,
+            event_sink=_emit,
+            token=sites_relay_token,
+            runtime_evidence_loader=lambda: {
+                "active_phase": scheduled_process.active_phase,
+                "watchdog_active": watchdog_process.active_phase == "watchdog",
+            },
+        )
+        sites_relay.start()
+    except Exception as exc:
+        _emit(
+            "AAB4_SITES_RELAY_DEGRADED",
+            status="DEGRADED_DASHBOARD_ONLY",
+            reason_code="START_FAILED",
+            error_type=type(exc).__name__,
+            trading_session_affected=False,
+            paper_only=True,
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
+
     def watchdog_loop() -> None:
         try:
             while not stop.is_set():
@@ -676,6 +721,24 @@ def run_worker() -> int:
             stop.wait(POLL_SECONDS)
     finally:
         stop.set()
+        # Trading phase children terminate before optional observability joins.
+        scheduled_process.terminate()
+        watchdog_process.terminate()
+        if sites_relay is not None:
+            stop_relay = getattr(sites_relay, "stop", None)
+            if callable(stop_relay):
+                try:
+                    stop_relay()
+                except Exception as exc:
+                    _emit(
+                        "AAB4_SITES_RELAY_DEGRADED",
+                        status="DEGRADED_DASHBOARD_ONLY",
+                        reason_code="STOP_FAILED",
+                        error_type=type(exc).__name__,
+                        trading_session_affected=False,
+                        paper_only=True,
+                        live_money_authority="STRUCTURALLY_FORBIDDEN",
+                    )
         if render_dashboard is not None:
             stop_dashboard = getattr(render_dashboard, "stop", None)
             if callable(stop_dashboard):
@@ -691,8 +754,6 @@ def run_worker() -> int:
                         paper_only=True,
                         live_money_authority="STRUCTURALLY_FORBIDDEN",
                     )
-        scheduled_process.terminate()
-        watchdog_process.terminate()
         watchdog.join(timeout=45)
         singleton_stream.close()
     if fatal_error.is_set():

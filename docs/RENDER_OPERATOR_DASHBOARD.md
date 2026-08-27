@@ -1,8 +1,32 @@
 # Render operator dashboard
 
+The primary operator view is the owner-only ChatGPT Site:
+
+<https://alpaca-operator-dashboard.tinatsntx.chatgpt.site>
+
+The worker sends a sanitized status artifact every minute and relays exact,
+validated `framework-change-draft-v1` queue files over a fixed one-way HTTPS
+endpoint. The Site marks status stale after ten minutes and never infers an
+active worker, session, or paper-order authority from an old snapshot. A fresh
+empty findings page means the relay is connected and the verified runtime
+draft queue is empty; it does not mean that research was silently converted
+into an approval-ready source change.
+
+The Site is observational. Its typed `approve` action records an immutable
+owner-decision receipt only. It cannot apply a draft, modify source, use Git,
+deploy, construct a broker client, or submit/cancel an order. Live money remains
+structurally forbidden.
+
+Render stores only the dedicated `AAB4_SITES_RELAY_TOKEN` environment secret.
+The in-process relay removes it from the phase-child environment, never writes
+it to disk or logs, rejects redirects, and treats every Site/network failure as
+dashboard-only degradation.
+
+## Local SSH fallback
+
 The Render deployment remains a private paid **background worker**.  It does
-not expose a public dashboard URL.  On Windows, the operator view is provided
-by a local companion and a pinned SSH tunnel:
+not expose a Render dashboard URL. The older local companion remains available
+as a diagnostic fallback through a pinned SSH tunnel:
 
 ```powershell
 Set-Location C:\path\to\alpaca-ai-bot
@@ -63,3 +87,10 @@ The local companion has no order-entry route and no kill-switch route.  Paper
 only remains locked, live-money authority remains structurally forbidden, and
 missing status, missing drafts, invalid hashes, authority mismatches, or
 remote disconnects fail closed.
+
+Nightly/weekly research evidence is not itself a framework-change draft. A
+reviewable finding appears only when a separate sandboxed operator supplies a
+real source diff, a test transcript, and the required sealed amendment data to
+`BrainOperatorSync`. The Render trading worker intentionally has no model,
+source-writing, Git, or deployment authority with which to fabricate that
+artifact.

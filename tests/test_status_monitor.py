@@ -1767,6 +1767,62 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("READY FOR MARKET OPEN", status.headline)
         self.assertNotEqual("WINDOWS_TASK_CONTRACT_NOT_PROVEN", status.reason_code)
 
+    def test_verified_render_contract_is_not_evaluated_as_windows(self) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="READ_ONLY_PREFLIGHT",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="DUE_WORK_NOT_READY",
+            market_clock=official_clock("PRE_MARKET"),
+        )
+        document["autonomy"]["task_installation"] = {  # type: ignore[index]
+            "status": "INSTALLED",
+            "receipt_valid": True,
+            "task_contract_valid": True,
+            "private_acl_contract_valid": True,
+            "private_acl_reason_code": "RENDER_HOST_CONTRACT_VALID",
+            "platform": "RENDER_BACKGROUND_WORKER",
+            "render_service_id_sha256": "1" * 64,
+            "render_git_commit": "2" * 40,
+            "render_cutover_epoch_sha256": "3" * 64,
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(GREEN, status.lamp)
+        self.assertNotEqual("WINDOWS_TASK_CONTRACT_NOT_PROVEN", status.reason_code)
+
+    def test_malformed_render_contract_fails_closed_with_render_reason(self) -> None:
+        document = payload(
+            canary="NOT_ACTIVE",
+            full_autonomy="NOT_PROVEN",
+            state="READ_ONLY_PREFLIGHT",
+            worker_active=False,
+            latest_phase="watchdog",
+            latest_phase_status="DUE_WORK_PENDING",
+            latest_reason="DUE_WORK_NOT_READY",
+            market_clock=official_clock("PRE_MARKET"),
+        )
+        document["autonomy"]["task_installation"] = {  # type: ignore[index]
+            "status": "INSTALLED",
+            "receipt_valid": True,
+            "task_contract_valid": True,
+            "private_acl_contract_valid": True,
+            "private_acl_reason_code": "RENDER_HOST_CONTRACT_VALID",
+            "platform": "RENDER_BACKGROUND_WORKER",
+            "render_service_id_sha256": "bad",
+            "render_git_commit": "2" * 40,
+            "render_cutover_epoch_sha256": "3" * 64,
+        }
+
+        status = project_compact_status(document, now_utc=NOW)
+
+        self.assertEqual(RED, status.lamp)
+        self.assertEqual("RENDER_HOST_CONTRACT_NOT_PROVEN", status.reason_code)
+
     def test_malformed_linux_systemd_contract_fails_closed_with_linux_reason(
         self,
     ) -> None:

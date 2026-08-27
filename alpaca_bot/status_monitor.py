@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
+import re
 import stat
 import sys
 import threading
@@ -92,6 +93,19 @@ _LINUX_SYSTEMD_INSTALLATION_KEYS = frozenset(
         "private_acl_contract_valid",
         "private_acl_reason_code",
         "platform",
+    }
+)
+_RENDER_INSTALLATION_KEYS = frozenset(
+    {
+        "status",
+        "receipt_valid",
+        "task_contract_valid",
+        "private_acl_contract_valid",
+        "private_acl_reason_code",
+        "platform",
+        "render_service_id_sha256",
+        "render_git_commit",
+        "render_cutover_epoch_sha256",
     }
 )
 _NIGHTLY_DUE_HOUR_CHICAGO = 18
@@ -432,6 +446,24 @@ def _task_contract_failure_reason(raw_autonomy: Mapping[str, object]) -> str | N
     """Validate one platform's fixed installation proof without cross-trust."""
 
     task = _mapping(raw_autonomy.get("task_installation"))
+    if task.get("platform") == "RENDER_BACKGROUND_WORKER":
+        render_valid = bool(
+            set(task) == _RENDER_INSTALLATION_KEYS
+            and task.get("status") == "INSTALLED"
+            and task.get("receipt_valid") is True
+            and task.get("task_contract_valid") is True
+            and task.get("private_acl_contract_valid") is True
+            and task.get("private_acl_reason_code") == "RENDER_HOST_CONTRACT_VALID"
+            and isinstance(task.get("render_service_id_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", str(task["render_service_id_sha256"]))
+            is not None
+            and isinstance(task.get("render_git_commit"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", str(task["render_git_commit"])) is not None
+            and isinstance(task.get("render_cutover_epoch_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", str(task["render_cutover_epoch_sha256"]))
+            is not None
+        )
+        return None if render_valid else "RENDER_HOST_CONTRACT_NOT_PROVEN"
     if task.get("platform") == "LINUX_SYSTEMD":
         linux_valid = (
             set(task) == _LINUX_SYSTEMD_INSTALLATION_KEYS

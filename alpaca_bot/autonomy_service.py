@@ -2534,6 +2534,11 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
+            # r24 is the authenticated successor for the relay-specific
+            # static-guard policy.  Its complete closure is verified below by
+            # _verified_repository_file_with_r24_successor after every legacy
+            # successor has been authenticated in order.
+            | frozenset({"alpaca_bot/static_guard.py"})
         ),
     )
     source_successor_r7_replacements = cast(

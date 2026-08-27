@@ -65,6 +65,18 @@ _FORBIDDEN_LAYER_IMPORTS = {
     "data.py": frozenset({"broker", "execution", "safety", "storage"}),
     "dataset.py": frozenset({"broker", "execution", "safety", "storage"}),
     "dashboard.py": frozenset({"broker", "execution"}),
+    "sites_relay.py": frozenset(
+        {
+            "autonomous_session",
+            "broker",
+            "execution",
+            "percent_equity_risk",
+            "production_risk",
+            "safety",
+            "storage",
+            "subprocess",
+        }
+    ),
     "dynamic_market_data_adapter.py": frozenset(
         {
             "autonomous_session",
@@ -165,6 +177,9 @@ _APPROVED_NETWORK_MODULES = frozenset(
         "market_data_adapter.py",
         "dynamic_market_data_adapter.py",
         "dynamic_cohort_capture.py",
+        # Fixed-origin, outbound-only private dashboard observability adapter.
+        # It owns no broker, execution, approval, Git, or deployment authority.
+        "sites_relay.py",
     }
 )
 

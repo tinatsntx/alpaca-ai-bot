@@ -148,6 +148,7 @@ R24_SUPERSEDED_DYNAMIC_PATHS = frozenset(
     {
         "alpaca_bot/autonomy_service.py",
         "alpaca_bot/dashboard.py",
+        "alpaca_bot/static_guard.py",
         "pyproject.toml",
     }
 )

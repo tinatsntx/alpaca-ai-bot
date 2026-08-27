@@ -28,7 +28,7 @@ single-writer state.
 | Process user | `aab4` (UID/GID 10001) | The application process never runs as root. |
 | Shutdown handling | Persistent-disk service default | Render forbids a custom maximum shutdown delay on disk-backed services; the child enters fail-closed recovery on SIGTERM within the platform window. |
 | Deployment policy | Manual (`autoDeployTrigger: off`) | Every source release is deliberately deployed after verification. |
-| Operator dashboard | `127.0.0.1:8765` inside the worker | Full read-only view over an authenticated SSH tunnel; never a public or private-network service endpoint. |
+| Operator dashboard | Owner-only ChatGPT Site plus `127.0.0.1:8765` fallback | Fixed-origin one-way sanitized relay; full local read-only fallback over an authenticated SSH tunnel. |
 
 The Docker image adds `aab4` to Render's secret-file group (GID 1000) solely
 so the worker can read `/etc/secrets/paper.env`. It does not copy the secret
