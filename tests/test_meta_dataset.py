@@ -227,6 +227,11 @@ class MetaDatasetTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as temporary,
             patch.object(meta_dataset_module, "load_replay_fixture", side_effect=load),
             patch.object(meta_dataset_module, "_observation", side_effect=observe),
+            patch.object(
+                meta_dataset_module.gc,
+                "collect",
+                side_effect=lambda: calls.append("collect") or 0,
+            ),
         ):
             result = build_meta_dataset(
                 (Path("first"), Path("second")),
@@ -238,8 +243,10 @@ class MetaDatasetTests(unittest.TestCase):
             [
                 "load:first",
                 "observe:session-1",
+                "collect",
                 "load:second",
                 "observe:session-2",
+                "collect",
             ],
             calls,
         )

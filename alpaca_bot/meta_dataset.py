@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+import gc
 import hashlib
 import os
 from pathlib import Path
@@ -710,8 +711,14 @@ def build_meta_dataset(
                     reason_codes=exc.reason_codes,
                 )
             )
-            continue
-        built.append((fixture_hash, observation))
+        else:
+            built.append((fixture_hash, observation))
+        finally:
+            # LoadedReplay owns a replay engine and event journal with cyclic
+            # references. Drop and collect it before the next fixture is
+            # opened so large nightly libraries remain genuinely streaming.
+            del loaded
+            gc.collect()
     fixture_hashes = tuple(fixture_hashes_list)
     observations = tuple(
         observation for _, observation in built if observation is not None
