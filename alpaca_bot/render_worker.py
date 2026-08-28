@@ -257,9 +257,9 @@ class ScheduleLedger:
                 connection.execute("ROLLBACK")
                 raise RenderWorkerError("Render schedule database integrity check failed")
             recovered = connection.execute(
-                "UPDATE render_schedule_v1 SET status='interrupted', "
+                "UPDATE render_schedule_v1 SET status='interrupted_released', "
                 "attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
-                "updated_at_utc=? WHERE status='running'",
+                "updated_at_utc=? WHERE status IN ('running', 'interrupted')",
                 (_utc(now).isoformat(),),
             ).rowcount
             connection.execute("COMMIT")
@@ -273,16 +273,29 @@ class ScheduleLedger:
         if status not in {"completed", "failed", "interrupted"}:
             raise ValueError("schedule status is not allowlisted")
         with sqlite3.connect(self.database) as connection:
-            cursor = connection.execute(
-                "UPDATE render_schedule_v1 SET status=?, updated_at_utc=? "
-                "WHERE phase=? AND scheduled_for_utc=? AND status='running'",
-                (
-                    status,
-                    _utc(now).isoformat(),
-                    item.phase,
-                    _utc(item.scheduled_for_utc).isoformat(),
-                ),
-            )
+            if status == "interrupted":
+                cursor = connection.execute(
+                    "UPDATE render_schedule_v1 SET status='interrupted_released', "
+                    "attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
+                    "updated_at_utc=? WHERE phase=? AND scheduled_for_utc=? "
+                    "AND status='running'",
+                    (
+                        _utc(now).isoformat(),
+                        item.phase,
+                        _utc(item.scheduled_for_utc).isoformat(),
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE render_schedule_v1 SET status=?, updated_at_utc=? "
+                    "WHERE phase=? AND scheduled_for_utc=? AND status='running'",
+                    (
+                        status,
+                        _utc(now).isoformat(),
+                        item.phase,
+                        _utc(item.scheduled_for_utc).isoformat(),
+                    ),
+                )
             if cursor.rowcount != 1:
                 raise RenderWorkerError("Render schedule claim was lost")
 

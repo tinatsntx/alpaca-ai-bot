@@ -7,6 +7,7 @@ import io
 import json
 import os
 import signal
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -502,6 +503,51 @@ class RenderScheduleTests(unittest.TestCase):
                     exclusive_runtime_claimed=False,
                     now=now,
                 )
+
+            recovered = ledger.recover_interrupted_claims(
+                exclusive_runtime_claimed=True,
+                now=now,
+            )
+            self.assertEqual(1, recovered["phase_claims_recovered"])
+            self.assertEqual(
+                0,
+                ledger.recover_interrupted_claims(
+                    exclusive_runtime_claimed=True,
+                    now=now,
+                )["phase_claims_recovered"],
+            )
+            self.assertTrue(ledger.claim(item, now=now))
+            ledger.finish(item, status="interrupted", now=now)
+            self.assertEqual(
+                0,
+                ledger.recover_interrupted_claims(
+                    exclusive_runtime_claimed=True,
+                    now=now,
+                )["phase_claims_recovered"],
+            )
+            self.assertTrue(ledger.claim(item, now=now))
+            ledger.finish(item, status="completed", now=now)
+            self.assertFalse(ledger.claim(item, now=now))
+            del ledger
+            gc.collect()
+
+    def test_ledger_migrates_a_legacy_graceful_interruption_once(self) -> None:
+        item = ScheduledPhase(
+            "nightly", datetime(2026, 8, 27, 23, 0, tzinfo=UTC)
+        )
+        now = item.scheduled_for_utc + timedelta(hours=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "schedule.sqlite3"
+            ledger = ScheduleLedger(database)
+            self.assertTrue(ledger.claim(item, now=now))
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute(
+                    "UPDATE render_schedule_v1 SET status='interrupted', attempts=3"
+                )
+                connection.commit()
+            finally:
+                connection.close()
 
             recovered = ledger.recover_interrupted_claims(
                 exclusive_runtime_claimed=True,
