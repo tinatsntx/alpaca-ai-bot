@@ -3448,6 +3448,27 @@ class AutomatedResearchCoordinator:
         scheduled_for_utc: datetime,
     ) -> PreparedResearchWorkflow:
         scheduled = _require_utc(scheduled_for_utc, "scheduled research slot")
+        if (
+            os.environ.get("RENDER", "").casefold() == "true"
+            and workflow in {"nightly", "weekly"}
+        ):
+            reason_code = f"{workflow.upper()}_RENDER_RESOURCE_BUDGET_DEFERRED"
+            evidence_sha256 = _content_sha256(
+                {
+                    "schema_version": AUTOMATED_RESEARCH_SCHEMA,
+                    "workflow": workflow,
+                    "scheduled_for_utc": _utc_text(scheduled),
+                    "reason_code": reason_code,
+                    "execution_profile": "RENDER_512_MIB_METADATA_ONLY",
+                    "model_or_policy_mutated": False,
+                }
+            )
+            if workflow == "nightly":
+                self._append_ladder_report_only(scheduled)
+            raise ResearchInputsUnavailable(
+                reason_code,
+                evidence_sha256=evidence_sha256,
+            )
         if workflow == "nightly":
             try:
                 (

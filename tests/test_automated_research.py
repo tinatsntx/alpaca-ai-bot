@@ -773,6 +773,30 @@ class AutomatedResearchTests(unittest.TestCase):
             MAX_CAPTURE_LOOKBACK_DAYS, len(receipt["payload"]["calendar_probes"])
         )
 
+    def test_render_resource_gate_defers_before_fixture_discovery(self) -> None:
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_AllSessionsClosedInvoker(),
+            now=lambda: CUTOFF,
+        )
+
+        with (
+            patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                coordinator,
+                "_acquire_latest_prior_session",
+                side_effect=AssertionError("Render fixture discovery was entered"),
+            ),
+            self.assertRaises(ResearchInputsUnavailable) as caught,
+        ):
+            coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual(
+            "NIGHTLY_RENDER_RESOURCE_BUDGET_DEFERRED",
+            caught.exception.reason_code,
+        )
+        self.assertRegex(caught.exception.evidence_sha256 or "", r"^[0-9a-f]{64}$")
+
     def test_autonomy_research_worker_has_no_nested_scheduler_dependency(self) -> None:
         source = Path(research_worker.__file__).read_text(encoding="utf-8")
         tree = ast.parse(source)
