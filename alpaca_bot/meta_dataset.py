@@ -24,13 +24,17 @@ not make a label mature early.
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import gc
 import hashlib
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from typing import Mapping, Sequence
 
@@ -606,6 +610,154 @@ def _canonical_dataset_bytes(observations: Sequence[MetaObservation]) -> bytes:
     ).encode("utf-8")
 
 
+@dataclass(frozen=True, slots=True)
+class _ProcessedFixture:
+    fixture_sha256: str
+    session_id: str
+    symbol: str
+    available_at: datetime
+    observation: MetaObservation | None
+    rejection: _NonLabelableFixtureError | None
+
+
+def _process_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
+    loaded = load_replay_fixture(path)
+    fixture_hash = loaded.fixture_sha256
+    symbol = next(event.symbol for event in loaded.events if event.symbol is not None)
+    session_id = loaded.events[0].session_id
+    available_at = loaded.events[0].available_at
+    observation: MetaObservation | None = None
+    rejection: _NonLabelableFixtureError | None = None
+    try:
+        observation = _observation(loaded, as_of)
+    except _NonLabelableFixtureError as exc:
+        rejection = exc
+    finally:
+        del loaded
+        gc.collect()
+    return _ProcessedFixture(
+        fixture_sha256=fixture_hash,
+        session_id=session_id,
+        symbol=symbol,
+        available_at=available_at,
+        observation=observation,
+        rejection=rejection,
+    )
+
+
+def _fixture_result_payload(result: _ProcessedFixture) -> dict[str, object]:
+    return {
+        "schema_version": "META_DATASET_FIXTURE_RESULT_V1",
+        "fixture_sha256": result.fixture_sha256,
+        "session_id": result.session_id,
+        "symbol": result.symbol,
+        "available_at_utc": result.available_at.isoformat(),
+        "observation": (
+            None if result.observation is None else result.observation.to_dict()
+        ),
+        "rejection_type": (
+            None if result.rejection is None else type(result.rejection).__name__
+        ),
+        "rejection_reason_codes": (
+            [] if result.rejection is None else list(result.rejection.reason_codes)
+        ),
+    }
+
+
+def _process_fixture_isolated(path: Path, as_of: datetime) -> _ProcessedFixture:
+    completed = subprocess.run(
+        (
+            sys.executable,
+            "-m",
+            "alpaca_bot.meta_dataset",
+            "--process-fixture",
+            str(path.resolve()),
+            "--as-of",
+            as_of.isoformat(),
+        ),
+        check=False,
+        capture_output=True,
+        text=False,
+        timeout=180,
+    )
+    raw = completed.stdout or b""
+    if completed.returncode != 0 or not 1 <= len(raw) <= 128 * 1024:
+        raise MetaDatasetError("isolated fixture evaluation failed safely")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MetaDatasetError("isolated fixture result is invalid") from exc
+    expected_keys = {
+        "schema_version",
+        "fixture_sha256",
+        "session_id",
+        "symbol",
+        "available_at_utc",
+        "observation",
+        "rejection_type",
+        "rejection_reason_codes",
+    }
+    if not isinstance(payload, dict) or set(payload) != expected_keys:
+        raise MetaDatasetError("isolated fixture result shape differs")
+    with path.open("rb") as stream:
+        expected_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    if (
+        payload["schema_version"] != "META_DATASET_FIXTURE_RESULT_V1"
+        or payload["fixture_sha256"] != expected_hash
+        or not isinstance(payload["session_id"], str)
+        or not payload["session_id"]
+        or not isinstance(payload["symbol"], str)
+        or not payload["symbol"]
+    ):
+        raise MetaDatasetError("isolated fixture identity did not verify")
+    try:
+        available_at = require_utc(
+            datetime.fromisoformat(str(payload["available_at_utc"])),
+            "available_at_utc",
+        )
+    except (TypeError, ValueError) as exc:
+        raise MetaDatasetError("isolated fixture timestamp is invalid") from exc
+    observation_value = payload["observation"]
+    observation = (
+        None
+        if observation_value is None
+        else MetaObservation.from_mapping(observation_value)
+    )
+    reasons_value = payload["rejection_reason_codes"]
+    if (
+        not isinstance(reasons_value, list)
+        or any(not isinstance(reason, str) or not reason for reason in reasons_value)
+    ):
+        raise MetaDatasetError("isolated fixture rejection reasons are invalid")
+    rejection_type = payload["rejection_type"]
+    rejection: _NonLabelableFixtureError | None = None
+    if rejection_type is not None:
+        rejection_classes = {
+            "_NonLabelableFixtureError": _NonLabelableFixtureError,
+            "_NonLabelableOutcomeError": _NonLabelableOutcomeError,
+        }
+        rejection_class = rejection_classes.get(str(rejection_type))
+        if rejection_class is None or not reasons_value or observation is not None:
+            raise MetaDatasetError("isolated fixture rejection identity is invalid")
+        rejection = rejection_class(tuple(reasons_value))
+    elif reasons_value:
+        raise MetaDatasetError("isolated fixture rejection is incomplete")
+    return _ProcessedFixture(
+        fixture_sha256=expected_hash,
+        session_id=str(payload["session_id"]),
+        symbol=str(payload["symbol"]),
+        available_at=available_at,
+        observation=observation,
+        rejection=rejection,
+    )
+
+
+def _load_processed_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
+    if os.environ.get("RENDER", "").casefold() == "true":
+        return _process_fixture_isolated(path, as_of)
+    return _process_fixture(path, as_of)
+
+
 def _write_immutable_atomic(path: Path, encoded: bytes) -> Path:
     destination = Path(path).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -674,24 +826,22 @@ def build_meta_dataset(
     # A full captured session can be large. Process fixtures one at a time so
     # the bounded Render worker never retains every replay journal in memory.
     for path in paths:
-        loaded = load_replay_fixture(path)
-        fixture_hash = loaded.fixture_sha256
+        processed = _load_processed_fixture(path, as_of)
+        fixture_hash = processed.fixture_sha256
         if fixture_hash in fixture_hashes_seen:
             raise MetaDatasetCausalityError(
                 "duplicate immutable fixtures are forbidden"
             )
         fixture_hashes_seen.add(fixture_hash)
         fixture_hashes_list.append(fixture_hash)
-        symbol = next(
-            event.symbol for event in loaded.events if event.symbol is not None
-        )
-        opportunity_key = (loaded.events[0].session_id, symbol)
+        symbol = processed.symbol
+        opportunity_key = (processed.session_id, symbol)
         if opportunity_key in opportunity_keys_seen:
             raise MetaDatasetCausalityError(
                 "duplicate symbol/session opportunities are forbidden"
             )
         opportunity_keys_seen.add(opportunity_key)
-        chronological_key = (loaded.events[0].available_at, symbol)
+        chronological_key = (processed.available_at, symbol)
         if (
             previous_chronological_key is not None
             and chronological_key < previous_chronological_key
@@ -700,9 +850,8 @@ def build_meta_dataset(
                 "fixtures must be supplied in chronological symbol/session order"
             )
         previous_chronological_key = chronological_key
-        try:
-            observation = _observation(loaded, as_of)
-        except _NonLabelableFixtureError as exc:
+        if processed.rejection is not None:
+            exc = processed.rejection
             if first_rejection is None:
                 first_rejection = exc
             rejections.append(
@@ -712,13 +861,7 @@ def build_meta_dataset(
                 )
             )
         else:
-            built.append((fixture_hash, observation))
-        finally:
-            # LoadedReplay owns a replay engine and event journal with cyclic
-            # references. Drop and collect it before the next fixture is
-            # opened so large nightly libraries remain genuinely streaming.
-            del loaded
-            gc.collect()
+            built.append((fixture_hash, processed.observation))
     fixture_hashes = tuple(fixture_hashes_list)
     observations = tuple(
         observation for _, observation in built if observation is not None
@@ -759,6 +902,33 @@ def build_meta_dataset(
         no_candidate_fixture_sha256s=no_candidate_hashes,
         rejected_fixtures=tuple(rejections),
     )
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Isolated meta fixture evaluator")
+    parser.add_argument("--process-fixture", required=True)
+    parser.add_argument("--as-of", required=True)
+    try:
+        args = parser.parse_args(argv)
+        as_of = require_utc(datetime.fromisoformat(args.as_of), "as_of")
+        result = _process_fixture(Path(args.process_fixture), as_of)
+        print(canonical_json(_fixture_result_payload(result)))
+    except Exception as exc:
+        print(
+            canonical_json(
+                {
+                    "schema_version": "META_DATASET_FIXTURE_RESULT_ERROR_V1",
+                    "status": "FAILED_SAFE",
+                    "error_type": type(exc).__name__,
+                }
+            )
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
 
 
 __all__ = [

@@ -189,6 +189,15 @@ def mark_meta_outcome_imputed(path: Path, name: str) -> Path:
 
 
 class MetaDatasetTests(unittest.TestCase):
+    def test_isolated_fixture_result_round_trips_with_content_identity(self) -> None:
+        result = meta_dataset_module._process_fixture_isolated(SOURCE_FIXTURE, AS_OF)
+        self.assertEqual(
+            hashlib.sha256(SOURCE_FIXTURE.read_bytes()).hexdigest(),
+            result.fixture_sha256,
+        )
+        self.assertEqual("SPY", result.symbol)
+        self.assertIsNotNone(result.rejection)
+
     def test_large_fixture_batches_are_loaded_and_released_sequentially(self) -> None:
         first_at = datetime(2026, 7, 20, 13, 30, tzinfo=UTC)
         sessions = {
