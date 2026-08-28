@@ -80,12 +80,17 @@ R28_SOURCE_MANIFEST = (
 )
 R28_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v28"
 R28_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260828-r28"
+R29_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r29.json"
+)
+R29_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v29"
+R29_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260828-r29"
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R28; R27 remains an
+# Linux source topology.  The current additive seal is R29; R28 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R28_SOURCE_MANIFEST
-R24_SCHEMA = R28_SCHEMA
-R24_MANIFEST_ID = R28_MANIFEST_ID
+R24_SOURCE_MANIFEST = R29_SOURCE_MANIFEST
+R24_SCHEMA = R29_SCHEMA
+R24_MANIFEST_ID = R29_MANIFEST_ID
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -111,6 +116,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r26.py",
         "tests/test_build_runtime_source_successor_r27.py",
         "tests/test_build_runtime_source_successor_r28.py",
+        "tests/test_build_runtime_source_successor_r29.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
         "tools/build_dynamic_capture_source_successor_r9.py",
@@ -119,6 +125,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r26.py",
         "tools/build_runtime_source_successor_r27.py",
         "tools/build_runtime_source_successor_r28.py",
+        "tools/build_runtime_source_successor_r29.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }

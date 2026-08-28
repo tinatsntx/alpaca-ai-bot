@@ -451,7 +451,7 @@ def _require_no_exposure_proof_artifacts(
     ):
         raise RenderShutdownError("Render no-exposure proof differs")
 
-    controller_database = root / "autonomy.sqlite3"
+    controller_database = root / "autonomy" / "autonomy.sqlite3"
     session_database = root / "autonomy" / "session_engine.sqlite3"
     if (
         controller_database.is_symlink()

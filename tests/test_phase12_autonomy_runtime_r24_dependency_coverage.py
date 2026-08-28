@@ -69,14 +69,14 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
 
         cls.r24_document = json.loads(
             (
-                REPOSITORY_ROOT / autonomy_runtime.R28_SOURCE_BINDING_AMENDMENT_MANIFEST
+                REPOSITORY_ROOT / autonomy_runtime.R29_SOURCE_BINDING_AMENDMENT_MANIFEST
             ).read_text(encoding="utf-8")
         )
         cls.strategy_document = json.loads(
             (REPOSITORY_ROOT / STRATEGY_MANIFEST).read_text(encoding="utf-8")
         )
         copy_paths = {
-            autonomy_runtime.R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            autonomy_runtime.R29_SOURCE_BINDING_AMENDMENT_MANIFEST,
             STRATEGY_MANIFEST,
             *(str(row["path"]) for row in cls.r24_document["bound_files"]),
             *(
@@ -185,7 +185,7 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
             tuple(amendment.replacements),
         )
         self.assertEqual(
-            autonomy_runtime.R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            autonomy_runtime.R29_SOURCE_BINDING_AMENDMENT_MANIFEST,
             amendment.path.relative_to(self.clean_root).as_posix(),
         )
 
@@ -204,12 +204,12 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
 
     def test_r24_rejects_resealed_policy_tamper_and_missing_exact_file(self) -> None:
         tampered = self.clone_authenticated_root("r24-policy-tamper")
-        r24_path = tampered / autonomy_runtime.R28_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r24_path = tampered / autonomy_runtime.R29_SOURCE_BINDING_AMENDMENT_MANIFEST
         document = json.loads(r24_path.read_text(encoding="utf-8"))
         document["phase12_contract"]["risk_policy_changed"] = True
         _reseal_json(r24_path, document)
         with self.assertRaisesRegex(
-            autonomy_runtime.TrustedRuntimeError, "r28 Phase 12 contract differs"
+            autonomy_runtime.TrustedRuntimeError, "r29 Phase 12 contract differs"
         ):
             autonomy_runtime._load_source_binding_amendment(repository_root=tampered)
 
@@ -221,7 +221,7 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
         ):
             autonomy_runtime._load_source_binding_amendment(repository_root=missing)
 
-    def test_r28_rejects_each_render_repair_contract_tamper(self) -> None:
+    def test_r29_rejects_each_render_repair_contract_tamper(self) -> None:
         for index, (field, value) in enumerate(
             (
                 ("render_fresh_disk_preserved_validation_added", False),
@@ -238,19 +238,45 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
                     "render_engine_failure_recovery_broker_mutation_authority_added",
                     True,
                 ),
+                ("render_shutdown_no_exposure_reconciliation_added", False),
+                ("render_shutdown_no_exposure_watchdog_only", False),
+                (
+                    "render_shutdown_no_exposure_requires_get_only_flat_truth",
+                    False,
+                ),
+                (
+                    "render_shutdown_no_exposure_requires_exact_blocked_session_receipt",
+                    False,
+                ),
+                ("render_shutdown_no_exposure_zero_order_mutation", False),
+                ("render_shutdown_no_exposure_separate_resolver", False),
+                ("render_shutdown_no_exposure_preserves_future_due_work", False),
+                ("render_shutdown_no_exposure_direct_rearm", True),
+                (
+                    "render_shutdown_no_exposure_execution_authority_added",
+                    True,
+                ),
+                (
+                    "render_shutdown_no_exposure_controller_database_path_corrected",
+                    False,
+                ),
+                (
+                    "render_shutdown_no_exposure_controller_database_relative_path",
+                    "autonomy.sqlite3",
+                ),
             )
         ):
             with self.subTest(field=field):
-                tampered = self.clone_authenticated_root(f"r28-contract-{index}")
+                tampered = self.clone_authenticated_root(f"r29-contract-{index}")
                 manifest = (
-                    tampered / autonomy_runtime.R28_SOURCE_BINDING_AMENDMENT_MANIFEST
+                    tampered / autonomy_runtime.R29_SOURCE_BINDING_AMENDMENT_MANIFEST
                 )
                 document = json.loads(manifest.read_text(encoding="utf-8"))
                 document["phase12_contract"][field] = value
                 _reseal_json(manifest, document)
                 with self.assertRaisesRegex(
                     autonomy_runtime.TrustedRuntimeError,
-                    "r28 Phase 12 contract differs",
+                    "r29 Phase 12 contract differs",
                 ):
                     autonomy_runtime._load_source_binding_amendment(
                         repository_root=tampered

@@ -22,6 +22,7 @@ from tools.repository_preflight import (
     RUNTIME_R26_ARTIFACT_PATH,
     RUNTIME_R27_ARTIFACT_PATH,
     RUNTIME_R28_ARTIFACT_PATH,
+    RUNTIME_R29_ARTIFACT_PATH,
     WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
     _scan_bytes,
     is_private_path,
@@ -40,6 +41,14 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_r29_render_shutdown_controller_path_repair_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R29_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R29_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R29_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R29_ARTIFACT_PATH))
+
     def test_r28_render_shutdown_no_exposure_recovery_is_release_allowlisted(
         self,
     ) -> None:

@@ -821,7 +821,9 @@ class RenderPackageTests(unittest.TestCase):
         PhaseWorkStore(
             root / "autonomy" / "phase_work.sqlite3"
         ).append_receipt(trusted)
-        with closing(sqlite3.connect(root / "autonomy.sqlite3")) as connection:
+        with closing(
+            sqlite3.connect(root / "autonomy" / "autonomy.sqlite3")
+        ) as connection:
             connection.execute(
                 "CREATE TABLE autonomy_state_v1 (singleton INTEGER PRIMARY KEY,"
                 "state TEXT,revision INTEGER,last_reason_code TEXT)"
@@ -1074,7 +1076,7 @@ class RenderPackageTests(unittest.TestCase):
                 )
                 verified = require_render_shutdown_no_exposure_recovery(root)
                 with closing(
-                    sqlite3.connect(root / "autonomy.sqlite3")
+                    sqlite3.connect(root / "autonomy" / "autonomy.sqlite3")
                 ) as connection:
                     connection.execute(
                         "UPDATE autonomy_state_v1 SET state=?,revision=?,"
@@ -1097,6 +1099,93 @@ class RenderPackageTests(unittest.TestCase):
         self.assertEqual(resolved, verified)
         self.assertEqual(resolved, verified_after_progress)
         self.assertFalse(latest_exists)
+
+    def test_no_exposure_resolution_uses_nested_render_controller_not_flat_decoy(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": None}
+            )
+            fence = json.loads(receipt.read_text(encoding="utf-8"))
+            phase_receipt, proof = self._no_exposure_artifacts(
+                root,
+                interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+            )
+            with closing(sqlite3.connect(root / "autonomy.sqlite3")) as connection:
+                connection.execute(
+                    "CREATE TABLE autonomy_state_v1 (singleton INTEGER PRIMARY KEY,"
+                    "state TEXT,revision INTEGER,last_reason_code TEXT)"
+                )
+                connection.execute(
+                    "INSERT INTO autonomy_state_v1 VALUES(1,?,?,?)",
+                    ("DETERMINISTIC_CANARY_ACTIVE", 999, "FLAT_ROOT_DECOY"),
+                )
+                connection.commit()
+            with (
+                patch(
+                    "alpaca_bot.render_shutdown.os.geteuid",
+                    return_value=receipt.stat().st_uid,
+                    create=True,
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.os.getegid",
+                    return_value=receipt.stat().st_gid,
+                    create=True,
+                ),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                resolved = resolve_render_shutdown_no_exposure_fence(
+                    root,
+                    interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+                    trusted_phase_receipt_sha256=phase_receipt,
+                    no_exposure_proof_sha256=proof,
+                )
+            latest_exists = (root / "render-shutdown" / "latest.json").exists()
+        self.assertEqual("NO_EXECUTION_RECONCILIATION_PROVEN", resolved["status"])
+        self.assertFalse(latest_exists)
+
+    def test_no_exposure_resolution_rejects_flat_root_controller_substitute(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": None}
+            )
+            fence = json.loads(receipt.read_text(encoding="utf-8"))
+            phase_receipt, proof = self._no_exposure_artifacts(
+                root,
+                interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+            )
+            (root / "autonomy" / "autonomy.sqlite3").replace(
+                root / "autonomy.sqlite3"
+            )
+            with (
+                patch(
+                    "alpaca_bot.render_shutdown.os.geteuid",
+                    return_value=receipt.stat().st_uid,
+                    create=True,
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.os.getegid",
+                    return_value=receipt.stat().st_gid,
+                    create=True,
+                ),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                with self.assertRaisesRegex(
+                    RenderShutdownError, "durable state is unavailable"
+                ):
+                    resolve_render_shutdown_no_exposure_fence(
+                        root,
+                        interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+                        trusted_phase_receipt_sha256=phase_receipt,
+                        no_exposure_proof_sha256=proof,
+                    )
+            latest_exists = (root / "render-shutdown" / "latest.json").exists()
+        self.assertTrue(latest_exists)
 
     def test_no_exposure_resolution_rejects_unbound_fence(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1166,7 +1255,9 @@ class RenderPackageTests(unittest.TestCase):
                 root,
                 interrupted_receipt_sha256=str(fence["receipt_sha256"]),
             )
-            with closing(sqlite3.connect(root / "autonomy.sqlite3")) as connection:
+            with closing(
+                sqlite3.connect(root / "autonomy" / "autonomy.sqlite3")
+            ) as connection:
                 connection.execute(
                     "UPDATE autonomy_state_v1 SET revision=revision+1 WHERE singleton=1"
                 )
