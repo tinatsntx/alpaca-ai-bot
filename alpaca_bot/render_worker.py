@@ -157,7 +157,13 @@ def scheduled_phases_due(now: datetime) -> tuple[ScheduledPhase, ...]:
         candidate_local = datetime.combine(
             local_now.date(), spec.local_time, tzinfo=CHICAGO
         )
-        if local_now.weekday() not in spec.weekdays:
+        if candidate_local > local_now and spec.phase != "weekly":
+            previous_date = local_now.date() - timedelta(days=1)
+            if previous_date.weekday() in spec.weekdays:
+                candidate_local = datetime.combine(
+                    previous_date, spec.local_time, tzinfo=CHICAGO
+                )
+        if candidate_local.weekday() not in spec.weekdays:
             if spec.phase != "weekly":
                 continue
             days_since_sunday = (local_now.weekday() - 6) % 7

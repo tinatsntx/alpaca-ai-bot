@@ -472,6 +472,16 @@ class RenderScheduleTests(unittest.TestCase):
         monday = datetime(2026, 7, 27, 23, 0, tzinfo=UTC)
         self.assertNotIn("session", [item.phase for item in scheduled_phases_due(monday)])
 
+    def test_nightly_recovery_window_survives_local_midnight(self) -> None:
+        observed = datetime(2026, 8, 28, 5, 1, tzinfo=UTC)
+        nightly = [
+            item for item in scheduled_phases_due(observed) if item.phase == "nightly"
+        ]
+        self.assertEqual(
+            [datetime(2026, 8, 27, 23, 0, tzinfo=UTC)],
+            [item.scheduled_for_utc for item in nightly],
+        )
+
     def test_ledger_is_idempotent_and_has_bounded_retries(self) -> None:
         item = ScheduledPhase("watchdog", datetime(2026, 7, 24, 12, 45, tzinfo=UTC))
         now = item.scheduled_for_utc + timedelta(seconds=1)
