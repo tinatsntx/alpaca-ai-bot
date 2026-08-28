@@ -69,6 +69,7 @@ NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING = (
 NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING = (
     "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING"
 )
+RESOURCE_BOUNDED_FIXTURE_DEFERRED = "RESOURCE_BOUNDED_FIXTURE_DEFERRED"
 FEATURE_SCHEMA: tuple[str, ...] = (
     "breakout_distance_bps",
     "minutes_from_open",
@@ -177,6 +178,10 @@ class _NonLabelableOutcomeError(
     OutcomeImmatureError,
 ):
     """Completed-session structural rejection retaining legacy error typing."""
+
+
+class _ResourceBoundFixtureError(_NonLabelableFixtureError):
+    """Evidence exceeded the worker's fixed memory budget."""
 
 
 def _decimal(value: object, name: str, *, positive: bool = False) -> Decimal:
@@ -620,7 +625,31 @@ class _ProcessedFixture:
     rejection: _NonLabelableFixtureError | None
 
 
-def _process_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
+def _bound_fixture_address_space() -> None:
+    """Leave a fixed 128 MiB working margin above the loaded Linux fixture."""
+
+    statm = Path("/proc/self/statm")
+    if os.name != "posix" or not statm.is_file():
+        return
+    fields = statm.read_text(encoding="ascii").split()
+    if not fields:
+        raise MetaDatasetError("fixture memory accounting is unavailable")
+    current_bytes = int(fields[0]) * int(os.sysconf("SC_PAGE_SIZE"))
+    resource_module = __import__("resource")
+    resource_limit = getattr(resource_module, "RLIMIT_AS")
+    infinity = getattr(resource_module, "RLIM_INFINITY")
+    _, hard_limit = resource_module.getrlimit(resource_limit)
+    requested = current_bytes + 128 * 1024 * 1024
+    soft_limit = requested if hard_limit == infinity else min(requested, hard_limit)
+    resource_module.setrlimit(resource_limit, (soft_limit, hard_limit))
+
+
+def _process_fixture(
+    path: Path,
+    as_of: datetime,
+    *,
+    memory_bound: bool = False,
+) -> _ProcessedFixture:
     loaded = load_replay_fixture(path)
     fixture_hash = loaded.fixture_sha256
     symbol = next(event.symbol for event in loaded.events if event.symbol is not None)
@@ -629,7 +658,11 @@ def _process_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
     observation: MetaObservation | None = None
     rejection: _NonLabelableFixtureError | None = None
     try:
+        if memory_bound:
+            _bound_fixture_address_space()
         observation = _observation(loaded, as_of)
+    except MemoryError:
+        rejection = _ResourceBoundFixtureError((RESOURCE_BOUNDED_FIXTURE_DEFERRED,))
     except _NonLabelableFixtureError as exc:
         rejection = exc
     finally:
@@ -695,7 +728,7 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
         os.close(read_fd)
         exit_code = 1
         try:
-            result = _process_fixture(path, as_of)
+            result = _process_fixture(path, as_of, memory_bound=True)
             raw = canonical_json(_fixture_result_payload(result)).encode("utf-8")
             if 1 <= len(raw) <= 128 * 1024:
                 view = memoryview(raw)
@@ -783,6 +816,7 @@ def _processed_fixture_from_json(path: Path, raw: bytes) -> _ProcessedFixture:
         rejection_classes = {
             "_NonLabelableFixtureError": _NonLabelableFixtureError,
             "_NonLabelableOutcomeError": _NonLabelableOutcomeError,
+            "_ResourceBoundFixtureError": _ResourceBoundFixtureError,
         }
         rejection_class = rejection_classes.get(str(rejection_type))
         if rejection_class is None or not reasons_value or observation is not None:
@@ -990,6 +1024,7 @@ __all__ = [
     "MetaDatasetResult",
     "NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING",
     "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING",
+    "RESOURCE_BOUNDED_FIXTURE_DEFERRED",
     "OutcomeImmatureError",
     "SCHEMA_VERSION",
     "build_meta_dataset",
