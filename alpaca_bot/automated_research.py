@@ -356,6 +356,20 @@ def _read_direct_file(
     return raw
 
 
+def _drop_direct_file_cache(path: Path) -> None:
+    """Release read-only child fixture pages after the verifier exits."""
+
+    advise = getattr(os, "posix_fadvise", None)
+    dont_need = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if not callable(advise) or not isinstance(dont_need, int):
+        return
+    try:
+        with Path(path).resolve().open("rb") as stream:
+            advise(stream.fileno(), 0, 0, dont_need)
+    except OSError:
+        pass
+
+
 def _mapping(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise AutomatedResearchError(f"{name} must be an object")
@@ -1819,6 +1833,11 @@ def _verify_fixture_paths_forked(
     finally:
         os.close(read_fd)
     _, status = os.waitpid(pid, 0)
+    # load_replay_fixture performs its own read after _read_direct_file's cache
+    # hint.  Advise again only after child exit, when no verifier references
+    # remain, so those pages cannot accumulate across the 63-fixture pass.
+    _drop_direct_file_cache(fixture_path)
+    _drop_direct_file_cache(manifest_path)
     if getattr(os, "waitstatus_to_exitcode")(status) != 0 or total > 32 * 1024:
         raise AutomatedResearchError("isolated fixture verification failed safely")
     document = _strict_json(b"".join(chunks), "isolated fixture verification")
