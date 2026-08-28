@@ -18,6 +18,7 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -43,6 +44,11 @@ EVOLUTION_TIMEOUT_SECONDS = {
     "weekly": 20 * 60,
 }
 MAX_EVOLUTION_OUTPUT_BYTES = 128 * 1024
+MINIMUM_EVOLUTION_MEMORY_BYTES = 768 * 1024 * 1024
+_CGROUP_MEMORY_LIMIT_PATHS = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
 STANDARD_EVOLUTION_SOURCE_BASIS = "VERIFIED_CAPTURE_LIBRARY"
 LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS = "ACCUMULATED_VERIFIED_LIBRARY_ONLY"
 _FIXED_RESEARCH_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA")
@@ -50,6 +56,26 @@ _FIXED_RESEARCH_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA")
 
 class ResearchWorkerError(RuntimeError):
     """A prepared offline research job violated the worker contract."""
+
+
+def _render_evolution_memory_sufficient() -> bool:
+    """Fail closed when Render's cgroup cannot contain the optional learner."""
+
+    if os.environ.get("RENDER", "").casefold() != "true":
+        return True
+    for path in _CGROUP_MEMORY_LIMIT_PATHS:
+        try:
+            raw = path.read_text(encoding="ascii").strip()
+        except OSError:
+            continue
+        if raw == "max":
+            return True
+        try:
+            limit = int(raw)
+        except ValueError:
+            continue
+        return limit >= MINIMUM_EVOLUTION_MEMORY_BYTES
+    return False
 
 
 def _evolution_skip_fallback(
@@ -129,6 +155,27 @@ def _run_scheduled_evolution_sidecar(
         )
     ):
         raise ResearchWorkerError("evolution source context is invalid")
+    if not _render_evolution_memory_sufficient():
+        try:
+            from .evolution.scheduled import persist_scheduled_skip
+
+            return persist_scheduled_skip(
+                state_root=state_root,
+                phase=workflow,
+                scheduled_for_utc=as_of,
+                reason_code="RENDER_MEMORY_BOUND_EVOLUTION_DEFERRED",
+                source_basis=source_basis,
+                missing_symbols=normalized_missing,
+                capture_evidence_sha256=capture_evidence_sha256,
+            )
+        except Exception:
+            return _evolution_skip_fallback(
+                workflow,
+                reason_code="RENDER_MEMORY_BOUND_EVOLUTION_DEFERRED",
+                source_basis=source_basis,
+                missing_symbols=normalized_missing,
+                capture_evidence_sha256=capture_evidence_sha256,
+            )
     command = [
         sys.executable,
         "-m",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -20,6 +21,33 @@ AS_OF = datetime(2026, 7, 22, 4, 30, tzinfo=UTC)
 
 
 class ResearchWorkerTests(unittest.TestCase):
+    def test_render_starter_defers_optional_evolution_without_spawning(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            memory_limit = root / "memory.max"
+            memory_limit.write_text(str(512 * 1024 * 1024), encoding="ascii")
+            with (
+                patch.dict(os.environ, {"RENDER": "true"}, clear=False),
+                patch.object(
+                    research_worker,
+                    "_CGROUP_MEMORY_LIMIT_PATHS",
+                    (memory_limit,),
+                ),
+                patch.object(research_worker.subprocess, "run") as run,
+            ):
+                receipt = research_worker._run_scheduled_evolution_sidecar(
+                    state_root=root,
+                    workflow="nightly",
+                    as_of=AS_OF,
+                )
+
+        self.assertEqual("SKIPPED_SAFE", receipt["status"])
+        self.assertEqual(
+            "RENDER_MEMORY_BOUND_EVOLUTION_DEFERRED",
+            receipt["reason_code"],
+        )
+        run.assert_not_called()
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
