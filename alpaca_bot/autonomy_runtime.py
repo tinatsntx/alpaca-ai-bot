@@ -171,6 +171,9 @@ R25_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R26_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r26.json"
 )
+R27_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r27.json"
+)
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
 )
@@ -1145,7 +1148,7 @@ R24_BOUND_ROOTS: tuple[tuple[str, frozenset[str], str], ...] = (
 )
 R24_EXCLUDED_BOUND_FILES = frozenset(
     {
-        R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
         "ops/autonomy/windows-release-source-manifest.json",
     }
 )
@@ -1348,6 +1351,17 @@ _AUTONOMOUS_RESTART_CLEANUP_FREEZE = "autonomous_restart_owner_cleanup"
 _DISPATCH_RISK_REJECTED_FREEZE = "dispatch_risk_rejected"
 _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED = "AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED"
 _AUTONOMOUS_RESTART_CLEANUP_CLEARED = "AUTONOMOUS_RESTART_CLEANUP_CLEARED"
+_AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED = "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED"
+_AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED = (
+    "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED"
+)
+_AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED = (
+    "AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED"
+)
+_AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED = (
+    "AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED"
+)
+_AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED = "AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED"
 
 
 class TrustedRuntimeError(RuntimeError):
@@ -9870,8 +9884,7 @@ def _load_source_binding_amendment_r25(
         or document.get("manifest_id")
         != "strategy-v1-runtime-v9-source-amendment-20260828-r25"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
-        or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_RENDER_AUTHORITY_REPAIR"
+        or document.get("approval_origin") != "HUMAN_AUTHORIZED_RENDER_AUTHORITY_REPAIR"
         or re.fullmatch(
             r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
             str(document.get("approval_timestamp_utc")),
@@ -9952,6 +9965,8 @@ def _load_source_binding_amendment_r25(
         excluded_bound_files=frozenset(
             {
                 R25_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 "ops/autonomy/windows-release-source-manifest.json",
             }
         ),
@@ -9995,7 +10010,7 @@ def _load_source_binding_amendment_r25(
     )
 
 
-def _load_source_binding_amendment(
+def _load_source_binding_amendment_r26(
     *, repository_root: Path
 ) -> SourceBindingAmendment:
     """Verify additive paper-only r26 and its immutable r25 predecessor DAG."""
@@ -10072,10 +10087,9 @@ def _load_source_binding_amendment(
     expected_contract["render_watchdog_timeout_seconds"] = 27_000
     if document.get("phase12_contract") != expected_contract:
         raise TrustedRuntimeError("r26 Phase 12 contract differs")
-    if (
-        document.get("private_material") != r25.get("private_material")
-        or document.get("verification_scope") != r25.get("verification_scope")
-    ):
+    if document.get("private_material") != r25.get("private_material") or document.get(
+        "verification_scope"
+    ) != r25.get("verification_scope"):
         raise TrustedRuntimeError("r26 verification policy differs")
 
     expected_roles = _discover_r24_bound_file_roles(
@@ -10083,6 +10097,7 @@ def _load_source_binding_amendment(
         excluded_bound_files=frozenset(
             {
                 R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 "ops/autonomy/windows-release-source-manifest.json",
             }
         ),
@@ -10126,6 +10141,142 @@ def _load_source_binding_amendment(
     )
 
 
+def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
+    """Verify additive paper-only r27 and its immutable r26 predecessor DAG."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r27 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r27 source-binding amendment")
+    if set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "authority",
+        "phase12_contract",
+        "bound_files",
+        "private_material",
+        "verification_scope",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r27 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document,
+        expected_content_sha256=None,
+        label="r27 source-binding amendment",
+    )
+    reason = document.get("reason")
+    predecessor = document.get("immutable_predecessor")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v27"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260828-r27"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_RENDER_ENGINE_FAILURE_RECOVERY_REPAIR"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+        or predecessor
+        != {
+            "path": R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": "23ae02f7859ddf8adb9c88767f8193369938989170524c74414f8e35d052ba3f",
+            "content_sha256": "50c12f83c9e308e9744632b727d5dad56efa7214f9e196b89d19de44cbe847bf",
+        }
+    ):
+        raise TrustedRuntimeError("r27 source-binding amendment identity differs")
+    r26 = _verify_r24_predecessor_artifact_dag(
+        root,
+        relative=R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=73_272,
+        expected_byte_sha256="23ae02f7859ddf8adb9c88767f8193369938989170524c74414f8e35d052ba3f",
+        expected_content_sha256="50c12f83c9e308e9744632b727d5dad56efa7214f9e196b89d19de44cbe847bf",
+    )
+    if document.get("authority") != r26.get("authority"):
+        raise TrustedRuntimeError("r27 paper-only authority differs")
+    predecessor_contract = r26.get("phase12_contract")
+    if not isinstance(predecessor_contract, Mapping):
+        raise TrustedRuntimeError("r27 predecessor Phase 12 contract is invalid")
+    expected_contract = dict(predecessor_contract)
+    expected_contract.update(
+        {
+            "render_engine_failure_recovery_added": True,
+            "render_engine_failure_recovery_source_reason": (
+                "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED"
+            ),
+            "render_engine_failure_recovery_requires_get_only_flat_truth": True,
+            "render_engine_failure_recovery_direct_rearm": False,
+            "render_engine_failure_recovery_broker_mutation_authority_added": False,
+        }
+    )
+    if document.get("phase12_contract") != expected_contract:
+        raise TrustedRuntimeError("r27 Phase 12 contract differs")
+    if document.get("private_material") != r26.get("private_material") or document.get(
+        "verification_scope"
+    ) != r26.get("verification_scope"):
+        raise TrustedRuntimeError("r27 verification policy differs")
+
+    expected_roles = _discover_r24_bound_file_roles(
+        root,
+        excluded_bound_files=frozenset(
+            {
+                R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                "ops/autonomy/windows-release-source-manifest.json",
+            }
+        ),
+    )
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
+        raise TrustedRuntimeError("r27 bound-file set is invalid")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "role",
+            "length_bytes",
+            "sha256",
+        }:
+            raise TrustedRuntimeError("r27 bound-file row is invalid")
+        relative = row.get("path")
+        role = row.get("role")
+        if (
+            not isinstance(relative, str)
+            or relative in observed
+            or expected_roles.get(relative) != role
+        ):
+            raise TrustedRuntimeError("r27 bound-file set is ambiguous or differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("length_bytes"),
+            expected_sha256=row.get("sha256"),
+            label="r27 bound file",
+        )
+        observed[relative] = row
+    if tuple(observed) != tuple(expected_roles):
+        raise TrustedRuntimeError("r27 bound-file set differs")
+    replacements = _r24_parent_replacements(root, observed)
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=replacements,
+        path=root.joinpath(*PurePosixPath(R27_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
 def load_r24_current_bound_file(
     *,
     repository_root: Path,
@@ -10136,7 +10287,7 @@ def load_r24_current_bound_file(
     Older research manifests still authenticate their immutable lineage, but
     a later additive runtime seal can legitimately supersede a file they once
     treated as current.  This helper supplies that narrow bridge without
-    accepting a self-computed hash: r26's complete fixed closure and every
+    accepting a self-computed hash: r27's complete fixed closure and every
     current byte are verified first, then this exact row is checked again.
     """
 
@@ -10144,11 +10295,11 @@ def load_r24_current_bound_file(
     _load_source_binding_amendment(repository_root=root)
     manifest_raw = _read_sealed_public_file(
         root,
-        R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
-        label="r26 source-binding amendment",
+        label="r27 source-binding amendment",
     )
-    document = _parse_sealed_json(manifest_raw, "r26 source-binding amendment")
+    document = _parse_sealed_json(manifest_raw, "r27 source-binding amendment")
     rows = document.get("bound_files")
     matches = (
         [
@@ -10160,13 +10311,13 @@ def load_r24_current_bound_file(
         else []
     )
     if len(matches) != 1:
-        raise TrustedRuntimeError("r26 requested bound file is unavailable")
+        raise TrustedRuntimeError("r27 requested bound file is unavailable")
     row = matches[0]
     raw = _read_sealed_public_file(
         root,
         relative_path,
         maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
-        label="r26 requested bound file",
+        label="r27 requested bound file",
     )
     expected_length = row.get("length_bytes")
     expected_sha256 = row.get("sha256")
@@ -10178,7 +10329,7 @@ def load_r24_current_bound_file(
         or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
         or not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256)
     ):
-        raise TrustedRuntimeError("r26 requested bound file integrity differs")
+        raise TrustedRuntimeError("r27 requested bound file integrity differs")
     return raw
 
 
@@ -11312,7 +11463,10 @@ def _run_render_research_forked(
 
     if len(command) < 4 or command[1:3] != ["-m", "alpaca_bot.research_worker"]:
         raise TrustedRuntimeError("forked research command differs")
-    with tempfile.TemporaryFile() as stdout_stream, tempfile.TemporaryFile() as stderr_stream:
+    with (
+        tempfile.TemporaryFile() as stdout_stream,
+        tempfile.TemporaryFile() as stderr_stream,
+    ):
         kill_signal = int(getattr(signal, "SIGKILL"))
         wait_nohang = int(getattr(os, "WNOHANG"))
         pid = getattr(os, "fork")()
@@ -11546,7 +11700,9 @@ class FixedCliWorkflowInvoker:
                         )
                         child.started(process.pid)
                         try:
-                            stdout, stderr = process.communicate(timeout=timeout_seconds)
+                            stdout, stderr = process.communicate(
+                                timeout=timeout_seconds
+                            )
                         except subprocess.TimeoutExpired:
                             process.kill()
                             stdout, stderr = process.communicate()
@@ -12694,11 +12850,35 @@ class ProductionPhaseRunner:
                 },
             ),
             (
+                AutonomyState.NO_NEW_ENTRIES,
+                _AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED,
+            ): (
+                AutonomyState.RECONCILE,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED,
+                {
+                    "new_entries_disabled": True,
+                    "reconciliation_started": True,
+                },
+            ),
+            (
                 AutonomyState.RECONCILE,
                 "WINDOWS_RUNTIME_FAULT_RECONCILIATION_STARTED",
             ): (
                 AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
                 "WINDOWS_RUNTIME_FAULT_OWNERSHIP_VERIFIED",
+                {
+                    "broker_state_observed": True,
+                    "local_state_observed": True,
+                    "ownership_classified": True,
+                    "account_wide_cleanup_forbidden": True,
+                },
+            ),
+            (
+                AutonomyState.RECONCILE,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED,
+            ): (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED,
                 {
                     "broker_state_observed": True,
                     "local_state_observed": True,
@@ -12720,11 +12900,39 @@ class ProductionPhaseRunner:
                 },
             ),
             (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED,
+            ): (
+                AutonomyState.SAFE_DISABLED_STATE,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED,
+                {
+                    "owned_orders_terminal_or_absent": True,
+                    "owned_positions_flat_or_quarantined": True,
+                    "zero_unowned_mutations": True,
+                    "executor_lease_released": True,
+                },
+            ),
+            (
                 AutonomyState.SAFE_DISABLED_STATE,
                 "WINDOWS_RUNTIME_FAULT_SAFE_DISABLED",
             ): (
                 AutonomyState.READ_ONLY_PREFLIGHT,
                 "WINDOWS_RUNTIME_FAULT_CLEARED",
+                {
+                    "bootstrap_receipt_valid": True,
+                    "fault_cleared": True,
+                    "state_integrity_verified": True,
+                    "paper_host_exact": True,
+                    "live_endpoint_absent": True,
+                    "executor_lease_available": True,
+                },
+            ),
+            (
+                AutonomyState.SAFE_DISABLED_STATE,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED,
+            ): (
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED,
                 {
                     "bootstrap_receipt_valid": True,
                     "fault_cleared": True,
@@ -12768,10 +12976,10 @@ class ProductionPhaseRunner:
         if self.controller is None or state is not AutonomyState.SAFE_DISABLED_STATE:
             return False
         current = self.controller.status()
-        if (
-            current.state is not state
-            or current.last_reason_code != _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED
-        ):
+        if current.state is not state or current.last_reason_code not in {
+            _AUTONOMOUS_RESTART_CLEANUP_SAFE_DISABLED,
+            _AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED,
+        }:
             return False
 
         from .autonomous_session import SessionStateStore
@@ -12807,6 +13015,22 @@ class ProductionPhaseRunner:
         step = self._windows_runtime_contract_recovery_step(state)
         if step is None:
             return None
+        current = self.controller.status() if self.controller is not None else None
+        engine_failure_recovery = bool(
+            current is not None
+            and current.last_reason_code
+            in {
+                _AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED,
+                _AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED,
+            }
+        )
+        workflow = (
+            "get-only-autonomous-session-engine-failure-recovery"
+            if engine_failure_recovery
+            else "get-only-windows-runtime-contract-recovery"
+        )
         try:
             observer = (
                 self._control_plane_recovery_observer
@@ -12817,10 +13041,14 @@ class ProductionPhaseRunner:
             return TrustedPhaseResult(
                 phase=phase,
                 status="BLOCKED_SAFE",
-                reason_code="WINDOWS_RUNTIME_FAULT_RECOVERY_OBSERVATION_UNAVAILABLE",
+                reason_code=(
+                    "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECOVERY_OBSERVATION_UNAVAILABLE"
+                    if engine_failure_recovery
+                    else "WINDOWS_RUNTIME_FAULT_RECOVERY_OBSERVATION_UNAVAILABLE"
+                ),
                 observed_at_utc=now,
                 source_state=state,
-                workflow="get-only-windows-runtime-contract-recovery",
+                workflow=workflow,
                 credentials_read=True,
                 broker_clients_created=None,
                 orders_submitted=0,
@@ -12879,10 +13107,14 @@ class ProductionPhaseRunner:
             return TrustedPhaseResult(
                 phase=phase,
                 status="BLOCKED_SAFE",
-                reason_code="WINDOWS_RUNTIME_FAULT_RECOVERY_NOT_FLAT",
+                reason_code=(
+                    "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECOVERY_NOT_FLAT"
+                    if engine_failure_recovery
+                    else "WINDOWS_RUNTIME_FAULT_RECOVERY_NOT_FLAT"
+                ),
                 observed_at_utc=checked_at,
                 source_state=state,
-                workflow="get-only-windows-runtime-contract-recovery",
+                workflow=workflow,
                 credentials_read=True,
                 broker_clients_created=1,
                 orders_submitted=0,
@@ -12903,7 +13135,7 @@ class ProductionPhaseRunner:
             source_state=state,
             target_state=target,
             transition_facts=facts,
-            workflow="get-only-windows-runtime-contract-recovery",
+            workflow=workflow,
             credentials_read=True,
             broker_clients_created=1,
             orders_submitted=0,

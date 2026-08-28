@@ -93,7 +93,7 @@ from alpaca_bot.autonomy_runtime import (
     R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
-    R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1884,7 +1884,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(DYNAMIC_CAPTURE_R7_PINS_MODULE),
             *(Path(str(row["path"])) for row in dynamic_document["replacements"]),
         ]
-        latest_manifest_relative = Path(R26_SOURCE_BINDING_AMENDMENT_MANIFEST)
+        latest_manifest_relative = Path(R27_SOURCE_BINDING_AMENDMENT_MANIFEST)
         latest_document = json.loads(
             (self.repo / latest_manifest_relative).read_text(encoding="utf-8")
         )
@@ -1961,7 +1961,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self, relative: str, *, legacy: dict[str, object] | None = None
     ) -> None:
         latest = json.loads(
-            (self.repo / R26_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R27_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -2195,6 +2195,175 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual("SAFE_DISABLED", result.status)
         self.assertEqual("VERIFIED_FLAT_SAFE_DISABLED", result.reason_code)
         self.assertEqual(0, result.orders_submitted or 0)
+
+    def test_session_engine_failure_recovery_is_exact_get_only_sequence(
+        self,
+    ) -> None:
+        cases = (
+            (
+                AutonomyState.NO_NEW_ENTRIES,
+                "AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+                AutonomyState.RECONCILE,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED",
+            ),
+            (
+                AutonomyState.RECONCILE,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECONCILIATION_STARTED",
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED",
+            ),
+            (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_OWNERSHIP_VERIFIED",
+                AutonomyState.SAFE_DISABLED_STATE,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED",
+            ),
+            (
+                AutonomyState.SAFE_DISABLED_STATE,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED",
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                "AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED",
+            ),
+        )
+        for state, prior_reason, target, reason in cases:
+            with self.subTest(state=state.value):
+                calls: list[str] = []
+
+                def observe() -> dict[str, object]:
+                    calls.append("GET_ONLY")
+                    return flat_control_plane_recovery_observation()
+
+                controller = SimpleNamespace(
+                    status=lambda: SimpleNamespace(
+                        state=state,
+                        last_reason_code=prior_reason,
+                    )
+                )
+                result = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=observe,
+                ).run_phase(
+                    "watchdog",
+                    state=state,
+                    scheduled_for_utc=NOW,
+                )
+
+                self.assertEqual(["GET_ONLY"], calls)
+                self.assertEqual("TRUSTED_TRANSITION_READY", result.status)
+                self.assertEqual(target, result.target_state)
+                self.assertEqual(reason, result.reason_code)
+                self.assertEqual(0, result.orders_submitted)
+                self.assertFalse(result.percentage_risk_authority)
+                self.assertEqual(
+                    "get-only-autonomous-session-engine-failure-recovery",
+                    result.workflow,
+                )
+
+    def test_session_engine_failure_recovery_survives_restart_at_every_step(
+        self,
+    ) -> None:
+        database = self.state / "autonomy.sqlite3"
+        controller = AutonomyController(database, now=lambda: NOW)
+        controller.acknowledge_bootstrap(
+            exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
+            credential_rotation_confirmed=True,
+            private_credentials_present=True,
+            platform_automation_enabled=True,
+        )
+        controller.transition(
+            AutonomyState.READ_ONLY_PREFLIGHT,
+            facts={
+                "bootstrap_receipt_valid": True,
+                "credential_rotation_confirmed": True,
+                "private_credentials_present": True,
+                "platform_automation_enabled": True,
+                "paper_host_exact": True,
+                "live_endpoint_absent": True,
+            },
+            reason_code="BOOTSTRAP_GATES_PASSED",
+        )
+        controller.trip_safety(
+            reason_code="AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+            facts={
+                "safety_failure_detected": True,
+                "owned_objects_only": True,
+            },
+        )
+        expected_states = (
+            AutonomyState.RECONCILE,
+            AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+            AutonomyState.SAFE_DISABLED_STATE,
+            AutonomyState.READ_ONLY_PREFLIGHT,
+        )
+
+        for expected in expected_states:
+            controller = AutonomyController(database, now=lambda: NOW)
+            current = controller.status()
+            result = self.runner(
+                FakeInvoker(),
+                controller=controller,
+                control_plane_recovery_observer=(
+                    flat_control_plane_recovery_observation
+                ),
+            ).run_phase(
+                "watchdog",
+                state=current.state,
+                scheduled_for_utc=NOW,
+            )
+            self.assertEqual(0, result.orders_submitted)
+            self.assertEqual(expected, result.target_state)
+            assert result.transition_facts is not None
+            status = controller.transition(
+                expected,
+                facts=result.transition_facts,
+                reason_code=result.reason_code,
+            )
+            self.assertEqual(expected, status.state)
+
+        final = AutonomyController(database, now=lambda: NOW).status()
+        self.assertEqual(AutonomyState.READ_ONLY_PREFLIGHT, final.state)
+        self.assertEqual("DISABLED", final.paper_order_authority)
+
+    def test_session_engine_failure_recovery_rejects_ambiguous_truth(self) -> None:
+        for field, value in (
+            ("broker_positions", 1),
+            ("open_orders", 1),
+            ("unresolved_intents", 1),
+            ("executor_lease_active", True),
+            ("reconciled_flat", False),
+            ("orders_submitted", 1),
+            ("orders_canceled", 1),
+            ("position_mutations", 1),
+            ("paper_host", "https://api.alpaca.markets"),
+            ("observed_at_utc", NOW - timedelta(seconds=31)),
+            ("observed_at_utc", NOW + timedelta(microseconds=1)),
+        ):
+            with self.subTest(field=field, value=value):
+                observation = flat_control_plane_recovery_observation()
+                observation[field] = value
+                controller = SimpleNamespace(
+                    status=lambda: SimpleNamespace(
+                        state=AutonomyState.NO_NEW_ENTRIES,
+                        last_reason_code="AUTONOMOUS_SESSION_ENGINE_FAILED_CLOSED",
+                    )
+                )
+                result = self.runner(
+                    FakeInvoker(),
+                    controller=controller,
+                    control_plane_recovery_observer=lambda: observation,
+                ).run_phase(
+                    "watchdog",
+                    state=AutonomyState.NO_NEW_ENTRIES,
+                    scheduled_for_utc=NOW,
+                )
+                self.assertEqual("BLOCKED_SAFE", result.status)
+                self.assertEqual(
+                    "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECOVERY_NOT_FLAT",
+                    result.reason_code,
+                )
+                self.assertIsNone(result.target_state)
+                self.assertEqual(0, result.orders_submitted)
 
     def test_watchdog_converges_pending_session_receipt_before_fast_recovery(
         self,
@@ -3385,7 +3554,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in r23_document["phase8_stage2_framework_successor_bindings"]
         }
         r24_document = json.loads(
-            (self.repo / R26_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R27_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -5341,7 +5510,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         self.assertEqual(r22_research["effective_sha256"], r23_research["prior_sha256"])
         r26 = json.loads(
-            (self.repo / R26_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R27_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -5502,12 +5671,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         copied_root = self.copy_source_binding_repository("r24-source-tamper")
         source = copied_root / "alpaca_bot/session_evidence_integrity.py"
         source.write_bytes(source.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r26 bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r27 bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-source-missing")
         (copied_root / "ops/linux_systemd/runtime_seal.py").unlink()
-        with self.assertRaisesRegex(TrustedRuntimeError, "r2[45]|bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r2[457]|bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_bound_dependency_artifact_tamper(self) -> None:
@@ -5517,7 +5686,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             / "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
         )
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r26 bound file|integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r27 bound file|integrity"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_resealed_ambiguity_and_r23_predecessor_tamper(
@@ -5528,7 +5697,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r24 = json.loads(r24_path.read_text(encoding="utf-8"))
         r24["bound_files"].append(dict(r24["bound_files"][0]))
         self.reseal_json(r24_path, r24)
-        with self.assertRaisesRegex(TrustedRuntimeError, "r24 predecessor bytes changed"):
+        with self.assertRaisesRegex(
+            TrustedRuntimeError, "r24 predecessor bytes changed"
+        ):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-r23-tamper")
@@ -5705,7 +5876,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.subTest(workflow=workflow),
                 patch("alpaca_bot.autonomy_runtime.subprocess.run") as run,
                 self.assertRaisesRegex(
-                    TrustedRuntimeError, "r26 bound file integrity differs"
+                    TrustedRuntimeError, "r27 bound file integrity differs"
                 ),
             ):
                 invoker.invoke(workflow, ())
@@ -6219,7 +6390,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             scheduled_for_utc=NOW,
         )
         self.assertEqual("FRESH_PREFLIGHT_NOT_VERIFIED", not_reached.reason_code)
-        self.assertEqual(["paper-preflight"], [name for name, _ in preflight_blocked.calls])
+        self.assertEqual(
+            ["paper-preflight"], [name for name, _ in preflight_blocked.calls]
+        )
 
     def test_full_autonomy_receipt_cannot_claim_unknown_or_production_profile(
         self,
