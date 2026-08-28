@@ -371,6 +371,57 @@ def _drop_direct_file_cache(path: Path) -> None:
         pass
 
 
+def _hash_direct_file(
+    path: Path,
+    *,
+    parent: Path,
+    maximum_bytes: int,
+    label: str,
+) -> str:
+    """Hash a bounded direct file without retaining its bytes."""
+
+    candidate = _absolute_without_links(path)
+    expected_parent = _absolute_without_links(parent)
+    if candidate.parent != expected_parent:
+        raise AutomatedResearchError(f"{label} is outside its fixed directory")
+    metadata = candidate.lstat()
+    if (
+        candidate.is_symlink()
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or not 1 <= metadata.st_size <= maximum_bytes
+    ):
+        raise AutomatedResearchError(f"{label} is not one bounded direct file")
+    digest = hashlib.sha256()
+    total = 0
+    with candidate.open("rb") as stream:
+        try:
+            opened = os.fstat(stream.fileno())
+            while True:
+                chunk = stream.read(64 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+            closed = os.fstat(stream.fileno())
+        finally:
+            advise = getattr(os, "posix_fadvise", None)
+            dont_need = getattr(os, "POSIX_FADV_DONTNEED", None)
+            if callable(advise) and isinstance(dont_need, int):
+                try:
+                    advise(stream.fileno(), 0, 0, dont_need)
+                except OSError:
+                    pass
+    if (
+        total != metadata.st_size
+        or opened.st_size != metadata.st_size
+        or closed.st_size != metadata.st_size
+        or opened.st_ino != closed.st_ino
+    ):
+        raise AutomatedResearchError(f"{label} changed while it was hashed")
+    return digest.hexdigest()
+
+
 def _mapping(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise AutomatedResearchError(f"{name} must be an object")
@@ -1772,7 +1823,7 @@ def _verify_render_resource_deferred_paths(
 ) -> tuple[int, str, VerifiedFixture | None]:
     """Verify immutable identity without expanding an oversized replay tree."""
 
-    fixture_raw = _read_direct_file(
+    fixture_sha256 = _hash_direct_file(
         fixture_path,
         parent=root,
         maximum_bytes=MAX_FIXTURE_BYTES,
@@ -1781,8 +1832,7 @@ def _verify_render_resource_deferred_paths(
     fixture_match = _FIXTURE_NAME.fullmatch(fixture_path.name)
     if (
         fixture_match is None
-        or hashlib.sha256(fixture_raw).hexdigest()
-        != fixture_match.group("sha256")
+        or fixture_sha256 != fixture_match.group("sha256")
     ):
         raise AutomatedResearchError("deferred fixture content address is invalid")
     manifest_raw = _read_direct_file(
@@ -1857,12 +1907,89 @@ def _verified_fixture_payload(item: VerifiedFixture | None) -> object:
     }
 
 
+def _verify_manifest_path(path: Path, root: Path) -> tuple[str, str]:
+    raw = _read_direct_file(
+        path,
+        parent=root,
+        maximum_bytes=MAX_MANIFEST_BYTES,
+        label="historical manifest",
+    )
+    document = _strict_json(raw, "historical manifest")
+    fixture_name, fixture_sha, _, _ = _verify_manifest(
+        path=path,
+        root=root,
+        raw=raw,
+        document=document,
+    )
+    return fixture_name, fixture_sha
+
+
+def _verify_manifest_path_forked(path: Path, root: Path) -> tuple[str, str]:
+    read_fd, write_fd = os.pipe()
+    pid = getattr(os, "fork")()
+    if pid == 0:
+        os.close(read_fd)
+        exit_code = 1
+        try:
+            fixture_name, fixture_sha = _verify_manifest_path(path, root)
+            encoded = _canonical_bytes(
+                {
+                    "schema_version": "VERIFIED_MANIFEST_CHILD_V1",
+                    "fixture_name": fixture_name,
+                    "fixture_sha256": fixture_sha,
+                }
+            )
+            if len(encoded) <= 4096:
+                os.write(write_fd, encoded)
+                exit_code = 0
+        except BaseException:
+            exit_code = 1
+        finally:
+            os.close(write_fd)
+            os._exit(exit_code)
+
+    os.close(write_fd)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total <= 4096:
+            chunk = os.read(read_fd, min(4096, 4097 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(read_fd)
+    _, status = os.waitpid(pid, 0)
+    _drop_direct_file_cache(path)
+    if getattr(os, "waitstatus_to_exitcode")(status) != 0 or total > 4096:
+        raise AutomatedResearchError("isolated manifest verification failed safely")
+    document = _mapping(
+        _strict_json(b"".join(chunks), "isolated manifest verification"),
+        "isolated manifest verification",
+    )
+    if set(document) != {"schema_version", "fixture_name", "fixture_sha256"}:
+        raise AutomatedResearchError("isolated manifest verification shape differs")
+    fixture_name = document.get("fixture_name")
+    fixture_sha = document.get("fixture_sha256")
+    if (
+        document.get("schema_version") != "VERIFIED_MANIFEST_CHILD_V1"
+        or not isinstance(fixture_name, str)
+        or _FIXTURE_NAME.fullmatch(fixture_name) is None
+        or not isinstance(fixture_sha, str)
+        or _SHA256.fullmatch(fixture_sha) is None
+    ):
+        raise AutomatedResearchError("isolated manifest verification identity differs")
+    return fixture_name, fixture_sha
+
+
 def _verify_fixture_paths_forked(
     *,
     fixture_path: Path,
     manifest_path: Path,
     root: Path,
     as_of_utc: datetime,
+    resource_deferred: bool = False,
 ) -> tuple[int, str, VerifiedFixture | None]:
     """Verify one pair in a child whose exit releases all parser arenas."""
 
@@ -1872,7 +1999,12 @@ def _verify_fixture_paths_forked(
         os.close(read_fd)
         exit_code = 1
         try:
-            priority, manifest_name, item = _verify_fixture_paths(
+            verifier = (
+                _verify_render_resource_deferred_paths
+                if resource_deferred
+                else _verify_fixture_paths
+            )
+            priority, manifest_name, item = verifier(
                 fixture_path=fixture_path,
                 manifest_path=manifest_path,
                 root=root,
@@ -2037,23 +2169,16 @@ def discover_completed_iex_fixtures(
 
     manifest_path_groups: dict[str, list[Path]] = {}
     for path in manifest_paths:
-        raw = _read_direct_file(
-            path,
-            parent=root,
-            maximum_bytes=MAX_MANIFEST_BYTES,
-            label="historical manifest",
+        verify_manifest = (
+            _verify_manifest_path_forked
+            if os.environ.get("RENDER", "").casefold() == "true"
+            and hasattr(os, "fork")
+            else _verify_manifest_path
         )
-        document = _strict_json(raw, "historical manifest")
-        fixture_name, fixture_sha, _, _ = _verify_manifest(
-            path=path,
-            root=root,
-            raw=raw,
-            document=document,
-        )
+        fixture_name, fixture_sha = verify_manifest(path, root)
         if fixture_sha not in fixtures or fixtures[fixture_sha].name != fixture_name:
             raise AutomatedResearchError("orphaned historical manifest is forbidden")
         manifest_path_groups.setdefault(fixture_sha, []).append(path)
-        del raw, document
     if set(fixtures) != set(manifest_path_groups):
         raise ResearchInputsUnavailable("HISTORICAL_CAPTURE_PAIR_INCOMPLETE")
 
@@ -2067,17 +2192,28 @@ def discover_completed_iex_fixtures(
                 and fixture_path.stat().st_size
                 > RENDER_MAX_EVALUABLE_FIXTURE_BYTES
             ):
-                verify = _verify_render_resource_deferred_paths
-            elif render and hasattr(os, "fork"):
+                candidates.append(
+                    _verify_fixture_paths_forked(
+                        fixture_path=fixture_path,
+                        manifest_path=manifest_path,
+                        root=root,
+                        as_of_utc=cutoff,
+                        resource_deferred=True,
+                    )
+                )
+                continue
+            if render and hasattr(os, "fork"):
                 verify = _verify_fixture_paths_forked
             else:
                 verify = _verify_fixture_paths
-            candidates.append(verify(
-                fixture_path=fixture_path,
-                manifest_path=manifest_path,
-                root=root,
-                as_of_utc=cutoff,
-            ))
+            candidates.append(
+                verify(
+                    fixture_path=fixture_path,
+                    manifest_path=manifest_path,
+                    root=root,
+                    as_of_utc=cutoff,
+                )
+            )
         candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
         chosen = candidates[0][2]
         if chosen is not None:
