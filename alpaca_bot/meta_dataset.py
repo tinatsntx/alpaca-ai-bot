@@ -33,9 +33,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Mapping, Sequence
 
 from .data import EventEnvelope, MarketBar, canonical_sha256
@@ -651,6 +653,19 @@ def _process_fixture(
     memory_bound: bool = False,
 ) -> _ProcessedFixture:
     loaded = load_replay_fixture(path)
+    try:
+        return _process_loaded_fixture(loaded, as_of, memory_bound=memory_bound)
+    finally:
+        del loaded
+        gc.collect()
+
+
+def _process_loaded_fixture(
+    loaded: LoadedReplay,
+    as_of: datetime,
+    *,
+    memory_bound: bool,
+) -> _ProcessedFixture:
     fixture_hash = loaded.fixture_sha256
     symbol = next(event.symbol for event in loaded.events if event.symbol is not None)
     session_id = loaded.events[0].session_id
@@ -665,9 +680,6 @@ def _process_fixture(
         rejection = _ResourceBoundFixtureError((RESOURCE_BOUNDED_FIXTURE_DEFERRED,))
     except _NonLabelableFixtureError as exc:
         rejection = exc
-    finally:
-        del loaded
-        gc.collect()
     return _ProcessedFixture(
         fixture_sha256=fixture_hash,
         session_id=session_id,
@@ -728,10 +740,24 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
         os.close(read_fd)
         exit_code = 1
         try:
-            result = _process_fixture(path, as_of, memory_bound=True)
+            loaded = load_replay_fixture(path)
+            identity = _ProcessedFixture(
+                fixture_sha256=loaded.fixture_sha256,
+                session_id=loaded.events[0].session_id,
+                symbol=next(
+                    event.symbol for event in loaded.events if event.symbol is not None
+                ),
+                available_at=loaded.events[0].available_at,
+                observation=None,
+                rejection=None,
+            )
+            identity_raw = canonical_json(_fixture_result_payload(identity)).encode("utf-8")
+            os.write(write_fd, identity_raw + b"\n")
+            result = _process_loaded_fixture(loaded, as_of, memory_bound=True)
+            del loaded
             raw = canonical_json(_fixture_result_payload(result)).encode("utf-8")
             if 1 <= len(raw) <= 128 * 1024:
-                view = memoryview(raw)
+                view = memoryview(raw + b"\n")
                 while view:
                     written = os.write(write_fd, view)
                     view = view[written:]
@@ -743,24 +769,61 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
             os._exit(exit_code)
 
     os.close(write_fd)
+    os.set_blocking(read_fd, False)
     chunks: list[bytes] = []
     total = 0
+    status: int | None = None
+    resource_deferred = False
+    memory_current = Path("/sys/fs/cgroup/memory.current")
+    kill_signal = int(getattr(signal, "SIGKILL"))
+    wait_nohang = int(getattr(os, "WNOHANG"))
     try:
-        while total <= 128 * 1024:
-            chunk = os.read(read_fd, min(64 * 1024, 128 * 1024 + 1 - total))
-            if not chunk:
+        while total <= 256 * 1024:
+            try:
+                chunk = os.read(read_fd, min(64 * 1024, 256 * 1024 + 1 - total))
+            except BlockingIOError:
+                chunk = None
+            if chunk:
+                chunks.append(chunk)
+                total += len(chunk)
+            observed_pid, observed_status = os.waitpid(pid, wait_nohang)
+            if observed_pid == pid:
+                status = observed_status
+                if not chunk:
+                    break
+            if (
+                status is None
+                and memory_current.is_file()
+                and int(memory_current.read_text(encoding="ascii"))
+                >= 384 * 1024 * 1024
+            ):
+                os.kill(pid, kill_signal)
+                _, status = os.waitpid(pid, 0)
+                resource_deferred = True
+            if status is not None and not chunk:
                 break
-            chunks.append(chunk)
-            total += len(chunk)
+            time.sleep(0.05)
     finally:
         os.close(read_fd)
-    _, status = os.waitpid(pid, 0)
     raw = b"".join(chunks)
-    if status != 0:
+    lines = tuple(line for line in raw.splitlines() if line)
+    if resource_deferred and lines:
+        identity = _processed_fixture_from_json(path, lines[0])
+        return _ProcessedFixture(
+            fixture_sha256=identity.fixture_sha256,
+            session_id=identity.session_id,
+            symbol=identity.symbol,
+            available_at=identity.available_at,
+            observation=None,
+            rejection=_ResourceBoundFixtureError(
+                (RESOURCE_BOUNDED_FIXTURE_DEFERRED,)
+            ),
+        )
+    if status is None or status != 0:
         raise MetaDatasetError("forked fixture evaluation failed safely")
-    if not 1 <= len(raw) <= 128 * 1024:
+    if len(lines) != 2 or len(lines[1]) > 128 * 1024:
         raise MetaDatasetError("forked fixture result exceeded its bound")
-    return _processed_fixture_from_json(path, raw)
+    return _processed_fixture_from_json(path, lines[1])
 
 
 def _processed_fixture_from_json(path: Path, raw: bytes) -> _ProcessedFixture:

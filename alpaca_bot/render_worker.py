@@ -136,7 +136,7 @@ SCHEDULE = (
     ScheduleSpec("premarket", frozenset(range(5)), wall_time(7, 45), timedelta(hours=1)),
     ScheduleSpec("session", frozenset(range(5)), wall_time(8, 31), timedelta(hours=6, minutes=29)),
     ScheduleSpec("session-end", frozenset(range(5)), wall_time(15, 5), timedelta(hours=2)),
-    ScheduleSpec("nightly", frozenset(range(5)), wall_time(18, 0), timedelta(hours=6)),
+    ScheduleSpec("nightly", frozenset(range(5)), wall_time(18, 0), timedelta(hours=8)),
     ScheduleSpec("weekly", frozenset({6}), wall_time(18, 30), timedelta(hours=24)),
 )
 
