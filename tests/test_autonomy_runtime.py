@@ -93,7 +93,7 @@ from alpaca_bot.autonomy_runtime import (
     R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
-    R25_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R26_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1884,7 +1884,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(DYNAMIC_CAPTURE_R7_PINS_MODULE),
             *(Path(str(row["path"])) for row in dynamic_document["replacements"]),
         ]
-        latest_manifest_relative = Path(R25_SOURCE_BINDING_AMENDMENT_MANIFEST)
+        latest_manifest_relative = Path(R26_SOURCE_BINDING_AMENDMENT_MANIFEST)
         latest_document = json.loads(
             (self.repo / latest_manifest_relative).read_text(encoding="utf-8")
         )
@@ -1961,7 +1961,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self, relative: str, *, legacy: dict[str, object] | None = None
     ) -> None:
         latest = json.loads(
-            (self.repo / R25_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R26_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -3385,7 +3385,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in r23_document["phase8_stage2_framework_successor_bindings"]
         }
         r24_document = json.loads(
-            (self.repo / R25_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R26_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -5340,19 +5340,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             r23_research["prior_length_bytes"],
         )
         self.assertEqual(r22_research["effective_sha256"], r23_research["prior_sha256"])
-        r25 = json.loads(
-            (self.repo / R25_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+        r26 = json.loads(
+            (self.repo / R26_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
-        r25_research = next(
+        r26_research = next(
             row
-            for row in r25["bound_files"]
+            for row in r26["bound_files"]
             if row["path"] == "alpaca_bot/automated_research.py"
         )
         body = (self.repo / "alpaca_bot/automated_research.py").read_bytes()
-        self.assertEqual(len(body), r25_research["length_bytes"])
-        self.assertEqual(hashlib.sha256(body).hexdigest(), r25_research["sha256"])
+        self.assertEqual(len(body), r26_research["length_bytes"])
+        self.assertEqual(hashlib.sha256(body).hexdigest(), r26_research["sha256"])
         self.assertEqual(
             3, r22["learning_cohort_contract"]["minimum_research_cohort_symbols"]
         )
@@ -5502,7 +5502,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         copied_root = self.copy_source_binding_repository("r24-source-tamper")
         source = copied_root / "alpaca_bot/session_evidence_integrity.py"
         source.write_bytes(source.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r25 bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r26 bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-source-missing")
@@ -5517,7 +5517,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             / "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
         )
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r25 bound file|integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r26 bound file|integrity"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_resealed_ambiguity_and_r23_predecessor_tamper(
@@ -5705,7 +5705,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.subTest(workflow=workflow),
                 patch("alpaca_bot.autonomy_runtime.subprocess.run") as run,
                 self.assertRaisesRegex(
-                    TrustedRuntimeError, "r25 bound file integrity differs"
+                    TrustedRuntimeError, "r26 bound file integrity differs"
                 ),
             ):
                 invoker.invoke(workflow, ())

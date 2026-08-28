@@ -39,7 +39,11 @@ _PHASE_TIMEOUT_SECONDS = {
     "session-end": 1_800,
     "nightly": 7_200,
     "weekly": 7_200,
-    "watchdog": 240,
+    # A watchdog can repair a missed same-day session, pass the preserved
+    # lifecycle gate, and intentionally become that continuous session in the
+    # same isolated child.  Give that recovery path the same bounded lifetime
+    # as the scheduled session instead of killing it after four minutes.
+    "watchdog": 27_000,
 }
 _RETRY_LIMIT = 3
 _NIGHTLY_REPAIR_MIGRATION_ID = "2026-08-27-nightly-after-stale-state-repair-v1"

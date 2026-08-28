@@ -453,6 +453,16 @@ class RenderHostEnvironmentTests(unittest.TestCase):
 
 
 class RenderScheduleTests(unittest.TestCase):
+    def test_watchdog_allows_recovered_continuous_session_duration(self) -> None:
+        self.assertEqual(
+            render_worker_module._PHASE_TIMEOUT_SECONDS["session"],
+            render_worker_module._PHASE_TIMEOUT_SECONDS["watchdog"],
+        )
+        self.assertEqual(
+            27_000,
+            render_worker_module._PHASE_TIMEOUT_SECONDS["watchdog"],
+        )
+
     def test_chicago_schedule_handles_weekday_sunday_and_dst(self) -> None:
         # Friday 07:50 CDT: premarket only (and watchdog), with the fixed 07:45 slot.
         friday = datetime(2026, 7, 24, 12, 50, tzinfo=UTC)
