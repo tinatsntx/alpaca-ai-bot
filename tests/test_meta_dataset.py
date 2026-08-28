@@ -18,6 +18,7 @@ from alpaca_bot.meta_dataset import (
     NON_PROVIDER_REGULAR_SESSION_MATURITY_WITNESS_MISSING,
     NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING,
     OutcomeImmatureError,
+    RESOURCE_BOUNDED_FIXTURE_DEFERRED,
     build_meta_dataset,
 )
 from alpaca_bot.meta_trainer import load_observations_jsonl
@@ -473,6 +474,37 @@ class MetaDatasetTests(unittest.TestCase):
                 (IMPUTED_OUTCOME_MARK_FORBIDDEN,),
                 rejection.reason_codes,
             )
+
+    def test_render_defers_oversized_fixture_before_json_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "oversized-captured-session.json"
+            fixture.write_bytes(b"{" + b"x" * (1024 * 1024))
+            output = root / "resource-deferred.jsonl"
+
+            with (
+                patch.dict(meta_dataset_module.os.environ, {"RENDER": "true"}),
+                patch.object(
+                    meta_dataset_module,
+                    "load_replay_fixture",
+                    side_effect=AssertionError("oversized fixture was parsed"),
+                ),
+            ):
+                result = build_meta_dataset(
+                    (fixture,),
+                    as_of_utc=AS_OF,
+                    output_path=output,
+                )
+
+            fixture_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
+            self.assertEqual((), result.observations)
+            self.assertEqual((fixture_hash,), result.fixture_sha256s)
+            self.assertEqual(1, len(result.rejected_fixtures))
+            self.assertEqual(
+                (RESOURCE_BOUNDED_FIXTURE_DEFERRED,),
+                result.rejected_fixtures[0].reason_codes,
+            )
+            self.assertEqual(b"", output.read_bytes())
 
     def test_mixed_batch_quarantines_missing_maturity_witness(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

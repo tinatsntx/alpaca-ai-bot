@@ -42,7 +42,7 @@ from typing import Mapping, Sequence
 
 from .data import EventEnvelope, MarketBar, canonical_sha256
 from .domain import TradeCandidate, canonical_json, require_utc
-from .fixture_io import LoadedReplay, load_replay_fixture
+from .fixture_io import MAX_FIXTURE_BYTES, LoadedReplay, load_replay_fixture
 from .learning import MetaAction
 from .meta_trainer import MetaObservation
 from .replay import BASE, ReplayExecution
@@ -83,6 +83,7 @@ _BPS = Decimal("10000")
 _MICROSECONDS_PER_SECOND = Decimal("1000000")
 _SECONDS_PER_MINUTE = Decimal("60")
 _BINARY_FLAG = getattr(os, "O_BINARY", 0)
+_RENDER_MAX_EVALUABLE_FIXTURE_BYTES = 1024 * 1024
 
 
 class MetaDatasetError(RuntimeError):
@@ -911,8 +912,41 @@ def _processed_fixture_from_json(path: Path, raw: bytes) -> _ProcessedFixture:
     )
 
 
+def _resource_deferred_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
+    """Account immutable Render evidence without parsing oversized JSON."""
+
+    candidate = Path(path)
+    resolved = candidate.resolve()
+    if candidate.is_symlink() or not resolved.is_file():
+        raise MetaDatasetError("fixture must be a direct regular file")
+    size = resolved.stat().st_size
+    if not 1 <= size <= MAX_FIXTURE_BYTES:
+        raise MetaDatasetError("fixture size is outside the allowed bound")
+    with resolved.open("rb") as stream:
+        fixture_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    return _ProcessedFixture(
+        fixture_sha256=fixture_hash,
+        # Resource-deferred evidence has no parsed semantic identity.  These
+        # placeholders are ignored before opportunity/chronology validation.
+        session_id="",
+        symbol="",
+        available_at=as_of,
+        observation=None,
+        rejection=_ResourceBoundFixtureError(
+            (RESOURCE_BOUNDED_FIXTURE_DEFERRED,)
+        ),
+    )
+
+
 def _load_processed_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
     if os.environ.get("RENDER", "").casefold() == "true":
+        # Loading a captured session expands compact JSON into several copies
+        # of the event graph.  On Render's 512 MiB plan, a fixture above this
+        # immutable byte bound can exhaust the cgroup before the child emits
+        # its semantic identity.  Hash and account it as explicitly deferred
+        # before parsing; never infer a label from evidence we could not load.
+        if Path(path).resolve().stat().st_size > _RENDER_MAX_EVALUABLE_FIXTURE_BYTES:
+            return _resource_deferred_fixture(path, as_of)
         if hasattr(os, "fork"):
             return _process_fixture_forked(path, as_of)
         return _process_fixture_isolated(path, as_of)
@@ -970,7 +1004,10 @@ def build_meta_dataset(
     immutable file hash each. Any immature opportunity rejects the whole
     dataset; it is never silently omitted. A fixture carrying a fixed
     non-labelable evidence reason is accounted as rejected only when another
-    fixture supplies a valid label; an all-rejected batch fails closed.
+    fixture supplies a valid label; an all-rejected batch fails closed. Render
+    resource deferrals are the sole exception: the worker writes their complete
+    immutable-hash partition without inventing a semantic identity or label so
+    the coordinator can persist an explicit resource-inputs-due receipt.
     """
 
     as_of = require_utc(as_of_utc, "as_of_utc")
@@ -995,6 +1032,17 @@ def build_meta_dataset(
             )
         fixture_hashes_seen.add(fixture_hash)
         fixture_hashes_list.append(fixture_hash)
+        if isinstance(processed.rejection, _ResourceBoundFixtureError):
+            exc = processed.rejection
+            if first_rejection is None:
+                first_rejection = exc
+            rejections.append(
+                MetaDatasetFixtureRejection(
+                    fixture_sha256=fixture_hash,
+                    reason_codes=exc.reason_codes,
+                )
+            )
+            continue
         symbol = processed.symbol
         opportunity_key = (processed.session_id, symbol)
         if opportunity_key in opportunity_keys_seen:
@@ -1027,7 +1075,10 @@ def build_meta_dataset(
     observations = tuple(
         observation for _, observation in built if observation is not None
     )
-    if rejections and not observations:
+    if rejections and not observations and not all(
+        rejection.reason_codes == (RESOURCE_BOUNDED_FIXTURE_DEFERRED,)
+        for rejection in rejections
+    ):
         if first_rejection is None:
             raise MetaDatasetCausalityError(
                 "rejected fixture accounting lacks its fixed reason code"
