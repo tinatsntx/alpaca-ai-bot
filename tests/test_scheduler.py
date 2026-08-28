@@ -208,6 +208,66 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual("completed", recovered.status)
         self.assertEqual("recovered", recovered.result["status"])
 
+    def test_exclusive_startup_recovery_closes_crash_residue_and_is_idempotent(self) -> None:
+        with self.scheduler._connection() as connection:
+            connection.execute(
+                "INSERT INTO scheduler_leases "
+                "(lane,owner,invocation_token,expires_at_utc,heartbeat_at_utc) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    "research",
+                    "crashed-owner",
+                    "crashed-token",
+                    (self.now + timedelta(minutes=30)).isoformat(),
+                    self.now.isoformat(),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO scheduler_jobs "
+                "(job_id,job_name,lane,scheduled_for_utc,status,started_at_utc,"
+                "finished_at_utc,result_json) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "crashed-nightly-job",
+                    "autonomy_nightly_r2_active",
+                    "research",
+                    self.now.isoformat(),
+                    "running",
+                    self.now.isoformat(),
+                    None,
+                    "{}",
+                ),
+            )
+
+        with self.assertRaisesRegex(ValueError, "exclusive runtime ownership"):
+            self.scheduler.recover_interrupted_jobs(exclusive_runtime_claimed=False)
+
+        recovery = self.scheduler.recover_interrupted_jobs(
+            exclusive_runtime_claimed=True
+        )
+        self.assertEqual(1, recovery["jobs_recovered"])
+        self.assertEqual(1, recovery["leases_cleared"])
+        jobs = {job["job_id"]: job for job in self.scheduler.jobs()}
+        crashed = jobs["crashed-nightly-job"]
+        self.assertEqual("failed", crashed["status"])
+        self.assertEqual(
+            "RUNTIME_RESTART_RECOVERED_STALE_JOB",
+            crashed["result"]["reason_code"],
+        )
+
+        nightly = self.scheduler.run_once(
+            job_name="autonomy_nightly_r2_active",
+            lane="research",
+            scheduled_for=self.now + timedelta(days=1),
+            owner="replacement-owner",
+            handler=lambda _: {"status": "completed_after_recovery"},
+        )
+        self.assertEqual("completed", nightly.status)
+        second = self.scheduler.recover_interrupted_jobs(
+            exclusive_runtime_claimed=True
+        )
+        self.assertEqual(0, second["jobs_recovered"])
+        self.assertEqual(0, second["leases_cleared"])
+
     def test_training_is_blocked_intraday(self) -> None:
         with self.assertRaises(IntradayMutationBlocked):
             self.scheduler.run_once(

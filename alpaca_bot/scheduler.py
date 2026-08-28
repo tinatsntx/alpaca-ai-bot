@@ -110,6 +110,52 @@ class LocalScheduler:
     def _now_utc(self) -> datetime:
         return _utc(self._now())
 
+    def recover_interrupted_jobs(
+        self,
+        *,
+        exclusive_runtime_claimed: bool,
+    ) -> Mapping[str, object]:
+        """Close crash residue after exclusive process ownership is proven.
+
+        A process exit can occur after a job and its renewable lease are written
+        but before ``_finish`` records the terminal state. The Render worker
+        calls this only after acquiring the persistent-disk singleton lock, so
+        no live scheduler invocation can be mistaken for abandoned work.
+        """
+
+        if exclusive_runtime_claimed is not True:
+            raise ValueError(
+                "interrupted-job recovery requires exclusive runtime ownership"
+            )
+        now = self._now_utc().isoformat()
+        result_json = json.dumps(
+            {
+                "error_type": "InterruptedJob",
+                "reason_code": "RUNTIME_RESTART_RECOVERED_STALE_JOB",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            integrity = connection.execute("PRAGMA quick_check").fetchone()
+            if integrity is None or str(integrity[0]).casefold() != "ok":
+                connection.execute("ROLLBACK")
+                raise RuntimeError("scheduler database integrity check failed")
+            recovered = connection.execute(
+                "UPDATE scheduler_jobs SET status='failed', finished_at_utc=?, "
+                "result_json=? WHERE status='running'",
+                (now, result_json),
+            ).rowcount
+            cleared = connection.execute("DELETE FROM scheduler_leases").rowcount
+            connection.execute("COMMIT")
+        return {
+            "status": "INTERRUPTED_JOBS_RECOVERED",
+            "jobs_recovered": max(0, int(recovered)),
+            "leases_cleared": max(0, int(cleared)),
+            "reason_code": "RUNTIME_RESTART_RECOVERED_STALE_JOB",
+        }
+
     def run_once(
         self,
         *,

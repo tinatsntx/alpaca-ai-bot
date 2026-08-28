@@ -617,6 +617,15 @@ class RenderPackageTests(unittest.TestCase):
         self.assertEqual("/var/lib/aab4/private", RENDER_STATE_ROOT.as_posix())
         self.assertIn('_STATE = Path("/var/lib/aab4/private")', launcher)
         self.assertIn("prepare_render_state_root(_STATE)", launcher)
+        run_worker_source = worker[worker.index("def run_worker()") :]
+        self.assertLess(
+            run_worker_source.index("require_bootstrap_approval()"),
+            run_worker_source.index("recover_interrupted_jobs"),
+        )
+        self.assertLess(
+            run_worker_source.index("recover_interrupted_jobs"),
+            run_worker_source.index('"AAB4_RENDER_WORKER_READY"'),
+        )
 
     def test_launcher_preparation_failure_precedes_probe_contract_and_secret(self) -> None:
         with (

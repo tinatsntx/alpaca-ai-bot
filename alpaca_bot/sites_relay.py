@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -244,6 +244,86 @@ def _operator_detail_projection(
     return _safe_projection(details)
 
 
+def _parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _overnight_workflow_status(
+    operator: Mapping[str, object],
+    *,
+    now: datetime,
+    active_phase: object,
+) -> dict[str, object]:
+    """Project nightly execution separately from the findings queue scan."""
+
+    scheduler = _mapping(operator.get("scheduler"))
+    raw_jobs = scheduler.get("jobs")
+    jobs = raw_jobs if isinstance(raw_jobs, (list, tuple)) else ()
+    nightly_jobs = [
+        item
+        for item in jobs
+        if isinstance(item, Mapping)
+        and "nightly" in str(item.get("job_name", "")).casefold()
+    ]
+    latest = max(
+        nightly_jobs,
+        key=lambda item: _parse_timestamp(item.get("scheduled_for_utc"))
+        or datetime.min.replace(tzinfo=UTC),
+        default=None,
+    )
+    if active_phase == "nightly":
+        return {
+            "status": "RUNNING",
+            "workflow_completed": False,
+            "reason_code": "NIGHTLY_PHASE_PROCESS_ACTIVE",
+            "scheduled_for_utc": latest.get("scheduled_for_utc") if latest else None,
+            "started_at_utc": latest.get("started_at_utc") if latest else None,
+            "finished_at_utc": None,
+        }
+    if latest is None:
+        return {
+            "status": "NOT_REPORTED",
+            "workflow_completed": False,
+            "reason_code": "NO_NIGHTLY_SCHEDULER_JOB_REPORTED",
+            "scheduled_for_utc": None,
+            "started_at_utc": None,
+            "finished_at_utc": None,
+        }
+
+    raw_status = _display(latest.get("status"), "UNKNOWN").upper()
+    started = _parse_timestamp(latest.get("started_at_utc"))
+    scheduled = _parse_timestamp(latest.get("scheduled_for_utc"))
+    anchor = started or scheduled
+    stale_running = bool(
+        raw_status == "RUNNING"
+        and anchor is not None
+        and now.astimezone(UTC) - anchor > timedelta(hours=6)
+    )
+    status = "INTERRUPTED_STALE" if stale_running else raw_status
+    reason = latest.get("reason_code")
+    if stale_running:
+        reason = "STALE_RUNNING_NIGHTLY_JOB"
+    elif not reason:
+        reason = f"NIGHTLY_JOB_{status}"
+    return {
+        "status": status,
+        "workflow_completed": status == "COMPLETED",
+        "reason_code": _display(reason),
+        "error_type": latest.get("error_type"),
+        "scheduled_for_utc": latest.get("scheduled_for_utc"),
+        "started_at_utc": latest.get("started_at_utc"),
+        "finished_at_utc": latest.get("finished_at_utc"),
+    }
+
+
 def build_status_document(
     state_root: Path,
     *,
@@ -264,6 +344,11 @@ def build_status_document(
 
     process_evidence = runtime_evidence or {}
     active_phase = process_evidence.get("active_phase")
+    overnight_workflow = _overnight_workflow_status(
+        operator,
+        now=observed,
+        active_phase=active_phase,
+    )
     session_phase = _display(autonomy.get("session_display"), "NOT_RUN")
     if active_phase == "session":
         session_phase = "SESSION ACTIVE — phase process running"
@@ -301,6 +386,7 @@ def build_status_document(
             "active_phase": active_phase if isinstance(active_phase, str) else None,
             "watchdog_active": process_evidence.get("watchdog_active") is True,
         },
+        "overnight_workflow": overnight_workflow,
         "findings_queue": _safe_projection(
             queue_report
             or {

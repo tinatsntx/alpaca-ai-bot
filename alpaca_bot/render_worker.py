@@ -623,6 +623,25 @@ def run_worker() -> int:
     if stop.is_set():
         _emit("AAB4_RENDER_WORKER_STOPPED", status="STOPPED_SAFELY")
         return 0
+    # The flock above proves this process is the only worker attached to the
+    # persistent disk. Close any inner scheduler rows and leases that a prior
+    # container could not finish during a hard restart before new phases start.
+    from .scheduler import LocalScheduler
+
+    recovery = LocalScheduler(
+        RENDER_STATE_ROOT / "scheduler.sqlite3"
+    ).recover_interrupted_jobs(exclusive_runtime_claimed=True)
+    if recovery["jobs_recovered"] or recovery["leases_cleared"]:
+        _emit(
+            "AAB4_RENDER_INTERRUPTED_JOBS_RECOVERED",
+            status=recovery["status"],
+            reason_code=recovery["reason_code"],
+            jobs_recovered=recovery["jobs_recovered"],
+            leases_cleared=recovery["leases_cleared"],
+            trading_session_affected=False,
+            paper_only=True,
+            live_money_authority="STRUCTURALLY_FORBIDDEN",
+        )
     _emit(
         "AAB4_RENDER_WORKER_READY",
         platform=proof["platform"],

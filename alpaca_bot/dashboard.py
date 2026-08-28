@@ -867,7 +867,14 @@ def _normalize_scheduler(snapshot: Mapping[str, object]) -> dict[str, object]:
                     item.get("scheduled_for_utc"), item.get("scheduled_for")
                 ),
                 "finished_at_utc": item.get("finished_at_utc"),
+                "started_at_utc": item.get("started_at_utc"),
                 "reused": item.get("reused"),
+                "reason_code": _first(
+                    result.get("reason_code"), item.get("reason_code")
+                ),
+                "error_type": _first(
+                    result.get("error_type"), item.get("error_type")
+                ),
                 "trial_count": _count(result.get("trial_count")),
                 "failed_trial_count": _count(result.get("failed_trial_count")),
                 "labels_finalized": _count(result.get("labels_finalized")),

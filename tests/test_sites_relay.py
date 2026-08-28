@@ -225,6 +225,68 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertTrue(document["current_session_active"])
         self.assertIn("SESSION ACTIVE", document["session_phase"])
 
+    def test_stale_running_nightly_job_is_not_relabelled_as_completed(self) -> None:
+        payload = _operator_payload()
+        operator = payload["operator_view"]
+        assert isinstance(operator, dict)
+        operator["scheduler"] = {
+            "jobs": [
+                {
+                    "job_name": "autonomy_nightly_r2_active",
+                    "status": "RUNNING",
+                    "scheduled_for_utc": "2026-08-26T23:00:00Z",
+                    "started_at_utc": "2026-08-26T23:01:00Z",
+                    "finished_at_utc": None,
+                }
+            ]
+        }
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state", return_value=_State(payload)
+        ):
+            document = build_status_document(Path("unused"), now=T0)
+        overnight = document["overnight_workflow"]
+        self.assertEqual("INTERRUPTED_STALE", overnight["status"])
+        self.assertFalse(overnight["workflow_completed"])
+        self.assertEqual("STALE_RUNNING_NIGHTLY_JOB", overnight["reason_code"])
+
+    def test_completed_nightly_job_is_explicitly_eligible_for_empty_queue_claim(self) -> None:
+        payload = _operator_payload()
+        operator = payload["operator_view"]
+        assert isinstance(operator, dict)
+        operator["scheduler"] = {
+            "jobs": [
+                {
+                    "job_name": "autonomy_nightly_r2_active",
+                    "status": "COMPLETED",
+                    "scheduled_for_utc": "2026-08-26T23:00:00Z",
+                    "started_at_utc": "2026-08-26T23:01:00Z",
+                    "finished_at_utc": "2026-08-26T23:08:00Z",
+                    "reason_code": "NIGHTLY_WORK_COMPLETED",
+                }
+            ]
+        }
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state", return_value=_State(payload)
+        ):
+            document = build_status_document(Path("unused"), now=T0)
+        overnight = document["overnight_workflow"]
+        self.assertEqual("COMPLETED", overnight["status"])
+        self.assertTrue(overnight["workflow_completed"])
+
+    def test_active_nightly_process_overrides_stale_scheduler_text(self) -> None:
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state",
+            return_value=_State(_operator_payload()),
+        ):
+            document = build_status_document(
+                Path("unused"),
+                now=T0,
+                runtime_evidence={"active_phase": "nightly"},
+            )
+        overnight = document["overnight_workflow"]
+        self.assertEqual("RUNNING", overnight["status"])
+        self.assertFalse(overnight["workflow_completed"])
+
 
 class ClientTests(unittest.TestCase):
     def test_client_builds_exact_envelope_and_accepts_duplicate(self) -> None:
