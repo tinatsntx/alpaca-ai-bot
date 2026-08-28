@@ -3197,8 +3197,68 @@ def _verify_preserved_validation_local_truth(
     )
 
 
+def _verify_render_preserved_validation_state(
+    store: object,
+    lifecycle: Mapping[str, object],
+    *,
+    artifact_bundle_sha256: str,
+) -> str:
+    """Bind sealed lifecycle evidence to a clean, isolated Render ledger.
+
+    Render intentionally starts from a fresh persistent disk, so it cannot and
+    must not inherit the private broker identifiers stored by the historical
+    Windows validation run.  Current broker truth is proved separately by the
+    immediately preceding GET-only autonomy preflight.
+    """
+
+    from .domain import TERMINAL_ORDER_STATES
+
+    binding = store.get_account_binding()
+    preserved_intents = tuple(
+        store.list_intents(run_id=PRESERVED_PAPER_VALIDATION_RUN_ID)
+    )
+    all_intents = tuple(store.list_intents())
+    unresolved = tuple(
+        item for item in all_intents if item.state not in TERMINAL_ORDER_STATES
+    )
+    account_hash = lifecycle.get("account_hash")
+    if (
+        binding is None
+        or not binding.dedicated
+        or not isinstance(account_hash, str)
+        or not secrets.compare_digest(binding.account_hash, account_hash)
+        or _SHA256.fullmatch(artifact_bundle_sha256) is None
+        or preserved_intents
+        or unresolved
+        or store.freeze_reason is not None
+        or not store.integrity_check()
+    ):
+        raise CliBlocked(
+            "PRESERVED_VALIDATION_RENDER_STATE_INVALID",
+            "the isolated Render ledger does not match the preserved-validation boundary",
+        )
+    return _canonical_sha256(
+        {
+            "run_id": PRESERVED_PAPER_VALIDATION_RUN_ID,
+            "account_hash": binding.account_hash,
+            "artifact_bundle_sha256": artifact_bundle_sha256,
+            "legacy_validation_intent_count": 0,
+            "unresolved_intent_count": 0,
+            "freeze_reason": None,
+            "database_integrity": "PASSED",
+            "fresh_get_only_preflight_required": True,
+            "broker_identifiers_migrated": False,
+        }
+    )
+
+
 def _command_verify_preserved_validation(args: argparse.Namespace) -> int:
     from .config import PAPER_TRADING_HOST
+    from .render_host_contract import (
+        RenderHostContractError,
+        is_render_background_worker,
+        require_render_runtime_contract,
+    )
     from .storage import CoreStore
 
     bundle = _load_pinned_preserved_validation_artifacts()
@@ -3210,8 +3270,29 @@ def _command_verify_preserved_validation(args: argparse.Namespace) -> int:
             "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
             "the private local execution ledger is unavailable",
         )
+    render_runtime = is_render_background_worker()
+    if render_runtime:
+        try:
+            require_render_runtime_contract(Path(args.state_root).resolve())
+        except RenderHostContractError:
+            raise CliBlocked(
+                "PRESERVED_VALIDATION_RENDER_HOST_INVALID",
+                "the preserved-validation Render host contract did not verify",
+            ) from None
     with CoreStore(database) as store:
-        local_truth_sha256 = _verify_preserved_validation_local_truth(store, lifecycle)
+        preserved_intents = tuple(
+            store.list_intents(run_id=PRESERVED_PAPER_VALIDATION_RUN_ID)
+        )
+        if render_runtime and not preserved_intents:
+            local_truth_sha256 = _verify_render_preserved_validation_state(
+                store,
+                lifecycle,
+                artifact_bundle_sha256=str(bundle["artifact_bundle_sha256"]),
+            )
+            verification_scope = "RENDER_ISOLATED_STATE_WITH_FRESH_GET_ONLY_PREFLIGHT"
+        else:
+            local_truth_sha256 = _verify_preserved_validation_local_truth(store, lifecycle)
+            verification_scope = "LEGACY_PRIVATE_VALIDATION_LEDGER"
     _emit(
         {
             "schema_version": 1,
@@ -3221,6 +3302,7 @@ def _command_verify_preserved_validation(args: argparse.Namespace) -> int:
             "artifact_count": len(_PRESERVED_PAPER_VALIDATION_ARTIFACTS),
             "artifact_bundle_sha256": bundle["artifact_bundle_sha256"],
             "local_truth_sha256": local_truth_sha256,
+            "verification_scope": verification_scope,
             "intent_states": lifecycle["intent_states"],
             "flat": True,
             "owned_open_orders": 0,

@@ -96,6 +96,9 @@ RUNTIME_R23_ARTIFACT_PATH = (
 RUNTIME_R24_ARTIFACT_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
 )
+RUNTIME_R25_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r25.json"
+)
 WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH = (
     "ops/autonomy/windows-cp312-offline-runtime-manifest.json"
 )
@@ -119,6 +122,7 @@ REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
         RUNTIME_R22_ARTIFACT_PATH,
         RUNTIME_R23_ARTIFACT_PATH,
         RUNTIME_R24_ARTIFACT_PATH,
+        RUNTIME_R25_ARTIFACT_PATH,
         WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
         WINDOWS_RELEASE_SOURCE_MANIFEST_PATH,
     }
@@ -137,6 +141,7 @@ REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
         RUNTIME_R22_ARTIFACT_PATH,
         RUNTIME_R23_ARTIFACT_PATH,
         RUNTIME_R24_ARTIFACT_PATH,
+        RUNTIME_R25_ARTIFACT_PATH,
     }
 )
 REVIEWED_ARTIFACT_PATHS = frozenset(
@@ -184,6 +189,7 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         RUNTIME_R22_ARTIFACT_PATH,
         RUNTIME_R23_ARTIFACT_PATH,
         RUNTIME_R24_ARTIFACT_PATH,
+        RUNTIME_R25_ARTIFACT_PATH,
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",

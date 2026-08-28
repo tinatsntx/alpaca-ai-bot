@@ -1052,6 +1052,9 @@ class CliTests(unittest.TestCase):
             def __exit__(self, *args: object) -> None:
                 return None
 
+            def list_intents(self, *, run_id: str | None = None) -> tuple[object, ...]:
+                return (object(),)
+
         with patch.object(
             cli,
             "_load_pinned_preserved_validation_artifacts",
@@ -1078,6 +1081,291 @@ class CliTests(unittest.TestCase):
         self.assertEqual(0, payload["broker_clients_created"])
         self.assertEqual(0, payload["broker_mutations"])
         self.assertEqual(0, payload["orders_submitted"])
+        self.assertEqual("LEGACY_PRIVATE_VALIDATION_LEDGER", payload["verification_scope"])
+
+    def test_render_preserved_validation_accepts_clean_isolated_store(self) -> None:
+        from alpaca_bot.storage import CoreStore
+
+        database = self.state_root / "core.sqlite3"
+        self.state_root.mkdir(parents=True)
+        with CoreStore(database) as store:
+            binding = store.enroll_account(
+                "render-paper-account",
+                dedicated=True,
+                enrollment_process_nonce="render-test-enrollment",
+            )
+            digest = cli._verify_render_preserved_validation_state(
+                store,
+                {"account_hash": binding.account_hash},
+                artifact_bundle_sha256="a" * 64,
+            )
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_render_preserved_validation_command_accepts_real_clean_store(self) -> None:
+        from alpaca_bot.storage import CoreStore
+
+        database = self.state_root / "core.sqlite3"
+        self.state_root.mkdir(parents=True)
+        with CoreStore(database) as store:
+            binding = store.enroll_account(
+                "render-command-paper-account",
+                dedicated=True,
+                enrollment_process_nonce="render-command-enrollment",
+            )
+        lifecycle = {"account_hash": binding.account_hash, "intent_states": {}}
+        with patch.object(
+            cli,
+            "_load_pinned_preserved_validation_artifacts",
+            return_value={
+                "documents": {cli.PRESERVED_PAPER_LIFECYCLE_PATH: lifecycle},
+                "artifact_bundle_sha256": "a" * 64,
+            },
+        ), patch(
+            "alpaca_bot.render_host_contract.is_render_background_worker",
+            return_value=True,
+        ), patch(
+            "alpaca_bot.render_host_contract.require_render_runtime_contract"
+        ), patch(
+            "alpaca_bot.broker.AlpacaPaperPreflightClient",
+            side_effect=AssertionError("Render verifier constructed a broker client"),
+        ):
+            code, payload = self.run_cli("paper-verify-preserved-validation")
+        self.assertEqual(0, code)
+        self.assertEqual(
+            "RENDER_ISOLATED_STATE_WITH_FRESH_GET_ONLY_PREFLIGHT",
+            payload["verification_scope"],
+        )
+        self.assertRegex(str(payload["local_truth_sha256"]), r"^[0-9a-f]{64}$")
+        self.assertEqual(0, payload["broker_clients_created"])
+        self.assertEqual(0, payload["broker_mutations"])
+        self.assertEqual(0, payload["orders_submitted"])
+
+    def test_render_preserved_validation_fails_closed_on_unsafe_state(self) -> None:
+        from alpaca_bot.storage import CoreStore
+
+        for case in ("missing_binding", "not_dedicated", "account_mismatch", "frozen"):
+            with self.subTest(case=case):
+                database = self.state_root / case / "core.sqlite3"
+                database.parent.mkdir(parents=True)
+                with CoreStore(database) as store:
+                    lifecycle_hash = "0" * 12
+                    if case != "missing_binding":
+                        binding = store.enroll_account(
+                            f"render-paper-{case}",
+                            dedicated=case != "not_dedicated",
+                            enrollment_process_nonce=f"render-{case}",
+                        )
+                        lifecycle_hash = binding.account_hash
+                    if case == "account_mismatch":
+                        lifecycle_hash = "f" * 12
+                    if case == "frozen":
+                        store.freeze("render_validation_test_freeze")
+                    with self.assertRaises(cli.CliBlocked) as raised:
+                        cli._verify_render_preserved_validation_state(
+                            store,
+                            {"account_hash": lifecycle_hash},
+                            artifact_bundle_sha256="a" * 64,
+                        )
+                self.assertEqual(
+                    "PRESERVED_VALIDATION_RENDER_STATE_INVALID",
+                    raised.exception.reason_code,
+                )
+
+    def test_render_preserved_validation_rejects_intent_and_integrity_failures(
+        self,
+    ) -> None:
+        from alpaca_bot.domain import OrderState
+
+        binding = SimpleNamespace(dedicated=True, account_hash="account-hash")
+
+        class FakeStore:
+            freeze_reason = None
+
+            def __init__(
+                self,
+                *,
+                all_intents: tuple[object, ...] = (),
+                preserved_intents: tuple[object, ...] = (),
+                integrity: bool = True,
+            ) -> None:
+                self.all_intents = all_intents
+                self.preserved_intents = preserved_intents
+                self.integrity = integrity
+
+            def get_account_binding(self) -> object:
+                return binding
+
+            def list_intents(self, *, run_id: str | None = None) -> tuple[object, ...]:
+                return self.preserved_intents if run_id is not None else self.all_intents
+
+            def integrity_check(self) -> bool:
+                return self.integrity
+
+        unsafe = {
+            "unresolved": FakeStore(
+                all_intents=(SimpleNamespace(state=OrderState.SUBMITTING),)
+            ),
+            "preserved": FakeStore(
+                all_intents=(SimpleNamespace(state=OrderState.FILLED),),
+                preserved_intents=(SimpleNamespace(state=OrderState.FILLED),),
+            ),
+            "integrity": FakeStore(integrity=False),
+        }
+        for case, store in unsafe.items():
+            with self.subTest(case=case), self.assertRaises(cli.CliBlocked):
+                cli._verify_render_preserved_validation_state(
+                    store,
+                    {"account_hash": binding.account_hash},
+                    artifact_bundle_sha256="a" * 64,
+                )
+        with self.assertRaises(cli.CliBlocked):
+            cli._verify_render_preserved_validation_state(
+                FakeStore(),
+                {"account_hash": binding.account_hash},
+                artifact_bundle_sha256="not-a-digest",
+            )
+        digest = cli._verify_render_preserved_validation_state(
+            FakeStore(all_intents=(SimpleNamespace(state=OrderState.FILLED),)),
+            {"account_hash": binding.account_hash},
+            artifact_bundle_sha256="a" * 64,
+        )
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_render_preserved_validation_command_requires_host_and_uses_no_broker(
+        self,
+    ) -> None:
+        database = self.state_root / "core.sqlite3"
+        database.parent.mkdir(parents=True)
+        database.touch()
+        lifecycle = {"account_hash": "account-hash", "intent_states": {}}
+
+        class FakeStore:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+
+            def __enter__(self) -> "FakeStore":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def list_intents(self, *, run_id: str | None = None) -> tuple[object, ...]:
+                return ()
+
+        with patch.object(
+            cli,
+            "_load_pinned_preserved_validation_artifacts",
+            return_value={
+                "documents": {cli.PRESERVED_PAPER_LIFECYCLE_PATH: lifecycle},
+                "artifact_bundle_sha256": "a" * 64,
+            },
+        ), patch.object(
+            cli,
+            "_verify_render_preserved_validation_state",
+            return_value="b" * 64,
+        ) as verifier, patch(
+            "alpaca_bot.render_host_contract.is_render_background_worker",
+            return_value=True,
+        ), patch(
+            "alpaca_bot.render_host_contract.require_render_runtime_contract"
+        ) as host_contract, patch(
+            "alpaca_bot.storage.CoreStore",
+            FakeStore,
+        ), patch(
+            "alpaca_bot.broker.AlpacaPaperPreflightClient",
+            side_effect=AssertionError("Render verifier constructed a broker client"),
+        ):
+            code, payload = self.run_cli("paper-verify-preserved-validation")
+        self.assertEqual(0, code)
+        host_contract.assert_called_once_with(self.state_root.resolve())
+        verifier.assert_called_once()
+        self.assertEqual(
+            "RENDER_ISOLATED_STATE_WITH_FRESH_GET_ONLY_PREFLIGHT",
+            payload["verification_scope"],
+        )
+        self.assertEqual(0, payload["broker_clients_created"])
+        self.assertEqual(0, payload["orders_submitted"])
+
+    def test_render_preserved_validation_rejects_partial_legacy_rows(self) -> None:
+        database = self.state_root / "core.sqlite3"
+        database.parent.mkdir(parents=True)
+        database.touch()
+
+        class FakeStore:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+
+            def __enter__(self) -> "FakeStore":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def list_intents(self, *, run_id: str | None = None) -> tuple[object, ...]:
+                return (object(),)
+
+        lifecycle = {"account_hash": "account-hash", "intent_states": {}}
+        with patch.object(
+            cli,
+            "_load_pinned_preserved_validation_artifacts",
+            return_value={
+                "documents": {cli.PRESERVED_PAPER_LIFECYCLE_PATH: lifecycle},
+                "artifact_bundle_sha256": "a" * 64,
+            },
+        ), patch(
+            "alpaca_bot.render_host_contract.is_render_background_worker",
+            return_value=True,
+        ), patch(
+            "alpaca_bot.render_host_contract.require_render_runtime_contract"
+        ), patch(
+            "alpaca_bot.storage.CoreStore",
+            FakeStore,
+        ), patch.object(
+            cli,
+            "_verify_preserved_validation_local_truth",
+            side_effect=cli.CliBlocked(
+                "PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID",
+                "partial legacy validation rows",
+            ),
+        ) as legacy, patch.object(
+            cli,
+            "_verify_render_preserved_validation_state",
+        ) as fresh:
+            code, payload = self.run_cli("paper-verify-preserved-validation")
+        self.assertEqual(cli.EXIT_BLOCKED, code)
+        self.assertEqual("PRESERVED_VALIDATION_LOCAL_TRUTH_INVALID", payload["reason_code"])
+        legacy.assert_called_once()
+        fresh.assert_not_called()
+
+    def test_render_preserved_validation_rejects_invalid_host_before_store(self) -> None:
+        from alpaca_bot.render_host_contract import RenderHostContractError
+
+        database = self.state_root / "core.sqlite3"
+        database.parent.mkdir(parents=True)
+        database.touch()
+        with patch.object(
+            cli,
+            "_load_pinned_preserved_validation_artifacts",
+            return_value={
+                "documents": {cli.PRESERVED_PAPER_LIFECYCLE_PATH: {}},
+                "artifact_bundle_sha256": "a" * 64,
+            },
+        ), patch(
+            "alpaca_bot.render_host_contract.is_render_background_worker",
+            return_value=True,
+        ), patch(
+            "alpaca_bot.render_host_contract.require_render_runtime_contract",
+            side_effect=RenderHostContractError("invalid Render host"),
+        ), patch(
+            "alpaca_bot.storage.CoreStore",
+            side_effect=AssertionError("invalid host opened the store"),
+        ), patch(
+            "alpaca_bot.broker.AlpacaPaperPreflightClient",
+            side_effect=AssertionError("invalid host constructed a broker client"),
+        ):
+            code, payload = self.run_cli("paper-verify-preserved-validation")
+        self.assertEqual(cli.EXIT_BLOCKED, code)
+        self.assertEqual("PRESERVED_VALIDATION_RENDER_HOST_INVALID", payload["reason_code"])
 
     def test_paper_preflight_proves_all_read_only_integration_gates(self) -> None:
         from alpaca_bot.broker import FakeBroker

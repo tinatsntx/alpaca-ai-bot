@@ -160,14 +160,18 @@ def _load_r23(root: Path) -> dict[str, object]:
     return document
 
 
-def discover_bound_files(root: Path) -> tuple[tuple[str, str], ...]:
+def discover_bound_files(
+    root: Path,
+    *,
+    excluded_bound_files: frozenset[str] = EXCLUDED_BOUND_FILES,
+) -> tuple[tuple[str, str], ...]:
     """Return the exact public Phase 12 closure under the fixed root policy."""
 
     observed: dict[str, tuple[str, str]] = {}
 
     def add(relative: str, role: str) -> None:
         folded = relative.casefold()
-        if relative in EXCLUDED_BOUND_FILES:
+        if relative in excluded_bound_files:
             return
         if folded in observed:
             raise SuccessorBuildError("r24 bound-file closure is ambiguous")

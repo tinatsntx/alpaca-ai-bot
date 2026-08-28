@@ -165,6 +165,9 @@ R23_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R24_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
 )
+R25_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r25.json"
+)
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
 )
@@ -1139,7 +1142,7 @@ R24_BOUND_ROOTS: tuple[tuple[str, frozenset[str], str], ...] = (
 )
 R24_EXCLUDED_BOUND_FILES = frozenset(
     {
-        R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R25_SOURCE_BINDING_AMENDMENT_MANIFEST,
         "ops/autonomy/windows-release-source-manifest.json",
     }
 )
@@ -1279,6 +1282,12 @@ NO_ORDER_PROFILE = "NO_ORDER_AUTHORITY"
 PAPER_VALIDATION_PROFILE = "OWNER_SCOPED_MAX_25_BROKER_PLUMBING"
 PRESERVED_PAPER_VALIDATION_RUN_ID = "pval_20260723T142728Z_60efb81ca65e"
 PRESERVED_PAPER_VALIDATION_WORKFLOW = "paper-verify-preserved-validation"
+PRESERVED_PAPER_VALIDATION_SCOPES = frozenset(
+    {
+        "LEGACY_PRIVATE_VALIDATION_LEDGER",
+        "RENDER_ISOLATED_STATE_WITH_FRESH_GET_ONLY_PREFLIGHT",
+    }
+)
 _REGISTERED_DAY_RISK_POLICIES = {
     policy.stage.value: policy.policy_sha256
     for policy in (paper_canary_policy(), paper_standard_policy())
@@ -9814,16 +9823,16 @@ def _r24_parent_replacements(
 
 
 def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
-    """Verify additive Phase 12 r24 and its immutable r23 predecessor DAG."""
+    """Verify additive paper-only r25 and its immutable r24 predecessor DAG."""
 
     root = Path(repository_root).resolve()
     raw = _read_sealed_public_file(
         root,
-        R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R25_SOURCE_BINDING_AMENDMENT_MANIFEST,
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
-        label="r24 source-binding amendment",
+        label="r25 source-binding amendment",
     )
-    document = _parse_sealed_json(raw, "r24 source-binding amendment")
+    document = _parse_sealed_json(raw, "r25 source-binding amendment")
     if set(document) != {
         "schema_version",
         "manifest_id",
@@ -9839,21 +9848,21 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         "verification_scope",
         "integrity",
     }:
-        raise TrustedRuntimeError("r24 source-binding amendment schema differs")
+        raise TrustedRuntimeError("r25 source-binding amendment schema differs")
     claimed = _verify_canonical_integrity(
         document,
         expected_content_sha256=None,
-        label="r24 source-binding amendment",
+        label="r25 source-binding amendment",
     )
     reason = document.get("reason")
     predecessor = document.get("immutable_predecessor")
     if (
-        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v24"
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v25"
         or document.get("manifest_id")
-        != "strategy-v1-runtime-v9-source-amendment-20260824-r24"
+        != "strategy-v1-runtime-v9-source-amendment-20260828-r25"
         or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
         or document.get("approval_origin")
-        != "HUMAN_AUTHORIZED_PHASE_12_RUNTIME_RELIABILITY"
+        != "HUMAN_AUTHORIZED_RENDER_AUTHORITY_REPAIR"
         or re.fullmatch(
             r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
             str(document.get("approval_timestamp_utc")),
@@ -9864,21 +9873,21 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         or any(character in reason for character in "\x00\r\n")
         or predecessor
         != {
-            "path": R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
-            "manifest_byte_sha256": PINNED_R23_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
-            "content_sha256": PINNED_R23_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+            "path": R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": "92f4a7bb882a84995278bdd7e13d92d1bf9d97bceb592374df43c7bc786899c8",
+            "content_sha256": "cf9f6106c439ca8db8a16a180a4bfb50de5fc57348f1fcb53884e880ee01cb8c",
         }
     ):
-        raise TrustedRuntimeError("r24 source-binding amendment identity differs")
-    r23 = _verify_r24_predecessor_artifact_dag(
+        raise TrustedRuntimeError("r25 source-binding amendment identity differs")
+    r24 = _verify_r24_predecessor_artifact_dag(
         root,
-        relative=R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
-        expected_length=16_133,
-        expected_byte_sha256=PINNED_R23_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
-        expected_content_sha256=PINNED_R23_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        relative=R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=71_822,
+        expected_byte_sha256="92f4a7bb882a84995278bdd7e13d92d1bf9d97bceb592374df43c7bc786899c8",
+        expected_content_sha256="cf9f6106c439ca8db8a16a180a4bfb50de5fc57348f1fcb53884e880ee01cb8c",
     )
-    if document.get("authority") != r23.get("authority"):
-        raise TrustedRuntimeError("r24 paper-only authority differs")
+    if document.get("authority") != r24.get("authority"):
+        raise TrustedRuntimeError("r25 paper-only authority differs")
     if document.get("phase12_contract") != {
         "repair_scope": "RUNTIME_RELIABILITY_AND_LINUX_SYSTEMD_MIGRATION",
         "paper_only": True,
@@ -9908,8 +9917,11 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         "render_live_money_authority_added": False,
         "windows_release_manifest_built_after_r24": True,
         "windows_release_manifest_self_inclusion": False,
+        "render_fresh_disk_preserved_validation_added": True,
+        "fresh_get_only_preflight_required": True,
+        "historical_private_broker_identifiers_migrated": False,
     }:
-        raise TrustedRuntimeError("r24 Phase 12 contract differs")
+        raise TrustedRuntimeError("r25 Phase 12 contract differs")
     if document.get("private_material") != {
         "credential_values_included": False,
         "private_files_read_or_hashed": False,
@@ -9924,12 +9936,12 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
         "ubuntu_runtime_seal_execution": "MANDATORY_CI_PENDING",
         "live_linux_activation": "OWNER_DESTINATION_REQUIRED",
     }:
-        raise TrustedRuntimeError("r24 verification policy differs")
+        raise TrustedRuntimeError("r25 verification policy differs")
 
     expected_roles = _discover_r24_bound_file_roles(root)
     rows = document.get("bound_files")
     if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
-        raise TrustedRuntimeError("r24 bound-file set is invalid")
+        raise TrustedRuntimeError("r25 bound-file set is invalid")
     observed: dict[str, Mapping[str, object]] = {}
     for row in rows:
         if not isinstance(row, Mapping) or set(row) != {
@@ -9938,7 +9950,7 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
             "length_bytes",
             "sha256",
         }:
-            raise TrustedRuntimeError("r24 bound-file row is invalid")
+            raise TrustedRuntimeError("r25 bound-file row is invalid")
         relative = row.get("path")
         role = row.get("role")
         if (
@@ -9946,23 +9958,23 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
             or relative in observed
             or expected_roles.get(relative) != role
         ):
-            raise TrustedRuntimeError("r24 bound-file set is ambiguous or differs")
+            raise TrustedRuntimeError("r25 bound-file set is ambiguous or differs")
         _verify_current_bound_file(
             root,
             relative=relative,
             expected_length=row.get("length_bytes"),
             expected_sha256=row.get("sha256"),
-            label="r24 bound file",
+            label="r25 bound file",
         )
         observed[relative] = row
     if tuple(observed) != tuple(expected_roles):
-        raise TrustedRuntimeError("r24 bound-file set differs")
+        raise TrustedRuntimeError("r25 bound-file set differs")
     replacements = _r24_parent_replacements(root, observed)
     return SourceBindingAmendment(
         content_sha256=claimed,
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
         replacements=replacements,
-        path=root.joinpath(*PurePosixPath(R24_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+        path=root.joinpath(*PurePosixPath(R25_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
     )
 
 
@@ -9971,12 +9983,12 @@ def load_r24_current_bound_file(
     repository_root: Path,
     relative_path: str,
 ) -> bytes:
-    """Return one current file only after the complete r24 closure verifies.
+    """Return one current file only after the latest complete closure verifies.
 
     Older research manifests still authenticate their immutable lineage, but
     a later additive runtime seal can legitimately supersede a file they once
     treated as current.  This helper supplies that narrow bridge without
-    accepting a self-computed hash: r24's complete fixed closure and every
+    accepting a self-computed hash: r25's complete fixed closure and every
     current byte are verified first, then this exact row is checked again.
     """
 
@@ -9984,11 +9996,11 @@ def load_r24_current_bound_file(
     _load_source_binding_amendment(repository_root=root)
     manifest_raw = _read_sealed_public_file(
         root,
-        R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R25_SOURCE_BINDING_AMENDMENT_MANIFEST,
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
-        label="r24 source-binding amendment",
+        label="r25 source-binding amendment",
     )
-    document = _parse_sealed_json(manifest_raw, "r24 source-binding amendment")
+    document = _parse_sealed_json(manifest_raw, "r25 source-binding amendment")
     rows = document.get("bound_files")
     matches = (
         [
@@ -10000,13 +10012,13 @@ def load_r24_current_bound_file(
         else []
     )
     if len(matches) != 1:
-        raise TrustedRuntimeError("r24 requested bound file is unavailable")
+        raise TrustedRuntimeError("r25 requested bound file is unavailable")
     row = matches[0]
     raw = _read_sealed_public_file(
         root,
         relative_path,
         maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
-        label="r24 requested bound file",
+        label="r25 requested bound file",
     )
     expected_length = row.get("length_bytes")
     expected_sha256 = row.get("sha256")
@@ -10018,7 +10030,7 @@ def load_r24_current_bound_file(
         or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
         or not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256)
     ):
-        raise TrustedRuntimeError("r24 requested bound file integrity differs")
+        raise TrustedRuntimeError("r25 requested bound file integrity differs")
     return raw
 
 
@@ -13816,6 +13828,7 @@ class ProductionPhaseRunner:
             and payload.get("broker_mutations") == 0
             and payload.get("orders_submitted") == 0
             and payload.get("secret_values_included") is False
+            and payload.get("verification_scope") in PRESERVED_PAPER_VALIDATION_SCOPES
             and intent_states == expected
             and all(
                 isinstance(value, str)

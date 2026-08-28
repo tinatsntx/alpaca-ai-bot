@@ -93,6 +93,7 @@ from alpaca_bot.autonomy_runtime import (
     R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R25_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -348,6 +349,7 @@ def preserved_validation() -> dict[str, object]:
         "paper_host": PAPER_HOST,
         "artifact_bundle_sha256": "c" * 64,
         "local_truth_sha256": "d" * 64,
+        "verification_scope": "LEGACY_PRIVATE_VALIDATION_LEDGER",
         "intent_states": {
             "nonmarketable_probe": "canceled",
             "fillable_entry": "filled",
@@ -1882,12 +1884,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(DYNAMIC_CAPTURE_R7_PINS_MODULE),
             *(Path(str(row["path"])) for row in dynamic_document["replacements"]),
         ]
-        r24_manifest_relative = Path(R24_SOURCE_BINDING_AMENDMENT_MANIFEST)
-        r24_document = json.loads(
-            (self.repo / r24_manifest_relative).read_text(encoding="utf-8")
+        latest_manifest_relative = Path(R25_SOURCE_BINDING_AMENDMENT_MANIFEST)
+        latest_document = json.loads(
+            (self.repo / latest_manifest_relative).read_text(encoding="utf-8")
         )
-        r24_bound_paths = [
-            Path(str(row["path"])) for row in r24_document["bound_files"]
+        latest_bound_paths = [
+            Path(str(row["path"])) for row in latest_document["bound_files"]
         ]
         hypothesis_paths = [
             Path(str(hypothesis["path"]))
@@ -1918,8 +1920,8 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     *hypothesis_paths,
                     paper_manifest_relative,
                     dynamic_manifest_relative,
-                    r24_manifest_relative,
-                    *r24_bound_paths,
+                    latest_manifest_relative,
+                    *latest_bound_paths,
                     *paper_dependency_paths,
                     *dynamic_dependency_paths,
                     *bound_paths,
@@ -1955,19 +1957,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             newline="\n",
         )
 
-    def assert_r24_bound_file_matches(
+    def assert_latest_bound_file_matches(
         self, relative: str, *, legacy: dict[str, object] | None = None
     ) -> None:
-        r24 = json.loads(
-            (self.repo / R24_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+        latest = json.loads(
+            (self.repo / R25_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
-        matches = [row for row in r24["bound_files"] if row["path"] == relative]
+        matches = [row for row in latest["bound_files"] if row["path"] == relative]
         body = (self.repo / relative).read_bytes()
         if not matches:
             if legacy is None:
-                self.fail(f"r24 must bind {relative} exactly once")
+                self.fail(f"latest source seal must bind {relative} exactly once")
             length_key = (
                 "effective_length_bytes"
                 if "effective_length_bytes" in legacy
@@ -1977,7 +1979,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             self.assertEqual(len(body), legacy[length_key])
             self.assertEqual(hashlib.sha256(body).hexdigest(), legacy[hash_key])
             return
-        self.assertEqual(1, len(matches), f"r24 must bind {relative} exactly once")
+        self.assertEqual(
+            1, len(matches), f"latest source seal must bind {relative} exactly once"
+        )
         self.assertEqual(len(body), matches[0]["length_bytes"])
         self.assertEqual(hashlib.sha256(body).hexdigest(), matches[0]["sha256"])
 
@@ -3381,7 +3385,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in r23_document["phase8_stage2_framework_successor_bindings"]
         }
         r24_document = json.loads(
-            (self.repo / R24_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R25_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -3642,7 +3646,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     effective["effective_sha256"], successor["prior_sha256"]
                 )
                 effective = successor
-            self.assert_r24_bound_file_matches(relative)
+            self.assert_latest_bound_file_matches(relative)
         framework = document["phase8_framework_successor_bindings"][0]
         brain_successor = next(
             row
@@ -3653,7 +3657,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             framework["length_bytes"], brain_successor["prior_length_bytes"]
         )
         self.assertEqual(framework["sha256"], brain_successor["prior_sha256"])
-        self.assert_r24_bound_file_matches(framework["path"])
+        self.assert_latest_bound_file_matches(framework["path"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r14_source_binding_rejects_resealed_tamper_and_broken_lineage(
@@ -3782,7 +3786,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             "e7d671d968c58e92aaa0ce8b8cca29fae73cf514212ee3dd2ec0dab287e88de3",
             companion["prior_sha256"],
         )
-        self.assert_r24_bound_file_matches(companion["path"])
+        self.assert_latest_bound_file_matches(companion["path"])
         self.assertEqual(
             [
                 "alpaca_bot/market_data_adapter.py",
@@ -3913,7 +3917,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     effective["effective_sha256"], downstream["prior_sha256"]
                 )
                 effective = downstream
-            self.assert_r24_bound_file_matches(row["path"], legacy=effective)
+            self.assert_latest_bound_file_matches(row["path"], legacy=effective)
         self.assertEqual(
             [".env", "x application.txt", "runtime/"],
             document["private_material"]["excluded_paths"],
@@ -4198,7 +4202,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.assertEqual(current_length, downstream["prior_length_bytes"])
                 self.assertEqual(current_sha256, downstream["prior_sha256"])
                 effective = downstream
-            self.assert_r24_bound_file_matches(row["path"], legacy=effective)
+            self.assert_latest_bound_file_matches(row["path"], legacy=effective)
         self.assertEqual(
             ["alpaca_bot/autonomy_runtime.py"],
             [row["path"] for row in document["replacements"]],
@@ -4276,7 +4280,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runtime_row["effective_sha256"], r23_runtime_row["prior_sha256"]
         )
         runtime_row = r23_runtime_row
-        self.assert_r24_bound_file_matches(runtime_row["path"])
+        self.assert_latest_bound_file_matches(runtime_row["path"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r16_source_binding_rejects_resealed_tamper(self) -> None:
@@ -4522,7 +4526,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     effective["effective_sha256"], successor["prior_sha256"]
                 )
                 effective = successor
-            self.assert_r24_bound_file_matches(row["path"])
+            self.assert_latest_bound_file_matches(row["path"])
         self.assertEqual(
             ["alpaca_bot/autonomy_runtime.py"],
             [row["path"] for row in document["replacements"]],
@@ -4607,7 +4611,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             runtime_row["effective_sha256"], r23_runtime_row["prior_sha256"]
         )
         runtime_row = r23_runtime_row
-        self.assert_r24_bound_file_matches(runtime_row["path"])
+        self.assert_latest_bound_file_matches(runtime_row["path"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r17_source_binding_rejects_resealed_tamper(self) -> None:
@@ -5003,7 +5007,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                     effective["effective_sha256"], successor["prior_sha256"]
                 )
                 effective = successor
-            self.assert_r24_bound_file_matches(effective["path"])
+            self.assert_latest_bound_file_matches(effective["path"])
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r20_rejects_each_broken_replacement_prior(self) -> None:
@@ -5336,11 +5340,19 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             r23_research["prior_length_bytes"],
         )
         self.assertEqual(r22_research["effective_sha256"], r23_research["prior_sha256"])
-        body = (self.repo / "alpaca_bot/automated_research.py").read_bytes()
-        self.assertEqual(len(body), r23_research["effective_length_bytes"])
-        self.assertEqual(
-            hashlib.sha256(body).hexdigest(), r23_research["effective_sha256"]
+        r25 = json.loads(
+            (self.repo / R25_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+                encoding="utf-8"
+            )
         )
+        r25_research = next(
+            row
+            for row in r25["bound_files"]
+            if row["path"] == "alpaca_bot/automated_research.py"
+        )
+        body = (self.repo / "alpaca_bot/automated_research.py").read_bytes()
+        self.assertEqual(len(body), r25_research["length_bytes"])
+        self.assertEqual(hashlib.sha256(body).hexdigest(), r25_research["sha256"])
         self.assertEqual(
             3, r22["learning_cohort_contract"]["minimum_research_cohort_symbols"]
         )
@@ -5490,12 +5502,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         copied_root = self.copy_source_binding_repository("r24-source-tamper")
         source = copied_root / "alpaca_bot/session_evidence_integrity.py"
         source.write_bytes(source.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r24 bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r25 bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-source-missing")
         (copied_root / "ops/linux_systemd/runtime_seal.py").unlink()
-        with self.assertRaisesRegex(TrustedRuntimeError, "r24|bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r2[45]|bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_bound_dependency_artifact_tamper(self) -> None:
@@ -5505,7 +5517,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             / "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
         )
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r24 bound file|integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r25 bound file|integrity"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_resealed_ambiguity_and_r23_predecessor_tamper(
@@ -5516,7 +5528,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         r24 = json.loads(r24_path.read_text(encoding="utf-8"))
         r24["bound_files"].append(dict(r24["bound_files"][0]))
         self.reseal_json(r24_path, r24)
-        with self.assertRaisesRegex(TrustedRuntimeError, "ambiguous|differs"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r24 predecessor bytes changed"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-r23-tamper")
@@ -5693,7 +5705,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.subTest(workflow=workflow),
                 patch("alpaca_bot.autonomy_runtime.subprocess.run") as run,
                 self.assertRaisesRegex(
-                    TrustedRuntimeError, "r24 bound file integrity differs"
+                    TrustedRuntimeError, "r25 bound file integrity differs"
                 ),
             ):
                 invoker.invoke(workflow, ())
@@ -6165,6 +6177,49 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             ["paper-preflight", "paper-verify-preserved-validation"],
             [name for name, _ in invoker.calls],
         )
+
+    def test_render_preserved_scope_requires_and_follows_fresh_preflight(self) -> None:
+        render_preserved = preserved_validation()
+        render_preserved["verification_scope"] = (
+            "RENDER_ISOLATED_STATE_WITH_FRESH_GET_ONLY_PREFLIGHT"
+        )
+        invoker = FakeInvoker(
+            WorkflowInvocation(0, passing_preflight()),
+            WorkflowInvocation(0, render_preserved),
+        )
+        result = self.runner(invoker).run_phase(
+            "session",
+            state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+            scheduled_for_utc=NOW,
+        )
+        self.assertEqual(AutonomyState.DETERMINISTIC_CANARY_READY, result.target_state)
+        self.assertEqual(
+            ["paper-preflight", "paper-verify-preserved-validation"],
+            [name for name, _ in invoker.calls],
+        )
+
+        unsupported = preserved_validation()
+        unsupported["verification_scope"] = "UNSUPPORTED"
+        blocked = self.runner(
+            FakeInvoker(
+                WorkflowInvocation(0, passing_preflight()),
+                WorkflowInvocation(0, unsupported),
+            )
+        ).run_phase(
+            "session",
+            state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+            scheduled_for_utc=NOW,
+        )
+        self.assertEqual("PRESERVED_PAPER_LIFECYCLE_NOT_VERIFIED", blocked.reason_code)
+
+        preflight_blocked = FakeInvoker(WorkflowInvocation(3, {"status": "BLOCKED"}))
+        not_reached = self.runner(preflight_blocked).run_phase(
+            "session",
+            state=AutonomyState.PAPER_LIFECYCLE_VALIDATION,
+            scheduled_for_utc=NOW,
+        )
+        self.assertEqual("FRESH_PREFLIGHT_NOT_VERIFIED", not_reached.reason_code)
+        self.assertEqual(["paper-preflight"], [name for name, _ in preflight_blocked.calls])
 
     def test_full_autonomy_receipt_cannot_claim_unknown_or_production_profile(
         self,
