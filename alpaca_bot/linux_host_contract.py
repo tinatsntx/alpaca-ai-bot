@@ -72,16 +72,25 @@ _AAB4_UNIT_NAMES = frozenset(
         "aab4-weekly.timer",
     }
 )
-R24_SOURCE_MANIFEST = (
+R27_SOURCE_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r27.json"
 )
-R24_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v27"
-R24_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260828-r27"
+R28_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r28.json"
+)
+R28_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v28"
+R28_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260828-r28"
+# Keep the established R24 names as compatibility aliases for the current
+# Linux source topology.  The current additive seal is R28; R27 remains an
+# immutable predecessor and is never used as the host's current manifest.
+R24_SOURCE_MANIFEST = R28_SOURCE_MANIFEST
+R24_SCHEMA = R28_SCHEMA
+R24_MANIFEST_ID = R28_MANIFEST_ID
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
-# The generated Windows manifest is deliberately post-r24 and excluded from
-# r24 to avoid a hash cycle.  Its builder and test are in the authenticated r24
-# topology and therefore are part of the Linux inventory below.
+# The generated Windows manifest is deliberately outside the current source
+# seal and excluded to avoid a hash cycle.  Its builder and test are in the
+# authenticated topology and therefore remain part of the Linux inventory.
 REQUIRED_R24_RELEASE_INPUTS = frozenset(
     {
         ".dockerignore",
@@ -101,6 +110,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r25.py",
         "tests/test_build_runtime_source_successor_r26.py",
         "tests/test_build_runtime_source_successor_r27.py",
+        "tests/test_build_runtime_source_successor_r28.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
         "tools/build_dynamic_capture_source_successor_r9.py",
@@ -108,6 +118,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r25.py",
         "tools/build_runtime_source_successor_r26.py",
         "tools/build_runtime_source_successor_r27.py",
+        "tools/build_runtime_source_successor_r28.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }

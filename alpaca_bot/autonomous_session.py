@@ -1235,6 +1235,67 @@ class SessionStateStore:
             ).fetchone()
         return None if row is None else self._record(row)
 
+    def require_render_shutdown_no_exposure_record(
+        self,
+        interrupted_at_utc: datetime,
+    ) -> SessionRecord:
+        """Return the sole interrupted session that provably reached no decision.
+
+        This is intentionally narrower than owner recovery.  A session that
+        selected a symbol, locked a candidate, persisted percentage-risk
+        evidence, or entered an exposure-bearing state must use the existing
+        exact-owner cleanup path instead.
+        """
+
+        interrupted = require_utc(interrupted_at_utc, "Render interruption time")
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            integrity = connection.execute("PRAGMA quick_check").fetchall()
+            rows = connection.execute(
+                "SELECT * FROM autonomous_sessions_v1 ORDER BY session_date,revision"
+            ).fetchall()
+            if len(integrity) != 1 or str(integrity[0][0]).lower() != "ok":
+                raise SessionEngineError("session state integrity check failed")
+            records = tuple(self._record(row) for row in rows)
+
+        if any(record.state in {"ENTRY_ACTIVE", "RECOVERY_DUE"} for record in records):
+            raise SessionEngineError("owner-scoped session recovery remains pending")
+        matching = tuple(
+            record
+            for record in records
+            if record.open_utc <= interrupted <= record.close_utc
+        )
+        if len(matching) != 1:
+            raise SessionEngineError(
+                "Render interruption does not bind one official session"
+            )
+        record = matching[0]
+        absent = (
+            record.selected_symbol,
+            record.selected_signal_event_id,
+            record.selected_signal_created_at_utc,
+            record.last_candidate_lock_sha256,
+            record.last_candidate_release_sha256,
+            record.risk_snapshot_sha256,
+            record.risk_request_sha256,
+            record.risk_decision_sha256,
+            record.source_candidate_sha256,
+            record.candidate_proof_sha256,
+            record.approved_quantity,
+        )
+        if (
+            record.state != "BLOCKED_SAFE"
+            or record.terminal_reason != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+            or record.locked_symbols
+            or any(value is not None for value in absent)
+            or record.receipt_sha256 is None
+            or _SHA256.fullmatch(record.receipt_sha256) is None
+        ):
+            raise SessionEngineError(
+                "Render interrupted session is not a no-exposure lifecycle"
+            )
+        return record
+
 
 class ImmutableSessionEvidence:
     """Append-only, content-addressed evidence used by nightly research."""

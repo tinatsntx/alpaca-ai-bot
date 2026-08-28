@@ -6193,7 +6193,10 @@ public static class PrivateAclContractVerifier
                 and status.get("private_acl_contract_valid") is True
             ):
                 if render_runtime:
-                    from .render_shutdown import require_render_shutdown_fence
+                    from .render_shutdown import (
+                        require_render_shutdown_fence,
+                        require_render_shutdown_no_exposure_recovery,
+                    )
 
                     try:
                         shutdown_fence = require_render_shutdown_fence(
@@ -6211,6 +6214,51 @@ public static class PrivateAclContractVerifier
                         self.controller.set_runtime_entry_authority(
                             verified=False,
                             reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                        )
+                        return {
+                            **status,
+                            "shutdown_reconciliation_required": True,
+                        }
+                    current = self.controller.status()
+                    render_recovery_in_progress = bool(
+                        (
+                            current.state
+                            in {
+                                AutonomyState.NO_NEW_ENTRIES,
+                                AutonomyState.RECONCILE,
+                                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                                AutonomyState.SAFE_DISABLED_STATE,
+                            }
+                            and current.last_reason_code.startswith(
+                                "RENDER_SHUTDOWN_NO_EXPOSURE_"
+                            )
+                        )
+                        or (
+                            current.state is AutonomyState.NO_NEW_ENTRIES
+                            and current.last_reason_code
+                            == "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED"
+                        )
+                    )
+                    if render_recovery_in_progress:
+                        try:
+                            shutdown_recovery = (
+                                require_render_shutdown_no_exposure_recovery(
+                                    self.paths.state_root
+                                )
+                            )
+                        except Exception:
+                            shutdown_recovery = None
+                        if shutdown_recovery is None:
+                            self.controller.set_runtime_entry_authority(
+                                verified=False,
+                                reason_code="RENDER_SHUTDOWN_FENCE_UNVERIFIED",
+                            )
+                            raise AutonomyServiceError(
+                                "the Render shutdown recovery receipt did not verify"
+                            )
+                        self.controller.set_runtime_entry_authority(
+                            verified=False,
+                            reason_code="RENDER_SHUTDOWN_RECOVERY_IN_PROGRESS",
                         )
                         return {
                             **status,
@@ -6534,6 +6582,15 @@ public static class PrivateAclContractVerifier
                     "percentage_risk_authority": bool(
                         getattr(trusted, "percentage_risk_authority", False)
                     ),
+                    "shutdown_no_exposure_proven": bool(
+                        getattr(trusted, "shutdown_no_exposure_proven", False)
+                    ),
+                    "shutdown_no_exposure_proof_sha256": getattr(
+                        trusted, "shutdown_no_exposure_proof_sha256", None
+                    ),
+                    "interrupted_shutdown_receipt_sha256": getattr(
+                        trusted, "interrupted_shutdown_receipt_sha256", None
+                    ),
                 }
                 continue_session_startup = bool(
                     phase in {"session", "watchdog"}
@@ -6610,6 +6667,43 @@ public static class PrivateAclContractVerifier
                     resolve_render_shutdown_fence(
                         self.paths.state_root,
                         trusted_recovery_receipt_sha256=trusted_receipt,
+                    )
+        if (
+            sys.platform.startswith("linux")
+            and isinstance(result.result, Mapping)
+            and result.result.get("status") == "NO_EXECUTION_RECONCILIATION_PROVEN"
+            and result.result.get("reason_code") == "RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN"
+            and result.result.get("shutdown_no_exposure_proven") is True
+            and result.result.get("durable_lifecycle_proven") is False
+            and result.result.get("full_autonomy_proven") is False
+            and result.result.get("percentage_risk_authority") is False
+            and result.result.get("execution_profile") == "NO_ORDER_AUTHORITY"
+            and result.result.get("state") == AutonomyState.NO_NEW_ENTRIES.value
+            and result.result.get("state_integrity_verified") is True
+            and result.result.get("execution_lease_active") is False
+            and result.result.get("broker_clients_created") == 1
+            and result.result.get("orders_submitted") == 0
+        ):
+            from .render_host_contract import is_render_background_worker
+
+            if is_render_background_worker():
+                from .render_shutdown import (
+                    resolve_render_shutdown_no_exposure_fence,
+                )
+
+                interrupted = result.result.get("interrupted_shutdown_receipt_sha256")
+                proof = result.result.get("shutdown_no_exposure_proof_sha256")
+                trusted_receipt = result.result.get("trusted_receipt_sha256")
+                if all(
+                    isinstance(value, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+                    for value in (interrupted, proof, trusted_receipt)
+                ):
+                    resolve_render_shutdown_no_exposure_fence(
+                        self.paths.state_root,
+                        interrupted_receipt_sha256=cast(str, interrupted),
+                        trusted_phase_receipt_sha256=cast(str, trusted_receipt),
+                        no_exposure_proof_sha256=cast(str, proof),
                     )
         # Refresh and atomically publish the sanitized dashboard artifact after
         # the scheduler commit, never while a job transaction is in progress.

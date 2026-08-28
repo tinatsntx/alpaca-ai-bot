@@ -174,6 +174,15 @@ R26_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R27_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r27.json"
 )
+R28_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260828_r28.json"
+)
+PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "55b44108f0e311df7c095cabba7cb67ac67673f9a0a35f88a81657194716d935"
+)
+PINNED_R27_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "a1dc3a59d6eb878e21e7225fe8ca5a0699ebdc47b7cf96652b0f78b1b5486a41"
+)
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
 )
@@ -1149,6 +1158,7 @@ R24_BOUND_ROOTS: tuple[tuple[str, frozenset[str], str], ...] = (
 R24_EXCLUDED_BOUND_FILES = frozenset(
     {
         R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
         "ops/autonomy/windows-release-source-manifest.json",
     }
 )
@@ -1362,6 +1372,16 @@ _AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED = (
     "AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED"
 )
 _AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED = "AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED"
+_RENDER_SHUTDOWN_RECONCILIATION_REQUIRED = "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED"
+_RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN = "RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN"
+_RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED = (
+    "RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED"
+)
+_RENDER_SHUTDOWN_NO_EXPOSURE_OWNERSHIP_VERIFIED = (
+    "RENDER_SHUTDOWN_NO_EXPOSURE_OWNERSHIP_VERIFIED"
+)
+_RENDER_SHUTDOWN_NO_EXPOSURE_SAFE_DISABLED = "RENDER_SHUTDOWN_NO_EXPOSURE_SAFE_DISABLED"
+_RENDER_SHUTDOWN_NO_EXPOSURE_CLEARED = "RENDER_SHUTDOWN_NO_EXPOSURE_CLEARED"
 
 
 class TrustedRuntimeError(RuntimeError):
@@ -10141,8 +10161,15 @@ def _load_source_binding_amendment_r26(
     )
 
 
-def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
-    """Verify additive paper-only r27 and its immutable r26 predecessor DAG."""
+def _load_source_binding_amendment_r27(
+    *, repository_root: Path
+) -> SourceBindingAmendment:
+    """Verify historical additive paper-only r27 and its r26 predecessor DAG.
+
+    This loader remains available for historical fixtures and audits.  It is
+    intentionally not the production-current loader: current production
+    source must authenticate the r28 successor below.
+    """
 
     root = Path(repository_root).resolve()
     raw = _read_sealed_public_file(
@@ -10277,6 +10304,151 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
     )
 
 
+def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
+    """Verify current additive paper-only r28 and its r27 predecessor DAG."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r28 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r28 source-binding amendment")
+    if set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "authority",
+        "phase12_contract",
+        "bound_files",
+        "private_material",
+        "verification_scope",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r28 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document,
+        expected_content_sha256=None,
+        label="r28 source-binding amendment",
+    )
+    reason = document.get("reason")
+    predecessor = document.get("immutable_predecessor")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v28"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260828-r28"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_RENDER_SHUTDOWN_NO_EXPOSURE_REPAIR"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+        or predecessor
+        != {
+            "path": R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R27_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+    ):
+        raise TrustedRuntimeError("r28 source-binding amendment identity differs")
+    r27 = _verify_r24_predecessor_artifact_dag(
+        root,
+        relative=R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=74_191,
+        expected_byte_sha256=PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+        expected_content_sha256=PINNED_R27_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    )
+    if document.get("authority") != r27.get("authority"):
+        raise TrustedRuntimeError("r28 paper-only authority differs")
+    predecessor_contract = r27.get("phase12_contract")
+    if not isinstance(predecessor_contract, Mapping):
+        raise TrustedRuntimeError("r28 predecessor Phase 12 contract is invalid")
+    expected_contract = dict(predecessor_contract)
+    expected_contract.update(
+        {
+            "render_shutdown_no_exposure_reconciliation_added": True,
+            "render_shutdown_no_exposure_watchdog_only": True,
+            "render_shutdown_no_exposure_requires_get_only_flat_truth": True,
+            "render_shutdown_no_exposure_requires_exact_blocked_session_receipt": True,
+            "render_shutdown_no_exposure_zero_order_mutation": True,
+            "render_shutdown_no_exposure_separate_resolver": True,
+            "render_shutdown_no_exposure_preserves_future_due_work": True,
+            "render_shutdown_no_exposure_direct_rearm": False,
+            "render_shutdown_no_exposure_execution_authority_added": False,
+            "paper_only": True,
+            "live_money_authority_added": False,
+            "live_endpoint_added": False,
+            "order_submission_authority_expanded": False,
+            "risk_policy_changed": False,
+            "strategy_parameters_changed": False,
+            "production_symbol_universe_changed": False,
+        }
+    )
+    if document.get("phase12_contract") != expected_contract:
+        raise TrustedRuntimeError("r28 Phase 12 contract differs")
+    if document.get("private_material") != r27.get("private_material") or document.get(
+        "verification_scope"
+    ) != r27.get("verification_scope"):
+        raise TrustedRuntimeError("r28 verification policy differs")
+
+    expected_roles = _discover_r24_bound_file_roles(
+        root,
+        excluded_bound_files=frozenset(
+            {
+                R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                "ops/autonomy/windows-release-source-manifest.json",
+            }
+        ),
+    )
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
+        raise TrustedRuntimeError("r28 bound-file set is invalid")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "role",
+            "length_bytes",
+            "sha256",
+        }:
+            raise TrustedRuntimeError("r28 bound-file row is invalid")
+        relative = row.get("path")
+        role = row.get("role")
+        if (
+            not isinstance(relative, str)
+            or relative in observed
+            or expected_roles.get(relative) != role
+        ):
+            raise TrustedRuntimeError("r28 bound-file set is ambiguous or differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("length_bytes"),
+            expected_sha256=row.get("sha256"),
+            label="r28 bound file",
+        )
+        observed[relative] = row
+    if tuple(observed) != tuple(expected_roles):
+        raise TrustedRuntimeError("r28 bound-file set differs")
+    replacements = _r24_parent_replacements(root, observed)
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=replacements,
+        path=root.joinpath(*PurePosixPath(R28_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
 def load_r24_current_bound_file(
     *,
     repository_root: Path,
@@ -10287,7 +10459,7 @@ def load_r24_current_bound_file(
     Older research manifests still authenticate their immutable lineage, but
     a later additive runtime seal can legitimately supersede a file they once
     treated as current.  This helper supplies that narrow bridge without
-    accepting a self-computed hash: r27's complete fixed closure and every
+    accepting a self-computed hash: r28's complete fixed closure and every
     current byte are verified first, then this exact row is checked again.
     """
 
@@ -10295,11 +10467,11 @@ def load_r24_current_bound_file(
     _load_source_binding_amendment(repository_root=root)
     manifest_raw = _read_sealed_public_file(
         root,
-        R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
-        label="r27 source-binding amendment",
+        label="r28 source-binding amendment",
     )
-    document = _parse_sealed_json(manifest_raw, "r27 source-binding amendment")
+    document = _parse_sealed_json(manifest_raw, "r28 source-binding amendment")
     rows = document.get("bound_files")
     matches = (
         [
@@ -10311,13 +10483,13 @@ def load_r24_current_bound_file(
         else []
     )
     if len(matches) != 1:
-        raise TrustedRuntimeError("r27 requested bound file is unavailable")
+        raise TrustedRuntimeError("r28 requested bound file is unavailable")
     row = matches[0]
     raw = _read_sealed_public_file(
         root,
         relative_path,
         maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
-        label="r27 requested bound file",
+        label="r28 requested bound file",
     )
     expected_length = row.get("length_bytes")
     expected_sha256 = row.get("sha256")
@@ -10329,7 +10501,7 @@ def load_r24_current_bound_file(
         or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
         or not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256)
     ):
-        raise TrustedRuntimeError("r27 requested bound file integrity differs")
+        raise TrustedRuntimeError("r28 requested bound file integrity differs")
     return raw
 
 
@@ -11855,6 +12027,9 @@ class TrustedPhaseResult:
     research_evidence_sha256: str | None = None
     research_dataset_sha256: str | None = None
     research_fixture_count: int = 0
+    shutdown_no_exposure_proven: bool = False
+    shutdown_no_exposure_proof_sha256: str | None = None
+    interrupted_shutdown_receipt_sha256: str | None = None
     workflow_subprocess_diagnostic: WorkflowSubprocessDiagnostic | None = None
 
     def __post_init__(self) -> None:
@@ -11904,6 +12079,8 @@ class TrustedPhaseResult:
             "research_input_sha256",
             "research_evidence_sha256",
             "research_dataset_sha256",
+            "shutdown_no_exposure_proof_sha256",
+            "interrupted_shutdown_receipt_sha256",
         ):
             value = getattr(self, name)
             if value is not None and (
@@ -11911,6 +12088,36 @@ class TrustedPhaseResult:
                 or any(character not in "0123456789abcdef" for character in value)
             ):
                 raise TrustedRuntimeError(f"{name} must be lowercase SHA-256")
+        if self.shutdown_no_exposure_proven:
+            if not (
+                self.phase == "watchdog"
+                and self.status == "NO_EXECUTION_RECONCILIATION_PROVEN"
+                and self.reason_code == _RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN
+                and self.source_state is AutonomyState.NO_NEW_ENTRIES
+                and self.target_state is None
+                and self.transition_facts is None
+                and self.safety_trip is False
+                and self.workflow == "get-only-render-shutdown-no-exposure-recovery"
+                and self.broker_clients_created == 1
+                and self.orders_submitted == 0
+                and self.execution_lease_active is False
+                and self.full_autonomy_proven is False
+                and self.durable_lifecycle_proven is False
+                and self.execution_profile == NO_ORDER_PROFILE
+                and self.percentage_risk_authority is False
+                and self.risk_budget_snapshot_sha256 is None
+                and self.percentage_risk_decision_sha256 is None
+                and self.shutdown_no_exposure_proof_sha256 is not None
+                and self.interrupted_shutdown_receipt_sha256 is not None
+            ):
+                raise TrustedRuntimeError(
+                    "Render no-exposure proof cannot grant execution authority"
+                )
+        elif (
+            self.shutdown_no_exposure_proof_sha256 is not None
+            or self.interrupted_shutdown_receipt_sha256 is not None
+        ):
+            raise TrustedRuntimeError("Render no-exposure proof identity is untrusted")
         if (
             isinstance(self.research_fixture_count, bool)
             or not isinstance(self.research_fixture_count, int)
@@ -11963,6 +12170,13 @@ class TrustedPhaseResult:
             "research_evidence_sha256": self.research_evidence_sha256,
             "research_dataset_sha256": self.research_dataset_sha256,
             "research_fixture_count": self.research_fixture_count,
+            "shutdown_no_exposure_proven": self.shutdown_no_exposure_proven,
+            "shutdown_no_exposure_proof_sha256": (
+                self.shutdown_no_exposure_proof_sha256
+            ),
+            "interrupted_shutdown_receipt_sha256": (
+                self.interrupted_shutdown_receipt_sha256
+            ),
             "strategy_edge_claim": "NO_EDGE_CLAIM",
             "automatic_strategy_promotion": False,
             "production_paper_risk_profile": active_production_paper_risk_profile(
@@ -12253,6 +12467,8 @@ class PhaseWorkStore:
         if claim_token is not None:
             condition += " AND state='CLAIMED' AND claim_token=?"
             arguments = (*arguments, claim_token)
+        else:
+            condition += " AND state='DUE'"
         with self._connection() as connection:
             connection.execute(
                 "UPDATE autonomy_due_work_v1 "
@@ -12562,17 +12778,35 @@ class ProductionPhaseRunner:
         restart_cleanup_finalization_required = (
             self._restart_cleanup_session_finalization_required(state)
         )
-        repaired_windows_contract = bool(
+        recovery_dispatch_candidate = bool(
             phase in {"session", "session-end", "watchdog"}
             and self._windows_runtime_contract_recovery_step(state) is not None
             and not restart_cleanup_finalization_required
         )
+        recovery_pending = (
+            self.work.next_due(phases=due_phases)
+            if recovery_dispatch_candidate
+            else None
+        )
+        repaired_windows_contract = bool(
+            recovery_dispatch_candidate
+            and (
+                recovery_pending is None
+                or recovery_pending.get("state") != "CLAIMED"
+            )
+        )
         claim = (
             None
-            if repaired_windows_contract
+            if recovery_dispatch_candidate
             else self.work.claim_due(phases=due_phases, now_utc=now)
         )
-        pending = self.work.next_due(phases=due_phases) if claim is None else None
+        pending = (
+            recovery_pending
+            if recovery_dispatch_candidate
+            else self.work.next_due(phases=due_phases)
+            if claim is None
+            else None
+        )
         pending = self._retire_stale_safe_disabled_recovery_work(
             pending, due_phases=due_phases, state=state, now=now
         )
@@ -12583,6 +12817,7 @@ class ProductionPhaseRunner:
                 and not repaired_windows_contract
                 and state
                 in {
+                    AutonomyState.NO_NEW_ENTRIES,
                     AutonomyState.READ_ONLY_PREFLIGHT,
                     AutonomyState.PAPER_LIFECYCLE_VALIDATION,
                     *_SESSION_PHASE_STATES,
@@ -12801,6 +13036,411 @@ class ProductionPhaseRunner:
         finally:
             risk_store.close()
 
+    @staticmethod
+    def _validate_render_shutdown_session_receipt(
+        record: object,
+        evidence: object,
+    ) -> None:
+        """Verify one exact persisted no-exposure blocked-receipt variant."""
+
+        from .autonomous_session import SessionEngineError
+
+        receipt_sha256 = getattr(record, "receipt_sha256", None)
+        read_document = getattr(evidence, "read_document", None)
+        if not isinstance(receipt_sha256, str) or not callable(read_document):
+            raise SessionEngineError("Render blocked-session receipt is unavailable")
+        document = read_document("session_receipt", receipt_sha256)
+        payload = document.get("payload") if isinstance(document, Mapping) else None
+        expected_open = {
+            "$datetime_utc": getattr(record, "open_utc").isoformat()
+        }
+        expected_close = {
+            "$datetime_utc": getattr(record, "close_utc").isoformat()
+        }
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("run_id") != getattr(record, "run_id", None)
+            or payload.get("session_date") != getattr(record, "session_date", None)
+            or payload.get("official_open_utc") != expected_open
+            or payload.get("official_close_utc") != expected_close
+            or payload.get("calendar_sha256")
+            != getattr(record, "calendar_sha256", None)
+            or payload.get("status") != "BLOCKED_SAFE"
+            or payload.get("selected_symbol") is not None
+            or payload.get("selected_signal_event_id") is not None
+            or payload.get("locked_symbols") != []
+            or payload.get("candidate_lock_count") != 0
+            or payload.get("last_candidate_lock_sha256") is not None
+            or payload.get("last_candidate_release_sha256") is not None
+            or payload.get("broker_mutations") != 0
+            or payload.get("percentage_risk_authority") is not False
+            or payload.get("risk_budget_snapshot_sha256") is not None
+            or payload.get("percentage_risk_request_sha256") is not None
+            or payload.get("percentage_risk_decision_sha256") is not None
+            or payload.get("source_candidate_sha256") is not None
+            or payload.get("candidate_proof_sha256") is not None
+            or payload.get("approved_quantity") is not None
+            or payload.get("live_money_authority") != LIVE_MONEY_AUTHORITY
+        ):
+            raise SessionEngineError("Render blocked-session receipt differs")
+        references = payload.get("evidence_references")
+        if not isinstance(references, list):
+            raise SessionEngineError("Render blocked-session evidence is absent")
+        reasons = payload.get("reason_codes")
+        if reasons == ["SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED__RenderPhaseInterrupted"]:
+            evidence_sha256s = payload.get("evidence_sha256s")
+            allowed_kinds = {
+                "bar_batch",
+                "candidate_quote_admission",
+                "risk_budget_snapshot",
+                "session_engine_failure",
+                "symbol_data_no_trade",
+            }
+            if (
+                not isinstance(evidence_sha256s, list)
+                or len(evidence_sha256s) != len(references)
+                or any(
+                    not isinstance(item, Mapping)
+                    or item.get("kind") not in allowed_kinds
+                    or not isinstance(item.get("sha256"), str)
+                    for item in references
+                )
+                or [item["sha256"] for item in references] != evidence_sha256s
+                or len(set(evidence_sha256s)) != len(evidence_sha256s)
+            ):
+                raise SessionEngineError("Render pre-stack evidence references differ")
+            matching_failure = tuple(
+                item for item in references if item["kind"] == "session_engine_failure"
+            )
+            if len(matching_failure) != 1:
+                raise SessionEngineError("Render pre-stack failure evidence differs")
+            failure = read_document(
+                "session_engine_failure",
+                str(matching_failure[0]["sha256"]),
+            )
+            failure_payload = (
+                failure.get("payload") if isinstance(failure, Mapping) else None
+            )
+            if (
+                not isinstance(failure_payload, Mapping)
+                or failure_payload.get("run_id") != getattr(record, "run_id", None)
+                or failure_payload.get("session_date")
+                != getattr(record, "session_date", None)
+                or failure_payload.get("failing_step")
+                != "BEFORE_STACK_REFERENCE_ACQUIRED"
+                or failure_payload.get("failure_boundary")
+                != "BEFORE_STACK_FACTORY_INVOCATION"
+                or failure_payload.get("exception_class")
+                != "_RenderPhaseInterrupted"
+                or failure_payload.get("exception_message_recorded") is not False
+                or "raw_provider_payload_recorded" in failure_payload
+                or failure_payload.get("broker_stack_reference_acquired") is not False
+                or failure_payload.get("broker_stack_construction_status")
+                != "NOT_STARTED"
+                or failure_payload.get("broker_mutations") != 0
+                or failure_payload.get("timestamp_diagnostics_available") is not False
+                or failure_payload.get("timestamp_diagnostics") != {}
+            ):
+                raise SessionEngineError("Render pre-stack failure proof differs")
+            return
+        if reasons != ["SESSION_CONTROLLER_AUTHORITY_REVOKED"]:
+            raise SessionEngineError("Render blocked-session reason differs")
+        matching = tuple(
+            item
+            for item in references
+            if isinstance(item, Mapping)
+            and item.get("kind") == "session_controller_authority_revoked"
+        )
+        if len(matching) != 1 or not isinstance(matching[0].get("sha256"), str):
+            raise SessionEngineError("Render controller-revocation evidence differs")
+        revocation = read_document(
+            "session_controller_authority_revoked",
+            str(matching[0]["sha256"]),
+        )
+        revocation_payload = (
+            revocation.get("payload") if isinstance(revocation, Mapping) else None
+        )
+        if (
+            not isinstance(revocation_payload, Mapping)
+            or revocation_payload.get("run_id") != getattr(record, "run_id", None)
+            or revocation_payload.get("session_date")
+            != getattr(record, "session_date", None)
+            or revocation_payload.get("selected_symbol") is not None
+            or revocation_payload.get("reason_code")
+            != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+            or revocation_payload.get("owner_scoped_recovery_required") is not False
+            or revocation_payload.get("owner_scoped_recovery_preserved") is not False
+            or revocation_payload.get("new_entry_authority") != "NONE"
+            or revocation_payload.get("broker_mutations_before_detection") != 0
+            or revocation_payload.get("exception_message_recorded") is not False
+        ):
+            raise SessionEngineError("Render controller-revocation proof differs")
+
+    def _run_render_shutdown_no_exposure_proof(
+        self,
+        *,
+        phase: str,
+        state: AutonomyState,
+        now: datetime,
+        initial_status: object,
+        initial_fence: Mapping[str, object],
+    ) -> TrustedPhaseResult:
+        """Prove a legacy Render interruption occurred before any trade decision."""
+
+        from .autonomous_session import ImmutableSessionEvidence, SessionStateStore
+        from .render_shutdown import require_render_shutdown_fence
+        from .storage import CoreStore
+
+        workflow = "get-only-render-shutdown-no-exposure-recovery"
+
+        def blocked(*, credentials_read: bool = False) -> TrustedPhaseResult:
+            return TrustedPhaseResult(
+                phase=phase,
+                status="BLOCKED_SAFE",
+                reason_code="RENDER_SHUTDOWN_NO_EXPOSURE_NOT_PROVEN",
+                observed_at_utc=self._now_utc(),
+                source_state=state,
+                workflow=workflow,
+                credentials_read=credentials_read,
+                broker_clients_created=1 if credentials_read else 0,
+                orders_submitted=0,
+            )
+
+        try:
+            interrupted_sha = initial_fence.get("receipt_sha256")
+            interrupted_raw = initial_fence.get("observed_at_utc")
+            interrupted = (
+                datetime.fromisoformat(interrupted_raw)
+                if isinstance(interrupted_raw, str)
+                else None
+            )
+            fence_orders = initial_fence.get("orders_submitted")
+            if (
+                phase != "watchdog"
+                or state is not AutonomyState.NO_NEW_ENTRIES
+                or getattr(initial_status, "last_reason_code", None)
+                != _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED
+                or not isinstance(getattr(initial_status, "revision", None), int)
+                or not isinstance(interrupted_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", interrupted_sha) is None
+                or interrupted is None
+                or interrupted.tzinfo is None
+                or initial_fence.get("phase") not in {"session", "watchdog"}
+                or initial_fence.get("source") != "isolated_launcher"
+                or not (
+                    fence_orders is None
+                    or (
+                        isinstance(fence_orders, int)
+                        and not isinstance(fence_orders, bool)
+                        and fence_orders == 0
+                    )
+                )
+                or initial_fence.get("live_money_authority") != LIVE_MONEY_AUTHORITY
+            ):
+                return blocked()
+            sessions = SessionStateStore(
+                self.state_root / "autonomy" / "session_engine.sqlite3"
+            )
+            before = sessions.require_render_shutdown_no_exposure_record(interrupted)
+            evidence = ImmutableSessionEvidence(
+                self.state_root / "autonomy" / "session_evidence"
+            )
+            self._validate_render_shutdown_session_receipt(before, evidence)
+            core = CoreStore(self.state_root / "core.sqlite3")
+            try:
+                if (
+                    not core.integrity_check()
+                    or core.freeze_reason is not None
+                    or core.get_lease("order_writer") is not None
+                    or core.list_intents(run_id=before.run_id)
+                    or core.owned_positions(before.run_id)
+                ):
+                    return blocked()
+            finally:
+                core.close()
+            if self.work.status().get("integrity_ok") is not True:
+                return blocked()
+        except Exception:
+            return blocked()
+
+        try:
+            observer = (
+                self._control_plane_recovery_observer
+                or self._observe_windows_runtime_contract_recovery
+            )
+            observation = observer()
+        except Exception:
+            return blocked(credentials_read=True)
+        checked_at = self._now_utc()
+        if not self._flat_control_plane_recovery_observation_valid(
+            observation,
+            checked_at=checked_at,
+        ):
+            return blocked(credentials_read=True)
+        try:
+            after_status = (
+                self.controller.status() if self.controller is not None else None
+            )
+            after_fence = require_render_shutdown_fence(self.state_root)
+            after = sessions.require_render_shutdown_no_exposure_record(interrupted)
+            self._validate_render_shutdown_session_receipt(after, evidence)
+            core = CoreStore(self.state_root / "core.sqlite3")
+            try:
+                local_unchanged = bool(
+                    core.integrity_check()
+                    and core.freeze_reason is None
+                    and core.get_lease("order_writer") is None
+                    and not core.list_intents(run_id=before.run_id)
+                    and not core.owned_positions(before.run_id)
+                )
+            finally:
+                core.close()
+            if (
+                after_status is None
+                or getattr(after_status, "state", None) is not state
+                or getattr(after_status, "revision", None)
+                != getattr(initial_status, "revision", None)
+                or getattr(after_status, "last_reason_code", None)
+                != _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED
+                or after != before
+                or after_fence is None
+                or after_fence.get("receipt_sha256") != interrupted_sha
+                or not local_unchanged
+            ):
+                return blocked(credentials_read=True)
+            proof_sha256 = evidence.append(
+                "render_shutdown_no_exposure",
+                {
+                    "interrupted_receipt_sha256": interrupted_sha,
+                    "interrupted_at_utc": interrupted,
+                    "controller_state": state.value,
+                    "controller_revision": getattr(initial_status, "revision"),
+                    "controller_reason_code": (
+                        _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED
+                    ),
+                    "run_id": before.run_id,
+                    "session_date": before.session_date,
+                    "session_revision": before.revision,
+                    "session_receipt_sha256": before.receipt_sha256,
+                    "session_state": before.state,
+                    "session_terminal_reason": before.terminal_reason,
+                    "all_candidate_and_risk_fields_absent": True,
+                    "exact_run_intents": 0,
+                    "exact_run_owned_positions": 0,
+                    "core_freeze_reason": None,
+                    "writer_lease_present": False,
+                    "account_identity_fingerprint": observation[
+                        "account_identity_fingerprint"
+                    ],
+                    "flat_observation_state_sha256": observation["state_sha256"],
+                    "flat_observed_at_utc": observation["observed_at_utc"],
+                    "broker_positions": 0,
+                    "open_orders": 0,
+                    "unresolved_intents": 0,
+                    "order_intents_created": 0,
+                    "client_order_ids_created": 0,
+                    "orders_submitted": 0,
+                    "orders_canceled": 0,
+                    "orders_replaced": 0,
+                    "position_mutations": 0,
+                    "paper_host": PAPER_HOST,
+                    "broker_write_authority": "NONE",
+                    "live_money_authority": LIVE_MONEY_AUTHORITY,
+                },
+            )
+            final_status = (
+                self.controller.status() if self.controller is not None else None
+            )
+            final_fence = require_render_shutdown_fence(self.state_root)
+            final_record = sessions.require_render_shutdown_no_exposure_record(
+                interrupted
+            )
+            if (
+                final_status is None
+                or getattr(final_status, "state", None) is not state
+                or getattr(final_status, "revision", None)
+                != getattr(initial_status, "revision", None)
+                or getattr(final_status, "last_reason_code", None)
+                != _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED
+                or final_fence is None
+                or final_fence.get("receipt_sha256") != interrupted_sha
+                or final_record != before
+            ):
+                return blocked(credentials_read=True)
+        except Exception:
+            return blocked(credentials_read=True)
+        observed_at = observation.get("observed_at_utc")
+        assert isinstance(observed_at, datetime)
+        return TrustedPhaseResult(
+            phase=phase,
+            status="NO_EXECUTION_RECONCILIATION_PROVEN",
+            reason_code=_RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN,
+            observed_at_utc=observed_at,
+            source_state=state,
+            workflow=workflow,
+            credentials_read=True,
+            broker_clients_created=1,
+            orders_submitted=0,
+            shutdown_no_exposure_proven=True,
+            shutdown_no_exposure_proof_sha256=proof_sha256,
+            interrupted_shutdown_receipt_sha256=interrupted_sha,
+        )
+
+    @staticmethod
+    def _flat_control_plane_recovery_observation_valid(
+        observation: Mapping[str, object],
+        *,
+        checked_at: datetime,
+    ) -> bool:
+        observed_at = observation.get("observed_at_utc")
+        age = (
+            checked_at - observed_at
+            if isinstance(observed_at, datetime) and observed_at.tzinfo is not None
+            else None
+        )
+        zero_counters = tuple(
+            observation.get(name)
+            for name in (
+                "broker_positions",
+                "open_orders",
+                "unresolved_intents",
+                "order_intents_created",
+                "client_order_ids_created",
+                "orders_submitted",
+                "orders_canceled",
+                "orders_replaced",
+                "position_mutations",
+            )
+        )
+        return bool(
+            observation.get("schema_version")
+            == "flat_control_plane_recovery_observation_v1"
+            and isinstance(observation.get("state_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", str(observation["state_sha256"]))
+            is not None
+            and isinstance(observation.get("account_identity_fingerprint"), str)
+            and re.fullmatch(
+                r"[0-9a-f]{12,64}",
+                str(observation["account_identity_fingerprint"]),
+            )
+            is not None
+            and age is not None
+            and timedelta(0) <= age <= _CONTROL_PLANE_RECOVERY_FRESHNESS
+            and observation.get("dedicated_account") is True
+            and isinstance(observation.get("drawdown_lock_active"), bool)
+            and isinstance(observation.get("safe_disabled_research_only"), bool)
+            and observation.get("executor_lease_active") is False
+            and observation.get("reconciled_flat") is True
+            and observation.get("paper_host") == PAPER_HOST
+            and observation.get("broker_write_authority") == "NONE"
+            and observation.get("live_money_authority") == LIVE_MONEY_AUTHORITY
+            and observation.get("broker_clients_created") == 1
+            and all(
+                isinstance(value, int) and not isinstance(value, bool) and value == 0
+                for value in zero_counters
+            )
+        )
+
     def _windows_runtime_contract_recovery_step(
         self,
         state: AutonomyState,
@@ -12861,6 +13501,17 @@ class ProductionPhaseRunner:
                 },
             ),
             (
+                AutonomyState.NO_NEW_ENTRIES,
+                _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED,
+            ): (
+                AutonomyState.RECONCILE,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED,
+                {
+                    "new_entries_disabled": True,
+                    "reconciliation_started": True,
+                },
+            ),
+            (
                 AutonomyState.RECONCILE,
                 "WINDOWS_RUNTIME_FAULT_RECONCILIATION_STARTED",
             ): (
@@ -12887,6 +13538,19 @@ class ProductionPhaseRunner:
                 },
             ),
             (
+                AutonomyState.RECONCILE,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED,
+            ): (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_OWNERSHIP_VERIFIED,
+                {
+                    "broker_state_observed": True,
+                    "local_state_observed": True,
+                    "ownership_classified": True,
+                    "account_wide_cleanup_forbidden": True,
+                },
+            ),
+            (
                 AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
                 "WINDOWS_RUNTIME_FAULT_OWNERSHIP_VERIFIED",
             ): (
@@ -12905,6 +13569,19 @@ class ProductionPhaseRunner:
             ): (
                 AutonomyState.SAFE_DISABLED_STATE,
                 _AUTONOMOUS_SESSION_ENGINE_FAILURE_SAFE_DISABLED,
+                {
+                    "owned_orders_terminal_or_absent": True,
+                    "owned_positions_flat_or_quarantined": True,
+                    "zero_unowned_mutations": True,
+                    "executor_lease_released": True,
+                },
+            ),
+            (
+                AutonomyState.OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_OWNERSHIP_VERIFIED,
+            ): (
+                AutonomyState.SAFE_DISABLED_STATE,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_SAFE_DISABLED,
                 {
                     "owned_orders_terminal_or_absent": True,
                     "owned_positions_flat_or_quarantined": True,
@@ -12933,6 +13610,21 @@ class ProductionPhaseRunner:
             ): (
                 AutonomyState.READ_ONLY_PREFLIGHT,
                 _AUTONOMOUS_SESSION_ENGINE_FAILURE_CLEARED,
+                {
+                    "bootstrap_receipt_valid": True,
+                    "fault_cleared": True,
+                    "state_integrity_verified": True,
+                    "paper_host_exact": True,
+                    "live_endpoint_absent": True,
+                    "executor_lease_available": True,
+                },
+            ),
+            (
+                AutonomyState.SAFE_DISABLED_STATE,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_SAFE_DISABLED,
+            ): (
+                AutonomyState.READ_ONLY_PREFLIGHT,
+                _RENDER_SHUTDOWN_NO_EXPOSURE_CLEARED,
                 {
                     "bootstrap_receipt_valid": True,
                     "fault_cleared": True,
@@ -13016,6 +13708,55 @@ class ProductionPhaseRunner:
         if step is None:
             return None
         current = self.controller.status() if self.controller is not None else None
+        render_recovery_reasons = {
+            _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED,
+            _RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED,
+            _RENDER_SHUTDOWN_NO_EXPOSURE_OWNERSHIP_VERIFIED,
+            _RENDER_SHUTDOWN_NO_EXPOSURE_SAFE_DISABLED,
+        }
+        render_recovery = bool(
+            current is not None and current.last_reason_code in render_recovery_reasons
+        )
+        if render_recovery:
+            try:
+                from .render_shutdown import (
+                    require_render_shutdown_fence,
+                    require_render_shutdown_no_exposure_recovery,
+                )
+
+                fence = require_render_shutdown_fence(self.state_root)
+                if (
+                    current is not None
+                    and current.state is AutonomyState.NO_NEW_ENTRIES
+                    and current.last_reason_code
+                    == _RENDER_SHUTDOWN_RECONCILIATION_REQUIRED
+                    and fence is not None
+                ):
+                    return self._run_render_shutdown_no_exposure_proof(
+                        phase=phase,
+                        state=state,
+                        now=now,
+                        initial_status=current,
+                        initial_fence=fence,
+                    )
+                resolution = require_render_shutdown_no_exposure_recovery(
+                    self.state_root
+                )
+                if fence is not None or resolution is None:
+                    raise TrustedRuntimeError(
+                        "Render shutdown no-exposure recovery is not durable"
+                    )
+            except Exception:
+                return TrustedPhaseResult(
+                    phase=phase,
+                    status="BLOCKED_SAFE",
+                    reason_code="RENDER_SHUTDOWN_NO_EXPOSURE_NOT_PROVEN",
+                    observed_at_utc=now,
+                    source_state=state,
+                    workflow="get-only-render-shutdown-no-exposure-recovery",
+                    broker_clients_created=0,
+                    orders_submitted=0,
+                )
         engine_failure_recovery = bool(
             current is not None
             and current.last_reason_code
@@ -13027,7 +13768,9 @@ class ProductionPhaseRunner:
             }
         )
         workflow = (
-            "get-only-autonomous-session-engine-failure-recovery"
+            "get-only-render-shutdown-control-plane-recovery"
+            if render_recovery
+            else "get-only-autonomous-session-engine-failure-recovery"
             if engine_failure_recovery
             else "get-only-windows-runtime-contract-recovery"
         )
@@ -13042,6 +13785,9 @@ class ProductionPhaseRunner:
                 phase=phase,
                 status="BLOCKED_SAFE",
                 reason_code=(
+                    "RENDER_SHUTDOWN_RECOVERY_OBSERVATION_UNAVAILABLE"
+                    if render_recovery
+                    else
                     "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECOVERY_OBSERVATION_UNAVAILABLE"
                     if engine_failure_recovery
                     else "WINDOWS_RUNTIME_FAULT_RECOVERY_OBSERVATION_UNAVAILABLE"
@@ -13056,58 +13802,18 @@ class ProductionPhaseRunner:
 
         checked_at = self._now_utc()
         observed_at = observation.get("observed_at_utc")
-        age = (
-            checked_at - observed_at
-            if isinstance(observed_at, datetime) and observed_at.tzinfo is not None
-            else None
-        )
-        zero_counters = tuple(
-            observation.get(name)
-            for name in (
-                "broker_positions",
-                "open_orders",
-                "unresolved_intents",
-                "order_intents_created",
-                "client_order_ids_created",
-                "orders_submitted",
-                "orders_canceled",
-                "orders_replaced",
-                "position_mutations",
-            )
-        )
-        valid = (
-            observation.get("schema_version")
-            == "flat_control_plane_recovery_observation_v1"
-            and isinstance(observation.get("state_sha256"), str)
-            and re.fullmatch(r"[0-9a-f]{64}", str(observation["state_sha256"]))
-            is not None
-            and isinstance(observation.get("account_identity_fingerprint"), str)
-            and re.fullmatch(
-                r"[0-9a-f]{12,64}",
-                str(observation["account_identity_fingerprint"]),
-            )
-            is not None
-            and age is not None
-            and timedelta(0) <= age <= _CONTROL_PLANE_RECOVERY_FRESHNESS
-            and observation.get("dedicated_account") is True
-            and isinstance(observation.get("drawdown_lock_active"), bool)
-            and isinstance(observation.get("safe_disabled_research_only"), bool)
-            and observation.get("executor_lease_active") is False
-            and observation.get("reconciled_flat") is True
-            and observation.get("paper_host") == PAPER_HOST
-            and observation.get("broker_write_authority") == "NONE"
-            and observation.get("live_money_authority") == LIVE_MONEY_AUTHORITY
-            and observation.get("broker_clients_created") == 1
-            and all(
-                isinstance(value, int) and not isinstance(value, bool) and value == 0
-                for value in zero_counters
-            )
+        valid = self._flat_control_plane_recovery_observation_valid(
+            observation,
+            checked_at=checked_at,
         )
         if not valid:
             return TrustedPhaseResult(
                 phase=phase,
                 status="BLOCKED_SAFE",
                 reason_code=(
+                    "RENDER_SHUTDOWN_RECOVERY_NOT_FLAT"
+                    if render_recovery
+                    else
                     "AUTONOMOUS_SESSION_ENGINE_FAILURE_RECOVERY_NOT_FLAT"
                     if engine_failure_recovery
                     else "WINDOWS_RUNTIME_FAULT_RECOVERY_NOT_FLAT"
@@ -13126,6 +13832,18 @@ class ProductionPhaseRunner:
             observation["drawdown_lock_active"] is True
             or observation["safe_disabled_research_only"] is True
         ):
+            if render_recovery:
+                return TrustedPhaseResult(
+                    phase=phase,
+                    status="BLOCKED_SAFE",
+                    reason_code="RENDER_SHUTDOWN_RECOVERY_RISK_LOCKED",
+                    observed_at_utc=observed_at,
+                    source_state=state,
+                    workflow=workflow,
+                    credentials_read=True,
+                    broker_clients_created=1,
+                    orders_submitted=0,
+                )
             return None
         return TrustedPhaseResult(
             phase=phase,
@@ -13166,6 +13884,7 @@ class ProductionPhaseRunner:
                 pending is None
                 or state is AutonomyState.SAFE_DISABLED_STATE
                 or str(pending.get("work_kind")) != "GET_ONLY_FIXED_RISK_RECOVERY"
+                or str(pending.get("state")) != "DUE"
             ):
                 return pending
             self.work.complete_due(str(pending["job_id"]), now_utc=now)
@@ -15266,6 +15985,8 @@ __all__ = [
     "PINNED_R17_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R18_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R18_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R27_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R19_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R19_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST",
@@ -15296,6 +16017,8 @@ __all__ = [
     "R18_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R19_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R20_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R27_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R28_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",

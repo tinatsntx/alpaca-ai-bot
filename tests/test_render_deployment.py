@@ -12,7 +12,7 @@ import stat
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from unittest.mock import Mock, call, patch
@@ -24,7 +24,12 @@ import alpaca_bot.render_host_contract as render_host_contract_module
 import alpaca_bot.render_worker as render_worker_module
 import ops.render_worker.isolated_launcher as render_launcher_module
 from alpaca_bot.autonomy import AutonomyState
-from alpaca_bot.autonomy_runtime import ProductionPhaseRunner
+from alpaca_bot.autonomous_session import ImmutableSessionEvidence
+from alpaca_bot.autonomy_runtime import (
+    PhaseWorkStore,
+    ProductionPhaseRunner,
+    TrustedPhaseResult,
+)
 from alpaca_bot.autonomy_service import AutonomyService, AutonomyServiceError
 from alpaca_bot.config import ConfigurationError
 from alpaca_bot.render_host_contract import (
@@ -42,12 +47,15 @@ from alpaca_bot.render_host_contract import (
     validate_render_state_mount,
 )
 from alpaca_bot.render_shutdown import (
+    RenderShutdownError,
     nested_render_child,
     render_shutdown_requested,
     request_render_shutdown,
     require_render_shutdown_fence,
+    require_render_shutdown_no_exposure_recovery,
     reset_render_shutdown_for_test,
     resolve_render_shutdown_fence,
+    resolve_render_shutdown_no_exposure_fence,
 )
 from tools import build_render_dependency_manifest
 from alpaca_bot.render_worker import (
@@ -752,6 +760,110 @@ class RenderScheduleTests(unittest.TestCase):
 
 
 class RenderPackageTests(unittest.TestCase):
+    @staticmethod
+    def _no_exposure_artifacts(
+        root: Path,
+        *,
+        interrupted_receipt_sha256: str,
+    ) -> tuple[str, str]:
+        evidence = ImmutableSessionEvidence(
+            root / "autonomy" / "session_evidence"
+        )
+        proof_sha256 = evidence.append(
+            "render_shutdown_no_exposure",
+            {
+                "interrupted_receipt_sha256": interrupted_receipt_sha256,
+                "controller_state": "NO_NEW_ENTRIES",
+                "controller_revision": 7,
+                "controller_reason_code": "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                "run_id": "autocanary_test",
+                "session_date": "2026-08-28",
+                "session_revision": 4,
+                "session_receipt_sha256": "d" * 64,
+                "session_state": "BLOCKED_SAFE",
+                "session_terminal_reason": "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+                "all_candidate_and_risk_fields_absent": True,
+                "exact_run_intents": 0,
+                "exact_run_owned_positions": 0,
+                "core_freeze_reason": None,
+                "writer_lease_present": False,
+                "account_identity_fingerprint": "e" * 64,
+                "flat_observation_state_sha256": "f" * 64,
+                "flat_observed_at_utc": datetime(2026, 8, 28, 20, 0, tzinfo=UTC),
+                "broker_positions": 0,
+                "open_orders": 0,
+                "unresolved_intents": 0,
+                "order_intents_created": 0,
+                "client_order_ids_created": 0,
+                "orders_submitted": 0,
+                "orders_canceled": 0,
+                "orders_replaced": 0,
+                "position_mutations": 0,
+                "paper_host": "https://paper-api.alpaca.markets",
+                "broker_write_authority": "NONE",
+                "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+            },
+        )
+        trusted = TrustedPhaseResult(
+            phase="watchdog",
+            status="NO_EXECUTION_RECONCILIATION_PROVEN",
+            reason_code="RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN",
+            observed_at_utc=datetime(2026, 8, 28, 20, 0, tzinfo=UTC),
+            source_state=AutonomyState.NO_NEW_ENTRIES,
+            workflow="get-only-render-shutdown-no-exposure-recovery",
+            credentials_read=True,
+            broker_clients_created=1,
+            orders_submitted=0,
+            shutdown_no_exposure_proven=True,
+            shutdown_no_exposure_proof_sha256=proof_sha256,
+            interrupted_shutdown_receipt_sha256=interrupted_receipt_sha256,
+        ).receipt
+        PhaseWorkStore(
+            root / "autonomy" / "phase_work.sqlite3"
+        ).append_receipt(trusted)
+        with closing(sqlite3.connect(root / "autonomy.sqlite3")) as connection:
+            connection.execute(
+                "CREATE TABLE autonomy_state_v1 (singleton INTEGER PRIMARY KEY,"
+                "state TEXT,revision INTEGER,last_reason_code TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO autonomy_state_v1 VALUES(1,?,?,?)",
+                (
+                    "NO_NEW_ENTRIES",
+                    7,
+                    "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+                ),
+            )
+            connection.commit()
+        with closing(
+            sqlite3.connect(root / "autonomy" / "session_engine.sqlite3")
+        ) as connection:
+            connection.execute(
+                "CREATE TABLE autonomous_sessions_v1 ("
+                "run_id TEXT,session_date TEXT,revision INTEGER,state TEXT,"
+                "terminal_reason TEXT,receipt_sha256 TEXT,selected_symbol TEXT,"
+                "selected_signal_event_id TEXT,selected_signal_created_at_utc TEXT,"
+                "locked_symbols_json TEXT,last_candidate_lock_sha256 TEXT,"
+                "last_candidate_release_sha256 TEXT,risk_snapshot_sha256 TEXT,"
+                "risk_request_sha256 TEXT,risk_decision_sha256 TEXT,"
+                "source_candidate_sha256 TEXT,candidate_proof_sha256 TEXT,"
+                "approved_quantity TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO autonomous_sessions_v1 VALUES(?,?,?,?,?,?,NULL,NULL,"
+                "NULL,'[]',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+                (
+                    "autocanary_test",
+                    "2026-08-28",
+                    4,
+                    "BLOCKED_SAFE",
+                    "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+                    "d" * 64,
+                ),
+            )
+            connection.commit()
+        return str(trusted["receipt_sha256"]), proof_sha256
+
     def test_blueprint_is_a_single_private_fixed_worker(self) -> None:
         blueprint = (ROOT / "render.yaml").read_text(encoding="utf-8")
         self.assertIn("type: worker", blueprint)
@@ -927,6 +1039,159 @@ class RenderPackageTests(unittest.TestCase):
         self.assertEqual(1, document["orders_submitted"])
         self.assertEqual(document, fenced)
         self.assertEqual("RECOVERY_PROVEN", recovered["status"])
+
+    def test_no_exposure_resolution_is_bound_and_durable_before_fence_removal(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": None}
+            )
+            fence = json.loads(receipt.read_text(encoding="utf-8"))
+            with (
+                patch(
+                    "alpaca_bot.render_shutdown.os.geteuid",
+                    return_value=receipt.stat().st_uid,
+                    create=True,
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.os.getegid",
+                    return_value=receipt.stat().st_gid,
+                    create=True,
+                ),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                phase_receipt, proof = self._no_exposure_artifacts(
+                    root,
+                    interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+                )
+                resolved = resolve_render_shutdown_no_exposure_fence(
+                    root,
+                    interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+                    trusted_phase_receipt_sha256=phase_receipt,
+                    no_exposure_proof_sha256=proof,
+                )
+                verified = require_render_shutdown_no_exposure_recovery(root)
+                with closing(
+                    sqlite3.connect(root / "autonomy.sqlite3")
+                ) as connection:
+                    connection.execute(
+                        "UPDATE autonomy_state_v1 SET state=?,revision=?,"
+                        "last_reason_code=? WHERE singleton=1",
+                        (
+                            "RECONCILE",
+                            8,
+                            "RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED",
+                        ),
+                    )
+                    connection.commit()
+                verified_after_progress = (
+                    require_render_shutdown_no_exposure_recovery(root)
+                )
+                latest_exists = (root / "render-shutdown" / "latest.json").exists()
+        self.assertEqual("NO_EXECUTION_RECONCILIATION_PROVEN", resolved["status"])
+        self.assertTrue(resolved["flatness_observed"])
+        self.assertFalse(resolved["flatness_inferred"])
+        self.assertFalse(resolved["owner_scoped_reconciliation_proven"])
+        self.assertEqual(resolved, verified)
+        self.assertEqual(resolved, verified_after_progress)
+        self.assertFalse(latest_exists)
+
+    def test_no_exposure_resolution_rejects_unbound_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": None}
+            )
+            with (
+                patch(
+                    "alpaca_bot.render_shutdown.os.geteuid",
+                    return_value=receipt.stat().st_uid,
+                    create=True,
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.os.getegid",
+                    return_value=receipt.stat().st_gid,
+                    create=True,
+                ),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                with self.assertRaisesRegex(RenderShutdownError, "fence differs"):
+                    resolve_render_shutdown_no_exposure_fence(
+                        root,
+                        interrupted_receipt_sha256="a" * 64,
+                        trusted_phase_receipt_sha256="b" * 64,
+                        no_exposure_proof_sha256="c" * 64,
+                    )
+            self.assertTrue((root / "render-shutdown" / "latest.json").exists())
+
+    def test_no_exposure_resolution_rejects_missing_proof_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": None}
+            )
+            fence = json.loads(receipt.read_text(encoding="utf-8"))
+            with (
+                patch(
+                    "alpaca_bot.render_shutdown.os.geteuid",
+                    return_value=receipt.stat().st_uid,
+                    create=True,
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.os.getegid",
+                    return_value=receipt.stat().st_gid,
+                    create=True,
+                ),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                with self.assertRaisesRegex(RenderShutdownError, "phase receipt"):
+                    resolve_render_shutdown_no_exposure_fence(
+                        root,
+                        interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+                        trusted_phase_receipt_sha256="b" * 64,
+                        no_exposure_proof_sha256="c" * 64,
+                    )
+            self.assertTrue((root / "render-shutdown" / "latest.json").exists())
+
+    def test_no_exposure_resolution_rejects_controller_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = cli_module._write_render_shutdown_receipt(
+                root, payload={"orders_submitted": None}
+            )
+            fence = json.loads(receipt.read_text(encoding="utf-8"))
+            phase_receipt, proof = self._no_exposure_artifacts(
+                root,
+                interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+            )
+            with closing(sqlite3.connect(root / "autonomy.sqlite3")) as connection:
+                connection.execute(
+                    "UPDATE autonomy_state_v1 SET revision=revision+1 WHERE singleton=1"
+                )
+                connection.commit()
+            with (
+                patch(
+                    "alpaca_bot.render_shutdown.os.geteuid",
+                    return_value=receipt.stat().st_uid,
+                    create=True,
+                ),
+                patch(
+                    "alpaca_bot.render_shutdown.os.getegid",
+                    return_value=receipt.stat().st_gid,
+                    create=True,
+                ),
+                patch("alpaca_bot.render_shutdown.stat.S_IMODE", return_value=0o600),
+            ):
+                with self.assertRaisesRegex(RenderShutdownError, "durable state"):
+                    resolve_render_shutdown_no_exposure_fence(
+                        root,
+                        interrupted_receipt_sha256=str(fence["receipt_sha256"]),
+                        trusted_phase_receipt_sha256=phase_receipt,
+                        no_exposure_proof_sha256=proof,
+                    )
+            self.assertTrue((root / "render-shutdown" / "latest.json").exists())
 
     def test_termination_after_swing_prevents_day_engine_construction(self) -> None:
         runner = object.__new__(ProductionPhaseRunner)

@@ -7,8 +7,8 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -94,6 +94,7 @@ from alpaca_bot.autonomy_runtime import (
     R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R27_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R28_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1884,7 +1885,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(DYNAMIC_CAPTURE_R7_PINS_MODULE),
             *(Path(str(row["path"])) for row in dynamic_document["replacements"]),
         ]
-        latest_manifest_relative = Path(R27_SOURCE_BINDING_AMENDMENT_MANIFEST)
+        latest_manifest_relative = Path(R28_SOURCE_BINDING_AMENDMENT_MANIFEST)
         latest_document = json.loads(
             (self.repo / latest_manifest_relative).read_text(encoding="utf-8")
         )
@@ -1961,7 +1962,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self, relative: str, *, legacy: dict[str, object] | None = None
     ) -> None:
         latest = json.loads(
-            (self.repo / R27_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R28_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -2008,6 +2009,398 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             controller=controller,
             automated_research=automated_research,
         )
+
+    def render_shutdown_no_exposure_fixture(
+        self,
+        *,
+        receipt_variant: str = "controller_revocation",
+        pre_stack_mutations: int = 0,
+    ) -> tuple[ProductionPhaseRunner, AutonomyController, dict[str, object]]:
+        controller = AutonomyController(
+            self.state / "autonomy.sqlite3", now=lambda: NOW
+        )
+        controller.acknowledge_bootstrap(
+            exact_acknowledgement=BOOTSTRAP_ACKNOWLEDGEMENT,
+            credential_rotation_confirmed=True,
+            private_credentials_present=True,
+            platform_automation_enabled=True,
+        )
+        controller.transition(
+            AutonomyState.READ_ONLY_PREFLIGHT,
+            facts={
+                "bootstrap_receipt_valid": True,
+                "credential_rotation_confirmed": True,
+                "private_credentials_present": True,
+                "platform_automation_enabled": True,
+                "paper_host_exact": True,
+                "live_endpoint_absent": True,
+            },
+            reason_code="BOOTSTRAP_GATES_PASSED",
+        )
+        controller.trip_safety(
+            reason_code="RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+            facts={
+                "safety_failure_detected": True,
+                "trusted_phase_workflow_valid": False,
+            },
+        )
+        session = MarketSession(
+            session_date=NOW.date(),
+            open_utc=NOW - timedelta(minutes=30),
+            close_utc=NOW + timedelta(hours=6),
+            calendar_name="XNYS",
+            calendar_version="test-v1",
+            source="TEST_FIXTURE",
+        )
+        sessions = SessionStateStore(self.state / "autonomy" / "session_engine.sqlite3")
+        record = sessions.ensure(session, "a" * 64)
+        record = sessions.update(
+            record,
+            state="BLOCKED_SAFE",
+            next_run_at_utc=NOW + timedelta(minutes=1),
+            terminal_reason="SESSION_CONTROLLER_AUTHORITY_REVOKED",
+        )
+        evidence = ImmutableSessionEvidence(
+            self.state / "autonomy" / "session_evidence"
+        )
+        if receipt_variant == "controller_revocation":
+            receipt_reason = "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+            evidence_kind = "session_controller_authority_revoked"
+            receipt_evidence_sha = evidence.append(
+                evidence_kind,
+                {
+                    "run_id": record.run_id,
+                    "session_date": record.session_date,
+                    "selected_symbol": None,
+                    "observed_at_utc": NOW,
+                    "reason_code": "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+                    "controller_state": AutonomyState.NO_NEW_ENTRIES.value,
+                    "controller_revision": controller.status().revision,
+                    "controller_reason_code": (
+                        "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED"
+                    ),
+                    "controller_exception_class": None,
+                    "executor_lease_held": True,
+                    "executor_lease_name": None,
+                    "executor_lease_owner_sha256": None,
+                    "lease_exception_class": None,
+                    "owner_scoped_recovery_required": False,
+                    "owner_scoped_recovery_preserved": False,
+                    "new_entry_authority": "NONE",
+                    "broker_mutations_before_detection": 0,
+                    "exception_message_recorded": False,
+                },
+            )
+        elif receipt_variant == "render_pre_stack_interruption":
+            receipt_reason = (
+                "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED_"
+                "_RenderPhaseInterrupted"
+            )
+            evidence_kind = "session_engine_failure"
+            receipt_evidence_sha = evidence.append(
+                evidence_kind,
+                {
+                    "run_id": record.run_id,
+                    "session_date": record.session_date,
+                    "failing_step": "BEFORE_STACK_REFERENCE_ACQUIRED",
+                    "failure_boundary": "BEFORE_STACK_FACTORY_INVOCATION",
+                    "exception_class": "_RenderPhaseInterrupted",
+                    "exception_message_recorded": False,
+                    "broker_stack_reference_acquired": False,
+                    "broker_stack_construction_status": "NOT_STARTED",
+                    "broker_mutations": pre_stack_mutations,
+                    "timestamp_diagnostics_available": False,
+                    "timestamp_diagnostics": {},
+                },
+            )
+        else:
+            raise AssertionError("unsupported Render receipt fixture variant")
+        receipt_sha = evidence.append_receipt(
+            {
+                "run_id": record.run_id,
+                "session_date": record.session_date,
+                "official_open_utc": record.open_utc,
+                "official_close_utc": record.close_utc,
+                "calendar_sha256": record.calendar_sha256,
+                "status": "BLOCKED_SAFE",
+                "reason_codes": (receipt_reason,),
+                "selected_symbol": None,
+                "selected_signal_event_id": None,
+                "locked_symbols": (),
+                "candidate_lock_count": 0,
+                "last_candidate_lock_sha256": None,
+                "last_candidate_release_sha256": None,
+                "broker_mutations": 0,
+                "evidence_references": (
+                    {
+                        "kind": evidence_kind,
+                        "sha256": receipt_evidence_sha,
+                    },
+                ),
+                "evidence_sha256s": (receipt_evidence_sha,),
+                "percentage_risk_authority": False,
+                "risk_budget_snapshot_sha256": None,
+                "percentage_risk_request_sha256": None,
+                "percentage_risk_decision_sha256": None,
+                "source_candidate_sha256": None,
+                "candidate_proof_sha256": None,
+                "approved_quantity": None,
+                "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+            }
+        )
+        sessions.update(
+            record,
+            state=record.state,
+            next_run_at_utc=record.next_run_at_utc,
+            terminal_reason=record.terminal_reason,
+            receipt_sha256=receipt_sha,
+        )
+        core = CoreStore(self.state / "core.sqlite3")
+        core.close()
+        fence = {
+            "schema_version": 1,
+            "receipt_type": "AAB4_RENDER_INTERRUPTED_SESSION_V1",
+            "status": "RECONCILIATION_REQUIRED",
+            "observed_at_utc": NOW.isoformat(),
+            "phase": "watchdog",
+            "source": "isolated_launcher",
+            "owner_scoped_reconciliation_required": True,
+            "flatness_inferred": False,
+            "orders_submitted": None,
+            "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+            "receipt_sha256": "9" * 64,
+        }
+        runner = self.runner(
+            FakeInvoker(),
+            controller=controller,
+            control_plane_recovery_observer=flat_control_plane_recovery_observation,
+        )
+        return runner, controller, fence
+
+    def test_render_shutdown_exact_pre_stack_receipt_is_accepted(self) -> None:
+        runner, controller, fence = self.render_shutdown_no_exposure_fixture(
+            receipt_variant="render_pre_stack_interruption"
+        )
+
+        with patch(
+            "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+            return_value=fence,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+
+        self.assertEqual("NO_EXECUTION_RECONCILIATION_PROVEN", result.status)
+        self.assertTrue(result.shutdown_no_exposure_proven)
+        self.assertIsNone(result.target_state)
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, controller.status().state)
+        self.assertEqual("DISABLED", controller.status().paper_order_authority)
+        self.assertEqual(0, result.orders_submitted)
+
+    def test_render_shutdown_pre_stack_receipt_rejects_mutation(self) -> None:
+        runner, _controller, fence = self.render_shutdown_no_exposure_fixture(
+            receipt_variant="render_pre_stack_interruption",
+            pre_stack_mutations=1,
+        )
+
+        with patch(
+            "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+            return_value=fence,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertEqual("RENDER_SHUTDOWN_NO_EXPOSURE_NOT_PROVEN", result.reason_code)
+        self.assertEqual(0, result.orders_submitted)
+
+    def test_render_shutdown_preentry_proof_is_exact_and_preserves_due_work(
+        self,
+    ) -> None:
+        runner, controller, fence = self.render_shutdown_no_exposure_fixture()
+        due_id = runner.work.persist_due(
+            phase="session-end",
+            work_kind="AUTONOMOUS_CANARY_SESSION",
+            scheduled_for_utc=NOW + timedelta(days=3),
+            reason_code="OFFICIAL_SESSION_NOT_OPEN",
+            now_utc=NOW,
+        )
+        due_before = runner.work.next_due(
+            phases=("premarket", "session", "session-end", "watchdog")
+        )
+
+        with patch(
+            "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+            return_value=fence,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+
+        self.assertEqual("NO_EXECUTION_RECONCILIATION_PROVEN", result.status)
+        self.assertEqual("RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN", result.reason_code)
+        self.assertTrue(result.shutdown_no_exposure_proven)
+        self.assertIsNone(result.target_state)
+        self.assertFalse(result.durable_lifecycle_proven)
+        self.assertFalse(result.full_autonomy_proven)
+        self.assertFalse(result.percentage_risk_authority)
+        self.assertEqual(1, result.broker_clients_created)
+        self.assertEqual(0, result.orders_submitted)
+        self.assertEqual(AutonomyState.NO_NEW_ENTRIES, controller.status().state)
+        self.assertEqual("DISABLED", controller.status().paper_order_authority)
+        proof = ImmutableSessionEvidence(
+            self.state / "autonomy" / "session_evidence"
+        ).read_document(
+            "render_shutdown_no_exposure",
+            str(result.shutdown_no_exposure_proof_sha256),
+        )
+        proof_payload = proof.get("payload")
+        assert isinstance(proof_payload, Mapping)
+        self.assertEqual(
+            fence["receipt_sha256"], proof_payload["interrupted_receipt_sha256"]
+        )
+        self.assertEqual(
+            due_before,
+            runner.work.next_due(
+                phases=("premarket", "session", "session-end", "watchdog")
+            ),
+        )
+        assert due_before is not None
+        self.assertEqual(due_id, due_before["job_id"])
+
+    def test_render_shutdown_preentry_proof_rejects_session_drift(
+        self,
+    ) -> None:
+        runner, _controller, fence = self.render_shutdown_no_exposure_fixture()
+        database = self.state / "autonomy" / "session_engine.sqlite3"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute(
+                "UPDATE autonomous_sessions_v1 SET selected_signal_event_id=?",
+                ("event-1",),
+            )
+            connection.commit()
+        with patch(
+            "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+            return_value=fence,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertEqual("RENDER_SHUTDOWN_NO_EXPOSURE_NOT_PROVEN", result.reason_code)
+        self.assertIsNone(result.target_state)
+
+    def test_render_shutdown_preentry_proof_rejects_nonflat_observation(
+        self,
+    ) -> None:
+        runner, _controller, fence = self.render_shutdown_no_exposure_fixture()
+        observation = flat_control_plane_recovery_observation()
+        observation["open_orders"] = 1
+        runner._control_plane_recovery_observer = lambda: observation
+        with patch(
+            "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+            return_value=fence,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertEqual("RENDER_SHUTDOWN_NO_EXPOSURE_NOT_PROVEN", result.reason_code)
+
+    def test_render_shutdown_resolution_requires_durable_receipt_before_recovery(
+        self,
+    ) -> None:
+        runner, controller, _fence = self.render_shutdown_no_exposure_fixture()
+        with (
+            patch(
+                "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+                return_value=None,
+            ),
+            patch(
+                "alpaca_bot.render_shutdown.require_render_shutdown_no_exposure_recovery",
+                return_value={"status": "NO_EXECUTION_RECONCILIATION_PROVEN"},
+            ),
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+        self.assertEqual(AutonomyState.RECONCILE, result.target_state)
+        self.assertEqual(
+            "RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED",
+            result.reason_code,
+        )
+        self.assertEqual(0, result.orders_submitted)
+        self.assertEqual("DISABLED", controller.status().paper_order_authority)
+
+    def test_render_shutdown_proof_never_bypasses_claimed_due_work(self) -> None:
+        runner, _controller, fence = self.render_shutdown_no_exposure_fixture()
+        runner.work.persist_due(
+            phase="session-end",
+            work_kind="GET_ONLY_FIXED_RISK_RECOVERY",
+            scheduled_for_utc=NOW - timedelta(seconds=1),
+            reason_code="SIMULATED_ACTIVE_CLAIM",
+            now_utc=NOW - timedelta(seconds=1),
+        )
+        claim = runner.work.claim_due(
+            phases=("premarket", "session", "session-end", "watchdog"),
+            now_utc=NOW,
+        )
+        self.assertIsNotNone(claim)
+        runner._control_plane_recovery_observer = lambda: self.fail(
+            "claimed work must block the no-exposure observer"
+        )
+        with patch(
+            "alpaca_bot.render_shutdown.require_render_shutdown_fence",
+            return_value=fence,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+        self.assertEqual("DUE_WORK_PENDING", result.status)
+        self.assertEqual("DUE_WORK_NOT_READY", result.reason_code)
+        pending = runner.work.next_due(
+            phases=("premarket", "session", "session-end", "watchdog")
+        )
+        assert pending is not None
+        self.assertEqual("CLAIMED", pending["state"])
+
+    def test_trusted_no_exposure_result_cannot_grant_authority(self) -> None:
+        with self.assertRaisesRegex(
+            TrustedRuntimeError, "cannot grant execution authority"
+        ):
+            TrustedPhaseResult(
+                phase="watchdog",
+                status="NO_EXECUTION_RECONCILIATION_PROVEN",
+                reason_code="RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN",
+                observed_at_utc=NOW,
+                source_state=AutonomyState.NO_NEW_ENTRIES,
+                target_state=AutonomyState.RECONCILE,
+                transition_facts={
+                    "new_entries_disabled": True,
+                    "reconciliation_started": True,
+                },
+                workflow="get-only-render-shutdown-no-exposure-recovery",
+                broker_clients_created=1,
+                orders_submitted=0,
+                shutdown_no_exposure_proven=True,
+                shutdown_no_exposure_proof_sha256="a" * 64,
+                interrupted_shutdown_receipt_sha256="b" * 64,
+            )
 
     def test_safe_disabled_recovery_observation_is_get_only_and_fixed_gate(
         self,
@@ -5671,12 +6064,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         copied_root = self.copy_source_binding_repository("r24-source-tamper")
         source = copied_root / "alpaca_bot/session_evidence_integrity.py"
         source.write_bytes(source.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r27 bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r28 bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-source-missing")
         (copied_root / "ops/linux_systemd/runtime_seal.py").unlink()
-        with self.assertRaisesRegex(TrustedRuntimeError, "r2[457]|bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r2[4578]|bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_bound_dependency_artifact_tamper(self) -> None:
@@ -5686,7 +6079,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             / "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
         )
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r27 bound file|integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r28 bound file|integrity"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_resealed_ambiguity_and_r23_predecessor_tamper(
@@ -5876,7 +6269,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.subTest(workflow=workflow),
                 patch("alpaca_bot.autonomy_runtime.subprocess.run") as run,
                 self.assertRaisesRegex(
-                    TrustedRuntimeError, "r27 bound file integrity differs"
+                    TrustedRuntimeError, "r28 bound file integrity differs"
                 ),
             ):
                 invoker.invoke(workflow, ())

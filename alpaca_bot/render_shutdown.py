@@ -7,9 +7,10 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import stat
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator, Mapping
@@ -109,6 +110,20 @@ def _canonical(value: Mapping[str, object]) -> bytes:
     ).encode("ascii")
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Durably publish a replace or unlink on POSIX; remain portable in tests."""
+
+    flags = os.O_RDONLY | int(getattr(os, "O_DIRECTORY", 0))
+    try:
+        descriptor = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _atomic_private(path: Path, raw: bytes) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -119,6 +134,7 @@ def _atomic_private(path: Path, raw: bytes) -> None:
             os.fsync(stream.fileno())
         temporary.chmod(0o600)
         os.replace(temporary, path)
+        _fsync_directory(path.parent)
     finally:
         try:
             temporary.unlink()
@@ -245,6 +261,381 @@ def resolve_render_shutdown_fence(
     directory = Path(state_root).resolve() / "render-shutdown"
     _atomic_private(directory / f"recovery-{receipt_sha256}.json", raw)
     (directory / "latest.json").unlink()
+    _fsync_directory(directory)
+    return document
+
+
+def resolve_render_shutdown_no_exposure_fence(
+    state_root: Path,
+    *,
+    interrupted_receipt_sha256: str,
+    trusted_phase_receipt_sha256: str,
+    no_exposure_proof_sha256: str,
+) -> dict[str, object]:
+    """Close a fence only after a durable no-execution proof was committed."""
+
+    for value in (
+        interrupted_receipt_sha256,
+        trusted_phase_receipt_sha256,
+        no_exposure_proof_sha256,
+    ):
+        if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise RenderShutdownError("Render no-exposure recovery identity differs")
+    pending = require_render_shutdown_fence(state_root)
+    if pending is None or pending.get("receipt_sha256") != interrupted_receipt_sha256:
+        raise RenderShutdownError("Render no-exposure recovery fence differs")
+    _require_no_exposure_proof_artifacts(
+        state_root,
+        interrupted_receipt_sha256=interrupted_receipt_sha256,
+        trusted_phase_receipt_sha256=trusted_phase_receipt_sha256,
+        no_exposure_proof_sha256=no_exposure_proof_sha256,
+        require_original_controller=True,
+    )
+    material: dict[str, object] = {
+        "schema_version": 1,
+        "receipt_type": "AAB4_RENDER_SHUTDOWN_NO_EXPOSURE_RECOVERY_V1",
+        "status": "NO_EXECUTION_RECONCILIATION_PROVEN",
+        "observed_at_utc": datetime.now(UTC).isoformat(),
+        "interrupted_receipt_sha256": interrupted_receipt_sha256,
+        "trusted_phase_receipt_sha256": trusted_phase_receipt_sha256,
+        "no_exposure_proof_sha256": no_exposure_proof_sha256,
+        "no_exposure_reconciliation_proven": True,
+        "owner_scoped_reconciliation_proven": False,
+        "flatness_observed": True,
+        "flatness_inferred": False,
+        "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+    }
+    receipt_sha256 = hashlib.sha256(_canonical(material)).hexdigest()
+    document = {**material, "receipt_sha256": receipt_sha256}
+    raw = _canonical(document) + b"\n"
+    directory = Path(state_root).resolve() / "render-shutdown"
+    _atomic_private(directory / f"no-exposure-recovery-{receipt_sha256}.json", raw)
+    _atomic_private(directory / "latest-no-exposure-recovery.json", raw)
+    _require_no_exposure_proof_artifacts(
+        state_root,
+        interrupted_receipt_sha256=interrupted_receipt_sha256,
+        trusted_phase_receipt_sha256=trusted_phase_receipt_sha256,
+        no_exposure_proof_sha256=no_exposure_proof_sha256,
+        require_original_controller=True,
+    )
+    stable_fence = require_render_shutdown_fence(state_root)
+    if (
+        stable_fence is None
+        or stable_fence.get("receipt_sha256") != interrupted_receipt_sha256
+    ):
+        raise RenderShutdownError("Render no-exposure recovery fence changed")
+    (directory / "latest.json").unlink()
+    _fsync_directory(directory)
+    return document
+
+
+def _require_no_exposure_proof_artifacts(
+    state_root: Path,
+    *,
+    interrupted_receipt_sha256: str,
+    trusted_phase_receipt_sha256: str,
+    no_exposure_proof_sha256: str,
+    require_original_controller: bool,
+) -> None:
+    """Open and cross-bind the phase receipt and immutable session proof."""
+
+    root = Path(state_root).resolve()
+    database = root / "autonomy" / "phase_work.sqlite3"
+    if database.is_symlink() or not database.is_file():
+        raise RenderShutdownError("Render trusted phase receipt is unavailable")
+    try:
+        with closing(sqlite3.connect(database)) as connection:
+            integrity = connection.execute("PRAGMA quick_check").fetchall()
+            row = connection.execute(
+                "SELECT receipt_json FROM autonomy_phase_receipts_v1 "
+                "WHERE receipt_sha256=?",
+                (trusted_phase_receipt_sha256,),
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise RenderShutdownError("Render trusted phase receipt is unreadable") from exc
+    if len(integrity) != 1 or str(integrity[0][0]).lower() != "ok" or row is None:
+        raise RenderShutdownError("Render trusted phase receipt differs")
+    try:
+        receipt = json.loads(str(row[0]))
+    except json.JSONDecodeError as exc:
+        raise RenderShutdownError("Render trusted phase receipt is invalid") from exc
+    receipt_material = (
+        {key: value for key, value in receipt.items() if key != "receipt_sha256"}
+        if isinstance(receipt, dict)
+        else {}
+    )
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("receipt_sha256") != trusted_phase_receipt_sha256
+        or hashlib.sha256(_canonical(receipt_material)).hexdigest()
+        != trusted_phase_receipt_sha256
+        or receipt.get("phase") != "watchdog"
+        or receipt.get("status") != "NO_EXECUTION_RECONCILIATION_PROVEN"
+        or receipt.get("reason_code") != "RENDER_SHUTDOWN_NO_EXPOSURE_PROVEN"
+        or receipt.get("source_state") != "NO_NEW_ENTRIES"
+        or receipt.get("target_state") is not None
+        or receipt.get("workflow")
+        != "get-only-render-shutdown-no-exposure-recovery"
+        or receipt.get("broker_clients_created") != 1
+        or receipt.get("orders_submitted") != 0
+        or receipt.get("execution_lease_active") is not False
+        or receipt.get("full_autonomy_proven") is not False
+        or receipt.get("durable_lifecycle_proven") is not False
+        or receipt.get("execution_profile") != "NO_ORDER_AUTHORITY"
+        or receipt.get("percentage_risk_authority") is not False
+        or receipt.get("shutdown_no_exposure_proven") is not True
+        or receipt.get("shutdown_no_exposure_proof_sha256")
+        != no_exposure_proof_sha256
+        or receipt.get("interrupted_shutdown_receipt_sha256")
+        != interrupted_receipt_sha256
+        or receipt.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
+    ):
+        raise RenderShutdownError("Render trusted phase receipt differs")
+
+    proof = (
+        root
+        / "autonomy"
+        / "session_evidence"
+        / "render_shutdown_no_exposure"
+        / no_exposure_proof_sha256[:2]
+        / f"{no_exposure_proof_sha256}.json"
+    )
+    try:
+        metadata = proof.lstat()
+        raw = proof.read_bytes()
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RenderShutdownError("Render no-exposure proof is unreadable") from exc
+    payload = document.get("payload") if isinstance(document, dict) else None
+    if (
+        proof.is_symlink()
+        or not proof.is_file()
+        or metadata.st_uid != int(getattr(os, "geteuid")())
+        or metadata.st_gid != int(getattr(os, "getegid")())
+        or metadata.st_nlink != 1
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+        or len(raw) > 4 * 1024 * 1024
+        or hashlib.sha256(raw).hexdigest() != no_exposure_proof_sha256
+        or not isinstance(document, dict)
+        or set(document)
+        != {"schema_version", "kind", "payload", "live_money_authority"}
+        or document.get("schema_version") != "autonomous_paper_session_evidence_v1"
+        or document.get("kind") != "render_shutdown_no_exposure"
+        or document.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
+        or not isinstance(payload, dict)
+        or payload.get("interrupted_receipt_sha256")
+        != interrupted_receipt_sha256
+        or payload.get("controller_state") != "NO_NEW_ENTRIES"
+        or payload.get("controller_reason_code")
+        != "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED"
+        or payload.get("session_state") != "BLOCKED_SAFE"
+        or payload.get("session_terminal_reason")
+        != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+        or payload.get("all_candidate_and_risk_fields_absent") is not True
+        or payload.get("exact_run_intents") != 0
+        or payload.get("exact_run_owned_positions") != 0
+        or payload.get("core_freeze_reason") is not None
+        or payload.get("writer_lease_present") is not False
+        or payload.get("broker_positions") != 0
+        or payload.get("open_orders") != 0
+        or payload.get("unresolved_intents") != 0
+        or payload.get("order_intents_created") != 0
+        or payload.get("client_order_ids_created") != 0
+        or payload.get("orders_submitted") != 0
+        or payload.get("orders_canceled") != 0
+        or payload.get("orders_replaced") != 0
+        or payload.get("position_mutations") != 0
+        or payload.get("paper_host") != "https://paper-api.alpaca.markets"
+        or payload.get("broker_write_authority") != "NONE"
+        or payload.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
+    ):
+        raise RenderShutdownError("Render no-exposure proof differs")
+
+    controller_database = root / "autonomy.sqlite3"
+    session_database = root / "autonomy" / "session_engine.sqlite3"
+    if (
+        controller_database.is_symlink()
+        or not controller_database.is_file()
+        or session_database.is_symlink()
+        or not session_database.is_file()
+    ):
+        raise RenderShutdownError("Render no-exposure durable state is unavailable")
+    try:
+        with closing(sqlite3.connect(controller_database)) as connection:
+            controller_integrity = connection.execute("PRAGMA quick_check").fetchall()
+            controller = connection.execute(
+                "SELECT state,revision,last_reason_code FROM autonomy_state_v1 "
+                "WHERE singleton=1"
+            ).fetchall()
+        with closing(sqlite3.connect(session_database)) as connection:
+            session_integrity = connection.execute("PRAGMA quick_check").fetchall()
+            sessions = connection.execute(
+                "SELECT run_id,session_date,revision,state,terminal_reason,"
+                "receipt_sha256,selected_symbol,selected_signal_event_id,"
+                "selected_signal_created_at_utc,locked_symbols_json,"
+                "last_candidate_lock_sha256,last_candidate_release_sha256,"
+                "risk_snapshot_sha256,risk_request_sha256,risk_decision_sha256,"
+                "source_candidate_sha256,candidate_proof_sha256,approved_quantity "
+                "FROM autonomous_sessions_v1 WHERE run_id=? AND session_date=?",
+                (payload.get("run_id"), payload.get("session_date")),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise RenderShutdownError("Render no-exposure durable state is unreadable") from exc
+    original_revision = payload.get("controller_revision")
+    recovery_controller_states = {
+        (
+            "NO_NEW_ENTRIES",
+            "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED",
+        ): 0,
+        (
+            "RECONCILE",
+            "RENDER_SHUTDOWN_NO_EXPOSURE_RECONCILIATION_STARTED",
+        ): 1,
+        (
+            "OWNER_SCOPED_CANCEL_OR_EXIT_WHEN_REQUIRED",
+            "RENDER_SHUTDOWN_NO_EXPOSURE_OWNERSHIP_VERIFIED",
+        ): 2,
+        (
+            "SAFE_DISABLED_STATE",
+            "RENDER_SHUTDOWN_NO_EXPOSURE_SAFE_DISABLED",
+        ): 3,
+    }
+    controller_key = (controller[0][0], controller[0][2]) if controller else None
+    controller_matches = bool(
+        isinstance(original_revision, int)
+        and not isinstance(original_revision, bool)
+        and (
+            (
+                require_original_controller
+                and controller_key
+                == (
+                    payload.get("controller_state"),
+                    payload.get("controller_reason_code"),
+                )
+                and controller[0][1] == original_revision
+            )
+            or (
+                not require_original_controller
+                and controller_key in recovery_controller_states
+                and controller[0][1]
+                == original_revision + recovery_controller_states[controller_key]
+            )
+        )
+    )
+    if (
+        len(controller_integrity) != 1
+        or str(controller_integrity[0][0]).lower() != "ok"
+        or len(controller) != 1
+        or not controller_matches
+        or len(session_integrity) != 1
+        or str(session_integrity[0][0]).lower() != "ok"
+        or len(sessions) != 1
+        or sessions[0][0] != payload.get("run_id")
+        or sessions[0][1] != payload.get("session_date")
+        or sessions[0][2] != payload.get("session_revision")
+        or sessions[0][3] != "BLOCKED_SAFE"
+        or sessions[0][4] != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+        or sessions[0][5] != payload.get("session_receipt_sha256")
+        or sessions[0][9] != "[]"
+        or any(value is not None for value in (*sessions[0][6:9], *sessions[0][10:]))
+    ):
+        raise RenderShutdownError("Render no-exposure durable state differs")
+
+
+def require_render_shutdown_no_exposure_recovery(
+    state_root: Path,
+) -> dict[str, object] | None:
+    """Validate the latest durable no-execution fence recovery receipt."""
+
+    directory = Path(state_root).resolve() / "render-shutdown"
+    latest = directory / "latest-no-exposure-recovery.json"
+    if not latest.exists():
+        return None
+    try:
+        metadata = latest.lstat()
+        raw = latest.read_bytes()
+        document = json.loads(raw.decode("ascii"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RenderShutdownError(
+            "Render no-exposure recovery receipt is unreadable"
+        ) from exc
+    expected_keys = {
+        "flatness_inferred",
+        "flatness_observed",
+        "interrupted_receipt_sha256",
+        "live_money_authority",
+        "no_exposure_proof_sha256",
+        "no_exposure_reconciliation_proven",
+        "observed_at_utc",
+        "owner_scoped_reconciliation_proven",
+        "receipt_sha256",
+        "receipt_type",
+        "schema_version",
+        "status",
+        "trusted_phase_receipt_sha256",
+    }
+    claimed = document.get("receipt_sha256") if isinstance(document, dict) else None
+    immutable = directory / f"no-exposure-recovery-{claimed}.json"
+    material = (
+        {key: value for key, value in document.items() if key != "receipt_sha256"}
+        if isinstance(document, dict)
+        else {}
+    )
+    try:
+        observed_at = (
+            datetime.fromisoformat(str(document.get("observed_at_utc")))
+            if isinstance(document, dict)
+            else None
+        )
+    except (TypeError, ValueError):
+        observed_at = None
+    if (
+        latest.is_symlink()
+        or not latest.is_file()
+        or metadata.st_uid != int(getattr(os, "geteuid")())
+        or metadata.st_gid != int(getattr(os, "getegid")())
+        or metadata.st_nlink != 1
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+        or not isinstance(document, dict)
+        or set(document) != expected_keys
+        or document.get("schema_version") != 1
+        or observed_at is None
+        or observed_at.tzinfo is None
+        or claimed != hashlib.sha256(_canonical(material)).hexdigest()
+        or document.get("receipt_type")
+        != "AAB4_RENDER_SHUTDOWN_NO_EXPOSURE_RECOVERY_V1"
+        or document.get("status") != "NO_EXECUTION_RECONCILIATION_PROVEN"
+        or document.get("no_exposure_reconciliation_proven") is not True
+        or document.get("owner_scoped_reconciliation_proven") is not False
+        or document.get("flatness_observed") is not True
+        or document.get("flatness_inferred") is not False
+        or document.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
+        or any(
+            re.fullmatch(r"[0-9a-f]{64}", str(document.get(key))) is None
+            for key in (
+                "interrupted_receipt_sha256",
+                "trusted_phase_receipt_sha256",
+                "no_exposure_proof_sha256",
+                "receipt_sha256",
+            )
+        )
+        or not immutable.is_file()
+        or immutable.is_symlink()
+        or immutable.read_bytes() != raw
+        or stat.S_IMODE(immutable.lstat().st_mode) != 0o600
+    ):
+        raise RenderShutdownError("Render no-exposure recovery receipt differs")
+    _require_no_exposure_proof_artifacts(
+        state_root,
+        interrupted_receipt_sha256=str(
+            document["interrupted_receipt_sha256"]
+        ),
+        trusted_phase_receipt_sha256=str(
+            document["trusted_phase_receipt_sha256"]
+        ),
+        no_exposure_proof_sha256=str(document["no_exposure_proof_sha256"]),
+        require_original_controller=False,
+    )
     return document
 
 
@@ -256,6 +647,8 @@ __all__ = [
     "render_shutdown_requested",
     "request_render_shutdown",
     "require_render_shutdown_fence",
+    "require_render_shutdown_no_exposure_recovery",
     "resolve_render_shutdown_fence",
+    "resolve_render_shutdown_no_exposure_fence",
     "write_render_shutdown_receipt",
 ]
