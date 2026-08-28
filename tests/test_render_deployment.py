@@ -489,6 +489,38 @@ class RenderScheduleTests(unittest.TestCase):
             del ledger
             gc.collect()
 
+    def test_ledger_releases_only_interrupted_runtime_claims(self) -> None:
+        item = ScheduledPhase(
+            "nightly", datetime(2026, 8, 27, 23, 0, tzinfo=UTC)
+        )
+        now = item.scheduled_for_utc + timedelta(hours=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = ScheduleLedger(Path(temporary) / "schedule.sqlite3")
+            self.assertTrue(ledger.claim(item, now=now))
+            with self.assertRaisesRegex(ValueError, "exclusive runtime ownership"):
+                ledger.recover_interrupted_claims(
+                    exclusive_runtime_claimed=False,
+                    now=now,
+                )
+
+            recovered = ledger.recover_interrupted_claims(
+                exclusive_runtime_claimed=True,
+                now=now,
+            )
+            self.assertEqual(1, recovered["phase_claims_recovered"])
+            self.assertEqual(
+                0,
+                ledger.recover_interrupted_claims(
+                    exclusive_runtime_claimed=True,
+                    now=now,
+                )["phase_claims_recovered"],
+            )
+            self.assertTrue(ledger.claim(item, now=now))
+            ledger.finish(item, status="completed", now=now)
+            self.assertFalse(ledger.claim(item, now=now))
+            del ledger
+            gc.collect()
+
     def test_phase_termination_waits_for_the_entire_process_group(self) -> None:
         phase = PhaseProcess()
         process = Mock(pid=321, returncode=143)

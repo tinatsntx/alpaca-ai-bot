@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time as wall_time, timedelta
 from pathlib import Path
@@ -234,6 +235,39 @@ class ScheduleLedger:
             )
             connection.execute("COMMIT")
             return True
+
+    def recover_interrupted_claims(
+        self,
+        *,
+        exclusive_runtime_claimed: bool,
+        now: datetime,
+    ) -> Mapping[str, object]:
+        """Release attempts reserved by a container that stopped mid-phase."""
+
+        if exclusive_runtime_claimed is not True:
+            raise ValueError(
+                "schedule recovery requires exclusive runtime ownership"
+            )
+        with sqlite3.connect(
+            self.database, timeout=5, isolation_level=None
+        ) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            integrity = connection.execute("PRAGMA quick_check").fetchone()
+            if integrity is None or str(integrity[0]).casefold() != "ok":
+                connection.execute("ROLLBACK")
+                raise RenderWorkerError("Render schedule database integrity check failed")
+            recovered = connection.execute(
+                "UPDATE render_schedule_v1 SET status='interrupted', "
+                "attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
+                "updated_at_utc=? WHERE status='running'",
+                (_utc(now).isoformat(),),
+            ).rowcount
+            connection.execute("COMMIT")
+        return {
+            "status": "INTERRUPTED_PHASE_CLAIMS_RECOVERED",
+            "phase_claims_recovered": max(0, int(recovered)),
+            "reason_code": "RUNTIME_RESTART_RELEASED_PHASE_CLAIM",
+        }
 
     def finish(self, item: ScheduledPhase, *, status: str, now: datetime) -> None:
         if status not in {"completed", "failed", "interrupted"}:
@@ -628,14 +662,23 @@ def run_worker() -> int:
     # container could not finish during a hard restart before new phases start.
     from .scheduler import LocalScheduler
 
+    phase_recovery = ledger.recover_interrupted_claims(
+        exclusive_runtime_claimed=True,
+        now=datetime.now(UTC),
+    )
     recovery = LocalScheduler(
         RENDER_STATE_ROOT / "scheduler.sqlite3"
     ).recover_interrupted_jobs(exclusive_runtime_claimed=True)
-    if recovery["jobs_recovered"] or recovery["leases_cleared"]:
+    if (
+        phase_recovery["phase_claims_recovered"]
+        or recovery["jobs_recovered"]
+        or recovery["leases_cleared"]
+    ):
         _emit(
             "AAB4_RENDER_INTERRUPTED_JOBS_RECOVERED",
             status=recovery["status"],
             reason_code=recovery["reason_code"],
+            phase_claims_recovered=phase_recovery["phase_claims_recovered"],
             jobs_recovered=recovery["jobs_recovered"],
             leases_cleared=recovery["leases_cleared"],
             trading_session_affected=False,
