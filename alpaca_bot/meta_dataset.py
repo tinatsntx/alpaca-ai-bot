@@ -83,7 +83,8 @@ _BPS = Decimal("10000")
 _MICROSECONDS_PER_SECOND = Decimal("1000000")
 _SECONDS_PER_MINUTE = Decimal("60")
 _BINARY_FLAG = getattr(os, "O_BINARY", 0)
-_RENDER_MAX_EVALUABLE_FIXTURE_BYTES = 1024 * 1024
+_RENDER_MAX_EVALUABLE_FIXTURE_BYTES = 512 * 1024
+_RESOURCE_DEFERRED_EXIT_CODE = 75
 
 
 class MetaDatasetError(RuntimeError):
@@ -741,6 +742,10 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
         os.close(read_fd)
         exit_code = 1
         try:
+            # Bound JSON expansion itself, not merely strategy evaluation.
+            # A compact fixture can expand beyond the Render cgroup while it
+            # is decoded, before semantic identity is available.
+            _bound_fixture_address_space()
             loaded = load_replay_fixture(path)
             identity = _ProcessedFixture(
                 fixture_sha256=loaded.fixture_sha256,
@@ -763,6 +768,8 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
                     written = os.write(write_fd, view)
                     view = view[written:]
                 exit_code = 0
+        except MemoryError:
+            exit_code = _RESOURCE_DEFERRED_EXIT_CODE
         except BaseException:
             exit_code = 1
         finally:
@@ -822,7 +829,9 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
         os.close(read_fd)
     raw = b"".join(chunks)
     lines = tuple(line for line in raw.splitlines() if line)
-    if resource_deferred and lines:
+    if resource_deferred:
+        if not lines:
+            return _resource_deferred_fixture(path, as_of)
         identity = _processed_fixture_from_json(path, lines[0])
         return _ProcessedFixture(
             fixture_sha256=identity.fixture_sha256,
@@ -834,6 +843,12 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
                 (RESOURCE_BOUNDED_FIXTURE_DEFERRED,)
             ),
         )
+    if (
+        status is not None
+        and getattr(os, "waitstatus_to_exitcode")(status)
+        == _RESOURCE_DEFERRED_EXIT_CODE
+    ):
+        return _resource_deferred_fixture(path, as_of)
     if status is None or status != 0:
         raise MetaDatasetError("forked fixture evaluation failed safely")
     if len(lines) != 2 or len(lines[1]) > 128 * 1024:
