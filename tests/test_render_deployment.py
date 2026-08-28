@@ -651,14 +651,46 @@ class RenderScheduleTests(unittest.TestCase):
             )
         ledger.finish.assert_called_once()
         self.assertEqual("failed", ledger.finish.call_args.kwargs["status"])
-        emit.assert_called_once_with(
-            "AAB4_RENDER_PHASE_COMPLETED",
-            phase="session",
-            exit_code=3,
-            status="FAILED",
+        self.assertEqual(
+            ["AAB4_RENDER_PHASE_STARTED", "AAB4_RENDER_PHASE_COMPLETED"],
+            [event.args[0] for event in emit.call_args_list],
+        )
+        self.assertEqual("session", emit.call_args_list[0].kwargs["phase"])
+        self.assertEqual("RUNNING", emit.call_args_list[0].kwargs["status"])
+        self.assertEqual(
+            {
+                "phase": "session",
+                "exit_code": 3,
+                "status": "FAILED",
+            },
+            emit.call_args_list[1].kwargs,
         )
         self.assertTrue(arbiter.try_acquire())
         arbiter.release()
+
+    def test_due_phase_runner_prioritizes_nightly_before_watchdog(self) -> None:
+        scheduled_process = Mock()
+        watchdog_process = Mock()
+        ledger = Mock()
+        stop = threading.Event()
+        arbiter = PhaseArbiter()
+
+        with patch.object(render_worker_module, "_run_serialized_phase") as run:
+            render_worker_module._run_due_phases(
+                now=datetime(2026, 8, 27, 23, 42, tzinfo=UTC),
+                scheduled_process=scheduled_process,
+                watchdog_process=watchdog_process,
+                ledger=ledger,
+                stop=stop,
+                arbiter=arbiter,
+            )
+
+        self.assertEqual(
+            ["nightly", "watchdog"],
+            [invocation.args[0].phase for invocation in run.call_args_list],
+        )
+        self.assertIs(scheduled_process, run.call_args_list[0].args[1])
+        self.assertIs(watchdog_process, run.call_args_list[1].args[1])
 
 
 class RenderPackageTests(unittest.TestCase):

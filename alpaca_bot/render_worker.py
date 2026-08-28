@@ -430,6 +430,12 @@ def _run_serialized_phase(
         now = datetime.now(UTC)
         if stop.is_set() or not ledger.claim(item, now=now):
             return False
+        _emit(
+            "AAB4_RENDER_PHASE_STARTED",
+            phase=item.phase,
+            scheduled_for_utc=_utc(item.scheduled_for_utc).isoformat(),
+            status="RUNNING",
+        )
         result = process.run(item, stop)
         status = (
             "interrupted"
@@ -448,6 +454,28 @@ def _run_serialized_phase(
         return True
     finally:
         arbiter.release()
+
+
+def _run_due_phases(
+    *,
+    now: datetime,
+    scheduled_process: PhaseProcess,
+    watchdog_process: PhaseProcess,
+    ledger: ScheduleLedger,
+    stop: threading.Event,
+    arbiter: PhaseArbiter,
+) -> None:
+    """Run due trading and research work before the lower-priority watchdog."""
+
+    for item in scheduled_phases_due(now):
+        process = watchdog_process if item.phase == "watchdog" else scheduled_process
+        _run_serialized_phase(
+            item,
+            process,
+            ledger=ledger,
+            stop=stop,
+            arbiter=arbiter,
+        )
 
 
 def authorize_bootstrap(exact_acknowledgement: str) -> dict[str, object]:
@@ -642,7 +670,6 @@ def run_worker() -> int:
     scheduled_process = PhaseProcess()
     watchdog_process = PhaseProcess()
     stop = threading.Event()
-    fatal_error = threading.Event()
 
     def request_stop(_signum: int, _frame: object) -> None:
         stop.set()
@@ -756,46 +783,16 @@ def run_worker() -> int:
             live_money_authority="STRUCTURALLY_FORBIDDEN",
         )
 
-    def watchdog_loop() -> None:
-        try:
-            while not stop.is_set():
-                now = datetime.now(UTC)
-                item = next(
-                    phase
-                    for phase in scheduled_phases_due(now)
-                    if phase.phase == "watchdog"
-                )
-                _run_serialized_phase(
-                    item,
-                    watchdog_process,
-                    ledger=ledger,
-                    stop=stop,
-                    arbiter=phase_arbiter,
-                )
-                stop.wait(POLL_SECONDS)
-        except Exception:
-            fatal_error.set()
-            stop.set()
-
-    watchdog = threading.Thread(
-        target=watchdog_loop,
-        name="aab4-render-watchdog",
-        daemon=False,
-    )
-    watchdog.start()
     try:
         while not stop.is_set():
-            now = datetime.now(UTC)
-            for item in scheduled_phases_due(now):
-                if item.phase == "watchdog":
-                    continue
-                _run_serialized_phase(
-                    item,
-                    scheduled_process,
-                    ledger=ledger,
-                    stop=stop,
-                    arbiter=phase_arbiter,
-                )
+            _run_due_phases(
+                now=datetime.now(UTC),
+                scheduled_process=scheduled_process,
+                watchdog_process=watchdog_process,
+                ledger=ledger,
+                stop=stop,
+                arbiter=phase_arbiter,
+            )
             stop.wait(POLL_SECONDS)
     finally:
         stop.set()
@@ -832,10 +829,7 @@ def run_worker() -> int:
                         paper_only=True,
                         live_money_authority="STRUCTURALLY_FORBIDDEN",
                     )
-        watchdog.join(timeout=45)
         singleton_stream.close()
-    if fatal_error.is_set():
-        raise RenderWorkerError("Render watchdog failed safely")
     _emit("AAB4_RENDER_WORKER_STOPPED", status="STOPPED_SAFELY")
     return 0
 
