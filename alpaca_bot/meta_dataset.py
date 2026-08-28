@@ -663,36 +663,42 @@ def build_meta_dataset(
     paths = tuple(Path(path) for path in fixture_paths)
     if not paths:
         raise MetaDatasetError("at least one immutable replay fixture is required")
-    loaded_sessions = tuple(load_replay_fixture(path) for path in paths)
-    fixture_hashes = tuple(item.fixture_sha256 for item in loaded_sessions)
-    if len(set(fixture_hashes)) != len(fixture_hashes):
-        raise MetaDatasetCausalityError("duplicate immutable fixtures are forbidden")
-    opportunity_keys = tuple(
-        (
-            item.events[0].session_id,
-            next(event.symbol for event in item.events if event.symbol is not None),
-        )
-        for item in loaded_sessions
-    )
-    if len(set(opportunity_keys)) != len(opportunity_keys):
-        raise MetaDatasetCausalityError(
-            "duplicate symbol/session opportunities are forbidden"
-        )
-    chronological = tuple(
-        (item.events[0].available_at, symbol)
-        for item, (_, symbol) in zip(
-            loaded_sessions, opportunity_keys, strict=True
-        )
-    )
-    if chronological != tuple(sorted(chronological)):
-        raise MetaDatasetCausalityError(
-            "fixtures must be supplied in chronological symbol/session order"
-        )
-
+    fixture_hashes_list: list[str] = []
+    fixture_hashes_seen: set[str] = set()
+    opportunity_keys_seen: set[tuple[str, str]] = set()
+    previous_chronological_key: tuple[datetime, str] | None = None
     built: list[tuple[str, MetaObservation | None]] = []
     rejections: list[MetaDatasetFixtureRejection] = []
     first_rejection: _NonLabelableFixtureError | None = None
-    for loaded in loaded_sessions:
+    # A full captured session can be large. Process fixtures one at a time so
+    # the bounded Render worker never retains every replay journal in memory.
+    for path in paths:
+        loaded = load_replay_fixture(path)
+        fixture_hash = loaded.fixture_sha256
+        if fixture_hash in fixture_hashes_seen:
+            raise MetaDatasetCausalityError(
+                "duplicate immutable fixtures are forbidden"
+            )
+        fixture_hashes_seen.add(fixture_hash)
+        fixture_hashes_list.append(fixture_hash)
+        symbol = next(
+            event.symbol for event in loaded.events if event.symbol is not None
+        )
+        opportunity_key = (loaded.events[0].session_id, symbol)
+        if opportunity_key in opportunity_keys_seen:
+            raise MetaDatasetCausalityError(
+                "duplicate symbol/session opportunities are forbidden"
+            )
+        opportunity_keys_seen.add(opportunity_key)
+        chronological_key = (loaded.events[0].available_at, symbol)
+        if (
+            previous_chronological_key is not None
+            and chronological_key < previous_chronological_key
+        ):
+            raise MetaDatasetCausalityError(
+                "fixtures must be supplied in chronological symbol/session order"
+            )
+        previous_chronological_key = chronological_key
         try:
             observation = _observation(loaded, as_of)
         except _NonLabelableFixtureError as exc:
@@ -700,12 +706,13 @@ def build_meta_dataset(
                 first_rejection = exc
             rejections.append(
                 MetaDatasetFixtureRejection(
-                    fixture_sha256=loaded.fixture_sha256,
+                    fixture_sha256=fixture_hash,
                     reason_codes=exc.reason_codes,
                 )
             )
             continue
-        built.append((loaded.fixture_sha256, observation))
+        built.append((fixture_hash, observation))
+    fixture_hashes = tuple(fixture_hashes_list)
     observations = tuple(
         observation for _, observation in built if observation is not None
     )

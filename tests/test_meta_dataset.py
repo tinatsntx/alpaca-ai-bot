@@ -5,8 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import alpaca_bot.meta_dataset as meta_dataset_module
 from alpaca_bot.domain import canonical_json
 from alpaca_bot.meta_dataset import (
     FEATURE_SCHEMA,
@@ -186,6 +189,62 @@ def mark_meta_outcome_imputed(path: Path, name: str) -> Path:
 
 
 class MetaDatasetTests(unittest.TestCase):
+    def test_large_fixture_batches_are_loaded_and_released_sequentially(self) -> None:
+        first_at = datetime(2026, 7, 20, 13, 30, tzinfo=UTC)
+        sessions = {
+            "first": SimpleNamespace(
+                fixture_sha256="a" * 64,
+                events=(
+                    SimpleNamespace(
+                        session_id="session-1",
+                        symbol="SPY",
+                        available_at=first_at,
+                    ),
+                ),
+            ),
+            "second": SimpleNamespace(
+                fixture_sha256="b" * 64,
+                events=(
+                    SimpleNamespace(
+                        session_id="session-2",
+                        symbol="SPY",
+                        available_at=first_at + timedelta(days=1),
+                    ),
+                ),
+            ),
+        }
+        calls: list[str] = []
+
+        def load(path: Path) -> SimpleNamespace:
+            calls.append(f"load:{path.name}")
+            return sessions[path.name]
+
+        def observe(loaded: SimpleNamespace, _as_of: datetime) -> None:
+            calls.append(f"observe:{loaded.events[0].session_id}")
+            return None
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(meta_dataset_module, "load_replay_fixture", side_effect=load),
+            patch.object(meta_dataset_module, "_observation", side_effect=observe),
+        ):
+            result = build_meta_dataset(
+                (Path("first"), Path("second")),
+                as_of_utc=AS_OF,
+                output_path=Path(temporary) / "streamed.jsonl",
+            )
+
+        self.assertEqual(
+            [
+                "load:first",
+                "observe:session-1",
+                "load:second",
+                "observe:session-2",
+            ],
+            calls,
+        )
+        self.assertEqual(("a" * 64, "b" * 64), result.fixture_sha256s)
+
     def test_builds_canonical_mature_context_observation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
