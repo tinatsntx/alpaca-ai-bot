@@ -774,6 +774,7 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
     total = 0
     status: int | None = None
     resource_deferred = False
+    identity_received = False
     memory_current = Path("/sys/fs/cgroup/memory.current")
     child_statm = Path(f"/proc/{pid}/statm")
     kill_signal = int(getattr(signal, "SIGKILL"))
@@ -787,6 +788,7 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
             if chunk:
                 chunks.append(chunk)
                 total += len(chunk)
+                identity_received = identity_received or b"\n" in chunk
             observed_pid, observed_status = os.waitpid(pid, wait_nohang)
             if observed_pid == pid:
                 status = observed_status
@@ -805,7 +807,8 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
                         getattr(os, "sysconf")("SC_PAGE_SIZE")
                     )
             if status is None and (
-                cgroup_bytes >= 384 * 1024 * 1024
+                (identity_received and path.stat().st_size > 1024 * 1024)
+                or cgroup_bytes >= 384 * 1024 * 1024
                 or child_resident_bytes >= 192 * 1024 * 1024
             ):
                 os.kill(pid, kill_signal)
