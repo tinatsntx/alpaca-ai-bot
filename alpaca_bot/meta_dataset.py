@@ -636,7 +636,7 @@ def _bound_fixture_address_space() -> None:
     fields = statm.read_text(encoding="ascii").split()
     if not fields:
         raise MetaDatasetError("fixture memory accounting is unavailable")
-    current_bytes = int(fields[0]) * int(os.sysconf("SC_PAGE_SIZE"))
+    current_bytes = int(fields[0]) * int(getattr(os, "sysconf")("SC_PAGE_SIZE"))
     resource_module = __import__("resource")
     resource_limit = getattr(resource_module, "RLIMIT_AS")
     infinity = getattr(resource_module, "RLIM_INFINITY")
@@ -775,6 +775,7 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
     status: int | None = None
     resource_deferred = False
     memory_current = Path("/sys/fs/cgroup/memory.current")
+    child_statm = Path(f"/proc/{pid}/statm")
     kill_signal = int(getattr(signal, "SIGKILL"))
     wait_nohang = int(getattr(os, "WNOHANG"))
     try:
@@ -791,11 +792,21 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
                 status = observed_status
                 if not chunk:
                     break
-            if (
-                status is None
-                and memory_current.is_file()
-                and int(memory_current.read_text(encoding="ascii"))
-                >= 384 * 1024 * 1024
+            cgroup_bytes = (
+                int(memory_current.read_text(encoding="ascii"))
+                if memory_current.is_file()
+                else 0
+            )
+            child_resident_bytes = 0
+            if child_statm.is_file():
+                child_fields = child_statm.read_text(encoding="ascii").split()
+                if len(child_fields) >= 2:
+                    child_resident_bytes = int(child_fields[1]) * int(
+                        getattr(os, "sysconf")("SC_PAGE_SIZE")
+                    )
+            if status is None and (
+                cgroup_bytes >= 384 * 1024 * 1024
+                or child_resident_bytes >= 192 * 1024 * 1024
             ):
                 os.kill(pid, kill_signal)
                 _, status = os.waitpid(pid, 0)
