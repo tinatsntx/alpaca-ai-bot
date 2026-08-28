@@ -485,6 +485,17 @@ class MetaDatasetTests(unittest.TestCase):
             with (
                 patch.dict(meta_dataset_module.os.environ, {"RENDER": "true"}),
                 patch.object(
+                    meta_dataset_module.os,
+                    "posix_fadvise",
+                    create=True,
+                ) as advise,
+                patch.object(
+                    meta_dataset_module.os,
+                    "POSIX_FADV_DONTNEED",
+                    4,
+                    create=True,
+                ),
+                patch.object(
                     meta_dataset_module,
                     "load_replay_fixture",
                     side_effect=AssertionError("oversized fixture was parsed"),
@@ -504,6 +515,7 @@ class MetaDatasetTests(unittest.TestCase):
                 (RESOURCE_BOUNDED_FIXTURE_DEFERRED,),
                 result.rejected_fixtures[0].reason_codes,
             )
+            advise.assert_called_once()
             self.assertEqual(b"", output.read_bytes())
 
     def test_mixed_batch_quarantines_missing_maturity_witness(self) -> None:

@@ -827,6 +827,7 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
             time.sleep(0.05)
     finally:
         os.close(read_fd)
+        _drop_fixture_file_cache(path)
     raw = b"".join(chunks)
     lines = tuple(line for line in raw.splitlines() if line)
     if resource_deferred:
@@ -938,7 +939,10 @@ def _resource_deferred_fixture(path: Path, as_of: datetime) -> _ProcessedFixture
     if not 1 <= size <= MAX_FIXTURE_BYTES:
         raise MetaDatasetError("fixture size is outside the allowed bound")
     with resolved.open("rb") as stream:
-        fixture_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        try:
+            fixture_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        finally:
+            _advise_drop_file_cache(stream.fileno())
     return _ProcessedFixture(
         fixture_sha256=fixture_hash,
         # Resource-deferred evidence has no parsed semantic identity.  These
@@ -951,6 +955,35 @@ def _resource_deferred_fixture(path: Path, as_of: datetime) -> _ProcessedFixture
             (RESOURCE_BOUNDED_FIXTURE_DEFERRED,)
         ),
     )
+
+
+def _advise_drop_file_cache(descriptor: int) -> None:
+    """Release read-only fixture pages from a bounded Linux cgroup."""
+
+    advise = getattr(os, "posix_fadvise", None)
+    dont_need = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if not callable(advise) or not isinstance(dont_need, int):
+        return
+    try:
+        advise(descriptor, 0, 0, dont_need)
+    except OSError:
+        # This is a best-effort cache residency hint.  The child RSS/cgroup
+        # cutoffs remain the authoritative fail-safe if a kernel declines it.
+        pass
+
+
+def _drop_fixture_file_cache(path: Path) -> None:
+    if os.name != "posix":
+        return
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(Path(path).resolve(), os.O_RDONLY | _BINARY_FLAG)
+        _advise_drop_file_cache(descriptor)
+    except OSError:
+        pass
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _load_processed_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
