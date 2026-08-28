@@ -108,6 +108,7 @@ MAX_RESEARCH_FIXTURES = 512
 MAX_AUTOMATED_WORKFLOW_ARGUMENTS = 500
 MAX_AUTOMATED_WORKFLOW_ARGUMENT_CHARS = 24_000
 MAX_FIXTURE_DIRECTORY_ENTRIES = 1_024
+RENDER_MAX_EVALUABLE_FIXTURE_BYTES = 512 * 1024
 MAX_MANIFEST_BYTES = MAX_FIXTURE_BYTES
 MAX_DATASET_POINTER_BYTES = 512 * 1024
 MAX_DATASET_BYTES = 64 * 1024 * 1024
@@ -1762,6 +1763,83 @@ def _verify_fixture_paths(
     )
 
 
+def _verify_render_resource_deferred_paths(
+    *,
+    fixture_path: Path,
+    manifest_path: Path,
+    root: Path,
+    as_of_utc: datetime,
+) -> tuple[int, str, VerifiedFixture | None]:
+    """Verify immutable identity without expanding an oversized replay tree."""
+
+    fixture_raw = _read_direct_file(
+        fixture_path,
+        parent=root,
+        maximum_bytes=MAX_FIXTURE_BYTES,
+        label="historical fixture",
+    )
+    fixture_match = _FIXTURE_NAME.fullmatch(fixture_path.name)
+    if (
+        fixture_match is None
+        or hashlib.sha256(fixture_raw).hexdigest()
+        != fixture_match.group("sha256")
+    ):
+        raise AutomatedResearchError("deferred fixture content address is invalid")
+    manifest_raw = _read_direct_file(
+        manifest_path,
+        parent=root,
+        maximum_bytes=MAX_MANIFEST_BYTES,
+        label="historical manifest",
+    )
+    manifest_document = _strict_json(manifest_raw, "historical manifest")
+    fixture_name, fixture_sha, session_date, symbol = _verify_manifest(
+        path=manifest_path,
+        root=root,
+        raw=manifest_raw,
+        document=manifest_document,
+    )
+    if (
+        fixture_name != fixture_path.name
+        or fixture_sha != fixture_match.group("sha256")
+        or session_date.isoformat() != fixture_match.group("date")
+        or symbol != fixture_match.group("symbol")
+    ):
+        raise AutomatedResearchError("deferred fixture manifest binding differs")
+    fixture = _mapping(manifest_document.get("fixture"), "manifest.fixture")
+    calendar = _mapping(manifest_document.get("calendar"), "manifest.calendar")
+    first_available = _parse_utc(
+        calendar.get("open_at_utc"), "deferred fixture session open"
+    )
+    close_at = _parse_utc(
+        calendar.get("close_at_utc"), "deferred fixture session close"
+    )
+    last_available = close_at + timedelta(milliseconds=250)
+    priority = 0 if "capture_transport" in manifest_document else 1
+    if close_at >= as_of_utc or last_available >= as_of_utc:
+        return priority, manifest_path.name, None
+    manifest_match = _MANIFEST_NAME.fullmatch(manifest_path.name)
+    if manifest_match is None:
+        raise AutomatedResearchError("deferred manifest filename is malformed")
+    return (
+        priority,
+        manifest_path.name,
+        VerifiedFixture(
+            path=_absolute_without_links(fixture_path),
+            fixture_sha256=fixture_sha,
+            manifest_path=_absolute_without_links(manifest_path),
+            manifest_sha256=manifest_match.group("sha256"),
+            session_date=session_date,
+            symbol=symbol,
+            first_available_at_utc=first_available,
+            last_available_at_utc=last_available,
+            event_count=_integer(
+                fixture.get("event_count"), "deferred fixture event count"
+            ),
+            strategy_contract_sha256=_strategy_contract_sha256(),
+        ),
+    )
+
+
 def _verified_fixture_payload(item: VerifiedFixture | None) -> object:
     if item is None:
         return None
@@ -1983,12 +2061,17 @@ def discover_completed_iex_fixtures(
     for digest, fixture_path in fixtures.items():
         candidates: list[tuple[int, str, VerifiedFixture | None]] = []
         for manifest_path in manifest_path_groups[digest]:
-            verify = (
-                _verify_fixture_paths_forked
-                if os.environ.get("RENDER", "").casefold() == "true"
-                and hasattr(os, "fork")
-                else _verify_fixture_paths
-            )
+            render = os.environ.get("RENDER", "").casefold() == "true"
+            if (
+                render
+                and fixture_path.stat().st_size
+                > RENDER_MAX_EVALUABLE_FIXTURE_BYTES
+            ):
+                verify = _verify_render_resource_deferred_paths
+            elif render and hasattr(os, "fork"):
+                verify = _verify_fixture_paths_forked
+            else:
+                verify = _verify_fixture_paths
             candidates.append(verify(
                 fixture_path=fixture_path,
                 manifest_path=manifest_path,
