@@ -108,7 +108,6 @@ MAX_RESEARCH_FIXTURES = 512
 MAX_AUTOMATED_WORKFLOW_ARGUMENTS = 500
 MAX_AUTOMATED_WORKFLOW_ARGUMENT_CHARS = 24_000
 MAX_FIXTURE_DIRECTORY_ENTRIES = 1_024
-RENDER_MAX_EVALUABLE_FIXTURE_BYTES = 512 * 1024
 MAX_MANIFEST_BYTES = MAX_FIXTURE_BYTES
 MAX_DATASET_POINTER_BYTES = 512 * 1024
 MAX_DATASET_BYTES = 64 * 1024 * 1024
@@ -2187,11 +2186,7 @@ def discover_completed_iex_fixtures(
         candidates: list[tuple[int, str, VerifiedFixture | None]] = []
         for manifest_path in manifest_path_groups[digest]:
             render = os.environ.get("RENDER", "").casefold() == "true"
-            if (
-                render
-                and fixture_path.stat().st_size
-                > RENDER_MAX_EVALUABLE_FIXTURE_BYTES
-            ):
+            if render:
                 candidates.append(
                     _verify_fixture_paths_forked(
                         fixture_path=fixture_path,

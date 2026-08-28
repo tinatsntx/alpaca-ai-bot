@@ -83,7 +83,6 @@ _BPS = Decimal("10000")
 _MICROSECONDS_PER_SECOND = Decimal("1000000")
 _SECONDS_PER_MINUTE = Decimal("60")
 _BINARY_FLAG = getattr(os, "O_BINARY", 0)
-_RENDER_MAX_EVALUABLE_FIXTURE_BYTES = 512 * 1024
 _RESOURCE_DEFERRED_EXIT_CODE = 75
 
 
@@ -999,11 +998,11 @@ def _load_processed_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
         # immutable byte bound can exhaust the cgroup before the child emits
         # its semantic identity.  Hash and account it as explicitly deferred
         # before parsing; never infer a label from evidence we could not load.
-        if Path(path).resolve().stat().st_size > _RENDER_MAX_EVALUABLE_FIXTURE_BYTES:
-            return _resource_deferred_fixture(path, as_of)
-        if hasattr(os, "fork"):
-            return _process_fixture_forked(path, as_of)
-        return _process_fixture_isolated(path, as_of)
+        # No compressed byte threshold safely predicts Python's expanded replay
+        # graph.  The 512 MiB Render lane therefore verifies and partitions all
+        # fixture hashes without deserializing them; richer evaluation remains
+        # due until it runs on a resource class that can admit the full graph.
+        return _resource_deferred_fixture(path, as_of)
     return _process_fixture(path, as_of)
 
 
