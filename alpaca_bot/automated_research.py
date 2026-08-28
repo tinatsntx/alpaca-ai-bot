@@ -10,6 +10,7 @@ label finalization or weekly research.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -339,7 +340,17 @@ def _read_direct_file(
         raise AutomatedResearchError(f"{label} must be one direct regular file")
     if not minimum_bytes <= metadata.st_size <= maximum_bytes:
         raise AutomatedResearchError(f"{label} size is outside the fixed bound")
-    raw = candidate.read_bytes()
+    with candidate.open("rb") as stream:
+        try:
+            raw = stream.read()
+        finally:
+            advise = getattr(os, "posix_fadvise", None)
+            dont_need = getattr(os, "POSIX_FADV_DONTNEED", None)
+            if callable(advise) and isinstance(dont_need, int):
+                try:
+                    advise(stream.fileno(), 0, 0, dont_need)
+                except OSError:
+                    pass
     if len(raw) != metadata.st_size:
         raise AutomatedResearchError(f"{label} changed while it was read")
     return raw
@@ -1723,57 +1734,68 @@ def discover_completed_iex_fixtures(
     if len(entries) > MAX_FIXTURE_DIRECTORY_ENTRIES:
         raise AutomatedResearchError("fixture directory exceeds its fixed entry bound")
 
-    fixtures: dict[str, tuple[Path, bytes, Mapping[str, object]]] = {}
-    manifests: list[tuple[Path, bytes, Mapping[str, object]]] = []
+    fixtures: dict[str, Path] = {}
+    manifest_paths: list[Path] = []
     for entry in entries:
         if entry.is_symlink():
             raise AutomatedResearchError("links are forbidden in the fixture directory")
         if entry.name.endswith(".replay.json"):
-            raw = _read_direct_file(
-                entry,
-                parent=root,
-                maximum_bytes=MAX_FIXTURE_BYTES,
-                label="historical fixture",
-            )
-            document = _strict_json(raw, "historical fixture")
             match = _FIXTURE_NAME.fullmatch(entry.name)
             if match is None:
                 raise AutomatedResearchError("historical fixture filename is malformed")
             digest = match.group("sha256")
             if digest in fixtures:
                 raise AutomatedResearchError("duplicate fixture content address")
-            fixtures[digest] = (entry, raw, document)
+            fixtures[digest] = entry
         elif entry.name.endswith(".manifest.json"):
-            raw = _read_direct_file(
-                entry,
-                parent=root,
-                maximum_bytes=MAX_MANIFEST_BYTES,
-                label="historical manifest",
-            )
-            manifests.append((entry, raw, _strict_json(raw, "historical manifest")))
+            if _MANIFEST_NAME.fullmatch(entry.name) is None:
+                raise AutomatedResearchError("historical manifest filename is malformed")
+            manifest_paths.append(entry)
         elif entry.suffix == ".json" or entry.name.endswith(".tmp"):
             raise AutomatedResearchError("unexpected or incomplete fixture artifact")
 
-    manifests_by_fixture: dict[str, list[tuple[Path, bytes, Mapping[str, object]]]] = {}
-    for path, raw, document in manifests:
+    manifest_path_groups: dict[str, list[Path]] = {}
+    for path in manifest_paths:
+        raw = _read_direct_file(
+            path,
+            parent=root,
+            maximum_bytes=MAX_MANIFEST_BYTES,
+            label="historical manifest",
+        )
+        document = _strict_json(raw, "historical manifest")
         fixture_name, fixture_sha, _, _ = _verify_manifest(
             path=path,
             root=root,
             raw=raw,
             document=document,
         )
-        if fixture_sha not in fixtures or fixtures[fixture_sha][0].name != fixture_name:
+        if fixture_sha not in fixtures or fixtures[fixture_sha].name != fixture_name:
             raise AutomatedResearchError("orphaned historical manifest is forbidden")
-        manifests_by_fixture.setdefault(fixture_sha, []).append((path, raw, document))
-    if set(fixtures) != set(manifests_by_fixture):
+        manifest_path_groups.setdefault(fixture_sha, []).append(path)
+        del raw, document
+    if set(fixtures) != set(manifest_path_groups):
         raise ResearchInputsUnavailable("HISTORICAL_CAPTURE_PAIR_INCOMPLETE")
 
     verified: list[VerifiedFixture] = []
-    for digest, (fixture_path, fixture_raw, fixture_document) in fixtures.items():
+    for digest, fixture_path in fixtures.items():
+        fixture_raw = _read_direct_file(
+            fixture_path,
+            parent=root,
+            maximum_bytes=MAX_FIXTURE_BYTES,
+            label="historical fixture",
+        )
+        fixture_document = _strict_json(fixture_raw, "historical fixture")
         candidates: list[tuple[int, str, VerifiedFixture | None]] = []
-        for manifest_path, manifest_raw, manifest_document in manifests_by_fixture[
-            digest
-        ]:
+        for manifest_path in manifest_path_groups[digest]:
+            manifest_raw = _read_direct_file(
+                manifest_path,
+                parent=root,
+                maximum_bytes=MAX_MANIFEST_BYTES,
+                label="historical manifest",
+            )
+            manifest_document = _strict_json(
+                manifest_raw, "historical manifest"
+            )
             item = _verify_fixture_pair(
                 fixture_path=fixture_path,
                 fixture_raw=fixture_raw,
@@ -1791,10 +1813,13 @@ def discover_completed_iex_fixtures(
                     item,
                 )
             )
+            del manifest_raw, manifest_document
         candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
         chosen = candidates[0][2]
         if chosen is not None:
             verified.append(chosen)
+        del fixture_raw, fixture_document, candidates, chosen
+        gc.collect()
     return _fixture_inventory(verified)
 
 
