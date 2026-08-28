@@ -567,6 +567,44 @@ class RenderScheduleTests(unittest.TestCase):
             del ledger
             gc.collect()
 
+    def test_ledger_releases_only_the_owner_authorized_failed_nightly_slot(self) -> None:
+        repaired = ScheduledPhase(
+            "nightly", datetime(2026, 8, 27, 23, 0, tzinfo=UTC)
+        )
+        untouched = ScheduledPhase(
+            "nightly", datetime(2026, 8, 26, 23, 0, tzinfo=UTC)
+        )
+        now = repaired.scheduled_for_utc + timedelta(hours=5)
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger = ScheduleLedger(Path(temporary) / "schedule.sqlite3")
+            for item in (repaired, untouched):
+                for attempt in range(3):
+                    self.assertTrue(
+                        ledger.claim(item, now=now + timedelta(seconds=attempt))
+                    )
+                    ledger.finish(item, status="failed", now=now)
+                self.assertFalse(ledger.claim(item, now=now))
+
+            recovery = ledger.recover_interrupted_claims(
+                exclusive_runtime_claimed=True,
+                now=now,
+            )
+            self.assertEqual(0, recovery["phase_claims_recovered"])
+            self.assertEqual(1, recovery["repair_retries_released"])
+            self.assertEqual(
+                0,
+                ledger.recover_interrupted_claims(
+                    exclusive_runtime_claimed=True,
+                    now=now,
+                )["repair_retries_released"],
+            )
+            self.assertTrue(ledger.claim(repaired, now=now))
+            ledger.finish(repaired, status="completed", now=now)
+            self.assertFalse(ledger.claim(repaired, now=now))
+            self.assertFalse(ledger.claim(untouched, now=now))
+            del ledger
+            gc.collect()
+
     def test_phase_termination_waits_for_the_entire_process_group(self) -> None:
         phase = PhaseProcess()
         process = Mock(pid=321, returncode=143)

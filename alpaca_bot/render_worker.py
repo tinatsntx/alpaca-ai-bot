@@ -42,6 +42,8 @@ _PHASE_TIMEOUT_SECONDS = {
     "watchdog": 240,
 }
 _RETRY_LIMIT = 3
+_NIGHTLY_REPAIR_MIGRATION_ID = "2026-08-27-nightly-after-stale-state-repair-v1"
+_NIGHTLY_REPAIR_SCHEDULED_UTC = "2026-08-27T23:00:00+00:00"
 _BOOTSTRAP_APPROVAL = RENDER_STATE_ROOT / "render_bootstrap_approval.json"
 _DISK_IDENTITY = RENDER_STATE_ROOT / "render_disk_identity"
 _CORE_DATABASE = RENDER_STATE_ROOT / "core.sqlite3"
@@ -262,11 +264,39 @@ class ScheduleLedger:
                 "updated_at_utc=? WHERE status IN ('running', 'interrupted')",
                 (_utc(now).isoformat(),),
             ).rowcount
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS render_schedule_repairs_v1 ("
+                "migration_id TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+            )
+            migration_exists = connection.execute(
+                "SELECT 1 FROM render_schedule_repairs_v1 WHERE migration_id=?",
+                (_NIGHTLY_REPAIR_MIGRATION_ID,),
+            ).fetchone()
+            repair_retries_released = 0
+            if migration_exists is None:
+                repair_retries_released = connection.execute(
+                    "UPDATE render_schedule_v1 SET status='repair_retry_released', "
+                    "attempts=?, updated_at_utc=? WHERE phase='nightly' "
+                    "AND scheduled_for_utc=? AND status='failed' AND attempts>=?",
+                    (
+                        _RETRY_LIMIT - 1,
+                        _utc(now).isoformat(),
+                        _NIGHTLY_REPAIR_SCHEDULED_UTC,
+                        _RETRY_LIMIT,
+                    ),
+                ).rowcount
+                if repair_retries_released == 1:
+                    connection.execute(
+                        "INSERT INTO render_schedule_repairs_v1 VALUES (?, ?)",
+                        (_NIGHTLY_REPAIR_MIGRATION_ID, _utc(now).isoformat()),
+                    )
             connection.execute("COMMIT")
         return {
             "status": "INTERRUPTED_PHASE_CLAIMS_RECOVERED",
             "phase_claims_recovered": max(0, int(recovered)),
+            "repair_retries_released": max(0, int(repair_retries_released)),
             "reason_code": "RUNTIME_RESTART_RELEASED_PHASE_CLAIM",
+            "repair_reason_code": "OWNER_AUTHORIZED_STALE_STATE_REPAIR_RETRY",
         }
 
     def finish(self, item: ScheduledPhase, *, status: str, now: datetime) -> None:
@@ -711,6 +741,7 @@ def run_worker() -> int:
     ).recover_interrupted_jobs(exclusive_runtime_claimed=True)
     if (
         phase_recovery["phase_claims_recovered"]
+        or phase_recovery["repair_retries_released"]
         or recovery["jobs_recovered"]
         or recovery["leases_cleared"]
     ):
@@ -719,6 +750,8 @@ def run_worker() -> int:
             status=recovery["status"],
             reason_code=recovery["reason_code"],
             phase_claims_recovered=phase_recovery["phase_claims_recovered"],
+            repair_retries_released=phase_recovery["repair_retries_released"],
+            repair_reason_code=phase_recovery["repair_reason_code"],
             jobs_recovered=recovery["jobs_recovered"],
             leases_cleared=recovery["leases_cleared"],
             trading_session_affected=False,
