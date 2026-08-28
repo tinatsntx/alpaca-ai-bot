@@ -1710,6 +1710,190 @@ def _verify_fixture_pair(
     )
 
 
+def _verify_fixture_paths(
+    *,
+    fixture_path: Path,
+    manifest_path: Path,
+    root: Path,
+    as_of_utc: datetime,
+) -> tuple[int, str, VerifiedFixture | None]:
+    fixture_raw = _read_direct_file(
+        fixture_path,
+        parent=root,
+        maximum_bytes=MAX_FIXTURE_BYTES,
+        label="historical fixture",
+    )
+    fixture_document = _strict_json(fixture_raw, "historical fixture")
+    manifest_raw = _read_direct_file(
+        manifest_path,
+        parent=root,
+        maximum_bytes=MAX_MANIFEST_BYTES,
+        label="historical manifest",
+    )
+    manifest_document = _strict_json(manifest_raw, "historical manifest")
+    item = _verify_fixture_pair(
+        fixture_path=fixture_path,
+        fixture_raw=fixture_raw,
+        fixture_document=fixture_document,
+        manifest_path=manifest_path,
+        manifest_raw=manifest_raw,
+        manifest_document=manifest_document,
+        root=root,
+        as_of_utc=as_of_utc,
+    )
+    return (
+        0 if "capture_transport" in manifest_document else 1,
+        manifest_path.name,
+        item,
+    )
+
+
+def _verified_fixture_payload(item: VerifiedFixture | None) -> object:
+    if item is None:
+        return None
+    return {
+        "path": str(item.path),
+        "fixture_sha256": item.fixture_sha256,
+        "manifest_path": str(item.manifest_path),
+        "manifest_sha256": item.manifest_sha256,
+        "session_date": item.session_date.isoformat(),
+        "symbol": item.symbol,
+        "first_available_at_utc": item.first_available_at_utc.isoformat(),
+        "last_available_at_utc": item.last_available_at_utc.isoformat(),
+        "event_count": item.event_count,
+        "strategy_contract_sha256": item.strategy_contract_sha256,
+    }
+
+
+def _verify_fixture_paths_forked(
+    *,
+    fixture_path: Path,
+    manifest_path: Path,
+    root: Path,
+    as_of_utc: datetime,
+) -> tuple[int, str, VerifiedFixture | None]:
+    """Verify one pair in a child whose exit releases all parser arenas."""
+
+    read_fd, write_fd = os.pipe()
+    pid = getattr(os, "fork")()
+    if pid == 0:
+        os.close(read_fd)
+        exit_code = 1
+        try:
+            priority, manifest_name, item = _verify_fixture_paths(
+                fixture_path=fixture_path,
+                manifest_path=manifest_path,
+                root=root,
+                as_of_utc=as_of_utc,
+            )
+            encoded = _canonical_bytes(
+                {
+                    "schema_version": "VERIFIED_FIXTURE_CHILD_V1",
+                    "priority": priority,
+                    "manifest_name": manifest_name,
+                    "item": _verified_fixture_payload(item),
+                }
+            )
+            if len(encoded) <= 32 * 1024:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(write_fd, view)
+                    view = view[written:]
+                exit_code = 0
+        except BaseException:
+            exit_code = 1
+        finally:
+            os.close(write_fd)
+            os._exit(exit_code)
+
+    os.close(write_fd)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total <= 32 * 1024:
+            chunk = os.read(read_fd, min(8192, 32 * 1024 + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(read_fd)
+    _, status = os.waitpid(pid, 0)
+    if getattr(os, "waitstatus_to_exitcode")(status) != 0 or total > 32 * 1024:
+        raise AutomatedResearchError("isolated fixture verification failed safely")
+    document = _strict_json(b"".join(chunks), "isolated fixture verification")
+    payload = _mapping(document, "isolated fixture verification")
+    if set(payload) != {"schema_version", "priority", "manifest_name", "item"}:
+        raise AutomatedResearchError("isolated fixture verification shape differs")
+    priority = _integer(payload.get("priority"), "isolated fixture priority")
+    manifest_name = payload.get("manifest_name")
+    if (
+        payload.get("schema_version") != "VERIFIED_FIXTURE_CHILD_V1"
+        or priority not in {0, 1}
+        or manifest_name != manifest_path.name
+    ):
+        raise AutomatedResearchError("isolated fixture verification identity differs")
+    item_payload = payload.get("item")
+    if item_payload is None:
+        return priority, str(manifest_name), None
+    item_document = _mapping(item_payload, "isolated verified fixture")
+    expected_keys = {
+        "path",
+        "fixture_sha256",
+        "manifest_path",
+        "manifest_sha256",
+        "session_date",
+        "symbol",
+        "first_available_at_utc",
+        "last_available_at_utc",
+        "event_count",
+        "strategy_contract_sha256",
+    }
+    if set(item_document) != expected_keys:
+        raise AutomatedResearchError("isolated verified fixture shape differs")
+    fixture_match = _FIXTURE_NAME.fullmatch(fixture_path.name)
+    manifest_match = _MANIFEST_NAME.fullmatch(manifest_path.name)
+    if fixture_match is None or manifest_match is None:
+        raise AutomatedResearchError("isolated verified fixture name differs")
+    first_available = _parse_utc(
+        item_document.get("first_available_at_utc"), "isolated first availability"
+    )
+    last_available = _parse_utc(
+        item_document.get("last_available_at_utc"), "isolated last availability"
+    )
+    event_count = _integer(item_document.get("event_count"), "isolated event count")
+    if (
+        item_document.get("path") != str(_absolute_without_links(fixture_path))
+        or item_document.get("manifest_path")
+        != str(_absolute_without_links(manifest_path))
+        or item_document.get("fixture_sha256") != fixture_match.group("sha256")
+        or item_document.get("manifest_sha256") != manifest_match.group("sha256")
+        or item_document.get("session_date") != fixture_match.group("date")
+        or item_document.get("symbol") != fixture_match.group("symbol")
+        or item_document.get("strategy_contract_sha256")
+        != _strategy_contract_sha256()
+        or event_count <= 0
+        or first_available > last_available
+    ):
+        raise AutomatedResearchError("isolated verified fixture evidence differs")
+    return (
+        priority,
+        str(manifest_name),
+        VerifiedFixture(
+            path=_absolute_without_links(fixture_path),
+            fixture_sha256=fixture_match.group("sha256"),
+            manifest_path=_absolute_without_links(manifest_path),
+            manifest_sha256=manifest_match.group("sha256"),
+            session_date=date.fromisoformat(fixture_match.group("date")),
+            symbol=fixture_match.group("symbol"),
+            first_available_at_utc=first_available,
+            last_available_at_utc=last_available,
+            event_count=event_count,
+            strategy_contract_sha256=_strategy_contract_sha256(),
+        ),
+    )
+
+
 def discover_completed_iex_fixtures(
     fixture_root: Path,
     *,
@@ -1778,47 +1962,25 @@ def discover_completed_iex_fixtures(
 
     verified: list[VerifiedFixture] = []
     for digest, fixture_path in fixtures.items():
-        fixture_raw = _read_direct_file(
-            fixture_path,
-            parent=root,
-            maximum_bytes=MAX_FIXTURE_BYTES,
-            label="historical fixture",
-        )
-        fixture_document = _strict_json(fixture_raw, "historical fixture")
         candidates: list[tuple[int, str, VerifiedFixture | None]] = []
         for manifest_path in manifest_path_groups[digest]:
-            manifest_raw = _read_direct_file(
-                manifest_path,
-                parent=root,
-                maximum_bytes=MAX_MANIFEST_BYTES,
-                label="historical manifest",
+            verify = (
+                _verify_fixture_paths_forked
+                if os.environ.get("RENDER", "").casefold() == "true"
+                and hasattr(os, "fork")
+                else _verify_fixture_paths
             )
-            manifest_document = _strict_json(
-                manifest_raw, "historical manifest"
-            )
-            item = _verify_fixture_pair(
+            candidates.append(verify(
                 fixture_path=fixture_path,
-                fixture_raw=fixture_raw,
-                fixture_document=fixture_document,
                 manifest_path=manifest_path,
-                manifest_raw=manifest_raw,
-                manifest_document=manifest_document,
                 root=root,
                 as_of_utc=cutoff,
-            )
-            candidates.append(
-                (
-                    0 if "capture_transport" in manifest_document else 1,
-                    manifest_path.name,
-                    item,
-                )
-            )
-            del manifest_raw, manifest_document
+            ))
         candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
         chosen = candidates[0][2]
         if chosen is not None:
             verified.append(chosen)
-        del fixture_raw, fixture_document, candidates, chosen
+        del candidates, chosen
         gc.collect()
     return _fixture_inventory(verified)
 
