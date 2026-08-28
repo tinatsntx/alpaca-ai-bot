@@ -19,9 +19,12 @@ import json
 import os
 import re
 import secrets
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -11138,6 +11141,81 @@ def _sanitized_research_worker_failure(error_type: str) -> dict[str, object]:
     }
 
 
+def _run_render_research_forked(
+    command: Sequence[str],
+    *,
+    repository_root: Path,
+    timeout_seconds: int,
+    child_lifecycle: object,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run the research CLI in a fork so Render shares imported code pages."""
+
+    if len(command) < 4 or command[1:3] != ["-m", "alpaca_bot.research_worker"]:
+        raise TrustedRuntimeError("forked research command differs")
+    with tempfile.TemporaryFile() as stdout_stream, tempfile.TemporaryFile() as stderr_stream:
+        kill_signal = int(getattr(signal, "SIGKILL"))
+        wait_nohang = int(getattr(os, "WNOHANG"))
+        pid = getattr(os, "fork")()
+        if pid == 0:
+            exit_code = 1
+            try:
+                os.chdir(repository_root)
+                os.dup2(stdout_stream.fileno(), 1)
+                os.dup2(stderr_stream.fileno(), 2)
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                from .research_worker import main as research_worker_main
+
+                exit_code = int(research_worker_main(command[3:]))
+            except BaseException:
+                exit_code = 1
+            finally:
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except BaseException:
+                    pass
+                os._exit(exit_code)
+
+        started = getattr(child_lifecycle, "started", None)
+        finished = getattr(child_lifecycle, "finished", None)
+        if not callable(started) or not callable(finished):
+            os.kill(pid, kill_signal)
+            os.waitpid(pid, 0)
+            raise TrustedRuntimeError("forked research lifecycle differs")
+        started(pid)
+        deadline = time.monotonic() + timeout_seconds
+        status: int | None = None
+        try:
+            while status is None:
+                observed_pid, observed_status = os.waitpid(pid, wait_nohang)
+                if observed_pid == pid:
+                    status = observed_status
+                    break
+                if time.monotonic() >= deadline:
+                    os.kill(pid, kill_signal)
+                    os.waitpid(pid, 0)
+                    stdout_stream.seek(0)
+                    stderr_stream.seek(0)
+                    raise subprocess.TimeoutExpired(
+                        command,
+                        timeout_seconds,
+                        output=stdout_stream.read(),
+                        stderr=stderr_stream.read(),
+                    )
+                time.sleep(0.1)
+        finally:
+            finished(pid)
+        stdout_stream.seek(0)
+        stderr_stream.seek(0)
+        stdout = stdout_stream.read()
+        stderr = stderr_stream.read()
+    assert status is not None
+    termination_signal = status & 0x7F
+    return_code = -termination_signal if termination_signal else status >> 8
+    return subprocess.CompletedProcess(command, return_code, stdout, stderr)
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowInvocation:
     return_code: int
@@ -11291,33 +11369,41 @@ class FixedCliWorkflowInvoker:
                 from .render_shutdown import nested_render_child
 
                 with nested_render_child() as child:
-                    process = subprocess.Popen(
-                        command,
-                        cwd=self.repository_root,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=False,
-                    )
-                    child.started(process.pid)
-                    try:
-                        stdout, stderr = process.communicate(timeout=timeout_seconds)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        stdout, stderr = process.communicate()
-                        raise subprocess.TimeoutExpired(
+                    if workflow in {"nightly", "weekly"} and hasattr(os, "fork"):
+                        completed = _run_render_research_forked(
                             command,
-                            timeout_seconds,
-                            output=stdout,
-                            stderr=stderr,
-                        ) from None
-                    finally:
-                        child.finished(process.pid)
-                    completed = subprocess.CompletedProcess(
-                        command,
-                        process.returncode,
-                        stdout,
-                        stderr,
-                    )
+                            repository_root=self.repository_root,
+                            timeout_seconds=timeout_seconds,
+                            child_lifecycle=child,
+                        )
+                    else:
+                        process = subprocess.Popen(
+                            command,
+                            cwd=self.repository_root,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=False,
+                        )
+                        child.started(process.pid)
+                        try:
+                            stdout, stderr = process.communicate(timeout=timeout_seconds)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            stdout, stderr = process.communicate()
+                            raise subprocess.TimeoutExpired(
+                                command,
+                                timeout_seconds,
+                                output=stdout,
+                                stderr=stderr,
+                            ) from None
+                        finally:
+                            child.finished(process.pid)
+                        completed = subprocess.CompletedProcess(
+                            command,
+                            process.returncode,
+                            stdout,
+                            stderr,
+                        )
             else:
                 completed = subprocess.run(
                     command,
