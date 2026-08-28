@@ -629,8 +629,10 @@ class _ProcessedFixture:
     rejection: _NonLabelableFixtureError | None
 
 
-def _bound_fixture_address_space() -> None:
-    """Leave a fixed 128 MiB working margin above the loaded Linux fixture."""
+def _bound_fixture_address_space(
+    working_margin_bytes: int = 128 * 1024 * 1024,
+) -> None:
+    """Leave a fixed working margin above the current Linux address space."""
 
     statm = Path("/proc/self/statm")
     if os.name != "posix" or not statm.is_file():
@@ -643,7 +645,9 @@ def _bound_fixture_address_space() -> None:
     resource_limit = getattr(resource_module, "RLIMIT_AS")
     infinity = getattr(resource_module, "RLIM_INFINITY")
     _, hard_limit = resource_module.getrlimit(resource_limit)
-    requested = current_bytes + 128 * 1024 * 1024
+    if working_margin_bytes <= 0:
+        raise MetaDatasetError("fixture memory margin must be positive")
+    requested = current_bytes + working_margin_bytes
     soft_limit = requested if hard_limit == infinity else min(requested, hard_limit)
     resource_module.setrlimit(resource_limit, (soft_limit, hard_limit))
 
@@ -676,7 +680,7 @@ def _process_loaded_fixture(
     rejection: _NonLabelableFixtureError | None = None
     try:
         if memory_bound:
-            _bound_fixture_address_space()
+            _bound_fixture_address_space(64 * 1024 * 1024)
         observation = _observation(loaded, as_of)
     except MemoryError:
         rejection = _ResourceBoundFixtureError((RESOURCE_BOUNDED_FIXTURE_DEFERRED,))
@@ -759,7 +763,9 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
             )
             identity_raw = canonical_json(_fixture_result_payload(identity)).encode("utf-8")
             os.write(write_fd, identity_raw + b"\n")
-            result = _process_loaded_fixture(loaded, as_of, memory_bound=True)
+            # The pre-decode address-space envelope remains in force for the
+            # whole child lifecycle.  Do not expand it after JSON decoding.
+            result = _process_loaded_fixture(loaded, as_of, memory_bound=False)
             del loaded
             raw = canonical_json(_fixture_result_payload(result)).encode("utf-8")
             if 1 <= len(raw) <= 128 * 1024:
