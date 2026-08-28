@@ -683,6 +683,54 @@ def _process_fixture_isolated(path: Path, as_of: datetime) -> _ProcessedFixture:
     raw = completed.stdout or b""
     if completed.returncode != 0 or not 1 <= len(raw) <= 128 * 1024:
         raise MetaDatasetError("isolated fixture evaluation failed safely")
+    return _processed_fixture_from_json(path, raw)
+
+
+def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
+    """Evaluate one fixture in a short-lived Linux child with shared code pages."""
+
+    read_fd, write_fd = os.pipe()
+    pid = getattr(os, "fork")()
+    if pid == 0:
+        os.close(read_fd)
+        exit_code = 1
+        try:
+            result = _process_fixture(path, as_of)
+            raw = canonical_json(_fixture_result_payload(result)).encode("utf-8")
+            if 1 <= len(raw) <= 128 * 1024:
+                view = memoryview(raw)
+                while view:
+                    written = os.write(write_fd, view)
+                    view = view[written:]
+                exit_code = 0
+        except BaseException:
+            exit_code = 1
+        finally:
+            os.close(write_fd)
+            os._exit(exit_code)
+
+    os.close(write_fd)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total <= 128 * 1024:
+            chunk = os.read(read_fd, min(64 * 1024, 128 * 1024 + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(read_fd)
+    _, status = os.waitpid(pid, 0)
+    raw = b"".join(chunks)
+    if status != 0:
+        raise MetaDatasetError("forked fixture evaluation failed safely")
+    if not 1 <= len(raw) <= 128 * 1024:
+        raise MetaDatasetError("forked fixture result exceeded its bound")
+    return _processed_fixture_from_json(path, raw)
+
+
+def _processed_fixture_from_json(path: Path, raw: bytes) -> _ProcessedFixture:
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -754,6 +802,8 @@ def _process_fixture_isolated(path: Path, as_of: datetime) -> _ProcessedFixture:
 
 def _load_processed_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
     if os.environ.get("RENDER", "").casefold() == "true":
+        if hasattr(os, "fork"):
+            return _process_fixture_forked(path, as_of)
         return _process_fixture_isolated(path, as_of)
     return _process_fixture(path, as_of)
 
