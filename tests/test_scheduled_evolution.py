@@ -44,6 +44,12 @@ SMALL_LIMITS = {
 
 
 class ScheduledEvolutionTests(unittest.TestCase):
+    def test_nightly_campaign_fits_the_render_starter_memory_bound(self) -> None:
+        nightly = scheduled._CAMPAIGN_LIMITS["nightly"]
+        self.assertEqual(1, nightly["world_count"])
+        self.assertEqual(1, nightly["workers"])
+        self.assertEqual(2, nightly["generations"])
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.temporary = tempfile.TemporaryDirectory()
