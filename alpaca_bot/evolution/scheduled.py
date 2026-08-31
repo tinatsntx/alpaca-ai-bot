@@ -64,11 +64,10 @@ _CAMPAIGN_LIMITS: Mapping[str, Mapping[str, int]] = {
         "generations": 2,
         "population_size": 6,
         "survivor_count": 2,
-        # The Render Starter worker has a fixed 512 MiB service limit. Each
-        # perturbed world materializes a complete immutable episode copy, so
-        # four worlds exceed the service cgroup before the optional research
-        # sidecar can emit its safe receipt. One deterministic world preserves
-        # the nightly shadow-only learning path within the deployed bound.
+        # The Render nightly lane requires a kernel-proved 2 GiB cgroup limit.
+        # Each perturbed world materializes a complete immutable episode copy,
+        # so the upgraded lane retains one deterministic world until measured
+        # peak-RSS evidence supports a larger bounded campaign.
         "world_count": 1,
         "workers": 1,
     },

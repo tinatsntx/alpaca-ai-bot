@@ -6,10 +6,10 @@ alter the frozen strategy, relax an entry/risk/reconciliation gate, claim a
 strategy edge, or transfer the existing Windows runtime state.
 
 The Blueprint is deliberately a **background worker**, not a web service. It
-has no public URL, one instance, and a persistent disk. The worker must remain
-on Render's paid `starter` plan: Render does not offer background workers on a
-free plan, and the worker needs the persistent disk for its durable
-single-writer state.
+has no public URL, one instance, and a persistent disk. The worker uses
+Render's paid `1c-2g` plan (1 CPU / 2 GB): the kernel-proved memory limit
+admits the bounded nightly research lane while the larger weekly lane remains
+fail-closed. The persistent disk retains the durable single-writer state.
 
 ## Fixed deployment contract
 
@@ -28,6 +28,7 @@ single-writer state.
 | Process user | `aab4` (UID/GID 10001) | The application process never runs as root. |
 | Shutdown handling | Persistent-disk service default | Render forbids a custom maximum shutdown delay on disk-backed services; the child enters fail-closed recovery on SIGTERM within the platform window. |
 | Deployment policy | Manual (`autoDeployTrigger: off`) | Every source release is deliberately deployed after verification. |
+| Compute plan | `1c-2g` (1 CPU / 2 GB) | Nightly research requires a kernel-proved 2 GB cgroup; weekly remains deferred below 4 GB. |
 | Operator dashboard | Owner-only ChatGPT Site plus `127.0.0.1:8765` fallback | Fixed-origin one-way sanitized relay; full local read-only fallback over an authenticated SSH tunnel. |
 
 The Docker image adds `aab4` to Render's secret-file group (GID 1000) solely
@@ -43,7 +44,7 @@ module have been committed to `main`.
 1. In Render, create a Blueprint from
    `https://dashboard.render.com/blueprint/new?repo=https://github.com/tinatsntx/alpaca-ai-bot`.
    Review that it creates only `alpaca-paper-worker`, of type **Background
-   Worker**, on the `starter` plan, with the `alpaca-paper-state` disk mounted
+   Worker**, on the `1c-2g` plan, with the `alpaca-paper-state` disk mounted
    at `/var/lib/aab4`.
 2. Create the service. Until its secret file exists, startup fails closed and
    Render may restart it; no phase or order can start.

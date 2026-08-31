@@ -9,7 +9,9 @@ services:
     name: alpaca-paper-worker
     runtime: docker
     repo: https://github.com/tinatsntx/alpaca-ai-bot
-    plan: starter
+    # 1c-2g supplies the kernel-proved 2 GiB limit required by nightly
+    # research. Weekly research remains fail-closed below its 4 GiB threshold.
+    plan: 1c-2g
     region: oregon
     branch: main
     autoDeployTrigger: off

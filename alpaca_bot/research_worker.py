@@ -18,7 +18,6 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -35,6 +34,10 @@ from .cli import (
 )
 from .automated_research import AUTONOMY_RESEARCH_WORKER_AUTHORITY
 from .fixture_manifest import load_fixture_manifest
+from .render_research_capacity import (
+    CGROUP_MEMORY_LIMIT_PATHS,
+    memory_sufficient,
+)
 
 
 SCHEMA_VERSION = 1
@@ -44,11 +47,7 @@ EVOLUTION_TIMEOUT_SECONDS = {
     "weekly": 20 * 60,
 }
 MAX_EVOLUTION_OUTPUT_BYTES = 128 * 1024
-MINIMUM_EVOLUTION_MEMORY_BYTES = 768 * 1024 * 1024
-_CGROUP_MEMORY_LIMIT_PATHS = (
-    Path("/sys/fs/cgroup/memory.max"),
-    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-)
+_CGROUP_MEMORY_LIMIT_PATHS = CGROUP_MEMORY_LIMIT_PATHS
 STANDARD_EVOLUTION_SOURCE_BASIS = "VERIFIED_CAPTURE_LIBRARY"
 LIBRARY_ONLY_EVOLUTION_SOURCE_BASIS = "ACCUMULATED_VERIFIED_LIBRARY_ONLY"
 _FIXED_RESEARCH_SYMBOLS = ("SPY", "QQQ", "IWM", "DIA")
@@ -58,24 +57,10 @@ class ResearchWorkerError(RuntimeError):
     """A prepared offline research job violated the worker contract."""
 
 
-def _render_evolution_memory_sufficient() -> bool:
+def _render_evolution_memory_sufficient(workflow: str) -> bool:
     """Fail closed when Render's cgroup cannot contain the optional learner."""
 
-    if os.environ.get("RENDER", "").casefold() != "true":
-        return True
-    for path in _CGROUP_MEMORY_LIMIT_PATHS:
-        try:
-            raw = path.read_text(encoding="ascii").strip()
-        except OSError:
-            continue
-        if raw == "max":
-            return True
-        try:
-            limit = int(raw)
-        except ValueError:
-            continue
-        return limit >= MINIMUM_EVOLUTION_MEMORY_BYTES
-    return False
+    return memory_sufficient(workflow, paths=_CGROUP_MEMORY_LIMIT_PATHS)
 
 
 def _evolution_skip_fallback(
@@ -155,7 +140,7 @@ def _run_scheduled_evolution_sidecar(
         )
     ):
         raise ResearchWorkerError("evolution source context is invalid")
-    if not _render_evolution_memory_sufficient():
+    if not _render_evolution_memory_sufficient(workflow):
         try:
             from .evolution.scheduled import persist_scheduled_skip
 

@@ -225,6 +225,41 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertTrue(document["current_session_active"])
         self.assertIn("SESSION ACTIVE", document["session_phase"])
 
+    def test_watchdog_owned_session_requires_published_active_lease_proof(self) -> None:
+        payload = _operator_payload()
+        payload["autonomy"] = {
+            "full_autonomy": {"current_session_active": True}
+        }
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state",
+            return_value=_State(payload),
+        ):
+            document = build_status_document(
+                Path("unused"),
+                now=T0,
+                runtime_evidence={"active_phase": None, "watchdog_active": True},
+            )
+
+        self.assertTrue(document["current_session_active"])
+        self.assertEqual(
+            "SESSION ACTIVE — watchdog recovery process running",
+            document["session_phase"],
+        )
+        self.assertEqual("BOUNDED_PAPER_ONLY", document["paper_order_authority"])
+
+    def test_watchdog_process_alone_cannot_claim_an_active_session(self) -> None:
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state",
+            return_value=_State(_operator_payload()),
+        ):
+            document = build_status_document(
+                Path("unused"),
+                now=T0,
+                runtime_evidence={"active_phase": None, "watchdog_active": True},
+            )
+
+        self.assertFalse(document["current_session_active"])
+
     def test_stale_running_nightly_job_is_not_relabelled_as_completed(self) -> None:
         payload = _operator_payload()
         operator = payload["operator_view"]

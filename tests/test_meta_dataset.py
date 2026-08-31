@@ -481,9 +481,16 @@ class MetaDatasetTests(unittest.TestCase):
             fixture = root / "oversized-captured-session.json"
             fixture.write_bytes(b"{" + b"x" * (1024 * 1024))
             output = root / "resource-deferred.jsonl"
+            memory_limit = root / "memory.max"
+            memory_limit.write_text(str(512 * 1024 * 1024), encoding="ascii")
 
             with (
                 patch.dict(meta_dataset_module.os.environ, {"RENDER": "true"}),
+                patch.object(
+                    meta_dataset_module,
+                    "_RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                    (memory_limit,),
+                ),
                 patch.object(
                     meta_dataset_module.os,
                     "posix_fadvise",
@@ -517,6 +524,71 @@ class MetaDatasetTests(unittest.TestCase):
             )
             advise.assert_called_once()
             self.assertEqual(b"", output.read_bytes())
+
+    def test_render_two_gib_processes_verified_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = mature_fixture(root, "render_two_gib", outcome="winner")
+            memory_limit = root / "memory.max"
+            memory_limit.write_text(str(2 * 1024**3), encoding="ascii")
+
+            with (
+                patch.dict(meta_dataset_module.os.environ, {"RENDER": "true"}),
+                patch.object(
+                    meta_dataset_module,
+                    "_RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                    (memory_limit,),
+                ),
+            ):
+                result = build_meta_dataset(
+                    (fixture,),
+                    as_of_utc=AS_OF,
+                    output_path=root / "render-two-gib.jsonl",
+                )
+
+            self.assertEqual(1, len(result.observations))
+            self.assertEqual((), result.rejected_fixtures)
+
+    def test_render_two_gib_routes_fixture_through_isolated_child(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            memory_limit = root / "memory.max"
+            memory_limit.write_text(str(2 * 1024**3), encoding="ascii")
+            fixture = root / "fixture.json"
+            fixture.write_text("{}", encoding="utf-8")
+            expected = object()
+
+            with (
+                patch.dict(meta_dataset_module.os.environ, {"RENDER": "true"}),
+                patch.object(
+                    meta_dataset_module,
+                    "_RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                    (memory_limit,),
+                ),
+                patch.object(meta_dataset_module.os, "fork", create=True),
+                patch.object(
+                    meta_dataset_module,
+                    "_process_fixture_forked",
+                    return_value=expected,
+                ) as forked,
+            ):
+                result = meta_dataset_module._load_processed_fixture(fixture, AS_OF)
+
+        self.assertIs(expected, result)
+        forked.assert_called_once_with(fixture, AS_OF)
+
+    def test_render_two_gib_isolated_child_retains_fixed_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            memory_limit = Path(temporary) / "memory.max"
+            memory_limit.write_text(str(2 * 1024**3), encoding="ascii")
+            with patch.object(
+                meta_dataset_module,
+                "_RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (memory_limit,),
+            ):
+                thresholds = meta_dataset_module._render_fixture_memory_thresholds()
+
+        self.assertEqual((1536 * 1024**2, 512 * 1024**2), thresholds)
 
     def test_mixed_batch_quarantines_missing_maturity_witness(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

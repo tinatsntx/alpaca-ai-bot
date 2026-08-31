@@ -6603,6 +6603,15 @@ public static class PrivateAclContractVerifier
                 )
                 if not continue_session_startup:
                     break
+                # A watchdog recovery may own the continuous session process
+                # through the close.  Publish each completed startup gate
+                # before entering the next (potentially day-long) phase so
+                # read-only dashboards do not remain pinned to the earlier
+                # READ_ONLY_PREFLIGHT snapshot for the whole session.  The
+                # scheduler committed the running job and renewable lease
+                # before invoking this handler, so status can re-prove both
+                # without granting any additional execution authority.
+                self._status(verified_task_status=verified_task_status)
                 transitions += 1
                 if transitions > 2:
                     raise AutonomyServiceError(

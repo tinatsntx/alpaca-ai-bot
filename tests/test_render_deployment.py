@@ -871,7 +871,7 @@ class RenderPackageTests(unittest.TestCase):
         self.assertIn("type: worker", blueprint)
         self.assertNotIn("type: web", blueprint)
         self.assertIn("name: alpaca-paper-worker", blueprint)
-        self.assertIn("plan: starter", blueprint)
+        self.assertIn("plan: 1c-2g", blueprint)
         self.assertIn("autoDeployTrigger: off", blueprint)
         self.assertIn("numInstances: 1", blueprint)
         self.assertIn("key: AAB4_RENDER_CUTOVER_EPOCH", blueprint)

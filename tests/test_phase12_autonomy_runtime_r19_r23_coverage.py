@@ -23,7 +23,7 @@ class R19ThroughR23SourceBindingCoverageTests(unittest.TestCase):
             revision: cls._authenticate_manifest(revision) for revision in range(19, 24)
         }
         r24_path = (
-            REPOSITORY_ROOT / autonomy_runtime.R29_SOURCE_BINDING_AMENDMENT_MANIFEST
+            REPOSITORY_ROOT / autonomy_runtime.R30_SOURCE_BINDING_AMENDMENT_MANIFEST
         )
         r24_raw = r24_path.read_bytes()
         r24 = json.loads(r24_raw)

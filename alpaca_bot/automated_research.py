@@ -58,6 +58,14 @@ from .live_shadow import REGIME_FEATURE_VERSION, RELATIVE_VOLUME_FEATURE_VERSION
 from .ladder_evidence import report_only_nightly_hook
 from .path_identity import absolute_path, canonical_path, path_has_link_component
 from .research import load_research_report
+from .render_research_capacity import (
+    CGROUP_MEMORY_LIMIT_PATHS,
+    MIB,
+    NIGHTLY_MIN_MEMORY_BYTES,
+    WEEKLY_MIN_MEMORY_BYTES,
+    memory_limit_bytes,
+    minimum_memory_bytes,
+)
 from .scalable_historical_capture import (
     BAR_ABSENCE_CONFIRMATION_DELAY_SECONDS,
     BAR_GAP_FILL_CONTRACT,
@@ -118,6 +126,9 @@ AUTOMATED_RESEARCH_SCHEMA = 1
 DATASET_POINTER_SCHEMA_VERSION = 2
 RUNTIME_EDGE_CLAIM = "NO_EDGE_CLAIM"
 AUTONOMY_RESEARCH_WORKER_AUTHORITY = "OUTER_AUTONOMY_RESEARCH_LEASE_ONLY"
+RENDER_NIGHTLY_MIN_MEMORY_BYTES = NIGHTLY_MIN_MEMORY_BYTES
+RENDER_WEEKLY_MIN_MEMORY_BYTES = WEEKLY_MIN_MEMORY_BYTES
+RENDER_CGROUP_MEMORY_LIMIT_PATHS = CGROUP_MEMORY_LIMIT_PATHS
 DATASET_REJECTION_REASON_CODE_ORDER = (
     "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",
     "IMPUTED_ENTRY_MARK_FORBIDDEN",
@@ -303,6 +314,24 @@ def _canonical_bytes(value: object) -> bytes:
 
 def _content_sha256(value: object) -> str:
     return hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _render_memory_limit_bytes() -> int | None:
+    """Return the kernel-enforced Render cgroup limit, or fail closed.
+
+    Render's built-in ``RENDER`` marker identifies the platform but does not
+    describe the selected compute plan. Research capacity therefore comes
+    from the cgroup controller instead of a mutable environment assertion.
+    """
+
+    return memory_limit_bytes(paths=RENDER_CGROUP_MEMORY_LIMIT_PATHS)
+
+
+def _render_research_minimum_bytes(workflow: str) -> int:
+    try:
+        return minimum_memory_bytes(workflow)
+    except RuntimeError as exc:
+        raise AutomatedResearchError(str(exc)) from exc
 
 
 def _absolute_without_links(path: Path) -> Path:
@@ -3448,27 +3477,40 @@ class AutomatedResearchCoordinator:
         scheduled_for_utc: datetime,
     ) -> PreparedResearchWorkflow:
         scheduled = _require_utc(scheduled_for_utc, "scheduled research slot")
-        if (
-            os.environ.get("RENDER", "").casefold() == "true"
-            and workflow in {"nightly", "weekly"}
-        ):
-            reason_code = f"{workflow.upper()}_RENDER_RESOURCE_BUDGET_DEFERRED"
-            evidence_sha256 = _content_sha256(
-                {
-                    "schema_version": AUTOMATED_RESEARCH_SCHEMA,
-                    "workflow": workflow,
-                    "scheduled_for_utc": _utc_text(scheduled),
-                    "reason_code": reason_code,
-                    "execution_profile": "RENDER_512_MIB_METADATA_ONLY",
-                    "model_or_policy_mutated": False,
-                }
-            )
-            if workflow == "nightly":
-                self._append_ladder_report_only(scheduled)
-            raise ResearchInputsUnavailable(
-                reason_code,
-                evidence_sha256=evidence_sha256,
-            )
+        if os.environ.get("RENDER", "").casefold() == "true" and workflow in {
+            "nightly",
+            "weekly",
+        }:
+            memory_limit_bytes = _render_memory_limit_bytes()
+            minimum_memory_bytes = _render_research_minimum_bytes(workflow)
+            if (
+                memory_limit_bytes is None
+                or memory_limit_bytes < minimum_memory_bytes
+            ):
+                reason_code = f"{workflow.upper()}_RENDER_RESOURCE_BUDGET_DEFERRED"
+                execution_profile = (
+                    "RENDER_MEMORY_LIMIT_UNVERIFIED_METADATA_ONLY"
+                    if memory_limit_bytes is None
+                    else f"RENDER_{memory_limit_bytes // MIB}_MIB_METADATA_ONLY"
+                )
+                evidence_sha256 = _content_sha256(
+                    {
+                        "schema_version": AUTOMATED_RESEARCH_SCHEMA,
+                        "workflow": workflow,
+                        "scheduled_for_utc": _utc_text(scheduled),
+                        "reason_code": reason_code,
+                        "execution_profile": execution_profile,
+                        "memory_limit_bytes": memory_limit_bytes,
+                        "minimum_memory_bytes": minimum_memory_bytes,
+                        "model_or_policy_mutated": False,
+                    }
+                )
+                if workflow == "nightly":
+                    self._append_ladder_report_only(scheduled)
+                raise ResearchInputsUnavailable(
+                    reason_code,
+                    evidence_sha256=evidence_sha256,
+                )
         if workflow == "nightly":
             try:
                 (

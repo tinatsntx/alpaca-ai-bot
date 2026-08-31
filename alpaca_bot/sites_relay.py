@@ -337,6 +337,8 @@ def build_status_document(
     payload = build_live_state(state_root).sanitized()
     operator = _mapping(payload.get("operator_view"))
     autonomy = _mapping(operator.get("autonomy"))
+    raw_autonomy = _mapping(payload.get("autonomy"))
+    full_autonomy = _mapping(raw_autonomy.get("full_autonomy"))
     refresh = _mapping(payload.get("dashboard_refresh"))
     from .status_monitor import project_compact_status
 
@@ -349,11 +351,19 @@ def build_status_document(
         now=observed,
         active_phase=active_phase,
     )
+    watchdog_active = process_evidence.get("watchdog_active") is True
+    watchdog_session_active = bool(
+        watchdog_active and full_autonomy.get("current_session_active") is True
+    )
+    current_session_active = bool(
+        active_phase == "session" or watchdog_session_active
+    )
     session_phase = _display(autonomy.get("session_display"), "NOT_RUN")
     if active_phase == "session":
         session_phase = "SESSION ACTIVE — phase process running"
+    elif watchdog_session_active:
+        session_phase = "SESSION ACTIVE — watchdog recovery process running"
     refresh_status = _display(refresh.get("status"), "UNVERIFIED")
-    current_session_active = active_phase == "session"
     authority = _display(autonomy.get("paper_order_authority"), "DISABLED")
     order_evidence = _trusted_session_order_evidence(payload, now=observed)
     orders_submitted = order_evidence["orders_submitted"]
@@ -384,7 +394,7 @@ def build_status_document(
         "runtime_snapshot_observed_at": refresh.get("observed_at_utc"),
         "runtime_process_evidence": {
             "active_phase": active_phase if isinstance(active_phase, str) else None,
-            "watchdog_active": process_evidence.get("watchdog_active") is True,
+            "watchdog_active": watchdog_active,
         },
         "overnight_workflow": overnight_workflow,
         "findings_queue": _safe_projection(

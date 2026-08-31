@@ -21,7 +21,7 @@ AS_OF = datetime(2026, 7, 22, 4, 30, tzinfo=UTC)
 
 
 class ResearchWorkerTests(unittest.TestCase):
-    def test_render_starter_defers_optional_evolution_without_spawning(self) -> None:
+    def test_render_512_mib_defers_optional_evolution_without_spawning(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             memory_limit = root / "memory.max"
@@ -47,6 +47,25 @@ class ResearchWorkerTests(unittest.TestCase):
             receipt["reason_code"],
         )
         run.assert_not_called()
+
+    def test_render_two_gib_admits_nightly_but_not_weekly_evolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            memory_limit = Path(temporary) / "memory.max"
+            memory_limit.write_text(str(2 * 1024**3), encoding="ascii")
+            with (
+                patch.dict(os.environ, {"RENDER": "true"}, clear=False),
+                patch.object(
+                    research_worker,
+                    "_CGROUP_MEMORY_LIMIT_PATHS",
+                    (memory_limit,),
+                ),
+            ):
+                self.assertTrue(
+                    research_worker._render_evolution_memory_sufficient("nightly")
+                )
+                self.assertFalse(
+                    research_worker._render_evolution_memory_sufficient("weekly")
+                )
 
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()

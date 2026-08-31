@@ -85,12 +85,17 @@ R29_SOURCE_MANIFEST = (
 )
 R29_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v29"
 R29_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260828-r29"
+R30_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260831_r30.json"
+)
+R30_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v30"
+R30_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260831-r30"
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R29; R28 remains an
+# Linux source topology.  The current additive seal is R30; R29 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R29_SOURCE_MANIFEST
-R24_SCHEMA = R29_SCHEMA
-R24_MANIFEST_ID = R29_MANIFEST_ID
+R24_SOURCE_MANIFEST = R30_SOURCE_MANIFEST
+R24_SCHEMA = R30_SCHEMA
+R24_MANIFEST_ID = R30_MANIFEST_ID
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -104,10 +109,12 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "requirements-render.lock",
         "docs/RENDER_BACKGROUND_WORKER_MIGRATION.md",
         "alpaca_bot/render_host_contract.py",
+        "alpaca_bot/render_research_capacity.py",
         "alpaca_bot/render_shutdown.py",
         "alpaca_bot/render_worker.py",
         "ops/render_worker/isolated_launcher.py",
         "tests/test_render_deployment.py",
+        "tests/test_render_research_capacity.py",
         "tools/build_render_dependency_manifest.py",
         "tests/test_build_dynamic_capture_source_successor_r8.py",
         "tests/test_build_dynamic_capture_source_successor_r9.py",
@@ -117,6 +124,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r27.py",
         "tests/test_build_runtime_source_successor_r28.py",
         "tests/test_build_runtime_source_successor_r29.py",
+        "tests/test_build_runtime_source_successor_r30.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
         "tools/build_dynamic_capture_source_successor_r9.py",
@@ -126,6 +134,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r27.py",
         "tools/build_runtime_source_successor_r28.py",
         "tools/build_runtime_source_successor_r29.py",
+        "tools/build_runtime_source_successor_r30.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }

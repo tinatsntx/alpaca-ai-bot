@@ -10,7 +10,7 @@ from alpaca_bot.autonomy_runtime import (
     PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
     load_frozen_strategy_manifest_binding,
     load_production_runtime_v9_binding,
-    load_r24_current_bound_file,
+    load_latest_current_bound_file,
 )
 from alpaca_bot.dynamic_capture_r7_pins import (
     DYNAMIC_CAPTURE_R7_ARTIFACT_BYTE_SHA256,
@@ -169,7 +169,7 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         cls.r24_current_files = {
-            path: load_r24_current_bound_file(
+            path: load_latest_current_bound_file(
                 repository_root=ROOT,
                 relative_path=path,
             )

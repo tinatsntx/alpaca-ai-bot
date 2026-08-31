@@ -774,6 +774,8 @@ class AutomatedResearchTests(unittest.TestCase):
         )
 
     def test_render_resource_gate_defers_before_fixture_discovery(self) -> None:
+        memory_limit = self.state / "memory.max"
+        memory_limit.write_text(str(512 * automated_research.MIB), encoding="ascii")
         coordinator = AutomatedResearchCoordinator(
             state_root=self.state,
             invoker=_AllSessionsClosedInvoker(),
@@ -782,6 +784,11 @@ class AutomatedResearchTests(unittest.TestCase):
 
         with (
             patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                automated_research,
+                "RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (memory_limit,),
+            ),
             patch.object(
                 coordinator,
                 "_acquire_latest_prior_session",
@@ -796,6 +803,89 @@ class AutomatedResearchTests(unittest.TestCase):
             caught.exception.reason_code,
         )
         self.assertRegex(caught.exception.evidence_sha256 or "", r"^[0-9a-f]{64}$")
+
+    def test_render_nightly_enters_fixture_discovery_at_two_gib(self) -> None:
+        memory_limit = self.state / "memory.max"
+        memory_limit.write_text(
+            str(automated_research.RENDER_NIGHTLY_MIN_MEMORY_BYTES),
+            encoding="ascii",
+        )
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_AllSessionsClosedInvoker(),
+            now=lambda: CUTOFF,
+        )
+
+        with (
+            patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                automated_research,
+                "RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (memory_limit,),
+            ),
+            patch.object(
+                coordinator,
+                "_acquire_latest_prior_session",
+                side_effect=ResearchInputsUnavailable("CAPACITY_ACCEPTED"),
+            ) as acquire,
+            self.assertRaises(ResearchInputsUnavailable) as caught,
+        ):
+            coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual("CAPACITY_ACCEPTED", caught.exception.reason_code)
+        acquire.assert_called_once_with(scheduled_for_utc=CUTOFF)
+
+    def test_render_weekly_remains_deferred_at_two_gib(self) -> None:
+        memory_limit = self.state / "memory.max"
+        memory_limit.write_text(
+            str(automated_research.RENDER_NIGHTLY_MIN_MEMORY_BYTES),
+            encoding="ascii",
+        )
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_AllSessionsClosedInvoker(),
+            now=lambda: CUTOFF,
+        )
+
+        with (
+            patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                automated_research,
+                "RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (memory_limit,),
+            ),
+            self.assertRaises(ResearchInputsUnavailable) as caught,
+        ):
+            coordinator.prepare("weekly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual(
+            "WEEKLY_RENDER_RESOURCE_BUDGET_DEFERRED",
+            caught.exception.reason_code,
+        )
+
+    def test_render_unverified_memory_limit_fails_closed(self) -> None:
+        missing = self.state / "missing-memory.max"
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_AllSessionsClosedInvoker(),
+            now=lambda: CUTOFF,
+        )
+
+        with (
+            patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                automated_research,
+                "RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (missing,),
+            ),
+            self.assertRaises(ResearchInputsUnavailable) as caught,
+        ):
+            coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+
+        self.assertEqual(
+            "NIGHTLY_RENDER_RESOURCE_BUDGET_DEFERRED",
+            caught.exception.reason_code,
+        )
 
     def test_autonomy_research_worker_has_no_nested_scheduler_dependency(self) -> None:
         source = Path(research_worker.__file__).read_text(encoding="utf-8")

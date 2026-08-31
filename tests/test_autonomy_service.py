@@ -4836,6 +4836,40 @@ public static class ReparseMutation
         self.assertTrue(result["result"]["bootstrap_advanced"])
         self.assertEqual(0, result["orders_submitted"])
 
+    def test_session_publishes_ready_status_before_entering_day_worker(self) -> None:
+        self.install_and_acknowledge()
+        self.enqueue_session_startup()
+        original_run_phase = self.runner.run_phase
+        observed: list[dict[str, object]] = []
+
+        def inspect_before_day_worker(
+            phase: str,
+            *,
+            state: AutonomyState,
+            scheduled_for_utc: datetime,
+        ) -> TrustedPhaseResult:
+            if self.runner.calls == 2:
+                observed.append(
+                    json.loads(self.service.paths.latest_status.read_text())
+                )
+            return original_run_phase(
+                phase,
+                state=state,
+                scheduled_for_utc=scheduled_for_utc,
+            )
+
+        self.runner.run_phase = inspect_before_day_worker  # type: ignore[method-assign]
+
+        self.service.run_phase("session", scheduled_for_utc=self.now)
+
+        self.assertEqual(1, len(observed))
+        self.assertEqual("DETERMINISTIC_CANARY_READY", observed[0]["state"])
+        full = observed[0]["full_autonomy"]
+        self.assertIsInstance(full, dict)
+        assert isinstance(full, dict)
+        self.assertTrue(full["current_session_active"])
+        self.assertEqual("DISABLED", observed[0]["paper_order_authority"])
+
     def test_watchdog_stands_down_while_fenced_session_worker_is_active(self) -> None:
         self.install_and_acknowledge()
         self.enqueue_session_startup()

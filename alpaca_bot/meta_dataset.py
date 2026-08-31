@@ -55,6 +55,12 @@ from .research import (
     _evaluate_trade_lifecycle,
     is_imputed_bar_event,
 )
+from .render_research_capacity import (
+    CGROUP_MEMORY_LIMIT_PATHS,
+    MIB,
+    memory_limit_bytes,
+    memory_sufficient,
+)
 from .strategy import Regime
 from .strategy_evaluation import (
     StrategyArmIdentity,
@@ -72,6 +78,8 @@ NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING = (
     "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING"
 )
 RESOURCE_BOUNDED_FIXTURE_DEFERRED = "RESOURCE_BOUNDED_FIXTURE_DEFERRED"
+_RENDER_CGROUP_MEMORY_LIMIT_PATHS = CGROUP_MEMORY_LIMIT_PATHS
+_RENDER_CGROUP_MEMORY_CURRENT_PATH = Path("/sys/fs/cgroup/memory.current")
 FEATURE_SCHEMA: tuple[str, ...] = (
     "breakout_distance_bps",
     "minutes_from_open",
@@ -736,8 +744,24 @@ def _process_fixture_isolated(path: Path, as_of: datetime) -> _ProcessedFixture:
     return _processed_fixture_from_json(path, raw)
 
 
+def _render_fixture_memory_thresholds() -> tuple[int, int]:
+    cgroup_limit = memory_limit_bytes(paths=_RENDER_CGROUP_MEMORY_LIMIT_PATHS)
+    if cgroup_limit is None:
+        raise MetaDatasetError("fixture cgroup memory limit is unavailable")
+    # Keep 25% of the instance free for the scheduler, ledger, and parent.
+    # The child also retains its fixed 128 MiB address-space growth limit, so
+    # malformed compact JSON cannot consume the entire cgroup.
+    cgroup_memory_ceiling = (cgroup_limit * 3) // 4
+    child_resident_ceiling = min(512 * MIB, cgroup_limit // 4)
+    return cgroup_memory_ceiling, child_resident_ceiling
+
+
 def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
     """Evaluate one fixture in a short-lived Linux child with shared code pages."""
+
+    cgroup_memory_ceiling, child_resident_ceiling = (
+        _render_fixture_memory_thresholds()
+    )
 
     read_fd, write_fd = os.pipe()
     pid = getattr(os, "fork")()
@@ -787,8 +811,7 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
     total = 0
     status: int | None = None
     resource_deferred = False
-    identity_received = False
-    memory_current = Path("/sys/fs/cgroup/memory.current")
+    memory_current = _RENDER_CGROUP_MEMORY_CURRENT_PATH
     child_statm = Path(f"/proc/{pid}/statm")
     kill_signal = int(getattr(signal, "SIGKILL"))
     wait_nohang = int(getattr(os, "WNOHANG"))
@@ -801,7 +824,6 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
             if chunk:
                 chunks.append(chunk)
                 total += len(chunk)
-                identity_received = identity_received or b"\n" in chunk
             observed_pid, observed_status = os.waitpid(pid, wait_nohang)
             if observed_pid == pid:
                 status = observed_status
@@ -820,9 +842,8 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
                         getattr(os, "sysconf")("SC_PAGE_SIZE")
                     )
             if status is None and (
-                (identity_received and path.stat().st_size > 1024 * 1024)
-                or cgroup_bytes >= 384 * 1024 * 1024
-                or child_resident_bytes >= 192 * 1024 * 1024
+                cgroup_bytes >= cgroup_memory_ceiling
+                or child_resident_bytes >= child_resident_ceiling
             ):
                 os.kill(pid, kill_signal)
                 _, status = os.waitpid(pid, 0)
@@ -992,17 +1013,18 @@ def _drop_fixture_file_cache(path: Path) -> None:
 
 
 def _load_processed_fixture(path: Path, as_of: datetime) -> _ProcessedFixture:
-    if os.environ.get("RENDER", "").casefold() == "true":
+    if not memory_sufficient(
+        "nightly", paths=_RENDER_CGROUP_MEMORY_LIMIT_PATHS
+    ):
         # Loading a captured session expands compact JSON into several copies
-        # of the event graph.  On Render's 512 MiB plan, a fixture above this
-        # immutable byte bound can exhaust the cgroup before the child emits
-        # its semantic identity.  Hash and account it as explicitly deferred
-        # before parsing; never infer a label from evidence we could not load.
-        # No compressed byte threshold safely predicts Python's expanded replay
-        # graph.  The 512 MiB Render lane therefore verifies and partitions all
-        # fixture hashes without deserializing them; richer evaluation remains
-        # due until it runs on a resource class that can admit the full graph.
+        # of the event graph. Below the kernel-proved nightly capacity, hash and
+        # account the fixture as explicitly deferred before parsing; never infer
+        # a label from evidence the process could not safely load.
         return _resource_deferred_fixture(path, as_of)
+    if os.environ.get("RENDER", "").casefold() == "true":
+        if hasattr(os, "fork"):
+            return _process_fixture_forked(path, as_of)
+        return _process_fixture_isolated(path, as_of)
     return _process_fixture(path, as_of)
 
 
