@@ -27,6 +27,7 @@ from alpaca_bot.status_monitor import (
 
 
 NOW = datetime(2026, 7, 23, 17, 30, tzinfo=timezone.utc)
+NIGHTLY_DUE = datetime(2026, 7, 24, 0, 0, tzinfo=timezone.utc)
 
 
 def official_clock(
@@ -186,7 +187,7 @@ def payload(
     if market_clock is not None:
         document["market_clock"] = market_clock
     if nightly_status is not None:
-        nightly_started = NOW.replace(hour=23, minute=0, second=0, microsecond=0)
+        nightly_started = NIGHTLY_DUE
         nightly_job: dict[str, object] = {
             "job_name": "autonomy_nightly_r1_read_only_preflight",
             "status": nightly_status.lower(),
@@ -221,7 +222,7 @@ def payload(
 
 class StatusProjectionTests(unittest.TestCase):
     def test_nightly_has_a_bounded_start_grace_before_missed(self) -> None:
-        starting = NOW.replace(hour=23, minute=2)
+        starting = NIGHTLY_DUE + timedelta(minutes=2)
         result = project_compact_status(payload(worker_active=False), now_utc=starting)
 
         self.assertEqual(AMBER, result.lamp)
@@ -229,7 +230,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
 
     def test_nightly_due_uses_central_standard_time_in_winter(self) -> None:
-        winter_due = datetime(2026, 1, 15, 0, 0, tzinfo=timezone.utc)
+        winter_due = datetime(2026, 1, 16, 1, 0, tzinfo=timezone.utc)
         result = project_compact_status(
             payload(worker_active=False), now_utc=winter_due
         )
@@ -239,7 +240,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
 
     def test_nightly_due_uses_central_daylight_time_in_summer(self) -> None:
-        summer_due = datetime(2026, 7, 23, 23, 0, tzinfo=timezone.utc)
+        summer_due = NIGHTLY_DUE
         result = project_compact_status(
             payload(worker_active=False), now_utc=summer_due
         )
@@ -249,7 +250,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_RESEARCH_DUE", result.reason_code)
 
     def test_nightly_exact_five_minute_start_grace_is_inclusive(self) -> None:
-        grace_boundary = datetime(2026, 7, 23, 23, 5, tzinfo=timezone.utc)
+        grace_boundary = NIGHTLY_DUE + timedelta(minutes=5)
         result = project_compact_status(
             payload(worker_active=False), now_utc=grace_boundary
         )
@@ -544,7 +545,7 @@ class StatusProjectionTests(unittest.TestCase):
                 writer.close()
 
     def test_after_hours_active_nightly_reports_same_day_session_failure(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=5)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=5)
         result = project_compact_status(
             payload(
                 worker_active=False,
@@ -564,7 +565,7 @@ class StatusProjectionTests(unittest.TestCase):
         )
 
     def test_after_hours_active_nightly_ignores_prior_day_session_failure(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=5)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=5)
         result = project_compact_status(
             payload(
                 worker_active=False,
@@ -581,7 +582,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_RESEARCH_ACTIVE", result.reason_code)
 
     def test_after_hours_stale_running_job_is_red(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=5)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=5)
         result = project_compact_status(
             payload(
                 worker_active=False,
@@ -595,7 +596,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHT WORK STALLED", result.headline)
 
     def test_after_hours_incomplete_nightly_is_amber_not_complete(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         result = project_compact_status(
             payload(
                 worker_active=False,
@@ -610,7 +611,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("FOUR_SYMBOL_CAPTURE_INCOMPLETE", result.reason_code)
 
     def test_after_hours_completed_nightly_requires_proven_success_reason(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         result = project_compact_status(
             payload(
                 nightly_status="COMPLETED",
@@ -625,7 +626,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_WORK_COMPLETED", result.reason_code)
 
     def test_after_hours_completed_nightly_rejects_inner_outcome_reasons(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         for reason in (
             "NIGHTLY_VERIFIED_LABEL_EVIDENCE_COMPLETED",
             "NIGHTLY_VERIFIED_NO_CANDIDATES_NO_MODEL_MUTATION",
@@ -645,7 +646,7 @@ class StatusProjectionTests(unittest.TestCase):
                 self.assertEqual(reason, result.reason_code)
 
     def test_after_hours_completed_nightly_reports_same_day_session_failure(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         result = project_compact_status(
             payload(
                 worker_active=False,
@@ -666,7 +667,7 @@ class StatusProjectionTests(unittest.TestCase):
         )
 
     def test_after_hours_completed_nightly_ignores_prior_day_session_failure(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         result = project_compact_status(
             payload(
                 worker_active=False,
@@ -684,7 +685,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_WORK_COMPLETED", result.reason_code)
 
     def test_after_hours_completed_nightly_requires_valid_timeline(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         valid = payload(
             nightly_status="COMPLETED",
             nightly_reason="NIGHTLY_WORK_COMPLETED",
@@ -743,7 +744,7 @@ class StatusProjectionTests(unittest.TestCase):
                 )
 
     def test_after_hours_completed_nightly_with_incomplete_inputs_is_amber(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
 
         for reason in (
             "LATEST_OFFICIAL_SESSION_NOT_CAPTURED",
@@ -761,7 +762,7 @@ class StatusProjectionTests(unittest.TestCase):
                 self.assertEqual(reason, result.reason_code)
 
     def test_after_hours_completed_nightly_blocked_reasons_fail_closed(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
 
         for reason in (
             "NIGHTLY_EVIDENCE_INTEGRITY_FAILED",
@@ -789,7 +790,7 @@ class StatusProjectionTests(unittest.TestCase):
                 self.assertEqual(reason, result.reason_code)
 
     def test_after_hours_completed_nightly_missing_reason_fails_closed(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         result = project_compact_status(
             payload(
                 nightly_status="COMPLETED",
@@ -804,7 +805,7 @@ class StatusProjectionTests(unittest.TestCase):
         self.assertEqual("NIGHTLY_RESULT_NOT_RECORDED", result.reason_code)
 
     def test_after_hours_completed_nightly_missing_result_status_fails_closed(self) -> None:
-        after_hours = NOW.replace(hour=23, minute=10)
+        after_hours = NIGHTLY_DUE + timedelta(minutes=10)
         result = project_compact_status(
             payload(
                 nightly_status="COMPLETED",

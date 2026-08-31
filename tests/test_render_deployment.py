@@ -490,13 +490,28 @@ class RenderScheduleTests(unittest.TestCase):
         monday = datetime(2026, 7, 27, 23, 0, tzinfo=UTC)
         self.assertNotIn("session", [item.phase for item in scheduled_phases_due(monday)])
 
+    def test_render_nightly_runs_at_seven_pm_chicago(self) -> None:
+        before = datetime(2026, 9, 1, 0, 0, tzinfo=UTC) - timedelta(seconds=1)
+        at_slot = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+        self.assertNotIn(
+            "nightly",
+            [item.phase for item in scheduled_phases_due(before)],
+        )
+        nightly = [
+            item for item in scheduled_phases_due(at_slot) if item.phase == "nightly"
+        ]
+        self.assertEqual(
+            [datetime(2026, 9, 1, 0, 0, tzinfo=UTC)],
+            [item.scheduled_for_utc for item in nightly],
+        )
+
     def test_nightly_recovery_window_survives_local_midnight(self) -> None:
         observed = datetime(2026, 8, 28, 5, 1, tzinfo=UTC)
         nightly = [
             item for item in scheduled_phases_due(observed) if item.phase == "nightly"
         ]
         self.assertEqual(
-            [datetime(2026, 8, 27, 23, 0, tzinfo=UTC)],
+            [datetime(2026, 8, 28, 0, 0, tzinfo=UTC)],
             [item.scheduled_for_utc for item in nightly],
         )
 
@@ -743,7 +758,7 @@ class RenderScheduleTests(unittest.TestCase):
 
         with patch.object(render_worker_module, "_run_serialized_phase") as run:
             render_worker_module._run_due_phases(
-                now=datetime(2026, 8, 27, 23, 42, tzinfo=UTC),
+                now=datetime(2026, 8, 28, 0, 42, tzinfo=UTC),
                 scheduled_process=scheduled_process,
                 watchdog_process=watchdog_process,
                 ledger=ledger,
