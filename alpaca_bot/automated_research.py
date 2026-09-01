@@ -2210,28 +2210,40 @@ def discover_completed_iex_fixtures(
     if set(fixtures) != set(manifest_path_groups):
         raise ResearchInputsUnavailable("HISTORICAL_CAPTURE_PAIR_INCOMPLETE")
 
+    render = os.environ.get("RENDER", "").casefold() == "true"
+    render_full_verification = bool(
+        render
+        and hasattr(os, "fork")
+        and (memory_limit := _render_memory_limit_bytes()) is not None
+        and memory_limit >= RENDER_NIGHTLY_MIN_MEMORY_BYTES
+    )
     verified: list[VerifiedFixture] = []
     for digest, fixture_path in fixtures.items():
         candidates: list[tuple[int, str, VerifiedFixture | None]] = []
         for manifest_path in manifest_path_groups[digest]:
-            render = os.environ.get("RENDER", "").casefold() == "true"
-            if render:
+            if render and hasattr(os, "fork"):
                 candidates.append(
                     _verify_fixture_paths_forked(
                         fixture_path=fixture_path,
                         manifest_path=manifest_path,
                         root=root,
                         as_of_utc=cutoff,
-                        resource_deferred=True,
+                        resource_deferred=not render_full_verification,
                     )
                 )
                 continue
-            if render and hasattr(os, "fork"):
-                verify = _verify_fixture_paths_forked
-            else:
-                verify = _verify_fixture_paths
+            if render:
+                candidates.append(
+                    _verify_render_resource_deferred_paths(
+                        fixture_path=fixture_path,
+                        manifest_path=manifest_path,
+                        root=root,
+                        as_of_utc=cutoff,
+                    )
+                )
+                continue
             candidates.append(
-                verify(
+                _verify_fixture_paths(
                     fixture_path=fixture_path,
                     manifest_path=manifest_path,
                     root=root,

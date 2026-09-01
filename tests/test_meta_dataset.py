@@ -590,6 +590,76 @@ class MetaDatasetTests(unittest.TestCase):
 
         self.assertEqual((1536 * 1024**2, 512 * 1024**2), thresholds)
 
+    def test_forked_fixture_does_not_reap_pid_again_while_draining_eof(self) -> None:
+        """A final child result and its terminal status can share one read."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "fixture.json"
+            fixture.write_text("{}", encoding="utf-8")
+            expected = object()
+            waitpid_calls: list[tuple[int, int]] = []
+
+            def waitpid_once(pid: int, options: int) -> tuple[int, int]:
+                waitpid_calls.append((pid, options))
+                if len(waitpid_calls) > 1:
+                    raise AssertionError("already-reaped child was waited on again")
+                return pid, 0
+
+            with (
+                patch.object(
+                    meta_dataset_module,
+                    "_render_fixture_memory_thresholds",
+                    return_value=(10**18, 10**18),
+                ),
+                patch.object(
+                    meta_dataset_module,
+                    "_RENDER_CGROUP_MEMORY_CURRENT_PATH",
+                    root / "memory.current",
+                ),
+                patch.object(meta_dataset_module.os, "pipe", return_value=(10, 11)),
+                patch.object(
+                    meta_dataset_module.os,
+                    "fork",
+                    return_value=1234,
+                    create=True,
+                ),
+                patch.object(meta_dataset_module.os, "close"),
+                patch.object(meta_dataset_module.os, "set_blocking"),
+                patch.object(
+                    meta_dataset_module.os,
+                    "WNOHANG",
+                    1,
+                    create=True,
+                ),
+                patch.object(
+                    meta_dataset_module.signal,
+                    "SIGKILL",
+                    9,
+                    create=True,
+                ),
+                patch.object(
+                    meta_dataset_module.os,
+                    "read",
+                    side_effect=[b"identity\nresult\n", b""],
+                ),
+                patch.object(meta_dataset_module.os, "waitpid", side_effect=waitpid_once),
+                patch.object(
+                    meta_dataset_module,
+                    "_processed_fixture_from_json",
+                    return_value=expected,
+                ),
+                patch.object(meta_dataset_module, "_drop_fixture_file_cache"),
+                patch.object(meta_dataset_module.time, "sleep"),
+            ):
+                result = meta_dataset_module._process_fixture_forked(fixture, AS_OF)
+
+        self.assertIs(expected, result)
+        self.assertEqual(
+            [(1234, 1)],
+            waitpid_calls,
+        )
+
     def test_mixed_batch_quarantines_missing_maturity_witness(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

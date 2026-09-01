@@ -824,11 +824,16 @@ def _process_fixture_forked(path: Path, as_of: datetime) -> _ProcessedFixture:
             if chunk:
                 chunks.append(chunk)
                 total += len(chunk)
-            observed_pid, observed_status = os.waitpid(pid, wait_nohang)
-            if observed_pid == pid:
-                status = observed_status
-                if not chunk:
-                    break
+            # waitpid() consumes the child's terminal status exactly once.  A
+            # final pipe chunk can arrive in the same iteration as that
+            # status, so keep draining the pipe without trying to reap the
+            # already-consumed PID again on the next iteration.
+            if status is None:
+                observed_pid, observed_status = os.waitpid(pid, wait_nohang)
+                if observed_pid == pid:
+                    status = observed_status
+                    if not chunk:
+                        break
             cgroup_bytes = (
                 int(memory_current.read_text(encoding="ascii"))
                 if memory_current.is_file()

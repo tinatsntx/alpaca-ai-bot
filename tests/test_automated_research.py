@@ -835,6 +835,131 @@ class AutomatedResearchTests(unittest.TestCase):
         self.assertEqual("CAPACITY_ACCEPTED", caught.exception.reason_code)
         acquire.assert_called_once_with(scheduled_for_utc=CUTOFF)
 
+    def test_render_fixture_discovery_uses_full_isolated_verification_at_two_gib(
+        self,
+    ) -> None:
+        for symbol in ("SPY", "QQQ", "IWM"):
+            _capture_fixture(self.fixtures, symbol)
+        memory_limit = self.state / "memory.max"
+        memory_limit.write_text(
+            str(automated_research.RENDER_NIGHTLY_MIN_MEMORY_BYTES),
+            encoding="ascii",
+        )
+        resource_deferred_values: list[bool] = []
+        discovery_symbols: list[str] = []
+        available_at = {
+            "SPY": datetime(2026, 7, 3, 20, 0, tzinfo=UTC),
+            "QQQ": datetime(2026, 7, 3, 20, 1, tzinfo=UTC),
+            "IWM": datetime(2026, 7, 3, 20, 2, tzinfo=UTC),
+        }
+
+        def verify_in_isolated_child(**kwargs: object):
+            resource_deferred = kwargs.pop("resource_deferred")
+            assert isinstance(resource_deferred, bool)
+            resource_deferred_values.append(resource_deferred)
+            fixture_path = kwargs["fixture_path"]
+            assert isinstance(fixture_path, Path)
+            symbol = next(
+                symbol
+                for symbol in FIXED_RESEARCH_UNIVERSE
+                if f"_{symbol}_iex_" in fixture_path.name
+            )
+            discovery_symbols.append(symbol)
+            priority, manifest_name, item = automated_research._verify_fixture_paths(
+                **kwargs
+            )
+            assert item is not None
+            available = available_at[symbol]
+            return (
+                priority,
+                manifest_name,
+                replace(
+                    item,
+                    first_available_at_utc=available,
+                    last_available_at_utc=available + timedelta(minutes=1),
+                ),
+            )
+
+        with (
+            patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                automated_research,
+                "RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (memory_limit,),
+            ),
+            patch.object(automated_research.os, "fork", create=True),
+            patch.object(
+                automated_research,
+                "_verify_manifest_path_forked",
+                side_effect=automated_research._verify_manifest_path,
+            ),
+            patch.object(
+                automated_research,
+                "_verify_fixture_paths_forked",
+                side_effect=verify_in_isolated_child,
+            ) as verify,
+        ):
+            inventory = discover_completed_iex_fixtures(
+                self.fixtures,
+                as_of_utc=CUTOFF,
+            )
+
+        self.assertEqual(
+            ("SPY", "QQQ", "IWM"),
+            tuple(item.symbol for item in inventory.fixtures),
+        )
+        self.assertEqual(["IWM", "QQQ", "SPY"], discovery_symbols)
+        self.assertEqual([False, False, False], resource_deferred_values)
+        self.assertEqual(3, verify.call_count)
+        self.assertEqual(
+            [False, False, False],
+            [call.kwargs["resource_deferred"] for call in verify.call_args_list],
+        )
+
+    def test_render_fixture_discovery_stays_metadata_only_below_two_gib(self) -> None:
+        _capture_fixture(self.fixtures, "SPY")
+        memory_limit = self.state / "memory.max"
+        memory_limit.write_text(
+            str(automated_research.RENDER_NIGHTLY_MIN_MEMORY_BYTES - 1),
+            encoding="ascii",
+        )
+        resource_deferred_values: list[bool] = []
+
+        def verify_in_isolated_child(**kwargs: object):
+            resource_deferred = kwargs.pop("resource_deferred")
+            assert isinstance(resource_deferred, bool)
+            resource_deferred_values.append(resource_deferred)
+            return automated_research._verify_render_resource_deferred_paths(**kwargs)
+
+        with (
+            patch.dict(automated_research.os.environ, {"RENDER": "true"}),
+            patch.object(
+                automated_research,
+                "RENDER_CGROUP_MEMORY_LIMIT_PATHS",
+                (memory_limit,),
+            ),
+            patch.object(automated_research.os, "fork", create=True),
+            patch.object(
+                automated_research,
+                "_verify_manifest_path_forked",
+                side_effect=automated_research._verify_manifest_path,
+            ),
+            patch.object(
+                automated_research,
+                "_verify_fixture_paths_forked",
+                side_effect=verify_in_isolated_child,
+            ) as verify,
+        ):
+            inventory = discover_completed_iex_fixtures(
+                self.fixtures,
+                as_of_utc=CUTOFF,
+            )
+
+        self.assertEqual(("SPY",), tuple(item.symbol for item in inventory.fixtures))
+        self.assertEqual([True], resource_deferred_values)
+        verify.assert_called_once()
+        self.assertTrue(verify.call_args.kwargs["resource_deferred"])
+
     def test_render_weekly_remains_deferred_at_two_gib(self) -> None:
         memory_limit = self.state / "memory.max"
         memory_limit.write_text(
