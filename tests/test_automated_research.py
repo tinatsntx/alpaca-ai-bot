@@ -1971,6 +1971,172 @@ class AutomatedResearchTests(unittest.TestCase):
                         scheduled_for_utc=CUTOFF,
                     )
 
+    def test_nightly_verifies_all_imputed_no_trade_rejections_as_no_candidates(
+        self,
+    ) -> None:
+        """A fully accounted no-trade rejection batch is a valid empty result."""
+
+        _capture_all(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_MarketClosedProbeInvoker(),
+            now=lambda: CUTOFF,
+        )
+        plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+        assert plan.dataset_id is not None
+        rejected_fixtures = [
+            {
+                "fixture_sha256": fixture_sha256,
+                "reason_codes": [
+                    "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE"
+                ],
+            }
+            for fixture_sha256 in plan.fixture_sha256s
+        ]
+        dataset_root = self.state / "meta-training" / "datasets"
+        dataset_root.mkdir(parents=True)
+        dataset_path = dataset_root / f"{plan.dataset_id}.jsonl"
+        dataset_path.write_bytes(b"")
+        dataset_sha256 = hashlib.sha256(b"").hexdigest()
+        pointer = {
+            "schema_version": 2,
+            "status": "DATASET_FINALIZED_NO_ELIGIBLE_CANDIDATES",
+            "dataset_id": plan.dataset_id,
+            "dataset_sha256": dataset_sha256,
+            "dataset_path": str(dataset_path),
+            "observation_count": 0,
+            "fixture_count": plan.fixture_count,
+            "fixture_partition_complete": True,
+            "labeled_fixture_sha256s": [],
+            "no_candidate_session_count": 0,
+            "no_candidate_fixture_sha256s": [],
+            "rejected_fixture_count": len(rejected_fixtures),
+            "rejected_fixtures": rejected_fixtures,
+            "fixture_sha256s": list(plan.fixture_sha256s),
+            "feature_schema": list(FEATURE_SCHEMA),
+            "as_of_utc": CUTOFF.isoformat(),
+            "label_source": "immutable_market_data_mature_outcome",
+            "paper_fills_used_as_labels": False,
+            "provider_calls": 0,
+            "orders_submitted": 0,
+        }
+        meta_root = self.state / "meta-training"
+        (meta_root / "latest_dataset.json").write_bytes(_canonical(pointer))
+        payload = {
+            "model_or_policy_mutated": False,
+            "active_model_or_policy_mutated": False,
+            "worker_authority": AUTONOMY_RESEARCH_WORKER_AUTHORITY,
+            "provider_calls": 0,
+            "provider_writes": 0,
+            "broker_clients_created": 0,
+            "orders_submitted": 0,
+            "result": {
+                "provider_calls": 0,
+                "promotion_decisions": 0,
+                "labels_finalized": 0,
+                "fixture_count": plan.fixture_count,
+                "fixture_partition_complete": True,
+                "fixture_sha256s": list(plan.fixture_sha256s),
+                "labeled_fixture_sha256s": [],
+                "no_candidate_session_count": 0,
+                "no_candidate_fixture_sha256s": [],
+                "rejected_fixture_count": len(rejected_fixtures),
+                "rejected_fixtures": rejected_fixtures,
+                "dataset_sha256": dataset_sha256,
+            },
+        }
+
+        outcome = coordinator.verify_outcome(
+            plan,
+            return_code=0,
+            payload=payload,
+            scheduled_for_utc=CUTOFF,
+        )
+
+        self.assertTrue(outcome.did_work)
+        self.assertEqual(
+            "NIGHTLY_VERIFIED_NO_CANDIDATES_NO_MODEL_MUTATION",
+            outcome.reason_code,
+        )
+        self.assertEqual(dataset_sha256, outcome.dataset_sha256)
+
+    def test_nightly_rejects_mixed_or_other_rejected_only_partitions(self) -> None:
+        """Only the exact imputed no-trade tuple may stand in for no candidates."""
+
+        _capture_all(self.fixtures)
+        coordinator = AutomatedResearchCoordinator(
+            state_root=self.state,
+            invoker=_MarketClosedProbeInvoker(),
+            now=lambda: CUTOFF,
+        )
+        plan = coordinator.prepare("nightly", scheduled_for_utc=CUTOFF)
+        partitions = (
+            (
+                "safe plus resource deferral",
+                (
+                    ("IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",),
+                    ("RESOURCE_BOUNDED_FIXTURE_DEFERRED",),
+                ) * 2,
+            ),
+            (
+                "safe plus imputed outcome",
+                (
+                    ("IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",),
+                    ("IMPUTED_OUTCOME_MARK_FORBIDDEN",),
+                ) * 2,
+            ),
+            (
+                "other rejected only",
+                (("IMPUTED_OUTCOME_MARK_FORBIDDEN",),) * 4,
+            ),
+        )
+        for name, reason_tuples in partitions:
+            with self.subTest(partition=name):
+                rejected_fixtures = [
+                    {
+                        "fixture_sha256": fixture_sha256,
+                        "reason_codes": list(reason_codes),
+                    }
+                    for fixture_sha256, reason_codes in zip(
+                        plan.fixture_sha256s,
+                        reason_tuples,
+                        strict=True,
+                    )
+                ]
+                payload = {
+                    "model_or_policy_mutated": False,
+                    "active_model_or_policy_mutated": False,
+                    "worker_authority": AUTONOMY_RESEARCH_WORKER_AUTHORITY,
+                    "provider_calls": 0,
+                    "provider_writes": 0,
+                    "broker_clients_created": 0,
+                    "orders_submitted": 0,
+                    "result": {
+                        "provider_calls": 0,
+                        "promotion_decisions": 0,
+                        "labels_finalized": 0,
+                        "fixture_count": plan.fixture_count,
+                        "fixture_partition_complete": True,
+                        "fixture_sha256s": list(plan.fixture_sha256s),
+                        "labeled_fixture_sha256s": [],
+                        "no_candidate_session_count": 0,
+                        "no_candidate_fixture_sha256s": [],
+                        "rejected_fixture_count": len(rejected_fixtures),
+                        "rejected_fixtures": rejected_fixtures,
+                        "dataset_sha256": "0" * 64,
+                    },
+                }
+                with self.assertRaisesRegex(
+                    ResearchInputsUnavailable,
+                    "NIGHTLY_FIXTURE_ACCOUNTING_INCOMPLETE",
+                ):
+                    coordinator.verify_outcome(
+                        plan,
+                        return_code=0,
+                        payload=payload,
+                        scheduled_for_utc=CUTOFF,
+                    )
+
     def test_nightly_verifies_mixed_rejections_and_rejects_bucket_tampering(
         self,
     ) -> None:

@@ -232,6 +232,48 @@ class ResearchWorkerTests(unittest.TestCase):
             worker_execute.call_args.kwargs,
         )
 
+    def test_nightly_all_rejected_no_trade_batch_returns_no_candidate_status(self) -> None:
+        fixture_sha256s = ("a" * 64, "b" * 64)
+        dataset = SimpleNamespace(
+            observations=(),
+            fixture_sha256s=fixture_sha256s,
+            no_candidate_fixture_sha256s=(),
+            rejected_fixtures=tuple(
+                SimpleNamespace(
+                    fixture_sha256=fixture_sha256,
+                    reason_codes=("IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",),
+                )
+                for fixture_sha256 in fixture_sha256s
+            ),
+            dataset_sha256="c" * 64,
+            output_path=self.root / "all-imputed.jsonl",
+            feature_schema=("feature_a", "feature_b"),
+        )
+
+        with patch.object(
+            research_worker,
+            "_execute_meta_dataset",
+            return_value=(dataset, self.root / "latest.json"),
+        ):
+            worker = research_worker.execute_nightly(
+                state_root=self.root,
+                fixture_paths=self.fixtures,
+                dataset_id="dataset_all_imputed_v1",
+                as_of=AS_OF,
+            )
+
+        self.assert_worker_envelope(worker)
+        self.assertEqual(
+            "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION",
+            worker["result"]["status"],  # type: ignore[index]
+        )
+        self.assertEqual(0, worker["result"]["labels_finalized"])  # type: ignore[index]
+        self.assertEqual(2, worker["result"]["rejected_fixture_count"])  # type: ignore[index]
+        self.assertEqual(
+            fixture_sha256s,
+            tuple(item["fixture_sha256"] for item in worker["result"]["rejected_fixtures"]),  # type: ignore[index]
+        )
+
     def test_nightly_rejects_incomplete_fixture_partition(self) -> None:
         dataset = SimpleNamespace(
             observations=(object(),),

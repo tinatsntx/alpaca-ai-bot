@@ -57,7 +57,7 @@ from .historical_capture import (
 from .live_shadow import REGIME_FEATURE_VERSION, RELATIVE_VOLUME_FEATURE_VERSION
 from .ladder_evidence import report_only_nightly_hook
 from .path_identity import absolute_path, canonical_path, path_has_link_component
-from .research import load_research_report
+from .research import IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE, load_research_report
 from .render_research_capacity import (
     CGROUP_MEMORY_LIMIT_PATHS,
     MIB,
@@ -2279,6 +2279,17 @@ class DatasetEvidence:
     as_of_utc: datetime
 
 
+def _all_rejections_are_safe_no_candidate(
+    rejections: Sequence[DatasetFixtureRejection],
+) -> bool:
+    """Recognize only the fixed imputed-dependency no-trade partition."""
+
+    return bool(rejections) and all(
+        rejection.reason_codes == (IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,)
+        for rejection in rejections
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedResearchWorkflow:
     workflow: str
@@ -2520,6 +2531,7 @@ def _load_exact_dataset(
         or rejected_count != len(rejected_fixtures)
         or rejected_count > 0
         and observation_count == 0
+        and not _all_rejections_are_safe_no_candidate(rejected_fixtures)
         or observation_count != len(labeled_sha256s)
         or pointer.get("schema_version") != DATASET_POINTER_SCHEMA_VERSION
         or pointer.get("fixture_partition_complete") is not True
@@ -3745,6 +3757,9 @@ class AutomatedResearchCoordinator:
                 or rejected_count != len(worker_rejected_fixtures)
                 or rejected_count > 0
                 and labels == 0
+                and not _all_rejections_are_safe_no_candidate(
+                    worker_rejected_fixtures
+                )
                 or labels + no_candidates + rejected_count != plan.fixture_count
             ):
                 raise ResearchInputsUnavailable("NIGHTLY_FIXTURE_ACCOUNTING_INCOMPLETE")

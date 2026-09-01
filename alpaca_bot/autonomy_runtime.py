@@ -192,6 +192,9 @@ R32_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R33_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260901_r33.json"
 )
+R34_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260901_r34.json"
+)
 PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "55b44108f0e311df7c095cabba7cb67ac67673f9a0a35f88a81657194716d935"
 )
@@ -227,6 +230,12 @@ PINNED_R32_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 )
 PINNED_R32_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "d4f08d1fed14e3f429c2cbb3171cb0f9e38d9ccd393207542dcc4b347bc1e092"
+)
+PINNED_R33_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "f3343666a6dbcc7290848626c9bb85d796883992d02183ed94b21b09c2ba37b3"
+)
+PINNED_R33_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "1f4f6e85860dd672fe5896789ab5846079bb6fc54ba3c1fbf6f460abff088261"
 )
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
@@ -1209,6 +1218,7 @@ R24_EXCLUDED_BOUND_FILES = frozenset(
         R31_SOURCE_BINDING_AMENDMENT_MANIFEST,
         R32_SOURCE_BINDING_AMENDMENT_MANIFEST,
         R33_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R34_SOURCE_BINDING_AMENDMENT_MANIFEST,
         "ops/autonomy/windows-release-source-manifest.json",
     }
 )
@@ -9794,7 +9804,7 @@ def _verify_r24_predecessor_artifact_dag(
     """Verify immutable amendment artifacts without reapplying superseded bytes."""
 
     seen = set() if visited is None else visited
-    if relative in seen or len(seen) >= 32:
+    if relative in seen or len(seen) >= 64:
         raise TrustedRuntimeError("r24 predecessor artifact DAG is cyclic or too deep")
     seen.add(relative)
     revision = re.search(r"_r([0-9]+)\.json$", relative)
@@ -11066,8 +11076,10 @@ def _load_source_binding_amendment_r32(
     )
 
 
-def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
-    """Verify current additive paper-only r33 and its r32 predecessor DAG."""
+def _load_source_binding_amendment_r33(
+    *, repository_root: Path
+) -> SourceBindingAmendment:
+    """Verify historical additive paper-only r33 and its r32 predecessor DAG."""
 
     root = Path(repository_root).resolve()
     raw = _read_sealed_public_file(
@@ -11201,6 +11213,145 @@ def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAme
     )
 
 
+def _load_source_binding_amendment(*, repository_root: Path) -> SourceBindingAmendment:
+    """Verify current additive paper-only r34 and its r33 predecessor DAG."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        R34_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r34 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r34 source-binding amendment")
+    if set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "authority",
+        "phase12_contract",
+        "bound_files",
+        "private_material",
+        "verification_scope",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r34 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document, expected_content_sha256=None, label="r34 source-binding amendment"
+    )
+    reason = document.get("reason")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v34"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260901-r34"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_NIGHTLY_ZERO_CANDIDATE_CONTRACT_FIX"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+        or document.get("immutable_predecessor")
+        != {
+            "path": R33_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R33_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R33_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+    ):
+        raise TrustedRuntimeError("r34 source-binding amendment identity differs")
+    r33 = _verify_r24_predecessor_artifact_dag(
+        root,
+        relative=R33_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=79_350,
+        expected_byte_sha256=PINNED_R33_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+        expected_content_sha256=PINNED_R33_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    )
+    if document.get("authority") != r33.get("authority"):
+        raise TrustedRuntimeError("r34 paper-only authority differs")
+    predecessor_contract = r33.get("phase12_contract")
+    if not isinstance(predecessor_contract, Mapping):
+        raise TrustedRuntimeError("r34 predecessor Phase 12 contract is invalid")
+    expected_contract = dict(predecessor_contract)
+    expected_contract.update(
+        {
+            "nightly_all_imputed_dependencies_empty_accounted_dataset": True,
+            "nightly_all_rejected_no_trade_status": (
+                "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION"
+            ),
+            "nightly_zero_candidate_model_mutation_added": False,
+            "nightly_zero_candidate_execution_authority_added": False,
+            "nightly_zero_candidate_outer_coordinator_gates_allowlisted": True,
+            "source_binding_predecessor_verification_max_depth": 64,
+            "paper_only": True,
+            "live_money_authority_added": False,
+            "live_endpoint_added": False,
+            "order_submission_authority_expanded": False,
+            "risk_policy_changed": False,
+            "strategy_parameters_changed": False,
+            "production_symbol_universe_changed": False,
+        }
+    )
+    if document.get("phase12_contract") != expected_contract:
+        raise TrustedRuntimeError("r34 Phase 12 contract differs")
+    if document.get("private_material") != r33.get("private_material") or document.get(
+        "verification_scope"
+    ) != r33.get("verification_scope"):
+        raise TrustedRuntimeError("r34 verification policy differs")
+    expected_roles = _discover_r24_bound_file_roles(
+        root,
+        excluded_bound_files=frozenset(
+            {
+                R34_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                "ops/autonomy/windows-release-source-manifest.json",
+            }
+        ),
+    )
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
+        raise TrustedRuntimeError("r34 bound-file set is invalid")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "role",
+            "length_bytes",
+            "sha256",
+        }:
+            raise TrustedRuntimeError("r34 bound-file row is invalid")
+        relative = row.get("path")
+        role = row.get("role")
+        if (
+            not isinstance(relative, str)
+            or relative in observed
+            or expected_roles.get(relative) != role
+        ):
+            raise TrustedRuntimeError("r34 bound-file set is ambiguous or differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("length_bytes"),
+            expected_sha256=row.get("sha256"),
+            label="r34 bound file",
+        )
+        observed[relative] = row
+    if tuple(observed) != tuple(expected_roles):
+        raise TrustedRuntimeError("r34 bound-file set differs")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=_r24_parent_replacements(root, observed),
+        path=root.joinpath(*PurePosixPath(R34_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
 def load_latest_current_bound_file(
     *,
     repository_root: Path,
@@ -11211,7 +11362,7 @@ def load_latest_current_bound_file(
     Older research manifests still authenticate their immutable lineage, but
     a later additive runtime seal can legitimately supersede a file they once
     treated as current.  This helper supplies that narrow bridge without
-    accepting a self-computed hash: r33's complete fixed closure and every
+    accepting a self-computed hash: r34's complete fixed closure and every
     current byte are verified first, then this exact row is checked again.
     """
 
@@ -11219,11 +11370,11 @@ def load_latest_current_bound_file(
     _load_source_binding_amendment(repository_root=root)
     manifest_raw = _read_sealed_public_file(
         root,
-        R33_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R34_SOURCE_BINDING_AMENDMENT_MANIFEST,
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
-        label="r33 source-binding amendment",
+        label="r34 source-binding amendment",
     )
-    document = _parse_sealed_json(manifest_raw, "r33 source-binding amendment")
+    document = _parse_sealed_json(manifest_raw, "r34 source-binding amendment")
     rows = document.get("bound_files")
     matches = (
         [
@@ -11235,13 +11386,13 @@ def load_latest_current_bound_file(
         else []
     )
     if len(matches) != 1:
-        raise TrustedRuntimeError("r33 requested bound file is unavailable")
+        raise TrustedRuntimeError("r34 requested bound file is unavailable")
     row = matches[0]
     raw = _read_sealed_public_file(
         root,
         relative_path,
         maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
-        label="r33 requested bound file",
+        label="r34 requested bound file",
     )
     expected_length = row.get("length_bytes")
     expected_sha256 = row.get("sha256")
@@ -11253,7 +11404,7 @@ def load_latest_current_bound_file(
         or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
         or not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256)
     ):
-        raise TrustedRuntimeError("r33 requested bound file integrity differs")
+        raise TrustedRuntimeError("r34 requested bound file integrity differs")
     return raw
 
 
@@ -16762,6 +16913,8 @@ __all__ = [
     "PINNED_R31_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R32_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R32_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_R33_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R33_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R19_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R19_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST",
@@ -16799,6 +16952,7 @@ __all__ = [
     "R31_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R32_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R33_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R34_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",

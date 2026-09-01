@@ -22,7 +22,10 @@ from alpaca_bot.meta_dataset import (
     build_meta_dataset,
 )
 from alpaca_bot.meta_trainer import load_observations_jsonl
-from alpaca_bot.research import IMPUTED_OUTCOME_MARK_FORBIDDEN
+from alpaca_bot.research import (
+    IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,
+    IMPUTED_OUTCOME_MARK_FORBIDDEN,
+)
 
 
 UTC = timezone.utc
@@ -185,6 +188,16 @@ def mark_meta_outcome_imputed(path: Path, name: str) -> Path:
         if event["event_id"] == f"bar_outcome_{name}"
     )
     outcome["payload"]["bar_origin"] = "IMPUTED_NO_PROVIDER_BAR"
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def mark_meta_signal_imputed(path: Path) -> Path:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    signal = next(
+        event for event in document["events"] if event["event_id"] == "bar_signal"
+    )
+    signal["payload"]["bar_origin"] = "IMPUTED_NO_PROVIDER_BAR"
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -474,6 +487,46 @@ class MetaDatasetTests(unittest.TestCase):
                 (IMPUTED_OUTCOME_MARK_FORBIDDEN,),
                 rejection.reason_codes,
             )
+
+    def test_all_imputed_candidate_dependencies_persist_empty_accounted_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = mark_meta_signal_imputed(
+                mature_fixture(root, "all_imputed_first", outcome="winner")
+            )
+            second = mark_meta_signal_imputed(
+                mature_fixture(
+                    root,
+                    "all_imputed_second",
+                    outcome="loser",
+                    day_offset=1,
+                )
+            )
+            output = root / "all-imputed.jsonl"
+
+            result = build_meta_dataset(
+                (first, second), as_of_utc=AS_OF, output_path=output
+            )
+
+            self.assertEqual((), result.observations)
+            self.assertEqual((), result.no_candidate_fixture_sha256s)
+            self.assertEqual(
+                tuple(
+                    hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (first, second)
+                ),
+                result.fixture_sha256s,
+            )
+            self.assertEqual(
+                result.fixture_sha256s,
+                tuple(rejection.fixture_sha256 for rejection in result.rejected_fixtures),
+            )
+            self.assertEqual(
+                ((IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,),) * 2,
+                tuple(rejection.reason_codes for rejection in result.rejected_fixtures),
+            )
+            self.assertEqual(b"", output.read_bytes())
+            self.assertEqual(hashlib.sha256(b"").hexdigest(), result.dataset_sha256)
 
     def test_render_defers_oversized_fixture_before_json_loading(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -78,6 +78,11 @@ NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING = (
     "NON_PROVIDER_REGULAR_SESSION_OUTCOME_EVIDENCE_MISSING"
 )
 RESOURCE_BOUNDED_FIXTURE_DEFERRED = "RESOURCE_BOUNDED_FIXTURE_DEFERRED"
+_SAFE_ALL_REJECTED_NO_CANDIDATE_REASONS = frozenset(
+    {
+        (IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,),
+    }
+)
 _RENDER_CGROUP_MEMORY_LIMIT_PATHS = CGROUP_MEMORY_LIMIT_PATHS
 _RENDER_CGROUP_MEMORY_CURRENT_PATH = Path("/sys/fs/cgroup/memory.current")
 FEATURE_SCHEMA: tuple[str, ...] = (
@@ -1084,10 +1089,13 @@ def build_meta_dataset(
     immutable file hash each. Any immature opportunity rejects the whole
     dataset; it is never silently omitted. A fixture carrying a fixed
     non-labelable evidence reason is accounted as rejected only when another
-    fixture supplies a valid label; an all-rejected batch fails closed. Render
-    resource deferrals are the sole exception: the worker writes their complete
-    immutable-hash partition without inventing a semantic identity or label so
-    the coordinator can persist an explicit resource-inputs-due receipt.
+    fixture supplies a valid label. An all-rejected batch fails closed unless
+    every fixture has the fixed candidate-dependency no-trade reason. That
+    narrow case is a legitimate zero-observation research outcome, not a data
+    integrity failure. Render resource deferrals are the other exception: the
+    worker writes their complete immutable-hash partition without inventing a
+    semantic identity or label so the coordinator can persist an explicit
+    resource-inputs-due receipt.
     """
 
     as_of = require_utc(as_of_utc, "as_of_utc")
@@ -1155,9 +1163,19 @@ def build_meta_dataset(
     observations = tuple(
         observation for _, observation in built if observation is not None
     )
-    if rejections and not observations and not all(
+    all_rejections_resource_deferred = bool(rejections) and all(
         rejection.reason_codes == (RESOURCE_BOUNDED_FIXTURE_DEFERRED,)
         for rejection in rejections
+    )
+    all_rejections_safe_no_candidate = bool(rejections) and all(
+        rejection.reason_codes in _SAFE_ALL_REJECTED_NO_CANDIDATE_REASONS
+        for rejection in rejections
+    )
+    if (
+        rejections
+        and not observations
+        and not all_rejections_resource_deferred
+        and not all_rejections_safe_no_candidate
     ):
         if first_rejection is None:
             raise MetaDatasetCausalityError(
