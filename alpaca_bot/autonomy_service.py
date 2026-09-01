@@ -4075,6 +4075,9 @@ class AutonomyService:
                 repository_root=REPOSITORY_ROOT,
                 now=self._now,
                 controller=self.controller,
+                runtime_entry_authority_refresher=(
+                    self._require_current_runtime_contract
+                ),
                 invoker=AutonomyOwnedResearchWorkflowInvoker(
                     repository_root=REPOSITORY_ROOT,
                     state_root=self.paths.state_root,

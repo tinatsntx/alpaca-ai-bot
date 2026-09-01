@@ -676,6 +676,48 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertTrue(linux_host_contract.REQUIRED_R24_CONTENT_PINS.issubset(bound))
         self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
         self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
+        self.assertEqual(
+            linux_host_contract.R35_SOURCE_MANIFEST,
+            linux_host_contract.R24_SOURCE_MANIFEST,
+        )
+        self.assertEqual(linux_host_contract.R35_SCHEMA, linux_host_contract.R24_SCHEMA)
+        self.assertEqual(
+            linux_host_contract.R35_MANIFEST_ID,
+            linux_host_contract.R24_MANIFEST_ID,
+        )
+        self.assertEqual(
+            {
+                "path": linux_host_contract.R34_SOURCE_MANIFEST,
+                "manifest_byte_sha256": linux_host_contract.R34_MANIFEST_BYTE_SHA256,
+                "content_sha256": linux_host_contract.R34_MANIFEST_CONTENT_SHA256,
+            },
+            manifest["immutable_predecessor"],
+        )
+
+        predecessor_tampered = dict(manifest)
+        predecessor_tampered["immutable_predecessor"] = {
+            "path": linux_host_contract.R33_SOURCE_MANIFEST,
+            "manifest_byte_sha256": "0" * 64,
+            "content_sha256": "1" * 64,
+        }
+        predecessor_material = {
+            key: value
+            for key, value in predecessor_tampered.items()
+            if key != "integrity"
+        }
+        predecessor_digest = hashlib.sha256(
+            linux_host_contract._canonical_content(predecessor_material)
+        ).hexdigest()
+        predecessor_tampered["integrity"] = {
+            **cast(dict[str, object], manifest["integrity"]),
+            "content_address": f"sha256:{predecessor_digest}",
+            "content_sha256": predecessor_digest,
+        }
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxSourceClosureError,
+            "predecessor differs",
+        ):
+            linux_host_contract.r24_bound_paths_from_document(predecessor_tampered)
 
         omitted = dict(manifest)
         omitted["bound_files"] = [

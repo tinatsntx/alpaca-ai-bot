@@ -93,7 +93,7 @@ from alpaca_bot.autonomy_runtime import (
     R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
-    R34_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R35_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -1884,7 +1884,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(DYNAMIC_CAPTURE_R7_PINS_MODULE),
             *(Path(str(row["path"])) for row in dynamic_document["replacements"]),
         ]
-        latest_manifest_relative = Path(R34_SOURCE_BINDING_AMENDMENT_MANIFEST)
+        latest_manifest_relative = Path(R35_SOURCE_BINDING_AMENDMENT_MANIFEST)
         latest_document = json.loads(
             (self.repo / latest_manifest_relative).read_text(encoding="utf-8")
         )
@@ -1961,7 +1961,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self, relative: str, *, legacy: dict[str, object] | None = None
     ) -> None:
         latest = json.loads(
-            (self.repo / R34_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R35_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -1991,6 +1991,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         *,
         adaptive_governance: object | None = None,
         session_engine_factory=None,
+        runtime_entry_authority_refresher=None,
         risk_recovery_observer=None,
         control_plane_recovery_observer=None,
         controller=None,
@@ -2003,6 +2004,9 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             invoker=invoker,
             adaptive_governance=adaptive_governance,
             session_engine_factory=session_engine_factory,
+            runtime_entry_authority_refresher=(
+                runtime_entry_authority_refresher
+            ),
             risk_recovery_observer=risk_recovery_observer,
             control_plane_recovery_observer=control_plane_recovery_observer,
             controller=controller,
@@ -3946,7 +3950,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in r23_document["phase8_stage2_framework_successor_bindings"]
         }
         current_document = json.loads(
-            (self.repo / R34_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R35_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -5904,7 +5908,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         self.assertEqual(r22_research["effective_sha256"], r23_research["prior_sha256"])
         r30 = json.loads(
-            (self.repo / R34_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / R35_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -6065,12 +6069,12 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         copied_root = self.copy_source_binding_repository("r24-source-tamper")
         source = copied_root / "alpaca_bot/session_evidence_integrity.py"
         source.write_bytes(source.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r34 bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r35 bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-source-missing")
         (copied_root / "ops/linux_systemd/runtime_seal.py").unlink()
-        with self.assertRaisesRegex(TrustedRuntimeError, "r(?:2[45789]|3[0-4])|bound[- ]file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r(?:2[45789]|3[0-5])|bound[- ]file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_bound_dependency_artifact_tamper(self) -> None:
@@ -6080,7 +6084,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             / "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
         )
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r34 bound file|integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r35 bound file|integrity"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_resealed_ambiguity_and_r23_predecessor_tamper(
@@ -6168,7 +6172,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         pins_path.write_bytes(pins_path.read_bytes() + b"\n# coordinated reseal\n")
 
         with self.assertRaisesRegex(
-            TrustedRuntimeError, "dynamic capture r7|r(?:24|34) bound file|integrity"
+            TrustedRuntimeError, "dynamic capture r7|r(?:24|35) bound file|integrity"
         ):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
@@ -6190,7 +6194,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
 
         with self.assertRaisesRegex(
             TrustedRuntimeError,
-            "paper execution authority r1 bytes changed|r(?:24|34) bound file|integrity",
+            "paper execution authority r1 bytes changed|r(?:24|35) bound file|integrity",
         ):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
@@ -6205,7 +6209,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             patch("alpaca_bot.broker.create_armed_paper_broker") as armed_broker,
             self.assertRaisesRegex(
                 TrustedRuntimeError,
-                "paper execution authority|r(?:24|34) bound file|integrity",
+                "paper execution authority|r(?:24|35) bound file|integrity",
             ),
         ):
             compose_production_canary_stack(
@@ -6270,7 +6274,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.subTest(workflow=workflow),
                 patch("alpaca_bot.autonomy_runtime.subprocess.run") as run,
                 self.assertRaisesRegex(
-                    TrustedRuntimeError, "r34 bound file integrity differs"
+                    TrustedRuntimeError, "r35 bound file integrity differs"
                 ),
             ):
                 invoker.invoke(workflow, ())
@@ -6298,7 +6302,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             patch("alpaca_bot.broker.AlpacaPaperPreflightClient") as read_client,
             self.assertRaisesRegex(
                 TrustedRuntimeError,
-                "dynamic capture r7|r(?:24|34) bound file|integrity",
+                "dynamic capture r7|r(?:24|35) bound file|integrity",
             ),
         ):
             runner._build_production_session_engine()
@@ -6369,7 +6373,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             patch("alpaca_bot.broker.AlpacaPaperPreflightClient") as read_client,
             self.assertRaisesRegex(
                 TrustedRuntimeError,
-                "paper execution authority|r(?:24|34) bound file|integrity",
+                "paper execution authority|r(?:24|35) bound file|integrity",
             ),
         ):
             runner.run_phase(
@@ -6401,7 +6405,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         interpreter.write_bytes(interpreter.read_bytes() + b"\n")
         with self.assertRaisesRegex(
             TrustedRuntimeError,
-            "framework file integrity|r(?:24|34) bound file|integrity",
+            "framework file integrity|r(?:24|35) bound file|integrity",
         ):
             load_frozen_strategy_manifest_binding(repository_root=copied_root)
 
@@ -6909,6 +6913,21 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         trade_updates = object()
         scheduled_delegate = object()
         stock_stream = MagicMock(name="bar_only_iex_stock_stream")
+        composition_order: list[str] = []
+
+        def reprove_runtime_entry_authority():
+            composition_order.append("runtime_reproof")
+            return {
+                "status": "INSTALLED",
+                "receipt_valid": True,
+                "task_contract_valid": True,
+                "private_acl_contract_valid": True,
+            }
+
+        runtime_reproof = MagicMock(
+            name="runtime_entry_authority_reproof",
+            side_effect=reprove_runtime_entry_authority,
+        )
 
         runner = ProductionPhaseRunner(
             state_root=self.state,
@@ -6917,6 +6936,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             invoker=FakeInvoker(),
             adaptive_governance=FakeAdaptiveGovernance(),
             controller=controller,  # type: ignore[arg-type]
+            runtime_entry_authority_refresher=runtime_reproof,
             automated_research=FakeAutomatedResearch(),
         )
 
@@ -7015,6 +7035,10 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             canary_stack_constructor = patches.enter_context(
                 patch("alpaca_bot.autonomy_runtime.compose_production_canary_stack")
             )
+            canary_stack_constructor.side_effect = (
+                lambda **_kwargs: composition_order.append("stack_composition")
+                or MagicMock(name="production_canary_stack")
+            )
 
             engine = runner._build_production_session_engine()
 
@@ -7112,6 +7136,38 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             )
             self.assertIs(risk_policy, scheduled_kwargs["risk_policy"])
 
+            stack_factory = scheduled_kwargs["stack_factory"]
+            normal_stack = stack_factory(
+                run_id="autocanary_20260901_test",
+                symbol="SPY",
+                candidate_authority=object(),
+                recovery_required=False,
+            )
+            self.assertIsNotNone(normal_stack)
+            runtime_reproof.assert_called_once_with()
+            self.assertEqual(
+                ["runtime_reproof", "stack_composition"],
+                composition_order,
+            )
+            self.assertFalse(
+                canary_stack_constructor.call_args.kwargs["cleanup_only"]
+            )
+
+            runtime_reproof.reset_mock()
+            composition_order.clear()
+            recovery_stack = stack_factory(
+                run_id="autocanary_20260901_test",
+                symbol="SPY",
+                candidate_authority=object(),
+                recovery_required=True,
+            )
+            self.assertIsNotNone(recovery_stack)
+            runtime_reproof.assert_not_called()
+            self.assertEqual(["stack_composition"], composition_order)
+            self.assertTrue(
+                canary_stack_constructor.call_args.kwargs["cleanup_only"]
+            )
+
             stock_stream_constructor.assert_not_called()
             stock_stream.start.assert_not_called()
             stock_stream.run.assert_not_called()
@@ -7161,6 +7217,43 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             self.assertEqual(["coordinator", "coordinator", "risk_store"], close_order)
             self.assertEqual(2, data_coordinator.close.call_count)
             risk_store.close.assert_called_once_with()
+
+    def test_runtime_entry_authority_reproof_fails_closed(self) -> None:
+        runner = self.runner(FakeInvoker())
+        with self.assertRaisesRegex(
+            TrustedRuntimeError,
+            "runtime entry-authority reproof is unavailable",
+        ):
+            runner._require_fresh_runtime_entry_authority()
+
+        invalid_proofs = (
+            {},
+            {
+                "status": "INSTALLED",
+                "receipt_valid": False,
+                "task_contract_valid": True,
+                "private_acl_contract_valid": True,
+            },
+            {
+                "status": "INSTALLED",
+                "receipt_valid": True,
+                "task_contract_valid": True,
+                "private_acl_contract_valid": True,
+                "shutdown_reconciliation_required": True,
+            },
+        )
+        for proof in invalid_proofs:
+            with (
+                self.subTest(proof=proof),
+                self.assertRaisesRegex(
+                    TrustedRuntimeError,
+                    "runtime entry-authority reproof did not authorize entry",
+                ),
+            ):
+                self.runner(
+                    FakeInvoker(),
+                    runtime_entry_authority_refresher=lambda proof=proof: proof,
+                )._require_fresh_runtime_entry_authority()
 
     def test_configured_session_engine_maps_exact_v8_terminal_evidence(self) -> None:
         engine = FakeSessionEngine(

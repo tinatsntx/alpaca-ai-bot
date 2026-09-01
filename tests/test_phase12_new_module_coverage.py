@@ -46,6 +46,13 @@ class LinuxHostContractCoverageTests(unittest.TestCase):
                     "live_money_execution": "STRUCTURALLY_FORBIDDEN",
                     "runtime_source_authority": "NONE",
                 },
+                "immutable_predecessor": {
+                    "path": linux_host_contract.R34_SOURCE_MANIFEST,
+                    "manifest_byte_sha256": (
+                        linux_host_contract.R34_MANIFEST_BYTE_SHA256
+                    ),
+                    "content_sha256": linux_host_contract.R34_MANIFEST_CONTENT_SHA256,
+                },
                 "bound_files": [row],
             }
             material = dict(document)

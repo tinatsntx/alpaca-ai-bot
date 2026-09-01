@@ -28,6 +28,7 @@ from tools.repository_preflight import (
     RUNTIME_R32_ARTIFACT_PATH,
     RUNTIME_R33_ARTIFACT_PATH,
     RUNTIME_R34_ARTIFACT_PATH,
+    RUNTIME_R35_ARTIFACT_PATH,
     WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
     _scan_bytes,
     is_private_path,
@@ -46,6 +47,14 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_r35_runtime_entry_authority_reproof_fix_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R35_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R35_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R35_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R35_ARTIFACT_PATH))
+
     def test_r34_nightly_zero_candidate_fix_is_release_allowlisted(self) -> None:
         self.assertIn(RUNTIME_R34_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
         self.assertIn(RUNTIME_R34_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)

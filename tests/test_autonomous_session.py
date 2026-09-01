@@ -3858,6 +3858,22 @@ class AutonomousSessionTests(unittest.TestCase):
         self.assertEqual(0, self.factory.count)
         self.assertEqual([], self.broker.submission_history)
 
+    def test_terminal_no_trade_redeploy_cannot_rearm_same_session(self) -> None:
+        for symbol in FROZEN_UNIVERSE:
+            self.data.breakouts[symbol] = None
+        self.clock.value = datetime(2026, 7, 21, 19, 56, tzinfo=UTC)
+        first = self.engine().run(max_iterations=2)
+        self.assertEqual(SessionStatus.NO_TRADE, first.status)
+
+        self.data.breakouts["SPY"] = 30
+        second = self.engine().run(max_iterations=2)
+
+        self.assertEqual(SessionStatus.NO_TRADE, second.status)
+        self.assertEqual(("SESSION_TERMINAL_RECORD_REUSED",), second.reason_codes)
+        self.assertEqual(first.run_id, second.run_id)
+        self.assertEqual(0, self.factory.count)
+        self.assertEqual([], self.broker.submission_history)
+
     def test_weekend_and_holiday_persist_next_eligible_rth_job(self) -> None:
         self.clock.value = datetime(
             2026, 7, 24, 21, 0, tzinfo=UTC
