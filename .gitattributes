@@ -13,6 +13,7 @@
 .dockerignore text eol=lf
 Dockerfile.render text eol=lf
 requirements-render.lock text eol=lf
+requirements-cloud-operator.lock text eol=lf
 requirements.lock text eol=crlf
 requirements-ci.lock -text whitespace=cr-at-eol
 *.txt text eol=lf

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -48,6 +49,63 @@ def _reseal_manifest(path: Path, document: dict[str, object]) -> None:
     )
 
 
+def _read_immutable_r36_bound_file(
+    relative: str, *, expected_length: int, expected_sha256: str
+) -> bytes:
+    """Recover one exact R36 row from Git history and verify its sealed bytes.
+
+    A later checkout may contain R37 replacements for a handful of files, so
+    copying the working tree would not create an R36 fixture.  Prefer the
+    historical Git blob and accept the explicit ``.gitattributes`` inverse of
+    the R37 addition only for shallow checkouts; every candidate must still
+    reproduce the immutable R36 length and digest from the manifest.
+    """
+
+    source = REPOSITORY_ROOT.joinpath(*PurePosixPath(relative).parts)
+    current = source.read_bytes()
+    if (
+        len(current) == expected_length
+        and hashlib.sha256(current).hexdigest() == expected_sha256
+    ):
+        return current
+
+    revisions = subprocess.run(
+        ["git", "log", "--all", "--format=%H", "--", relative],
+        cwd=REPOSITORY_ROOT,
+        check=False,
+        capture_output=True,
+    )
+    for revision in revisions.stdout.splitlines():
+        blob = subprocess.run(
+            [
+                "git",
+                "show",
+                f"{revision.decode('ascii', errors='ignore')}:{relative}",
+            ],
+            cwd=REPOSITORY_ROOT,
+            check=False,
+            capture_output=True,
+        )
+        candidate = blob.stdout
+        if (
+            blob.returncode == 0
+            and len(candidate) == expected_length
+            and hashlib.sha256(candidate).hexdigest() == expected_sha256
+        ):
+            return candidate
+
+    if relative == ".gitattributes":
+        candidate = current.replace(
+            b"requirements-cloud-operator.lock text eol=lf\n", b"", 1
+        )
+        if (
+            len(candidate) == expected_length
+            and hashlib.sha256(candidate).hexdigest() == expected_sha256
+        ):
+            return candidate
+    raise AssertionError(f"immutable R36 blob is unavailable: {relative}")
+
+
 class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
     """Exercise the current immutable source-binding helpers offline."""
 
@@ -60,15 +118,27 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
         cls.clean_root.mkdir()
         manifest = REPOSITORY_ROOT / autonomy_runtime.R36_SOURCE_BINDING_AMENDMENT_MANIFEST
         cls.r36_document = json.loads(manifest.read_text(encoding="utf-8"))
+        r36_rows = {
+            str(row["path"]): row for row in cls.r36_document["bound_files"]
+        }
         copy_paths = {
             autonomy_runtime.R36_SOURCE_BINDING_AMENDMENT_MANIFEST,
             *(str(row["path"]) for row in cls.r36_document["bound_files"]),
         }
         for relative in sorted(copy_paths):
-            source = REPOSITORY_ROOT.joinpath(*PurePosixPath(relative).parts)
             target = cls.clean_root.joinpath(*PurePosixPath(relative).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
+            if relative == autonomy_runtime.R36_SOURCE_BINDING_AMENDMENT_MANIFEST:
+                shutil.copyfile(REPOSITORY_ROOT / relative, target)
+                continue
+            row = r36_rows[relative]
+            target.write_bytes(
+                _read_immutable_r36_bound_file(
+                    relative,
+                    expected_length=int(row["length_bytes"]),
+                    expected_sha256=str(row["sha256"]),
+                )
+            )
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -80,7 +150,7 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
         return target
 
     def test_r36_loader_authenticates_current_closure_and_r35_history(self) -> None:
-        amendment = autonomy_runtime._load_source_binding_amendment(
+        amendment = autonomy_runtime._load_source_binding_amendment_r36(
             repository_root=self.clean_root
         )
         self.assertEqual(
@@ -364,21 +434,14 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
             with self.subTest(case=name), self.assertRaisesRegex(
                 autonomy_runtime.TrustedRuntimeError, error
             ):
-                autonomy_runtime._load_source_binding_amendment(repository_root=root)
+                autonomy_runtime._load_source_binding_amendment_r36(repository_root=root)
 
     def test_current_bound_file_helpers_return_exact_bytes_and_fail_closed(self) -> None:
         relative = "ops/cloud_operator/run_once.py"
         expected = (self.clean_root / relative).read_bytes()
         self.assertEqual(
             expected,
-            autonomy_runtime.load_latest_current_bound_file(
-                repository_root=self.clean_root,
-                relative_path=relative,
-            ),
-        )
-        self.assertEqual(
-            expected,
-            autonomy_runtime.load_r24_current_bound_file(
+            autonomy_runtime.load_r36_current_bound_file(
                 repository_root=self.clean_root,
                 relative_path=relative,
             ),
@@ -387,7 +450,7 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
             autonomy_runtime.TrustedRuntimeError,
             "r36 requested bound file is unavailable",
         ):
-            autonomy_runtime.load_latest_current_bound_file(
+            autonomy_runtime.load_r36_current_bound_file(
                 repository_root=self.clean_root,
                 relative_path="does-not-exist.py",
             )
@@ -403,7 +466,7 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
         with (
             patch.object(
                 autonomy_runtime,
-                "_load_source_binding_amendment",
+                "_load_source_binding_amendment_r36",
                 return_value=autonomy_runtime.SourceBindingAmendment(
                     content_sha256="0" * 64,
                     manifest_byte_sha256="0" * 64,
@@ -416,7 +479,7 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
                 "r36 requested bound file integrity differs",
             ),
         ):
-            autonomy_runtime.load_latest_current_bound_file(
+            autonomy_runtime.load_r36_current_bound_file(
                 repository_root=tampered,
                 relative_path=relative,
             )

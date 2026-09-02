@@ -47,11 +47,11 @@ class LinuxHostContractCoverageTests(unittest.TestCase):
                     "runtime_source_authority": "NONE",
                 },
                 "immutable_predecessor": {
-                    "path": linux_host_contract.R35_SOURCE_MANIFEST,
+                    "path": linux_host_contract.R36_SOURCE_MANIFEST,
                     "manifest_byte_sha256": (
-                        linux_host_contract.R35_MANIFEST_BYTE_SHA256
+                        linux_host_contract.R36_MANIFEST_BYTE_SHA256
                     ),
-                    "content_sha256": linux_host_contract.R35_MANIFEST_CONTENT_SHA256,
+                    "content_sha256": linux_host_contract.R36_MANIFEST_CONTENT_SHA256,
                 },
                 "bound_files": [row],
             }

@@ -250,7 +250,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 autonomy_runtime, "_verify_current_bound_file", side_effect=verify
             ),
         ):
-            amendment = autonomy_runtime._load_source_binding_amendment(
+            amendment = autonomy_runtime._load_source_binding_amendment_r36(
                 repository_root=self.repository_root
             )
 
@@ -303,7 +303,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 "r36 Phase 12 contract differs",
             ),
         ):
-            autonomy_runtime._load_source_binding_amendment(
+            autonomy_runtime._load_source_binding_amendment_r36(
                 repository_root=self.repository_root
             )
 
@@ -322,7 +322,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
             manifest = json.dumps({"bound_files": rows}).encode("utf-8")
 
             def read(_root: Path, path: str, **_kwargs: object) -> bytes:
-                if path == autonomy_runtime.R36_SOURCE_BINDING_AMENDMENT_MANIFEST:
+                if path == autonomy_runtime.R37_SOURCE_BINDING_AMENDMENT_MANIFEST:
                     return manifest
                 self.assertEqual(relative, path)
                 return response
@@ -344,7 +344,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         self.assertEqual(raw, load([correct_row], relative, raw))
         with self.assertRaisesRegex(
             autonomy_runtime.TrustedRuntimeError,
-            "r36 requested bound file is unavailable",
+            "r37 requested bound file is unavailable",
         ):
             load([correct_row], "ops/cloud_operator/missing.py", raw)
 
@@ -362,7 +362,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 self.subTest(case=name),
                 self.assertRaisesRegex(
                     autonomy_runtime.TrustedRuntimeError,
-                    "r36 requested bound file integrity differs",
+                    "r37 requested bound file integrity differs",
                 ),
             ):
                 load([row], relative, raw)

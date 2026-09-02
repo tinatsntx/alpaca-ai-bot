@@ -127,6 +127,11 @@ R36_SOURCE_MANIFEST = (
 )
 R36_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v36"
 R36_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260902-r36"
+R37_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260902_r37.json"
+)
+R37_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v37"
+R37_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260902-r37"
 R35_MANIFEST_LENGTH_BYTES = 80_986
 R35_MANIFEST_BYTE_SHA256 = (
     "9998bb5f8f3c2e48955f603def4e4c3080bc25f840b7570a4368870a2baab214"
@@ -134,12 +139,19 @@ R35_MANIFEST_BYTE_SHA256 = (
 R35_MANIFEST_CONTENT_SHA256 = (
     "80ee3278b1b2b5bddae47547573dff4faf2d2b18037f6674088f30fed4d9b0e6"
 )
+R36_MANIFEST_LENGTH_BYTES = 84_547
+R36_MANIFEST_BYTE_SHA256 = (
+    "dd034c052d78d577089f0c4e4b3c176ad374a3c50766f4854870f7fa56276e61"
+)
+R36_MANIFEST_CONTENT_SHA256 = (
+    "d067b817868b358926c65bd6c70aaa024139e7e3e1ea5a3138cf798790737dbd"
+)
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R36; R35 remains an
+# Linux source topology.  The current additive seal is R37; R36 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R36_SOURCE_MANIFEST
-R24_SCHEMA = R36_SCHEMA
-R24_MANIFEST_ID = R36_MANIFEST_ID
+R24_SOURCE_MANIFEST = R37_SOURCE_MANIFEST
+R24_SCHEMA = R37_SCHEMA
+R24_MANIFEST_ID = R37_MANIFEST_ID
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -178,6 +190,8 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r34.py",
         "tests/test_build_runtime_source_successor_r35.py",
         "tests/test_build_runtime_source_successor_r36.py",
+        "tests/test_build_runtime_source_successor_r37.py",
+        "tests/test_r37_windows_checkout_portability.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
         "tools/build_dynamic_capture_source_successor_r9.py",
@@ -194,6 +208,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r34.py",
         "tools/build_runtime_source_successor_r35.py",
         "tools/build_runtime_source_successor_r36.py",
+        "tools/build_runtime_source_successor_r37.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }
@@ -349,9 +364,9 @@ def r24_bound_paths_from_document(document: object) -> tuple[str, ...]:
     ):
         raise LinuxSourceClosureError("r24 source manifest authority differs")
     if document.get("immutable_predecessor") != {
-        "path": R35_SOURCE_MANIFEST,
-        "manifest_byte_sha256": R35_MANIFEST_BYTE_SHA256,
-        "content_sha256": R35_MANIFEST_CONTENT_SHA256,
+        "path": R36_SOURCE_MANIFEST,
+        "manifest_byte_sha256": R36_MANIFEST_BYTE_SHA256,
+        "content_sha256": R36_MANIFEST_CONTENT_SHA256,
     }:
         raise LinuxSourceClosureError("r24 source manifest predecessor differs")
     rows = document.get("bound_files")
