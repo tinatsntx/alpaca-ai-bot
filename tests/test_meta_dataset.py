@@ -51,7 +51,9 @@ def mature_fixture(
     document["correlation_id"] = f"corr_meta_{name}"
     document["model_id"] = "CONTEXT_GATED_ORB_FROZEN_V1"
     session_date = datetime.fromisoformat(document["session"]["date"]).date()
-    document["session"]["date"] = (session_date + timedelta(days=day_offset)).isoformat()
+    document["session"]["date"] = (
+        session_date + timedelta(days=day_offset)
+    ).isoformat()
     for event in document["events"]:
         event["available_at"] = _shift_timestamp(event["available_at"], day_offset)
         for key in ("start_at", "end_at", "event_at", "observed_at"):
@@ -66,8 +68,10 @@ def mature_fixture(
         low, high, close = "99.0", "101.3", "99.4"
     else:
         raise AssertionError(outcome)
+
     def shift(value):  # noqa: ANN001, ANN202 - compact fixture timestamp helper
         return _shift_timestamp(value, day_offset)
+
     document["events"].extend(
         [
             {
@@ -139,9 +143,7 @@ def move_meta_outcome_after_regular_close(
         for event in document["events"]
         if event["event_id"] == f"bar_outcome_{name}"
     )
-    outcome["available_at"] = _shift_timestamp(
-        "2026-07-20T20:01:02Z", day_offset
-    )
+    outcome["available_at"] = _shift_timestamp("2026-07-20T20:01:02Z", day_offset)
     outcome["payload"].update(
         {
             "start_at": _shift_timestamp("2026-07-20T20:00:00Z", day_offset),
@@ -173,9 +175,7 @@ def move_meta_outcome_before_label_horizon(
         for event in document["events"]
         if event["event_id"] == f"bar_outcome_{name}"
     )
-    outcome["available_at"] = _shift_timestamp(
-        "2026-07-20T15:01:00.500Z", day_offset
-    )
+    outcome["available_at"] = _shift_timestamp("2026-07-20T15:01:00.500Z", day_offset)
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -280,9 +280,7 @@ class MetaDatasetTests(unittest.TestCase):
             root = Path(temporary)
             fixture = mature_fixture(root, "winner", outcome="winner")
             output = root / "observations.jsonl"
-            result = build_meta_dataset(
-                (fixture,), as_of_utc=AS_OF, output_path=output
-            )
+            result = build_meta_dataset((fixture,), as_of_utc=AS_OF, output_path=output)
 
             self.assertEqual(1, len(result.observations))
             row = result.observations[0]
@@ -338,7 +336,9 @@ class MetaDatasetTests(unittest.TestCase):
             ).observations[0]
 
             self.assertEqual(winning.features, losing.features)
-            self.assertEqual(winning.features_available_at_utc, losing.features_available_at_utc)
+            self.assertEqual(
+                winning.features_available_at_utc, losing.features_available_at_utc
+            )
             self.assertEqual(1, winning.label)
             self.assertEqual(0, losing.label)
             self.assertNotEqual(winning.market_data_sha256, losing.market_data_sha256)
@@ -478,7 +478,9 @@ class MetaDatasetTests(unittest.TestCase):
             )
 
             self.assertEqual(1, len(result.observations))
-            self.assertEqual("2026-07-20", result.observations[0].decided_at_utc.date().isoformat())
+            self.assertEqual(
+                "2026-07-20", result.observations[0].decided_at_utc.date().isoformat()
+            )
             self.assertEqual((), result.no_candidate_fixture_sha256s)
             self.assertEqual(1, len(result.rejected_fixtures))
             rejection = result.rejected_fixtures[0]
@@ -488,7 +490,9 @@ class MetaDatasetTests(unittest.TestCase):
                 rejection.reason_codes,
             )
 
-    def test_all_imputed_candidate_dependencies_persist_empty_accounted_dataset(self) -> None:
+    def test_all_imputed_candidate_dependencies_persist_empty_accounted_dataset(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first = mark_meta_signal_imputed(
@@ -519,7 +523,9 @@ class MetaDatasetTests(unittest.TestCase):
             )
             self.assertEqual(
                 result.fixture_sha256s,
-                tuple(rejection.fixture_sha256 for rejection in result.rejected_fixtures),
+                tuple(
+                    rejection.fixture_sha256 for rejection in result.rejected_fixtures
+                ),
             )
             self.assertEqual(
                 ((IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE,),) * 2,
@@ -696,7 +702,9 @@ class MetaDatasetTests(unittest.TestCase):
                     "read",
                     side_effect=[b"identity\nresult\n", b""],
                 ),
-                patch.object(meta_dataset_module.os, "waitpid", side_effect=waitpid_once),
+                patch.object(
+                    meta_dataset_module.os, "waitpid", side_effect=waitpid_once
+                ),
                 patch.object(
                     meta_dataset_module,
                     "_processed_fixture_from_json",
@@ -712,6 +720,248 @@ class MetaDatasetTests(unittest.TestCase):
             [(1234, 1)],
             waitpid_calls,
         )
+
+    def test_forked_fixture_child_writes_identity_before_completed_result(self) -> None:
+        """The child sends immutable identity before its bounded result payload."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "fixture.json"
+            fixture.write_text("{}", encoding="utf-8")
+            loaded = SimpleNamespace(
+                fixture_sha256="a" * 64,
+                events=(
+                    SimpleNamespace(
+                        session_id="session-1", symbol="SPY", available_at=AS_OF
+                    ),
+                ),
+            )
+            completed = meta_dataset_module._ProcessedFixture(
+                fixture_sha256="a" * 64,
+                session_id="session-1",
+                symbol="SPY",
+                available_at=AS_OF,
+                observation=None,
+                rejection=None,
+            )
+
+            class ChildExit(BaseException):
+                pass
+
+            writes: list[bytes] = []
+
+            def record_write(_fd: int, payload: object) -> int:
+                encoded = bytes(payload)
+                writes.append(encoded)
+                return len(encoded)
+
+            with (
+                patch.object(
+                    meta_dataset_module,
+                    "_render_fixture_memory_thresholds",
+                    return_value=(10**18, 10**18),
+                ),
+                patch.object(meta_dataset_module.os, "pipe", return_value=(10, 11)),
+                patch.object(
+                    meta_dataset_module.os, "fork", return_value=0, create=True
+                ),
+                patch.object(meta_dataset_module.os, "close"),
+                patch.object(meta_dataset_module.os, "write", side_effect=record_write),
+                patch.object(meta_dataset_module.os, "_exit", side_effect=ChildExit),
+                patch.object(
+                    meta_dataset_module, "_bound_fixture_address_space"
+                ) as bound,
+                patch.object(
+                    meta_dataset_module, "load_replay_fixture", return_value=loaded
+                ),
+                patch.object(
+                    meta_dataset_module,
+                    "_process_loaded_fixture",
+                    return_value=completed,
+                ) as process,
+                self.assertRaises(ChildExit),
+            ):
+                meta_dataset_module._process_fixture_forked(fixture, AS_OF)
+
+        payloads = [json.loads(line) for line in b"".join(writes).splitlines()]
+        self.assertEqual(2, len(payloads))
+        self.assertEqual("session-1", payloads[0]["session_id"])
+        self.assertEqual("session-1", payloads[1]["session_id"])
+        bound.assert_called_once_with()
+        process.assert_called_once_with(loaded, AS_OF, memory_bound=False)
+
+    def test_forked_fixture_parent_turns_killed_child_into_resource_deferral(
+        self,
+    ) -> None:
+        """A cgroup cutoff retains only the already-published identity."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "fixture.json"
+            fixture.write_text("{}", encoding="utf-8")
+            current_memory = root / "memory.current"
+            current_memory.write_text("1", encoding="ascii")
+            identity = meta_dataset_module._ProcessedFixture(
+                fixture_sha256="b" * 64,
+                session_id="session-2",
+                symbol="QQQ",
+                available_at=AS_OF,
+                observation=None,
+                rejection=None,
+            )
+            with (
+                patch.object(
+                    meta_dataset_module,
+                    "_render_fixture_memory_thresholds",
+                    return_value=(1, 10**18),
+                ),
+                patch.object(
+                    meta_dataset_module,
+                    "_RENDER_CGROUP_MEMORY_CURRENT_PATH",
+                    current_memory,
+                ),
+                patch.object(meta_dataset_module.os, "pipe", return_value=(10, 11)),
+                patch.object(
+                    meta_dataset_module.os, "fork", return_value=1234, create=True
+                ),
+                patch.object(meta_dataset_module.os, "close"),
+                patch.object(meta_dataset_module.os, "set_blocking"),
+                patch.object(meta_dataset_module.os, "WNOHANG", 1, create=True),
+                patch.object(meta_dataset_module.signal, "SIGKILL", 9, create=True),
+                patch.object(
+                    meta_dataset_module.os, "read", side_effect=[b"identity\n", b""]
+                ),
+                patch.object(
+                    meta_dataset_module.os,
+                    "waitpid",
+                    side_effect=[(0, 0), (1234, 9)],
+                ),
+                patch.object(meta_dataset_module.os, "kill") as kill,
+                patch.object(
+                    meta_dataset_module,
+                    "_processed_fixture_from_json",
+                    return_value=identity,
+                ),
+                patch.object(meta_dataset_module, "_drop_fixture_file_cache"),
+                patch.object(meta_dataset_module.time, "sleep"),
+            ):
+                result = meta_dataset_module._process_fixture_forked(fixture, AS_OF)
+
+        self.assertEqual(identity.fixture_sha256, result.fixture_sha256)
+        self.assertEqual(
+            (RESOURCE_BOUNDED_FIXTURE_DEFERRED,), result.rejection.reason_codes
+        )
+        kill.assert_called_once()
+
+    def test_isolated_fixture_result_rechecks_hash_and_typed_identity(self) -> None:
+        """A child JSON payload cannot substitute a different fixture identity."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = Path(temporary) / "fixture.json"
+            fixture.write_bytes(b"immutable fixture bytes")
+            fixture_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
+            payload = {
+                "schema_version": "META_DATASET_FIXTURE_RESULT_V1",
+                "fixture_sha256": fixture_hash,
+                "session_id": "session-3",
+                "symbol": "IWM",
+                "available_at_utc": AS_OF.isoformat(),
+                "observation": None,
+                "rejection_type": None,
+                "rejection_reason_codes": [],
+            }
+
+            result = meta_dataset_module._processed_fixture_from_json(
+                fixture, json.dumps(payload).encode("utf-8")
+            )
+            self.assertEqual(
+                (fixture_hash, "session-3", "IWM"),
+                (
+                    result.fixture_sha256,
+                    result.session_id,
+                    result.symbol,
+                ),
+            )
+
+            payload["fixture_sha256"] = "0" * 64
+            with self.assertRaisesRegex(
+                meta_dataset_module.MetaDatasetError,
+                "identity did not verify",
+            ):
+                meta_dataset_module._processed_fixture_from_json(
+                    fixture, json.dumps(payload).encode("utf-8")
+                )
+
+    def test_fixture_address_space_guard_sets_bounded_soft_limit(self) -> None:
+        """A Linux child reserves only its working margin below the hard cap."""
+
+        statm = SimpleNamespace(
+            is_file=lambda: True,
+            read_text=lambda **_kwargs: "20 0 0 0 0 0 0",
+        )
+        resource = SimpleNamespace(
+            RLIMIT_AS=7,
+            RLIM_INFINITY=-1,
+            getrlimit=lambda _limit: (0, 100_000),
+            setrlimit=unittest.mock.Mock(),
+        )
+        with (
+            patch.object(meta_dataset_module.os, "name", "posix"),
+            patch.object(meta_dataset_module, "Path", return_value=statm),
+            patch.object(
+                meta_dataset_module.os, "sysconf", return_value=4096, create=True
+            ),
+            patch("builtins.__import__", return_value=resource),
+        ):
+            meta_dataset_module._bound_fixture_address_space(32_000)
+            with self.assertRaisesRegex(
+                meta_dataset_module.MetaDatasetError, "margin must be positive"
+            ):
+                meta_dataset_module._bound_fixture_address_space(0)
+
+        resource.setrlimit.assert_called_once_with(7, (100_000, 100_000))
+
+    def test_isolated_fixture_result_rejects_malformed_rejection_contracts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = Path(temporary) / "fixture.json"
+            fixture.write_bytes(b"immutable fixture bytes")
+            fixture_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
+            payload = {
+                "schema_version": "META_DATASET_FIXTURE_RESULT_V1",
+                "fixture_sha256": fixture_hash,
+                "session_id": "session-4",
+                "symbol": "DIA",
+                "available_at_utc": AS_OF.isoformat(),
+                "observation": None,
+                "rejection_type": None,
+                "rejection_reason_codes": [],
+            }
+            invalid_payloads = (
+                b"{",
+                json.dumps({}).encode("utf-8"),
+                json.dumps({**payload, "available_at_utc": "not-a-time"}).encode(
+                    "utf-8"
+                ),
+                json.dumps({**payload, "rejection_reason_codes": [""]}).encode("utf-8"),
+                json.dumps(
+                    {
+                        **payload,
+                        "rejection_type": "UnknownRejection",
+                        "rejection_reason_codes": ["KNOWN_REASON"],
+                    }
+                ).encode("utf-8"),
+                json.dumps(
+                    {**payload, "rejection_reason_codes": ["KNOWN_REASON"]}
+                ).encode("utf-8"),
+            )
+            for raw in invalid_payloads:
+                with (
+                    self.subTest(raw=raw),
+                    self.assertRaises(meta_dataset_module.MetaDatasetError),
+                ):
+                    meta_dataset_module._processed_fixture_from_json(fixture, raw)
 
     def test_mixed_batch_quarantines_missing_maturity_witness(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -973,9 +1223,7 @@ class MetaDatasetTests(unittest.TestCase):
     def test_meta_dataset_requires_context_identity_and_context_filters(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            wrong_identity = mature_fixture(
-                root, "wrong_identity", outcome="winner"
-            )
+            wrong_identity = mature_fixture(root, "wrong_identity", outcome="winner")
             document = json.loads(wrong_identity.read_text(encoding="utf-8"))
             document["model_id"] = "PRICE_ONLY_CONTROL_V1"
             wrong_identity.write_text(
@@ -991,7 +1239,9 @@ class MetaDatasetTests(unittest.TestCase):
             low_volume = mature_fixture(root, "low_volume", outcome="winner")
             document = json.loads(low_volume.read_text(encoding="utf-8"))
             signal = next(
-                event for event in document["events"] if event["event_id"] == "bar_signal"
+                event
+                for event in document["events"]
+                if event["event_id"] == "bar_signal"
             )
             signal["payload"]["volume"] = "1000"
             low_volume.write_text(
@@ -1003,7 +1253,9 @@ class MetaDatasetTests(unittest.TestCase):
                 output_path=root / "low-volume.jsonl",
             )
             self.assertEqual((), result.observations)
-            self.assertEqual(result.fixture_sha256s, result.no_candidate_fixture_sha256s)
+            self.assertEqual(
+                result.fixture_sha256s, result.no_candidate_fixture_sha256s
+            )
 
     def test_complete_no_candidate_session_is_accounted_without_selection(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1011,19 +1263,21 @@ class MetaDatasetTests(unittest.TestCase):
             fixture = mature_fixture(root, "no_candidate", outcome="winner")
             document = json.loads(fixture.read_text(encoding="utf-8"))
             signal = next(
-                event for event in document["events"] if event["event_id"] == "bar_signal"
+                event
+                for event in document["events"]
+                if event["event_id"] == "bar_signal"
             )
             signal["payload"]["high"] = "100"
             signal["payload"]["close"] = "99.9"
             fixture.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
             output = root / "no-candidate.jsonl"
-            result = build_meta_dataset(
-                (fixture,), as_of_utc=AS_OF, output_path=output
-            )
+            result = build_meta_dataset((fixture,), as_of_utc=AS_OF, output_path=output)
 
             self.assertEqual((), result.observations)
-            self.assertEqual(result.fixture_sha256s, result.no_candidate_fixture_sha256s)
+            self.assertEqual(
+                result.fixture_sha256s, result.no_candidate_fixture_sha256s
+            )
             self.assertEqual(b"", output.read_bytes())
             self.assertEqual(hashlib.sha256(b"").hexdigest(), result.dataset_sha256)
 
@@ -1044,7 +1298,8 @@ class MetaDatasetTests(unittest.TestCase):
             outcome_bar = next(
                 event
                 for event in heartbeat_only["events"]
-                if event["event_type"] == "bar" and event["event_id"].startswith("bar_outcome")
+                if event["event_type"] == "bar"
+                and event["event_id"].startswith("bar_outcome")
             )
             outcome_bar["available_at"] = "2026-07-20T15:01:00.500Z"
             outcome_bar["payload"]["start_at"] = "2026-07-20T15:00:00Z"
@@ -1067,7 +1322,9 @@ class MetaDatasetTests(unittest.TestCase):
             ).observations[0]
             document = json.loads(fixture.read_text(encoding="utf-8"))
             relative = next(
-                event for event in document["events"] if event["event_type"] == "relative_volume"
+                event
+                for event in document["events"]
+                if event["event_type"] == "relative_volume"
             )
             relative["available_at"] = "2026-07-20T14:01:01.500Z"
             document["events"].remove(relative)
@@ -1077,29 +1334,31 @@ class MetaDatasetTests(unittest.TestCase):
             insertion = next(
                 index
                 for index, event in enumerate(document["events"])
-                if datetime.fromisoformat(
-                    event["available_at"].replace("Z", "+00:00")
-                )
+                if datetime.fromisoformat(event["available_at"].replace("Z", "+00:00"))
                 > relative_available
             )
             document["events"].insert(insertion, relative)
             late_feature = root / "late-feature.json"
-            late_feature.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+            late_feature.write_text(
+                json.dumps(document, indent=2) + "\n", encoding="utf-8"
+            )
             delayed = build_meta_dataset(
                 (late_feature,), as_of_utc=AS_OF, output_path=root / "late.jsonl"
             ).observations[0]
             self.assertEqual(reference.candidate_id, delayed.candidate_id)
             self.assertEqual(reference.features, delayed.features)
-            self.assertNotEqual(reference.market_data_sha256, delayed.market_data_sha256)
+            self.assertNotEqual(
+                reference.market_data_sha256, delayed.market_data_sha256
+            )
 
-    def test_duplicate_sessions_reverse_order_and_output_conflicts_are_rejected(self) -> None:
+    def test_duplicate_sessions_reverse_order_and_output_conflicts_are_rejected(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first = mature_fixture(root, "first", outcome="winner")
             same_session = mature_fixture(root, "same", outcome="loser")
-            second = mature_fixture(
-                root, "second", outcome="winner", day_offset=1
-            )
+            second = mature_fixture(root, "second", outcome="winner", day_offset=1)
             with self.assertRaises(MetaDatasetCausalityError):
                 build_meta_dataset(
                     (first, same_session),
@@ -1114,17 +1373,11 @@ class MetaDatasetTests(unittest.TestCase):
                 )
 
             output = root / "immutable.jsonl"
-            original = build_meta_dataset(
-                (first,), as_of_utc=AS_OF, output_path=output
-            )
-            repeated = build_meta_dataset(
-                (first,), as_of_utc=AS_OF, output_path=output
-            )
+            original = build_meta_dataset((first,), as_of_utc=AS_OF, output_path=output)
+            repeated = build_meta_dataset((first,), as_of_utc=AS_OF, output_path=output)
             self.assertEqual(original.dataset_sha256, repeated.dataset_sha256)
             with self.assertRaises(ImmutableDatasetConflict):
-                build_meta_dataset(
-                    (same_session,), as_of_utc=AS_OF, output_path=output
-                )
+                build_meta_dataset((same_session,), as_of_utc=AS_OF, output_path=output)
 
     def test_same_day_symbols_are_distinct_chronological_opportunities(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

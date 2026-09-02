@@ -16,6 +16,7 @@ from unittest.mock import patch
 from alpaca_bot.brain_operator import seal_operator_document
 from alpaca_bot.draft_approvals import EXPECTED_AUTHORITY, load_draft
 from tools.render_operator_dashboard import (
+    MAX_POST_BYTES,
     COMPANION_PROTOCOL,
     LocalDraftStore,
     RemoteDashboardClient,
@@ -253,12 +254,15 @@ class RenderOperatorDashboardTests(unittest.TestCase):
                 *,
                 host: str | None = None,
                 origin: str | None = None,
+                padding_size: int = 0,
             ):
                 fields = {
                     "csrf": companion.csrf_token,
                     "draft_id": "draft-render-test",
                     "confirm": confirm,
                 }
+                if padding_size:
+                    fields["padding"] = "x" * padding_size
                 request = urllib.request.Request(
                     base + "/api/draft-approvals",
                     data=urllib.parse.urlencode(fields).encode(),
@@ -282,10 +286,23 @@ class RenderOperatorDashboardTests(unittest.TestCase):
             with closing(post("sure")) as result:
                 self.assertEqual(303, result.code)
                 self.assertIn("error=confirm", result.headers["Location"])
-            with closing(post("approve", host="localhost.example")) as result:
+            rejection_padding = MAX_POST_BYTES - 1024
+            with closing(
+                post(
+                    "approve",
+                    host="localhost.example",
+                    padding_size=rejection_padding,
+                )
+            ) as result:
                 self.assertEqual(403, result.code)
                 self.assertEqual({"error": "host_rejected"}, json.loads(result.read()))
-            with closing(post("approve", origin="https://rebound.example")) as result:
+            with closing(
+                post(
+                    "approve",
+                    origin="https://rebound.example",
+                    padding_size=rejection_padding,
+                )
+            ) as result:
                 self.assertEqual(403, result.code)
                 self.assertEqual({"error": "origin_rejected"}, json.loads(result.read()))
             with patch(

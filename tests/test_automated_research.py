@@ -126,8 +126,7 @@ def _inventory_with_old_session(
             path=by_symbol[symbol].path.parent / f"old-{symbol}.replay.json",
             fixture_sha256=f"{100 + index:064x}",
             manifest_path=(
-                by_symbol[symbol].manifest_path.parent
-                / f"old-{symbol}.manifest.json"
+                by_symbol[symbol].manifest_path.parent / f"old-{symbol}.manifest.json"
             ),
             manifest_sha256=f"{200 + index:064x}",
             session_date=old_date,
@@ -155,9 +154,7 @@ def _clone_pair_with_new_correlation(result: object) -> tuple[Path, Path]:
     fixture_raw = _canonical(fixture)
     fixture_sha = hashlib.sha256(fixture_raw).hexdigest()
     prefix = fixture_path.name[: -(64 + len(".replay.json") + 1)]
-    new_fixture = fixture_path.parent / (
-        prefix + f"_{fixture_sha}.replay.json"
-    )
+    new_fixture = fixture_path.parent / (prefix + f"_{fixture_sha}.replay.json")
     new_fixture.write_bytes(fixture_raw)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -165,9 +162,7 @@ def _clone_pair_with_new_correlation(result: object) -> tuple[Path, Path]:
     manifest["fixture"]["sha256"] = fixture_sha
     manifest_raw = _canonical(manifest)
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
-    new_manifest = manifest_path.parent / (
-        prefix + f"_{manifest_sha}.manifest.json"
-    )
+    new_manifest = manifest_path.parent / (prefix + f"_{manifest_sha}.manifest.json")
     new_manifest.write_bytes(manifest_raw)
     return new_fixture, new_manifest
 
@@ -180,9 +175,7 @@ def _rewrite_pair_strategy(result: object) -> None:
     fixture_raw = _canonical(fixture)
     fixture_sha = hashlib.sha256(fixture_raw).hexdigest()
     prefix = fixture_path.name[: -(64 + len(".replay.json") + 1)]
-    new_fixture = fixture_path.parent / (
-        prefix + f"_{fixture_sha}.replay.json"
-    )
+    new_fixture = fixture_path.parent / (prefix + f"_{fixture_sha}.replay.json")
     new_fixture.write_bytes(fixture_raw)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -190,9 +183,7 @@ def _rewrite_pair_strategy(result: object) -> None:
     manifest["fixture"]["sha256"] = fixture_sha
     manifest_raw = _canonical(manifest)
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
-    new_manifest = manifest_path.parent / (
-        prefix + f"_{manifest_sha}.manifest.json"
-    )
+    new_manifest = manifest_path.parent / (prefix + f"_{manifest_sha}.manifest.json")
     new_manifest.write_bytes(manifest_raw)
     fixture_path.unlink()
     manifest_path.unlink()
@@ -479,9 +470,7 @@ def _prepare_weekly_plan(
         "provider_calls": 0,
         "orders_submitted": 0,
     }
-    (state / "meta-training" / "latest_dataset.json").write_bytes(
-        _canonical(pointer)
-    )
+    (state / "meta-training" / "latest_dataset.json").write_bytes(_canonical(pointer))
     weekly_at = datetime(2026, 7, 5, 12, tzinfo=UTC)
     return (
         coordinator,
@@ -503,8 +492,7 @@ def _weekly_success_payload(
         "status": "completed",
         "paper_fills_used_as_alpha_labels": False,
         "fixtures": [
-            {"fixture_sha256": fixture_sha256}
-            for fixture_sha256 in fixture_sha256s
+            {"fixture_sha256": fixture_sha256} for fixture_sha256 in fixture_sha256s
         ],
     }
     report_sha256 = hashlib.sha256(
@@ -591,7 +579,9 @@ class AutomatedResearchTests(unittest.TestCase):
             name="realistic nightly fixture partition",
         )
         self.assertEqual(63, len(labels) + len(no_candidates) + len(rejections))
-        self.assertEqual((28, 29, 6), (len(labels), len(no_candidates), len(rejections)))
+        self.assertEqual(
+            (28, 29, 6), (len(labels), len(no_candidates), len(rejections))
+        )
 
         with self.assertRaisesRegex(
             AutomatedResearchError, "fixture accounting is incomplete"
@@ -764,9 +754,7 @@ class AutomatedResearchTests(unittest.TestCase):
         self.assertEqual(MAX_CAPTURE_LOOKBACK_DAYS, len(invoker.calls))
         self.assertIsNotNone(caught.exception.evidence_path)
         assert caught.exception.evidence_path is not None
-        receipt = json.loads(
-            caught.exception.evidence_path.read_text(encoding="utf-8")
-        )
+        receipt = json.loads(caught.exception.evidence_path.read_text(encoding="utf-8"))
         self.assertFalse(receipt["payload"]["target_complete"])
         self.assertFalse(receipt["payload"]["capture_failure"])
         self.assertEqual(
@@ -916,6 +904,209 @@ class AutomatedResearchTests(unittest.TestCase):
             [call.kwargs["resource_deferred"] for call in verify.call_args_list],
         )
 
+    def test_isolated_fixture_verifier_child_serializes_complete_and_deferred_results(
+        self,
+    ) -> None:
+        """The child protocol must preserve both verified and deferred evidence."""
+
+        captured = _capture_fixture(self.fixtures, "SPY")
+        fixture_path = Path(getattr(captured, "fixture_path"))
+        manifest_path = Path(getattr(captured, "manifest_path"))
+        verified = VerifiedFixture(
+            path=fixture_path.resolve(),
+            fixture_sha256=fixture_path.name.split("_")[-1].split(".")[0],
+            manifest_path=manifest_path.resolve(),
+            manifest_sha256=manifest_path.name.split("_")[-1].split(".")[0],
+            session_date=SESSION_DATE,
+            symbol="SPY",
+            first_available_at_utc=CUTOFF,
+            last_available_at_utc=CUTOFF + timedelta(minutes=1),
+            event_count=3,
+            strategy_contract_sha256=automated_research._strategy_contract_sha256(),
+        )
+
+        class ChildExit(BaseException):
+            pass
+
+        for resource_deferred, expected_item in ((False, verified), (True, None)):
+            with self.subTest(resource_deferred=resource_deferred):
+                writes: list[bytes] = []
+
+                def record_write(_fd: int, payload: object) -> int:
+                    encoded = bytes(payload)
+                    writes.append(encoded)
+                    return len(encoded)
+
+                with (
+                    patch.object(automated_research.os, "pipe", return_value=(10, 11)),
+                    patch.object(
+                        automated_research.os, "fork", return_value=0, create=True
+                    ),
+                    patch.object(automated_research.os, "close"),
+                    patch.object(
+                        automated_research.os, "write", side_effect=record_write
+                    ),
+                    patch.object(
+                        automated_research.os,
+                        "_exit",
+                        side_effect=ChildExit,
+                    ),
+                    patch.object(
+                        automated_research,
+                        "_verify_fixture_paths",
+                        return_value=(1, manifest_path.name, verified),
+                    ) as full_verify,
+                    patch.object(
+                        automated_research,
+                        "_verify_render_resource_deferred_paths",
+                        return_value=(0, manifest_path.name, None),
+                    ) as deferred_verify,
+                    self.assertRaises(ChildExit),
+                ):
+                    automated_research._verify_fixture_paths_forked(
+                        fixture_path=fixture_path,
+                        manifest_path=manifest_path,
+                        root=self.fixtures,
+                        as_of_utc=CUTOFF,
+                        resource_deferred=resource_deferred,
+                    )
+
+                payload = json.loads(b"".join(writes).decode("utf-8"))
+                self.assertEqual("VERIFIED_FIXTURE_CHILD_V1", payload["schema_version"])
+                self.assertEqual(manifest_path.name, payload["manifest_name"])
+                self.assertEqual(expected_item is None, payload["item"] is None)
+                self.assertEqual(resource_deferred, deferred_verify.called)
+                self.assertEqual(not resource_deferred, full_verify.called)
+
+    def test_isolated_manifest_verifier_child_serializes_verified_identity(
+        self,
+    ) -> None:
+        captured = _capture_fixture(self.fixtures, "SPY")
+        manifest_path = Path(getattr(captured, "manifest_path"))
+
+        class ChildExit(BaseException):
+            pass
+
+        writes: list[bytes] = []
+
+        def record_write(_fd: int, payload: object) -> int:
+            encoded = bytes(payload)
+            writes.append(encoded)
+            return len(encoded)
+
+        with (
+            patch.object(automated_research.os, "pipe", return_value=(10, 11)),
+            patch.object(automated_research.os, "fork", return_value=0, create=True),
+            patch.object(automated_research.os, "close"),
+            patch.object(automated_research.os, "write", side_effect=record_write),
+            patch.object(automated_research.os, "_exit", side_effect=ChildExit),
+            patch.object(
+                automated_research,
+                "_verify_manifest_path",
+                return_value=("fixture.replay.json", "a" * 64),
+            ) as verify,
+            self.assertRaises(ChildExit),
+        ):
+            automated_research._verify_manifest_path_forked(
+                manifest_path, self.fixtures
+            )
+
+        self.assertEqual(
+            {
+                "schema_version": "VERIFIED_MANIFEST_CHILD_V1",
+                "fixture_name": "fixture.replay.json",
+                "fixture_sha256": "a" * 64,
+            },
+            json.loads(b"".join(writes).decode("utf-8")),
+        )
+        verify.assert_called_once_with(manifest_path, self.fixtures)
+
+    def test_isolated_manifest_verifier_parent_rechecks_identity_and_fails_closed(
+        self,
+    ) -> None:
+        """The parent trusts neither a child status nor a malformed result body."""
+
+        captured = _capture_fixture(self.fixtures, "SPY")
+        fixture_path = Path(getattr(captured, "fixture_path"))
+        manifest_path = Path(getattr(captured, "manifest_path"))
+        fixture_sha256 = fixture_path.name.split("_")[-1].split(".")[0]
+        encoded = automated_research._canonical_bytes(
+            {
+                "schema_version": "VERIFIED_MANIFEST_CHILD_V1",
+                "fixture_name": fixture_path.name,
+                "fixture_sha256": fixture_sha256,
+            }
+        )
+
+        def invoke(*, raw: bytes, exit_code: int) -> tuple[str, str]:
+            with (
+                patch.object(automated_research.os, "pipe", return_value=(10, 11)),
+                patch.object(
+                    automated_research.os, "fork", return_value=1234, create=True
+                ),
+                patch.object(automated_research.os, "close"),
+                patch.object(automated_research.os, "read", side_effect=[raw, b""]),
+                patch.object(automated_research.os, "waitpid", return_value=(1234, 0)),
+                patch.object(
+                    automated_research.os,
+                    "waitstatus_to_exitcode",
+                    return_value=exit_code,
+                    create=True,
+                ),
+                patch.object(automated_research, "_drop_direct_file_cache"),
+            ):
+                return automated_research._verify_manifest_path_forked(
+                    manifest_path, self.fixtures
+                )
+
+        self.assertEqual(
+            (fixture_path.name, fixture_sha256), invoke(raw=encoded, exit_code=0)
+        )
+        with self.assertRaisesRegex(AutomatedResearchError, "failed safely"):
+            invoke(raw=encoded, exit_code=1)
+        with self.assertRaisesRegex(AutomatedResearchError, "shape differs"):
+            invoke(raw=b"{}", exit_code=0)
+
+    def test_isolated_fixture_verifier_parent_rechecks_child_identity(self) -> None:
+        """The parent accepts only a complete child result bound to both paths."""
+
+        _capture_fixture(self.fixtures, "SPY")
+        verified = discover_completed_iex_fixtures(
+            self.fixtures, as_of_utc=CUTOFF
+        ).fixtures[0]
+        child_payload = automated_research._canonical_bytes(
+            {
+                "schema_version": "VERIFIED_FIXTURE_CHILD_V1",
+                "priority": 1,
+                "manifest_name": verified.manifest_path.name,
+                "item": automated_research._verified_fixture_payload(verified),
+            }
+        )
+        with (
+            patch.object(automated_research.os, "pipe", return_value=(10, 11)),
+            patch.object(automated_research.os, "fork", return_value=1234, create=True),
+            patch.object(automated_research.os, "close"),
+            patch.object(
+                automated_research.os, "read", side_effect=[child_payload, b""]
+            ),
+            patch.object(automated_research.os, "waitpid", return_value=(1234, 0)),
+            patch.object(
+                automated_research.os,
+                "waitstatus_to_exitcode",
+                return_value=0,
+                create=True,
+            ),
+            patch.object(automated_research, "_drop_direct_file_cache"),
+        ):
+            result = automated_research._verify_fixture_paths_forked(
+                fixture_path=verified.path,
+                manifest_path=verified.manifest_path,
+                root=self.fixtures,
+                as_of_utc=CUTOFF,
+            )
+
+        self.assertEqual((1, verified.manifest_path.name, verified), result)
+
     def test_render_fixture_discovery_stays_metadata_only_below_two_gib(self) -> None:
         _capture_fixture(self.fixtures, "SPY")
         memory_limit = self.state / "memory.max"
@@ -1049,7 +1240,9 @@ class AutomatedResearchTests(unittest.TestCase):
         duplicate_fixture, duplicate_manifest = _clone_pair_with_new_correlation(
             results[0]
         )
-        with self.assertRaisesRegex(AutomatedResearchError, "duplicate session and symbol"):
+        with self.assertRaisesRegex(
+            AutomatedResearchError, "duplicate session and symbol"
+        ):
             discover_completed_iex_fixtures(self.fixtures, as_of_utc=CUTOFF)
 
         # Remove the cloned pair and then prove a consistently re-hashed but
@@ -1237,10 +1430,8 @@ class AutomatedResearchTests(unittest.TestCase):
                 return_value=target,
             ),
         ):
-            inventory, receipt_sha256, _ = (
-                coordinator._acquire_latest_prior_session(
-                    scheduled_for_utc=scheduled_slot
-                )
+            inventory, receipt_sha256, _ = coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=scheduled_slot
             )
 
         self.assertEqual(8, len(inventory.fixtures))
@@ -1287,9 +1478,7 @@ class AutomatedResearchTests(unittest.TestCase):
         failures = (
             (TimeoutError("provider detail must not escape"), False),
             (
-                TrustedRuntimeError(
-                    "workflow returned no bounded machine output"
-                ),
+                TrustedRuntimeError("workflow returned no bounded machine output"),
                 False,
             ),
             (None, True),
@@ -1315,8 +1504,7 @@ class AutomatedResearchTests(unittest.TestCase):
                 )
                 with (
                     patch(
-                        "alpaca_bot.automated_research."
-                        "discover_completed_iex_fixtures",
+                        "alpaca_bot.automated_research.discover_completed_iex_fixtures",
                         side_effect=(partial, partial, partial),
                     ),
                     patch(
@@ -1359,9 +1547,7 @@ class AutomatedResearchTests(unittest.TestCase):
                 )
                 self.assertNotIn("message", catchup)
                 exclusion_root = (
-                    self.state
-                    / "research"
-                    / "historical-catchup-terminal-exclusions"
+                    self.state / "research" / "historical-catchup-terminal-exclusions"
                 )
                 self.assertFalse(exclusion_root.exists())
 
@@ -1383,9 +1569,7 @@ class AutomatedResearchTests(unittest.TestCase):
         invoker = _CatchupInvoker(
             self.fixtures,
             safe_failure=True,
-            safe_failure_reason_code=(
-                "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"
-            ),
+            safe_failure_reason_code=("CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"),
         )
         coordinator = AutomatedResearchCoordinator(
             state_root=self.state,
@@ -1395,8 +1579,7 @@ class AutomatedResearchTests(unittest.TestCase):
 
         with (
             patch(
-                "alpaca_bot.automated_research."
-                "discover_completed_iex_fixtures",
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
                 side_effect=(partial, partial, partial),
             ),
             patch(
@@ -1409,8 +1592,8 @@ class AutomatedResearchTests(unittest.TestCase):
                 scheduled_for_utc=datetime(2026, 7, 3, 20, tzinfo=UTC)
             )
 
-        exclusions, hashes = (
-            automated_research._load_terminal_catchup_exclusions(self.state)
+        exclusions, hashes = automated_research._load_terminal_catchup_exclusions(
+            self.state
         )
         self.assertEqual(frozenset({target.exclusion_key}), exclusions)
         self.assertEqual(1, len(hashes))
@@ -1459,8 +1642,7 @@ class AutomatedResearchTests(unittest.TestCase):
         selected = self.state / "research" / "terminal-link"
         with (
             patch(
-                "alpaca_bot.automated_research."
-                "_terminal_catchup_exclusion_root",
+                "alpaca_bot.automated_research._terminal_catchup_exclusion_root",
                 return_value=selected,
             ),
             patch(
@@ -1504,12 +1686,8 @@ class AutomatedResearchTests(unittest.TestCase):
             self.state,
             session_date=target.session_date,
             symbol=target.missing_symbol,
-            capture_contract_identity_sha256=(
-                target.capture_contract_identity_sha256
-            ),
-            failure_reason_code=(
-                "CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"
-            ),
+            capture_contract_identity_sha256=(target.capture_contract_identity_sha256),
+            failure_reason_code=("CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"),
             recorded_at_utc=CUTOFF,
         )
         invoker = _CatchupInvoker(self.fixtures)
@@ -1520,8 +1698,7 @@ class AutomatedResearchTests(unittest.TestCase):
         )
         with (
             patch(
-                "alpaca_bot.automated_research."
-                "discover_completed_iex_fixtures",
+                "alpaca_bot.automated_research.discover_completed_iex_fixtures",
                 side_effect=(partial, partial),
             ),
             patch(
@@ -1587,9 +1764,7 @@ class AutomatedResearchTests(unittest.TestCase):
                 "failed strict verification",
             ),
         ):
-            coordinator._acquire_latest_prior_session(
-                scheduled_for_utc=scheduled_slot
-            )
+            coordinator._acquire_latest_prior_session(scheduled_for_utc=scheduled_slot)
 
         target = HistoricalFixtureCatchupTarget(
             SESSION_DATE - timedelta(days=1),
@@ -1620,9 +1795,7 @@ class AutomatedResearchTests(unittest.TestCase):
                 "lost its GET-only authority",
             ),
         ):
-            coordinator._acquire_latest_prior_session(
-                scheduled_for_utc=scheduled_slot
-            )
+            coordinator._acquire_latest_prior_session(scheduled_for_utc=scheduled_slot)
 
         invariant_invoker = _CatchupInvoker(
             self.fixtures,
@@ -1648,9 +1821,7 @@ class AutomatedResearchTests(unittest.TestCase):
                 "r16 sealed source integrity differs",
             ),
         ):
-            coordinator._acquire_latest_prior_session(
-                scheduled_for_utc=scheduled_slot
-            )
+            coordinator._acquire_latest_prior_session(scheduled_for_utc=scheduled_slot)
 
     def test_catchup_skips_before_brain_operator_reserve_is_consumed(self) -> None:
         _capture_all(self.fixtures)
@@ -1687,10 +1858,8 @@ class AutomatedResearchTests(unittest.TestCase):
             "alpaca_bot.automated_research.discover_completed_iex_fixtures",
             side_effect=(newest, newest),
         ):
-            inventory, receipt_sha256, _ = (
-                coordinator._acquire_latest_prior_session(
-                    scheduled_for_utc=late
-                )
+            inventory, receipt_sha256, _ = coordinator._acquire_latest_prior_session(
+                scheduled_for_utc=late
             )
 
         self.assertEqual(4, len(inventory.fixtures))
@@ -1789,10 +1958,7 @@ class AutomatedResearchTests(unittest.TestCase):
         self.assertEqual([], capture_receipt["payload"]["calendar_probes"])
         self.assertEqual(
             ["SPY", "QQQ", "IWM", "DIA"],
-            [
-                item["symbol"]
-                for item in capture_receipt["payload"]["symbol_results"]
-            ],
+            [item["symbol"] for item in capture_receipt["payload"]["symbol_results"]],
         )
         self.assertEqual(
             "ALREADY_CAPTURED",
@@ -1800,9 +1966,7 @@ class AutomatedResearchTests(unittest.TestCase):
         )
         self.assertEqual(
             "VERIFIED_CONTENT_PRESENT",
-            capture_receipt["payload"]["symbol_results"][0][
-                "verification_reason_code"
-            ],
+            capture_receipt["payload"]["symbol_results"][0]["verification_reason_code"],
         )
         self.assertEqual(
             ["VERIFIED_CONTENT_MISSING"] * 3,
@@ -1987,9 +2151,7 @@ class AutomatedResearchTests(unittest.TestCase):
         rejected_fixtures = [
             {
                 "fixture_sha256": fixture_sha256,
-                "reason_codes": [
-                    "IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE"
-                ],
+                "reason_codes": ["IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE"],
             }
             for fixture_sha256 in plan.fixture_sha256s
         ]
@@ -2076,14 +2238,16 @@ class AutomatedResearchTests(unittest.TestCase):
                 (
                     ("IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",),
                     ("RESOURCE_BOUNDED_FIXTURE_DEFERRED",),
-                ) * 2,
+                )
+                * 2,
             ),
             (
                 "safe plus imputed outcome",
                 (
                     ("IMPUTED_CANDIDATE_DEPENDENCY_NO_TRADE",),
                     ("IMPUTED_OUTCOME_MARK_FORBIDDEN",),
-                ) * 2,
+                )
+                * 2,
             ),
             (
                 "other rejected only",
@@ -2230,9 +2394,9 @@ class AutomatedResearchTests(unittest.TestCase):
             "IMPUTED_ENTRY_MARK_FORBIDDEN"
         ]
         reason_changed_payload = deepcopy(payload)
-        reason_changed_payload["result"]["rejected_fixtures"][0][
-            "reason_codes"
-        ] = ["IMPUTED_ENTRY_MARK_FORBIDDEN"]
+        reason_changed_payload["result"]["rejected_fixtures"][0]["reason_codes"] = [
+            "IMPUTED_ENTRY_MARK_FORBIDDEN"
+        ]
         pointer_path.write_bytes(_canonical(reason_changed_pointer))
         reason_changed_outcome = coordinator.verify_outcome(
             plan,
@@ -2256,9 +2420,7 @@ class AutomatedResearchTests(unittest.TestCase):
         ]
         worker_mutations.append(unknown_reason)
         overlapping = deepcopy(payload)
-        overlapping["result"]["no_candidate_fixture_sha256s"] = [
-            fixture_sha256s[2]
-        ]
+        overlapping["result"]["no_candidate_fixture_sha256s"] = [fixture_sha256s[2]]
         worker_mutations.append(overlapping)
         out_of_order = deepcopy(payload)
         out_of_order["result"]["rejected_fixtures"] = list(
@@ -2284,9 +2446,9 @@ class AutomatedResearchTests(unittest.TestCase):
         pointer_mutations.append(extra_key)
         mismatched_buckets = deepcopy(pointer)
         mismatched_buckets["no_candidate_fixture_sha256s"] = [fixture_sha256s[2]]
-        mismatched_buckets["rejected_fixtures"][0]["fixture_sha256"] = (
-            fixture_sha256s[1]
-        )
+        mismatched_buckets["rejected_fixtures"][0]["fixture_sha256"] = fixture_sha256s[
+            1
+        ]
         pointer_mutations.append(mismatched_buckets)
         bad_reason = deepcopy(pointer)
         bad_reason["rejected_fixtures"][0]["reason_codes"] = ["UNKNOWN"]
@@ -2338,7 +2500,9 @@ class AutomatedResearchTests(unittest.TestCase):
         )
         document = json.loads(artifact.read_bytes())
         self.assertEqual("NO_EDGE_CLAIM", document["authority"]["strategy_edge"])
-        self.assertEqual("SHADOW_ONLY", document["authority"]["adaptive_model_authority"])
+        self.assertEqual(
+            "SHADOW_ONLY", document["authority"]["adaptive_model_authority"]
+        )
         self.assertEqual("FORBIDDEN", document["authority"]["live_money_execution"])
         self.assertEqual(
             [0, 0, 0, 0, 0, 0, 0, 0],
@@ -2350,9 +2514,7 @@ class AutomatedResearchTests(unittest.TestCase):
         )
 
     def test_weekly_evaluation_integrity_error_blocks_instead_of_omitting(self) -> None:
-        coordinator, plan, _, invoker = _prepare_weekly_plan(
-            self.state, self.fixtures
-        )
+        coordinator, plan, _, invoker = _prepare_weekly_plan(self.state, self.fixtures)
         payload = _weekly_success_payload(self.state, plan)
         fixture = plan.fixture_paths[0]
         fixture.write_bytes(fixture.read_bytes() + b" ")

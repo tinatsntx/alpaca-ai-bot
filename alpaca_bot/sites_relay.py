@@ -70,6 +70,16 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"ALPACA_API_SECRET|RELAY_TOKEN|ACCESS_TOKEN|CLIENT_SECRET|PRIVATE_KEY|"
     r"PASSWORD|SECRET_KEY)\s*[:=]\s*[\"']?[^\s\"']{8,}"
 )
+_STATUS_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+_NIGHTLY_INPUT_REASON_MARKERS = (
+    "INCOMPLETE",
+    "INSUFFICIENT",
+    "_MISSING",
+    "NOT_CAPTURED",
+    "NO_MATURE",
+    "NO_DATASET",
+    "INPUTS_UNAVAILABLE",
+)
 
 RelayEventSink = Callable[..., object]
 RelayTransport = Callable[[bytes, str, str, float], tuple[int, bytes]]
@@ -256,6 +266,349 @@ def _parse_timestamp(value: object) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _status_token(value: object) -> str | None:
+    """Return a bounded, non-sensitive status/reason token when well formed."""
+
+    if not isinstance(value, str):
+        return None
+    token = value.strip().upper()
+    return token if _STATUS_TOKEN_RE.fullmatch(token) is not None else None
+
+
+def _nonnegative_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= 1_000_000 else None
+
+
+def _nightly_input_reason(reason: str | None) -> bool:
+    """Recognize only explicit evidence-input insufficiency reason families."""
+
+    if reason is None:
+        return False
+    return any(marker in reason for marker in _NIGHTLY_INPUT_REASON_MARKERS)
+
+
+def _nightly_scheduler_projection(
+    payload: Mapping[str, object],
+    operator: Mapping[str, object],
+    *,
+    now: datetime,
+    active_phase: object,
+) -> tuple[dict[str, object], Mapping[str, object] | None]:
+    """Project scheduler lifecycle only; it is never research-success evidence."""
+
+    raw_scheduler = _mapping(payload.get("scheduler"))
+    operator_scheduler = _mapping(operator.get("scheduler"))
+    scheduler = raw_scheduler if raw_scheduler else operator_scheduler
+    scheduler_source = (
+        "SCHEDULER_SNAPSHOT" if raw_scheduler else "OPERATOR_VIEW"
+    )
+    scheduler_status = _status_token(scheduler.get("status"))
+    if scheduler_status not in {"AVAILABLE", "NOT_RUN"}:
+        return (
+            {
+                "status": "FAILED_SAFE",
+                "reason_code": "NIGHTLY_SCHEDULER_SNAPSHOT_UNAVAILABLE",
+                "scheduled_for_utc": None,
+                "started_at_utc": None,
+                "finished_at_utc": None,
+                "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY",
+                "source": scheduler_source,
+            },
+            None,
+        )
+    raw_jobs = scheduler.get("jobs")
+    if raw_jobs is None:
+        return (
+            {
+                "status": "NOT_REPORTED",
+                "reason_code": "NO_NIGHTLY_SCHEDULER_JOB_REPORTED",
+                "scheduled_for_utc": None,
+                "started_at_utc": None,
+                "finished_at_utc": None,
+                "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY",
+                "source": scheduler_source,
+            },
+            None,
+        )
+    if not isinstance(raw_jobs, (list, tuple)):
+        return (
+            {
+                "status": "FAILED_SAFE",
+                "reason_code": "NIGHTLY_SCHEDULER_JOBS_MALFORMED",
+                "scheduled_for_utc": None,
+                "started_at_utc": None,
+                "finished_at_utc": None,
+                "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY",
+                "source": scheduler_source,
+            },
+            None,
+        )
+    nightly_jobs = [
+        item
+        for item in raw_jobs
+        if isinstance(item, Mapping)
+        and isinstance(item.get("job_name"), str)
+        and "nightly" in item["job_name"].casefold()
+    ]
+    if not nightly_jobs:
+        return (
+            {
+                "status": "NOT_REPORTED",
+                "reason_code": "NO_NIGHTLY_SCHEDULER_JOB_REPORTED",
+                "scheduled_for_utc": None,
+                "started_at_utc": None,
+                "finished_at_utc": None,
+                "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY",
+                "source": scheduler_source,
+            },
+            None,
+        )
+    latest = max(
+        nightly_jobs,
+        key=lambda item: _parse_timestamp(item.get("scheduled_for_utc"))
+        or datetime.min.replace(tzinfo=UTC),
+    )
+    scheduled = _parse_timestamp(latest.get("scheduled_for_utc"))
+    started = _parse_timestamp(latest.get("started_at_utc"))
+    finished = _parse_timestamp(latest.get("finished_at_utc"))
+    job_status = _status_token(latest.get("status"))
+    reason = _status_token(latest.get("reason_code"))
+    common = {
+        "scheduled_for_utc": _utc_text(scheduled) if scheduled else None,
+        "started_at_utc": _utc_text(started) if started else None,
+        "finished_at_utc": _utc_text(finished) if finished else None,
+        "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY",
+        "source": scheduler_source,
+    }
+    if active_phase == "nightly":
+        return (
+            {
+                "status": "RUNNING",
+                "reason_code": "NIGHTLY_PHASE_PROCESS_ACTIVE",
+                **common,
+            },
+            latest,
+        )
+    if job_status is None or scheduled is None:
+        return (
+            {
+                "status": "FAILED_SAFE",
+                "reason_code": "NIGHTLY_SCHEDULER_RECORD_MALFORMED",
+                **common,
+            },
+            latest,
+        )
+    if job_status == "RUNNING":
+        anchor = started or scheduled
+        if now.astimezone(UTC) - anchor > timedelta(hours=6):
+            return (
+                {
+                    "status": "INTERRUPTED_STALE",
+                    "reason_code": "STALE_RUNNING_NIGHTLY_JOB",
+                    **common,
+                },
+                latest,
+            )
+        return (
+            {
+                "status": "RUNNING",
+                "reason_code": reason or "NIGHTLY_JOB_RUNNING",
+                **common,
+            },
+            latest,
+        )
+    if job_status == "COMPLETED":
+        if (
+            started is None
+            or finished is None
+            or started < scheduled
+            or finished < started
+            or finished > now.astimezone(UTC)
+        ):
+            return (
+                {
+                    "status": "FAILED_SAFE",
+                    "reason_code": "NIGHTLY_SCHEDULER_TIMELINE_INVALID",
+                    **common,
+                },
+                latest,
+            )
+        return (
+            {
+                "status": "COMPLETED",
+                "reason_code": reason or "NIGHTLY_JOB_COMPLETED",
+                **common,
+            },
+            latest,
+        )
+    if job_status in {"FAILED", "BLOCKED_SAFE", "SAFE_DISABLED"}:
+        return (
+            {
+                "status": "FAILED_SAFE",
+                "reason_code": reason or "NIGHTLY_JOB_FAILED_SAFE",
+                **common,
+            },
+            latest,
+        )
+    return (
+        {
+            "status": "FAILED_SAFE",
+            "reason_code": "NIGHTLY_SCHEDULER_STATUS_UNRECOGNIZED",
+            **common,
+        },
+        latest,
+    )
+
+
+def _research_outcome_projection(
+    scheduler: Mapping[str, object],
+    job: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Describe outcome evidence without promoting scheduler lifecycle to success."""
+
+    base: dict[str, object] = {
+        "status": "NOT_REPORTED",
+        "reason_code": "NO_NIGHTLY_RESEARCH_OUTCOME_REPORTED",
+        "trial_count": None,
+        "failed_trial_count": None,
+        "labels_finalized": None,
+        "fixture_count": None,
+        "evidence_scope": "INNER_SCHEDULER_RESULT_REQUIRED",
+    }
+    lifecycle = _status_token(scheduler.get("status"))
+    if job is None:
+        return base
+    if lifecycle in {"FAILED_SAFE", "INTERRUPTED_STALE"}:
+        return {**base, "status": "FAILED_SAFE", "reason_code": scheduler["reason_code"]}
+    if lifecycle == "RUNNING":
+        return {
+            **base,
+            "status": "RUNNING",
+            "reason_code": "NIGHTLY_RESEARCH_OUTCOME_PENDING",
+        }
+    if lifecycle != "COMPLETED":
+        return {**base, "status": "FAILED_SAFE", "reason_code": "NIGHTLY_SCHEDULER_LIFECYCLE_INVALID"}
+
+    if "result" not in job:
+        return base
+    result = job.get("result")
+    if not isinstance(result, Mapping):
+        return {
+            **base,
+            "status": "FAILED_SAFE",
+            "reason_code": "NIGHTLY_RESEARCH_RESULT_MALFORMED",
+        }
+    outcome_status = _status_token(result.get("status"))
+    reason = _status_token(result.get("reason_code"))
+    trials = _nonnegative_count(result.get("trial_count"))
+    failed_trials = _nonnegative_count(result.get("failed_trial_count"))
+    labels = _nonnegative_count(result.get("labels_finalized"))
+    fixtures = _nonnegative_count(
+        result.get("fixture_count", result.get("research_fixture_count"))
+    )
+    counts = {
+        "trial_count": trials,
+        "failed_trial_count": failed_trials,
+        "labels_finalized": labels,
+        "fixture_count": fixtures,
+    }
+    if outcome_status is None:
+        return base
+    if outcome_status == "DUE_WORK_PERSISTED" or (
+        outcome_status in {"BLOCKED_SAFE", "SAFE_DISABLED"}
+        and _nightly_input_reason(reason)
+    ):
+        return {
+            **base,
+            **counts,
+            "status": "BLOCKED_INPUTS",
+            "reason_code": reason or "NIGHTLY_EVIDENCE_INPUTS_UNAVAILABLE",
+        }
+    if outcome_status in {"BLOCKED_SAFE", "SAFE_DISABLED"}:
+        return {
+            **base,
+            **counts,
+            "status": "FAILED_SAFE",
+            "reason_code": reason or "NIGHTLY_RESEARCH_BLOCKED_SAFE",
+        }
+    if outcome_status in {
+        "NO_ELIGIBLE_CANDIDATES_NO_MODEL_MUTATION",
+        "NIGHTLY_VERIFIED_NO_CANDIDATES_NO_MODEL_MUTATION",
+    }:
+        no_candidates = _nonnegative_count(result.get("no_candidate_session_count"))
+        rejected = _nonnegative_count(result.get("rejected_fixture_count"))
+        partition_complete = result.get("fixture_partition_complete") is True
+        accounted = (
+            fixtures is not None
+            and fixtures > 0
+            and labels == 0
+            and no_candidates is not None
+            and rejected is not None
+            and no_candidates + rejected == fixtures
+            and partition_complete
+        )
+        if accounted:
+            return {
+                **base,
+                **counts,
+                "status": "NO_ELIGIBLE_CANDIDATES",
+                "reason_code": "NIGHTLY_NO_ELIGIBLE_CANDIDATES_VERIFIED",
+                "evidence_scope": "VERIFIED_FIXTURE_PARTITION",
+            }
+        return {
+            **base,
+            **counts,
+            "status": "FAILED_SAFE",
+            "reason_code": "NIGHTLY_NO_CANDIDATE_EVIDENCE_INSUFFICIENT",
+        }
+    if outcome_status == "MATURE_MARKET_LABELS_FINALIZED_NO_MODEL_MUTATION":
+        partition_complete = result.get("fixture_partition_complete") is True
+        no_candidates = _nonnegative_count(result.get("no_candidate_session_count"))
+        rejected = _nonnegative_count(result.get("rejected_fixture_count"))
+        accounted = (
+            labels is not None
+            and labels > 0
+            and fixtures is not None
+            and no_candidates is not None
+            and rejected is not None
+            and labels + no_candidates + rejected == fixtures
+            and partition_complete
+        )
+        if accounted:
+            return {
+                **base,
+                **counts,
+                "status": "LABELS_FINALIZED",
+                "reason_code": "NIGHTLY_LABEL_EVIDENCE_VERIFIED",
+                "evidence_scope": "VERIFIED_FIXTURE_PARTITION",
+            }
+        return {
+            **base,
+            **counts,
+            "status": "FAILED_SAFE",
+            "reason_code": "NIGHTLY_LABEL_EVIDENCE_INSUFFICIENT",
+        }
+    if (
+        outcome_status == "TRUSTED_WORKFLOW_COMPLETED"
+        and reason == "NIGHTLY_WORK_COMPLETED"
+    ):
+        return {
+            **base,
+            **counts,
+            "status": "VERIFIED_COMPLETED",
+            "reason_code": reason,
+            "evidence_scope": "TRUSTED_WORKFLOW_RECEIPT_NO_LABEL_BREAKDOWN",
+        }
+    return {
+        **base,
+        **counts,
+        "status": "FAILED_SAFE",
+        "reason_code": reason or "NIGHTLY_RESEARCH_OUTCOME_UNRECOGNIZED",
+    }
+
+
 def _overnight_workflow_status(
     operator: Mapping[str, object],
     *,
@@ -351,6 +704,16 @@ def build_status_document(
         now=observed,
         active_phase=active_phase,
     )
+    nightly_scheduler, nightly_job = _nightly_scheduler_projection(
+        payload,
+        operator,
+        now=observed,
+        active_phase=active_phase,
+    )
+    research_outcome = _research_outcome_projection(
+        nightly_scheduler,
+        nightly_job,
+    )
     watchdog_active = process_evidence.get("watchdog_active") is True
     watchdog_session_active = bool(
         watchdog_active and full_autonomy.get("current_session_active") is True
@@ -395,6 +758,17 @@ def build_status_document(
         "runtime_process_evidence": {
             "active_phase": active_phase if isinstance(active_phase, str) else None,
             "watchdog_active": watchdog_active,
+        },
+        # These additive fields intentionally separate durable scheduler
+        # lifecycle from research evidence.  In particular, a completed job
+        # row or an empty operator draft queue never proves research success.
+        "nightly_scheduler": nightly_scheduler,
+        "research_outcome": research_outcome,
+        "cloud_operator": {
+            "status": "NOT_CONFIGURED",
+            "model_run_status": "NOT_REPORTED",
+            "model_ran": False,
+            "reason_code": "NO_CLOUD_OPERATOR_CONFIGURATION_OR_RUN_EVIDENCE",
         },
         "overnight_workflow": overnight_workflow,
         "findings_queue": _safe_projection(

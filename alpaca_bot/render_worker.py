@@ -32,6 +32,14 @@ CHICAGO = ZoneInfo("America/Chicago")
 WATCHDOG_INTERVAL_SECONDS = 300
 POLL_SECONDS = 15
 _LAUNCHER = RENDER_REPOSITORY_ROOT / "ops" / "render_worker" / "isolated_launcher.py"
+_BACKFILL_TOOL = RENDER_REPOSITORY_ROOT / "tools" / "backfill_history.py"
+_BACKFILL_SYMBOLS = "SPY,QQQ,IWM,DIA"
+_BACKFILL_CAPTURE_DEADLINE_SECONDS = 300
+_BACKFILL_PAUSE_SECONDS = 20
+_BACKFILL_WEEKDAY_MAX_RUNS = 4
+_BACKFILL_WEEKEND_MAX_RUNS = 16
+_BACKFILL_WEEKDAY_WALL_SECONDS = 1_500
+_BACKFILL_WEEKEND_WALL_SECONDS = 5_400
 _PHASE_TIMEOUT_SECONDS = {
     "bootstrap": 300,
     "premarket": 1_800,
@@ -39,6 +47,10 @@ _PHASE_TIMEOUT_SECONDS = {
     "session-end": 1_800,
     "nightly": 7_200,
     "weekly": 7_200,
+    # Weekend backfill is the largest bounded profile (sixteen sequential
+    # GET-only cells with a 5,400-second outer wall).  The supervisor retains
+    # a short cleanup margin without allowing the phase to run indefinitely.
+    "backfill": 6_000,
     # A watchdog can repair a missed same-day session, pass the preserved
     # lifecycle gate, and intentionally become that continuous session in the
     # same isolated child.  Give that recovery path the same bounded lifetime
@@ -99,7 +111,9 @@ def enroll_paper_account(exact_confirmation: str) -> dict[str, object]:
     require_render_runtime_contract(RENDER_STATE_ROOT)
     require_render_paper_secret_contents()
     if _DISK_IDENTITY.exists() or _BOOTSTRAP_APPROVAL.exists():
-        raise RenderWorkerError("Render enrollment is closed after owner bootstrap begins")
+        raise RenderWorkerError(
+            "Render enrollment is closed after owner bootstrap begins"
+        )
     from .cli import _command_enroll
 
     result = _command_enroll(
@@ -137,10 +151,24 @@ class ScheduledPhase:
 
 
 SCHEDULE = (
-    ScheduleSpec("premarket", frozenset(range(5)), wall_time(7, 45), timedelta(hours=1)),
-    ScheduleSpec("session", frozenset(range(5)), wall_time(8, 31), timedelta(hours=6, minutes=29)),
-    ScheduleSpec("session-end", frozenset(range(5)), wall_time(15, 5), timedelta(hours=2)),
+    ScheduleSpec(
+        "premarket", frozenset(range(5)), wall_time(7, 45), timedelta(hours=1)
+    ),
+    ScheduleSpec(
+        "session", frozenset(range(5)), wall_time(8, 31), timedelta(hours=6, minutes=29)
+    ),
+    ScheduleSpec(
+        "session-end", frozenset(range(5)), wall_time(15, 5), timedelta(hours=2)
+    ),
     ScheduleSpec("nightly", frozenset(range(5)), wall_time(19, 0), timedelta(hours=8)),
+    # Historical reconstruction is deliberately later than the nightly slot
+    # and outside regular and extended market hours.  Weekdays advance one
+    # fixed four-symbol session at most; weekends receive the larger bounded
+    # chunk while remaining well separated from Sunday weekly research.
+    ScheduleSpec(
+        "backfill", frozenset(range(5)), wall_time(21, 30), timedelta(hours=3)
+    ),
+    ScheduleSpec("backfill", frozenset({5, 6}), wall_time(10, 0), timedelta(hours=2)),
     ScheduleSpec("weekly", frozenset({6}), wall_time(18, 30), timedelta(hours=24)),
 )
 
@@ -193,9 +221,90 @@ def scheduled_phases_due(now: datetime) -> tuple[ScheduledPhase, ...]:
         "session-end": 2,
         "nightly": 3,
         "weekly": 4,
-        "watchdog": 5,
+        "backfill": 5,
+        "watchdog": 6,
     }
     return tuple(sorted(due, key=lambda item: priority[item.phase]))
+
+
+def _backfill_bounds(item: ScheduledPhase) -> tuple[int, int, str, str]:
+    """Return the fixed off-market profile and rolling completed-day window."""
+
+    local_slot = _utc(item.scheduled_for_utc).astimezone(CHICAGO)
+    weekday = local_slot.weekday()
+    if weekday < 5:
+        if local_slot.time() != wall_time(21, 30):
+            raise RenderWorkerError("weekday backfill schedule identity differs")
+        max_runs = _BACKFILL_WEEKDAY_MAX_RUNS
+        wall_seconds = _BACKFILL_WEEKDAY_WALL_SECONDS
+    else:
+        if local_slot.time() != wall_time(10, 0):
+            raise RenderWorkerError("weekend backfill schedule identity differs")
+        max_runs = _BACKFILL_WEEKEND_MAX_RUNS
+        wall_seconds = _BACKFILL_WEEKEND_WALL_SECONDS
+    end_date = local_slot.date()
+    start_date = end_date - timedelta(days=365)
+    return max_runs, wall_seconds, start_date.isoformat(), end_date.isoformat()
+
+
+def _phase_arguments(item: ScheduledPhase) -> list[str]:
+    """Build one fixed child command without adding execution authority."""
+
+    if item.phase != "backfill":
+        return [
+            sys.executable,
+            "-I",
+            "-B",
+            str(_LAUNCHER),
+            "--phase",
+            item.phase,
+            "--scheduled-for-utc",
+            _utc(item.scheduled_for_utc).isoformat(),
+        ]
+    max_runs, wall_seconds, start_date, end_date = _backfill_bounds(item)
+    return [
+        sys.executable,
+        "-I",
+        "-B",
+        str(_BACKFILL_TOOL),
+        "--state-root",
+        str(RENDER_STATE_ROOT),
+        "--start-date",
+        start_date,
+        "--end-date",
+        end_date,
+        "--symbols",
+        _BACKFILL_SYMBOLS,
+        "--deadline-seconds",
+        str(_BACKFILL_CAPTURE_DEADLINE_SECONDS),
+        "--pause-seconds",
+        str(_BACKFILL_PAUSE_SECONDS),
+        "--max-runs",
+        str(max_runs),
+        "--wall-deadline-seconds",
+        str(wall_seconds),
+        "--env-file",
+        str(RENDER_REPOSITORY_ROOT / ".env"),
+    ]
+
+
+def _phase_evidence(item: ScheduledPhase) -> dict[str, object]:
+    if item.phase != "backfill":
+        return {}
+    max_runs, wall_seconds, start_date, end_date = _backfill_bounds(item)
+    return {
+        "classification": "HISTORICAL_RECONSTRUCTION_ONLY",
+        "provider_access": "GET_ONLY",
+        "feed": "iex",
+        "denominator_symbols": _BACKFILL_SYMBOLS,
+        "minimum_usable_symbols": 3,
+        "start_date": start_date,
+        "end_date": end_date,
+        "max_runs": max_runs,
+        "wall_deadline_seconds": wall_seconds,
+        "orders_submitted": 0,
+        "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+    }
 
 
 class ScheduleLedger:
@@ -222,7 +331,9 @@ class ScheduleLedger:
     def claim(self, item: ScheduledPhase, *, now: datetime) -> bool:
         scheduled = _utc(item.scheduled_for_utc).isoformat()
         updated = _utc(now).isoformat()
-        with sqlite3.connect(self.database, timeout=5, isolation_level=None) as connection:
+        with sqlite3.connect(
+            self.database, timeout=5, isolation_level=None
+        ) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT status, attempts FROM render_schedule_v1 "
@@ -257,9 +368,7 @@ class ScheduleLedger:
         """Release attempts reserved by a container that stopped mid-phase."""
 
         if exclusive_runtime_claimed is not True:
-            raise ValueError(
-                "schedule recovery requires exclusive runtime ownership"
-            )
+            raise ValueError("schedule recovery requires exclusive runtime ownership")
         with sqlite3.connect(
             self.database, timeout=5, isolation_level=None
         ) as connection:
@@ -267,7 +376,9 @@ class ScheduleLedger:
             integrity = connection.execute("PRAGMA quick_check").fetchone()
             if integrity is None or str(integrity[0]).casefold() != "ok":
                 connection.execute("ROLLBACK")
-                raise RenderWorkerError("Render schedule database integrity check failed")
+                raise RenderWorkerError(
+                    "Render schedule database integrity check failed"
+                )
             recovered = connection.execute(
                 "UPDATE render_schedule_v1 SET status='interrupted_released', "
                 "attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
@@ -359,16 +470,7 @@ class PhaseProcess:
 
     def run(self, item: ScheduledPhase, stop: threading.Event) -> int:
         phase = item.phase
-        arguments = [
-            sys.executable,
-            "-I",
-            "-B",
-            str(_LAUNCHER),
-            "--phase",
-            phase,
-            "--scheduled-for-utc",
-            _utc(item.scheduled_for_utc).isoformat(),
-        ]
+        arguments = _phase_arguments(item)
         child_environment = dict(os.environ)
         child_environment.pop("AAB4_SITES_RELAY_TOKEN", None)
         child_environment.pop("AAB4_SITES_BYPASS_TOKEN", None)
@@ -475,6 +577,7 @@ def _run_serialized_phase(
             phase=item.phase,
             scheduled_for_utc=_utc(item.scheduled_for_utc).isoformat(),
             status="RUNNING",
+            **_phase_evidence(item),
         )
         result = process.run(item, stop)
         status = (
@@ -488,8 +591,9 @@ def _run_serialized_phase(
             phase=item.phase,
             exit_code=result,
             status=status.upper(),
+            **_phase_evidence(item),
         )
-        if result != 0 and not stop.is_set():
+        if result != 0 and not stop.is_set() and item.phase != "backfill":
             raise RenderWorkerError(f"Render {item.phase} phase failed safely")
         return True
     finally:
@@ -577,14 +681,20 @@ def authorize_bootstrap(exact_acknowledgement: str) -> dict[str, object]:
             ).encode("ascii")
         ).hexdigest(),
     }
-    encoded = json.dumps(
-        document,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii") + b"\n"
+    encoded = (
+        json.dumps(
+            document,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+        + b"\n"
+    )
     if _BOOTSTRAP_APPROVAL.exists():
-        if _BOOTSTRAP_APPROVAL.is_symlink() or _BOOTSTRAP_APPROVAL.read_bytes() != encoded:
+        if (
+            _BOOTSTRAP_APPROVAL.is_symlink()
+            or _BOOTSTRAP_APPROVAL.read_bytes() != encoded
+        ):
             raise RenderWorkerError("Render bootstrap approval identity differs")
     else:
         temporary = _BOOTSTRAP_APPROVAL.with_suffix(".tmp")
@@ -632,7 +742,9 @@ def require_bootstrap_approval() -> dict[str, object]:
     ):
         raise RenderWorkerError("Render owner bootstrap approval shape differs")
     claimed = document.get("content_sha256")
-    material = {key: value for key, value in document.items() if key != "content_sha256"}
+    material = {
+        key: value for key, value in document.items() if key != "content_sha256"
+    }
     expected = hashlib.sha256(
         json.dumps(
             material,
@@ -656,8 +768,7 @@ def require_bootstrap_approval() -> dict[str, object]:
         or document.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
         or document.get("paper_account_hash") != getattr(binding, "account_hash")
         or document.get("policy_hash") != POLICY_HASH
-        or document.get("render_service_id_sha256")
-        != proof["render_service_id_sha256"]
+        or document.get("render_service_id_sha256") != proof["render_service_id_sha256"]
         or document.get("render_cutover_epoch_sha256")
         != proof["render_cutover_epoch_sha256"]
         or _DISK_IDENTITY.is_symlink()
@@ -671,13 +782,13 @@ def require_bootstrap_approval() -> dict[str, object]:
         != hashlib.sha256(disk_identity).hexdigest()
     ):
         raise RenderWorkerError("Render owner bootstrap approval identity differs")
-    controller = AutonomyController(
-        RENDER_STATE_ROOT / "autonomy" / "autonomy.sqlite3"
-    )
+    controller = AutonomyController(RENDER_STATE_ROOT / "autonomy" / "autonomy.sqlite3")
     controller.verify_event_chain()
     if not controller.status().bootstrap_complete:
         raise RenderWorkerError("Render autonomy bootstrap receipt did not verify")
-    with sqlite3.connect(RENDER_STATE_ROOT / "autonomy" / "autonomy.sqlite3") as connection:
+    with sqlite3.connect(
+        RENDER_STATE_ROOT / "autonomy" / "autonomy.sqlite3"
+    ) as connection:
         row = connection.execute(
             "SELECT receipt_id FROM autonomy_bootstrap_v1 WHERE singleton=1"
         ).fetchone()
@@ -704,7 +815,9 @@ def run_worker() -> int:
         )
     except OSError as exc:
         singleton_stream.close()
-        raise RenderWorkerError("another Render worker owns the persistent disk") from exc
+        raise RenderWorkerError(
+            "another Render worker owns the persistent disk"
+        ) from exc
     proof = require_render_runtime_contract(RENDER_STATE_ROOT)
     require_render_paper_secret_contents()
     scheduled_process = PhaseProcess()
@@ -736,6 +849,7 @@ def run_worker() -> int:
             stop.wait(60)
     if stop.is_set():
         _emit("AAB4_RENDER_WORKER_STOPPED", status="STOPPED_SAFELY")
+        singleton_stream.close()
         return 0
     # The flock above proves this process is the only worker attached to the
     # persistent disk. Close any inner scheduler rows and leases that a prior

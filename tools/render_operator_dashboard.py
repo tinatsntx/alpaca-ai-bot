@@ -999,7 +999,33 @@ class RenderOperatorDashboard:
     def _loopback_host(header: str) -> bool:
         return _valid_loopback_host_header(header)
 
-    def _approval_post(self, handler: BaseHTTPRequestHandler) -> None:
+    @staticmethod
+    def _read_bounded_post_body(
+        handler: BaseHTTPRequestHandler,
+    ) -> tuple[int, bytes]:
+        try:
+            length = int(handler.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        body_bytes = b""
+        if 0 < length <= MAX_POST_BYTES:
+            previous_timeout = handler.connection.gettimeout()
+            try:
+                handler.connection.settimeout(BODY_READ_TIMEOUT_SECONDS)
+                body_bytes = handler.rfile.read(length)
+            except OSError:
+                body_bytes = b""
+            finally:
+                handler.connection.settimeout(previous_timeout)
+        return length, body_bytes
+
+    def _approval_post(
+        self,
+        handler: BaseHTTPRequestHandler,
+        *,
+        length: int,
+        body_bytes: bytes,
+    ) -> None:
         host_header = handler.headers.get("Host", "")
         if not self._loopback_host(host_header):
             self._json_response(handler, HTTPStatus.FORBIDDEN, {"error": "host_rejected"})
@@ -1011,21 +1037,9 @@ class RenderOperatorDashboard:
         ):
             self._json_response(handler, HTTPStatus.FORBIDDEN, {"error": "origin_rejected"})
             return
-        try:
-            length = int(handler.headers.get("Content-Length", ""))
-        except ValueError:
-            length = -1
         if not 0 < length <= MAX_POST_BYTES:
             self._json_response(handler, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body_size"})
             return
-        previous_timeout = handler.connection.gettimeout()
-        try:
-            handler.connection.settimeout(BODY_READ_TIMEOUT_SECONDS)
-            body_bytes = handler.rfile.read(length)
-        except OSError:
-            body_bytes = b""
-        finally:
-            handler.connection.settimeout(previous_timeout)
         if len(body_bytes) != length:
             self._json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "body_incomplete"})
             return
@@ -1156,9 +1170,14 @@ class RenderOperatorDashboard:
                 owner._html_response(self, body)
 
             def do_POST(self) -> None:
+                length, body_bytes = owner._read_bounded_post_body(self)
                 path = urlsplit(self.path).path
                 if path == "/api/draft-approvals":
-                    owner._approval_post(self)
+                    owner._approval_post(
+                        self,
+                        length=length,
+                        body_bytes=body_bytes,
+                    )
                     return
                 if path == "/api/kill-switch":
                     owner._json_response(self, HTTPStatus.FORBIDDEN, {"error": "disabled"})

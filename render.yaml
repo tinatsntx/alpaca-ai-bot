@@ -31,3 +31,30 @@ services:
       name: alpaca-paper-state
       mountPath: /var/lib/aab4
       sizeGB: 1
+
+  # Read-only AI interpretation runs in a separate diskless process with no
+  # Alpaca credentials, paper ledger, Git token, or deployment authority.
+  # The Site claim is exactly-once, so repeated night-window polls can make at
+  # most one model request for each completed nightly work item.
+  - type: cron
+    name: alpaca-cloud-operator
+    runtime: python
+    repo: https://github.com/tinatsntx/alpaca-ai-bot
+    plan: starter
+    region: oregon
+    branch: main
+    autoDeployTrigger: off
+    schedule: "*/30 1-5 * * *"
+    buildCommand: python -m pip install --require-hashes --only-binary=:all: -r requirements-cloud-operator.lock
+    startCommand: python -I -B ops/cloud_operator/run_once.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.11
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: AAB4_OPERATOR_RELAY_TOKEN
+        sync: false
+      # Hosting-gate bypass only; the distinct operator token still authorizes
+      # each claim/result request inside the private Site application.
+      - key: AAB4_SITES_BYPASS_TOKEN
+        sync: false

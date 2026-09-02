@@ -24,11 +24,15 @@ from tests.test_historical_capture import (
     _source_batches,
 )
 from tools.backfill_history import (
+    DENOMINATOR_SYMBOLS,
     EXIT_ABORTED,
     EXIT_OK,
+    MINIMUM_USABLE_SESSION_SYMBOLS,
+    PLAN_SCHEMA_VERSION,
     ChildOutcome,
     PayloadValidationError,
     ToolDependencies,
+    _failure_classification,
     _parse_child_stdout,
     _validate_captured_payload,
     _validate_failed_safe_payload,
@@ -166,11 +170,14 @@ class _Harness:
         dry_run: bool = False,
         max_runs: int | None = None,
         pause_seconds: float = 5.0,
+        wall_deadline_seconds: int | None = None,
     ) -> None:
         self.root = root
         self.state_root = root / "runtime"
         self.fixture_root = self.state_root / "research" / "fixtures"
-        self.receipts_path = self.state_root / "research" / "backfill" / "receipts.jsonl"
+        self.receipts_path = (
+            self.state_root / "research" / "backfill" / "receipts.jsonl"
+        )
         self.runner = runner or _FakeRunner(outcomes or [])
         self.calendar_fetcher = _FakeCalendarFetcher(
             _tool_calendar() if calendar is None else calendar
@@ -186,6 +193,7 @@ class _Harness:
             deadline_seconds=900,
             pause_seconds=pause_seconds,
             max_runs=max_runs,
+            wall_deadline_seconds=wall_deadline_seconds,
             env_file=Path(".env"),
             dry_run=dry_run,
         )
@@ -319,6 +327,14 @@ class ParserTests(unittest.TestCase):
                 ]
             )
 
+    def test_outer_wall_deadline_aliases_share_one_destination(self) -> None:
+        parser = build_parser()
+        common = ["--start-date", "2026-07-01", "--end-date", "2026-07-06"]
+        first = parser.parse_args([*common, "--wall-deadline-seconds", "17"])
+        second = parser.parse_args([*common, "--outer-wall-deadline-seconds", "19"])
+        self.assertEqual(17, first.wall_deadline_seconds)
+        self.assertEqual(19, second.wall_deadline_seconds)
+
 
 class PayloadValidationTests(unittest.TestCase):
     def test_valid_captured_payload_passes(self) -> None:
@@ -386,8 +402,186 @@ class PayloadValidationTests(unittest.TestCase):
         with self.assertRaises(PayloadValidationError):
             _parse_child_stdout("")
 
+    def test_failure_classification_is_fail_closed_against_terminal_drift(self) -> None:
+        self.assertEqual(
+            "terminal",
+            _failure_classification("CAPTURE_CLOSE_BOUNDARY_BAR_INVALID"),
+        )
+        self.assertEqual(
+            "terminal",
+            _failure_classification("CAPTURE_NORMALIZATION_TOTAL_BOUND_EXCEEDED"),
+        )
+        for reason_code in (
+            "CAPTURE_PROVIDER_READ_UNAVAILABLE",
+            "CAPTURE_DEADLINE_EXHAUSTED",
+            "CAPTURE_BAR_PAGINATION_INCOMPLETE",
+            "CAPTURE_SCALABLE_FAILED_CLOSED",
+        ):
+            with self.subTest(reason_code=reason_code):
+                self.assertEqual("transient", _failure_classification(reason_code))
+
 
 class RunTests(unittest.TestCase):
+    def test_plan_is_canonical_content_addressed_and_precedes_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            harness = _Harness(root, max_runs=1)
+
+            def inspect_plan_before_child(command: list[str]) -> None:
+                del command
+                plans = sorted(
+                    (harness.state_root / "research" / "backfill" / "plans").glob(
+                        "*.json"
+                    )
+                )
+                self.assertEqual(1, len(plans))
+                self.assertEqual(
+                    plans[0].stem, hashlib.sha256(plans[0].read_bytes()).hexdigest()
+                )
+
+            harness.runner.side_effect = inspect_plan_before_child
+            exit_code, summary = _run_capturing(harness)
+            self.assertEqual(EXIT_OK, exit_code)
+            plan_path = Path(str(summary["plan_path"]))
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual(PLAN_SCHEMA_VERSION, plan["schema_version"])
+            self.assertEqual(summary["plan_sha256"], plan_path.stem)
+            self.assertEqual(list(DENOMINATOR_SYMBOLS), summary["denominator_symbols"])
+            self.assertEqual(
+                list(DENOMINATOR_SYMBOLS),
+                plan["usable_session_contract"]["denominator_symbols"],
+            )
+            actions = [item["action"] for item in harness.receipts()]
+            self.assertLess(actions.index("PLAN_READY"), actions.index("CAPTURED"))
+
+    def test_plan_drift_for_same_window_aborts_before_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = _Harness(Path(directory), dry_run=True)
+            first_code, first_summary = _run_capturing(harness)
+            self.assertEqual(EXIT_OK, first_code)
+            first_sha = first_summary["plan_sha256"]
+            harness.arguments.dry_run = False
+            harness.arguments.symbols = ("SPY", "QQQ", "IWM")
+            second_code, second_summary = _run_capturing(harness)
+            self.assertEqual(EXIT_ABORTED, second_code)
+            self.assertEqual("PLAN_DRIFT", second_summary["stop_reason"])
+            self.assertEqual([], harness.commands())
+            plans = list(
+                (harness.state_root / "research" / "backfill" / "plans").glob("*.json")
+            )
+            self.assertEqual([first_sha], [item.stem for item in plans])
+
+    def test_terminal_cell_is_skipped_on_resume_but_transient_cell_retries(
+        self,
+    ) -> None:
+        terminal_failure = ChildOutcome(
+            return_code=1,
+            stdout=json.dumps(
+                {
+                    "status": "FAILED_SAFE",
+                    "error_type": "ScalableHistoricalCaptureError",
+                    "reason_code": "CAPTURE_CLOSE_BOUNDARY_BAR_INVALID",
+                }
+            ),
+        )
+        transient_failure = ChildOutcome(
+            return_code=1,
+            stdout=json.dumps(
+                {
+                    "status": "FAILED_SAFE",
+                    "error_type": "MarketDataUnavailable",
+                    "reason_code": "CAPTURE_PROVIDER_READ_UNAVAILABLE",
+                }
+            ),
+        )
+        for failure, expected_second_symbol in (
+            (terminal_failure, "QQQ"),
+            (transient_failure, "SPY"),
+        ):
+            with self.subTest(expected_second_symbol=expected_second_symbol):
+                with tempfile.TemporaryDirectory() as directory:
+                    harness = _Harness(Path(directory), outcomes=[failure], max_runs=1)
+                    first_code, _ = _run_capturing(harness)
+                    self.assertEqual(EXIT_OK, first_code)
+                    harness.runner.outcomes.append(
+                        ChildOutcome(
+                            return_code=0,
+                            stdout=json.dumps(
+                                _success_payload(
+                                    PRIOR_DATE,
+                                    expected_second_symbol,
+                                    fixture_root=harness.fixture_root,
+                                )
+                            ),
+                        )
+                    )
+                    second_code, _ = _run_capturing(harness)
+                    self.assertEqual(EXIT_OK, second_code)
+                    second_command = harness.commands()[1]
+                    self.assertEqual(
+                        expected_second_symbol,
+                        _command_field(second_command, "--symbol"),
+                    )
+                    failures = [
+                        item
+                        for item in harness.receipts()
+                        if item["action"] == "FAILED_SAFE"
+                    ]
+                    self.assertIn(
+                        failures[0]["failure_classification"],
+                        {"terminal", "transient"},
+                    )
+
+    def test_usable_session_uses_fixed_three_of_four_verified_denominator(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = _Harness(Path(directory), max_runs=3)
+            exit_code, summary = _run_capturing(harness)
+            self.assertEqual(EXIT_OK, exit_code)
+            self.assertEqual(MINIMUM_USABLE_SESSION_SYMBOLS, 3)
+            accounting = summary["session_accounting"]
+            self.assertIsInstance(accounting, list)
+            assert isinstance(accounting, list)
+            first = accounting[0]
+            self.assertIsInstance(first, dict)
+            assert isinstance(first, dict)
+            self.assertEqual(3, first["verified_symbol_count"])
+            self.assertEqual(4, first["denominator_symbol_count"])
+            self.assertTrue(first["usable"])
+            cells = first["cells"]
+            self.assertIsInstance(cells, list)
+            assert isinstance(cells, list)
+            self.assertTrue(all(isinstance(cell, dict) for cell in cells))
+            typed_cells = [cell for cell in cells if isinstance(cell, dict)]
+            self.assertEqual(
+                ["SPY", "QQQ", "IWM", "DIA"],
+                [cell["symbol"] for cell in typed_cells],
+            )
+            self.assertEqual("PENDING", typed_cells[3]["status"])
+
+    def test_outer_wall_deadline_bounds_child_and_stops_resumably(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = _Harness(
+                Path(directory),
+                outcomes=[ChildOutcome(return_code=-1, stdout="", timed_out=True)],
+                wall_deadline_seconds=10,
+            )
+            exit_code, summary = _run_capturing(harness)
+            self.assertEqual(EXIT_OK, exit_code)
+            self.assertEqual("STOPPED", summary["status"])
+            self.assertEqual("WALL_DEADLINE_REACHED", summary["stop_reason"])
+            self.assertEqual(10, harness.runner.commands[0][1])
+            receipts = harness.receipts()
+            bounded = [
+                item
+                for item in receipts
+                if item["action"] == "STOPPED_WALL_DEADLINE_CHILD_TIMEOUT"
+            ]
+            self.assertEqual("transient", bounded[0]["failure_classification"])
+            self.assertNotIn(
+                "ABORT_TREE_INTEGRITY_FAILURE",
+                [item["action"] for item in receipts],
+            )
+
     def test_skips_verified_pair_and_captures_remaining_oldest_first(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             harness = _Harness(Path(directory))
@@ -397,12 +591,18 @@ class RunTests(unittest.TestCase):
             self.assertEqual(EXIT_OK, exit_code)
             commands = harness.commands()
             self.assertEqual(7, len(commands))
-            self.assertEqual(PRIOR_DATE.isoformat(), _command_field(commands[0], "--date"))
+            self.assertEqual(
+                PRIOR_DATE.isoformat(), _command_field(commands[0], "--date")
+            )
             self.assertEqual("SPY", _command_field(commands[0], "--symbol"))
-            self.assertEqual(SESSION_DATE.isoformat(), _command_field(commands[-1], "--date"))
+            self.assertEqual(
+                SESSION_DATE.isoformat(), _command_field(commands[-1], "--date")
+            )
             self.assertEqual("DIA", _command_field(commands[-1], "--symbol"))
             for command in commands:
-                self.assertNotEqual(LATE_DATE.isoformat(), _command_field(command, "--date"))
+                self.assertNotEqual(
+                    LATE_DATE.isoformat(), _command_field(command, "--date")
+                )
                 self.assertEqual("iex", _command_field(command, "--feed"))
                 self.assertEqual("base", _command_field(command, "--scenario"))
                 self.assertEqual("17", _command_field(command, "--seed"))
@@ -443,8 +643,12 @@ class RunTests(unittest.TestCase):
             self.assertEqual(EXIT_OK, exit_code)
             self.assertEqual(8, len(harness.commands()))
             receipts = harness.receipts()
-            self.assertEqual(1, sum(1 for item in receipts if item["action"] == "FAILED_SAFE"))
-            self.assertEqual(7, sum(1 for item in receipts if item["action"] == "CAPTURED"))
+            self.assertEqual(
+                1, sum(1 for item in receipts if item["action"] == "FAILED_SAFE")
+            )
+            self.assertEqual(
+                7, sum(1 for item in receipts if item["action"] == "CAPTURED")
+            )
 
     def test_invalid_payload_aborts_without_further_children(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
