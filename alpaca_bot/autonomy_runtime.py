@@ -204,6 +204,9 @@ R36_SOURCE_BINDING_AMENDMENT_MANIFEST = (
 R37_SOURCE_BINDING_AMENDMENT_MANIFEST = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260902_r37.json"
 )
+R38_SOURCE_BINDING_AMENDMENT_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260902_r38.json"
+)
 PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "55b44108f0e311df7c095cabba7cb67ac67673f9a0a35f88a81657194716d935"
 )
@@ -264,6 +267,13 @@ PINNED_R36_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
 PINNED_R36_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES = 84_547
 PINNED_R36_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
     "d067b817868b358926c65bd6c70aaa024139e7e3e1ea5a3138cf798790737dbd"
+)
+PINNED_R37_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
+    "e6e313417c16fbd63633968fbefe53a8261298126f70be81bc4fdc2e22a4a28d"
+)
+PINNED_R37_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES = 85_223
+PINNED_R37_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = (
+    "59360b8cb092f3eaa00c32debf505a12f01f3aee5bec47bc3bd1c82ddaba161d"
 )
 PAPER_EXECUTION_AUTHORITY_SOURCE_BINDING_MANIFEST = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
@@ -1256,6 +1266,7 @@ R24_EXCLUDED_BOUND_FILES = frozenset(
         R35_SOURCE_BINDING_AMENDMENT_MANIFEST,
         R36_SOURCE_BINDING_AMENDMENT_MANIFEST,
         R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R38_SOURCE_BINDING_AMENDMENT_MANIFEST,
         "ops/autonomy/windows-release-source-manifest.json",
     }
 )
@@ -11703,6 +11714,7 @@ def _load_source_binding_amendment_r36(
             {
                 R36_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                R38_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 "ops/autonomy/windows-release-source-manifest.json",
             }
         ),
@@ -11745,10 +11757,10 @@ def _load_source_binding_amendment_r36(
     )
 
 
-def _load_source_binding_amendment(
+def _load_source_binding_amendment_r37(
     *, repository_root: Path
 ) -> SourceBindingAmendment:
-    """Verify current additive paper-only r37 and its r36 predecessor DAG."""
+    """Verify historical additive paper-only r37 and its r36 predecessor DAG."""
 
     root = Path(repository_root).resolve()
     raw = _read_sealed_public_file(
@@ -11826,6 +11838,7 @@ def _load_source_binding_amendment(
         excluded_bound_files=frozenset(
             {
                 R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                R38_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 "ops/autonomy/windows-release-source-manifest.json",
             }
         ),
@@ -11865,6 +11878,129 @@ def _load_source_binding_amendment(
         manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
         replacements=_r24_parent_replacements(root, observed),
         path=root.joinpath(*PurePosixPath(R37_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
+def _load_source_binding_amendment(
+    *, repository_root: Path
+) -> SourceBindingAmendment:
+    """Verify current additive paper-only r38 and its r37 predecessor DAG."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        R38_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r38 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r38 source-binding amendment")
+    if set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "authority",
+        "phase12_contract",
+        "bound_files",
+        "private_material",
+        "verification_scope",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r38 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document, expected_content_sha256=None, label="r38 source-binding amendment"
+    )
+    reason = document.get("reason")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v38"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260902-r38"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_HISTORICAL_FIXTURE_CHECKOUT_REPAIR"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+        or document.get("immutable_predecessor")
+        != {
+            "path": R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R37_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R37_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+    ):
+        raise TrustedRuntimeError("r38 source-binding amendment identity differs")
+    r37 = _verify_r24_predecessor_artifact_dag(
+        root,
+        relative=R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=PINNED_R37_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES,
+        expected_byte_sha256=PINNED_R37_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+        expected_content_sha256=PINNED_R37_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    )
+    if document.get("authority") != r37.get("authority"):
+        raise TrustedRuntimeError("r38 paper-only authority differs")
+    predecessor_contract = r37.get("phase12_contract")
+    if not isinstance(predecessor_contract, Mapping):
+        raise TrustedRuntimeError("r38 predecessor Phase 12 contract is invalid")
+    expected_contract = dict(predecessor_contract)
+    expected_contract.update({"historical_r36_fixture_full_history_checkout": True})
+    if document.get("phase12_contract") != expected_contract:
+        raise TrustedRuntimeError("r38 Phase 12 contract differs")
+    if document.get("private_material") != r37.get("private_material") or document.get(
+        "verification_scope"
+    ) != r37.get("verification_scope"):
+        raise TrustedRuntimeError("r38 verification policy differs")
+    expected_roles = _discover_r36_bound_file_roles(
+        root,
+        excluded_bound_files=frozenset(
+            {
+                R38_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                "ops/autonomy/windows-release-source-manifest.json",
+            }
+        ),
+    )
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
+        raise TrustedRuntimeError("r38 bound-file set is invalid")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "role",
+            "length_bytes",
+            "sha256",
+        }:
+            raise TrustedRuntimeError("r38 bound-file row is invalid")
+        relative = row.get("path")
+        role = row.get("role")
+        if (
+            not isinstance(relative, str)
+            or relative in observed
+            or expected_roles.get(relative) != role
+        ):
+            raise TrustedRuntimeError("r38 bound-file set is ambiguous or differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("length_bytes"),
+            expected_sha256=row.get("sha256"),
+            label="r38 bound file",
+        )
+        observed[relative] = row
+    if tuple(observed) != tuple(expected_roles):
+        raise TrustedRuntimeError("r38 bound-file set differs")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=_r24_parent_replacements(root, observed),
+        path=root.joinpath(*PurePosixPath(R38_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
     )
 
 
@@ -11930,16 +12066,32 @@ def load_latest_current_bound_file(
     Older research manifests still authenticate their immutable lineage, but
     a later additive runtime seal can legitimately supersede a file they once
     treated as current.  This helper supplies that narrow bridge without
-    accepting a self-computed hash: r37's complete fixed closure and every
+    accepting a self-computed hash: r38's complete fixed closure and every
     current byte are verified first, then this exact row is checked again.
     """
 
     return _load_current_bound_file(
         repository_root=repository_root,
         relative_path=relative_path,
+        manifest_relative=R38_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        manifest_label="r38 source-binding amendment",
+        loader=_load_source_binding_amendment,
+    )
+
+
+def load_r37_current_bound_file(
+    *,
+    repository_root: Path,
+    relative_path: str,
+) -> bytes:
+    """Return one file from the immutable historical r37 closure."""
+
+    return _load_current_bound_file(
+        repository_root=repository_root,
+        relative_path=relative_path,
         manifest_relative=R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
         manifest_label="r37 source-binding amendment",
-        loader=_load_source_binding_amendment,
+        loader=_load_source_binding_amendment_r37,
     )
 
 
@@ -17507,6 +17659,9 @@ __all__ = [
     "PINNED_R36_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R36_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES",
     "PINNED_R36_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
+    "PINNED_R37_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
+    "PINNED_R37_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES",
+    "PINNED_R37_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "PINNED_R19_SOURCE_BINDING_AMENDMENT_BYTE_SHA256",
     "PINNED_R19_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256",
     "ADAPTIVE_MACHINE_GATE_POLICY_MANIFEST",
@@ -17548,6 +17703,7 @@ __all__ = [
     "R35_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R36_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "R37_SOURCE_BINDING_AMENDMENT_MANIFEST",
+    "R38_SOURCE_BINDING_AMENDMENT_MANIFEST",
     "REGISTERED_V1R2_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_MANIFEST",
     "SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS",
@@ -17585,6 +17741,7 @@ __all__ = [
     "load_frozen_candidate_authority",
     "load_frozen_strategy_manifest_binding",
     "load_latest_current_bound_file",
+    "load_r37_current_bound_file",
     "load_r36_current_bound_file",
     "load_r24_current_bound_file",
     "load_registered_v1r2_manifest_binding",

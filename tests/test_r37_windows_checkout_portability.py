@@ -17,6 +17,11 @@ R37_MANIFEST = (
     "artifacts/baselines/"
     "strategy_v1_runtime_v9_source_amendment_20260902_r37.json"
 )
+# The R37 manifest seals the repository contents introduced by this immutable
+# commit.  Later releases intentionally change some of those files (including
+# CI), so the portability fixture must source its bytes from this historical
+# object rather than from the mutable developer worktree.
+R37_SEAL_REVISION = "11b8e06f80786634156c0401f0083ceb83c74942"
 
 
 def _run_git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -36,6 +41,8 @@ def _run_git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     "R37 manifest and Git are required for the checkout-portability proof",
 )
 class R37WindowsCheckoutPortabilityTests(unittest.TestCase):
+    _r37_blob_oids: dict[str, str] | None = None
+
     def test_clean_autocrlf_checkout_preserves_every_bound_row_and_loads_r37(self) -> None:
         """A fresh Windows-style checkout must preserve the sealed raw bytes.
 
@@ -45,8 +52,13 @@ class R37WindowsCheckoutPortabilityTests(unittest.TestCase):
         normalization or an omitted R37 closure row cannot be masked locally.
         """
 
-        source_manifest = ROOT / R37_MANIFEST
-        document = json.loads(source_manifest.read_bytes().decode("utf-8"))
+        source_manifest_raw = (ROOT / R37_MANIFEST).read_bytes()
+        self.assertEqual(
+            self._read_r37_blobs({R37_MANIFEST})[R37_MANIFEST],
+            source_manifest_raw,
+            "checked-in R37 manifest differs from its sealed historical object",
+        )
+        document = json.loads(source_manifest_raw.decode("utf-8"))
         rows = document.get("bound_files")
         self.assertIsInstance(rows, list)
         bound_rows = cast(list[dict[str, object]], rows)
@@ -85,15 +97,76 @@ class R37WindowsCheckoutPortabilityTests(unittest.TestCase):
             self.assertIsInstance(relative, str)
             paths.add(cast(str, relative))
 
+        raw_by_path = self._read_r37_blobs(paths)
         for relative in sorted(paths):
             parts = PurePosixPath(relative).parts
             self.assertTrue(parts and not PurePosixPath(relative).is_absolute())
             self.assertNotIn("..", parts)
-            source = ROOT.joinpath(*parts)
-            self.assertTrue(source.is_file(), relative)
             destination = seed.joinpath(*parts)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            destination.write_bytes(raw_by_path[relative])
+
+    def _read_r37_blobs(self, paths: set[str]) -> dict[str, bytes]:
+        ordered: list[tuple[str, str]] = []
+        blob_oids = self._r37_blob_oid_by_path()
+        for relative in sorted(paths):
+            parts = PurePosixPath(relative).parts
+            self.assertTrue(parts and not PurePosixPath(relative).is_absolute())
+            self.assertNotIn("..", parts)
+            oid = blob_oids.get(relative)
+            self.assertIsNotNone(oid, f"R37 sealed revision has no blob for {relative}")
+            ordered.append((relative, cast(str, oid)))
+        completed = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=ROOT,
+            check=True,
+            input=b"".join(f"{oid}\n".encode("ascii") for _path, oid in ordered),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        raw = completed.stdout
+        cursor = 0
+        blobs: dict[str, bytes] = {}
+        for relative, expected_oid in ordered:
+            header_end = raw.find(b"\n", cursor)
+            self.assertNotEqual(-1, header_end, f"missing Git blob header for {relative}")
+            header = raw[cursor:header_end].split()
+            self.assertEqual(3, len(header), f"unexpected Git blob header for {relative}")
+            actual_oid, kind, raw_size = header
+            self.assertEqual(expected_oid.encode("ascii"), actual_oid, relative)
+            self.assertEqual(b"blob", kind, relative)
+            size = int(raw_size)
+            content_start = header_end + 1
+            content_end = content_start + size
+            self.assertLessEqual(content_end, len(raw), relative)
+            blobs[relative] = raw[content_start:content_end]
+            self.assertEqual(b"\n", raw[content_end : content_end + 1], relative)
+            cursor = content_end + 1
+        self.assertEqual(len(raw), cursor, "unexpected trailing Git batch data")
+        return blobs
+
+    @classmethod
+    def _r37_blob_oid_by_path(cls) -> dict[str, str]:
+        if cls._r37_blob_oids is not None:
+            return cls._r37_blob_oids
+        completed = subprocess.run(
+            ["git", "ls-tree", "-r", "-z", R37_SEAL_REVISION],
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        blob_oids: dict[str, str] = {}
+        for record in completed.stdout.split(b"\0"):
+            if not record:
+                continue
+            metadata, raw_path = record.split(b"\t", maxsplit=1)
+            _mode, kind, raw_oid = metadata.split(maxsplit=2)
+            if kind != b"blob":
+                continue
+            blob_oids[raw_path.decode("utf-8")] = raw_oid.decode("ascii")
+        cls._r37_blob_oids = blob_oids
+        return blob_oids
 
     def _assert_checkout_rows_match_manifest(
         self, checkout: Path, rows: list[dict[str, object]]

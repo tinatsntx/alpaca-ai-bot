@@ -677,19 +677,19 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
         self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
         self.assertEqual(
-            linux_host_contract.R37_SOURCE_MANIFEST,
+            linux_host_contract.R38_SOURCE_MANIFEST,
             linux_host_contract.R24_SOURCE_MANIFEST,
         )
-        self.assertEqual(linux_host_contract.R37_SCHEMA, linux_host_contract.R24_SCHEMA)
+        self.assertEqual(linux_host_contract.R38_SCHEMA, linux_host_contract.R24_SCHEMA)
         self.assertEqual(
-            linux_host_contract.R37_MANIFEST_ID,
+            linux_host_contract.R38_MANIFEST_ID,
             linux_host_contract.R24_MANIFEST_ID,
         )
         self.assertEqual(
             {
-                "path": linux_host_contract.R36_SOURCE_MANIFEST,
-                "manifest_byte_sha256": linux_host_contract.R36_MANIFEST_BYTE_SHA256,
-                "content_sha256": linux_host_contract.R36_MANIFEST_CONTENT_SHA256,
+                "path": linux_host_contract.R37_SOURCE_MANIFEST,
+                "manifest_byte_sha256": linux_host_contract.R37_MANIFEST_BYTE_SHA256,
+                "content_sha256": linux_host_contract.R37_MANIFEST_CONTENT_SHA256,
             },
             manifest["immutable_predecessor"],
         )
