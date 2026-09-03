@@ -677,21 +677,53 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
         self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
         self.assertEqual(
-            linux_host_contract.R38_SOURCE_MANIFEST,
+            linux_host_contract.R39_SOURCE_MANIFEST,
             linux_host_contract.R24_SOURCE_MANIFEST,
         )
-        self.assertEqual(linux_host_contract.R38_SCHEMA, linux_host_contract.R24_SCHEMA)
+        self.assertEqual(linux_host_contract.R39_SCHEMA, linux_host_contract.R24_SCHEMA)
         self.assertEqual(
-            linux_host_contract.R38_MANIFEST_ID,
+            linux_host_contract.R39_MANIFEST_ID,
             linux_host_contract.R24_MANIFEST_ID,
         )
         self.assertEqual(
             {
-                "path": linux_host_contract.R37_SOURCE_MANIFEST,
-                "manifest_byte_sha256": linux_host_contract.R37_MANIFEST_BYTE_SHA256,
-                "content_sha256": linux_host_contract.R37_MANIFEST_CONTENT_SHA256,
+                "path": linux_host_contract.R38_SOURCE_MANIFEST,
+                "manifest_byte_sha256": linux_host_contract.R38_MANIFEST_BYTE_SHA256,
+                "content_sha256": linux_host_contract.R38_MANIFEST_CONTENT_SHA256,
             },
             manifest["immutable_predecessor"],
+        )
+        predecessor_bytes = (
+            REPOSITORY_ROOT / linux_host_contract.R38_SOURCE_MANIFEST
+        ).read_bytes()
+        self.assertEqual(85_857, linux_host_contract.R38_MANIFEST_LENGTH_BYTES)
+        self.assertEqual(
+            "132febfcb59ba253d9777d0c25f391456f98f1336d14d84ffa3c42293a56f793",
+            linux_host_contract.R38_MANIFEST_BYTE_SHA256,
+        )
+        self.assertEqual(
+            "a8aabbca10d4818c4e565a6d23a47a7339bdec068dedba13b003bc533f25efb5",
+            linux_host_contract.R38_MANIFEST_CONTENT_SHA256,
+        )
+        self.assertEqual(
+            linux_host_contract.R38_MANIFEST_LENGTH_BYTES,
+            len(predecessor_bytes),
+        )
+        self.assertEqual(
+            linux_host_contract.R38_MANIFEST_BYTE_SHA256,
+            hashlib.sha256(predecessor_bytes).hexdigest(),
+        )
+        predecessor_document = json.loads(predecessor_bytes.decode("utf-8"))
+        predecessor_material = {
+            key: value
+            for key, value in predecessor_document.items()
+            if key != "integrity"
+        }
+        self.assertEqual(
+            linux_host_contract.R38_MANIFEST_CONTENT_SHA256,
+            hashlib.sha256(
+                linux_host_contract._canonical_content(predecessor_material)
+            ).hexdigest(),
         )
 
         predecessor_tampered = dict(manifest)

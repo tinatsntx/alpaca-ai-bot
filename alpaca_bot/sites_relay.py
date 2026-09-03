@@ -21,6 +21,12 @@ from zoneinfo import ZoneInfo
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .autonomy import (
+    GITHUB_RUNTIME_AUTHORITY,
+    LIVE_MONEY_AUTHORITY,
+    POLICY_HASH,
+    STRATEGY_ID,
+)
 from .draft_approvals import DraftValidationError, list_queue, resolve_draft
 from .live_dashboard import build_live_state
 from .render_host_contract import RENDER_STATE_ROOT
@@ -106,6 +112,18 @@ def _canonical_json(value: object) -> str:
     )
 
 
+def _phase_receipt_canonical_json(value: object) -> str:
+    """Match the trusted phase-runtime receipt hash encoding exactly."""
+
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+
+
 def _utc_text(value: datetime) -> str:
     if value.tzinfo is None:
         raise SitesRelayError("relay timestamp must be timezone-aware")
@@ -182,12 +200,12 @@ def _contains_unsafe_content(value: object) -> bool:
     return False
 
 
-def _trusted_session_order_evidence(
+def _today_hash_verified_session_receipt(
     payload: Mapping[str, object],
     *,
     now: datetime,
-) -> dict[str, object]:
-    """Return only a hash-verified current-session receipt order count."""
+) -> tuple[Mapping[str, object], datetime] | None:
+    """Return the latest hash-verified receipt for today's session, if any."""
 
     raw_autonomy = _mapping(payload.get("autonomy"))
     phase_work = _mapping(raw_autonomy.get("phase_work"))
@@ -200,37 +218,116 @@ def _trusted_session_order_evidence(
             observed = datetime.fromisoformat(observed_raw.replace("Z", "+00:00"))
         except ValueError:
             observed = None
-    count = receipt.get("orders_submitted")
     receipt_sha256 = receipt.get("receipt_sha256")
+    receipt_status = receipt.get("status")
+    reason_code = receipt.get("reason_code")
     receipt_material = dict(receipt)
     receipt_material.pop("receipt_sha256", None)
-    receipt_integrity_ok = bool(
-        isinstance(receipt_sha256, str)
-        and re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is not None
-        and hashlib.sha256(_canonical_json(receipt_material).encode("utf-8")).hexdigest()
-        == receipt_sha256
-    )
+    try:
+        receipt_integrity_ok = bool(
+            isinstance(receipt_sha256, str)
+            and re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is not None
+            and hashlib.sha256(
+                _phase_receipt_canonical_json(receipt_material).encode("utf-8")
+            ).hexdigest()
+            == receipt_sha256
+        )
+    except (TypeError, ValueError):
+        receipt_integrity_ok = False
     current_date = now.astimezone(_NEW_YORK).date()
     valid = bool(
         phase_work.get("integrity_ok") is True
-        and str(receipt.get("phase", "")).casefold() == "session"
+        and type(receipt.get("schema_version")) is int
+        and receipt.get("schema_version") == 1
+        and receipt.get("producer_id") == "AAB4_TRUSTED_PHASE_RUNTIME_V1"
+        and receipt.get("policy_hash") == POLICY_HASH
+        and receipt.get("strategy_id") == STRATEGY_ID
+        and receipt.get("phase") == "session"
+        and isinstance(receipt_status, str)
+        and receipt_status
+        in {"TRUSTED_SESSION_NO_TRADE", "TRUSTED_SESSION_COMPLETE"}
+        and isinstance(reason_code, str)
+        and _STATUS_TOKEN_RE.fullmatch(reason_code) is not None
+        and receipt.get("github_runtime_authority") == GITHUB_RUNTIME_AUTHORITY
+        and receipt.get("automatic_git_pull") is False
+        and receipt.get("automatic_source_mutation") is False
+        and receipt.get("automatic_pr_merge") is False
+        and receipt.get("live_money_authority") == LIVE_MONEY_AUTHORITY
+        and receipt.get("strategy_edge_claim") == "NO_EDGE_CLAIM"
+        and receipt.get("automatic_strategy_promotion") is False
         and observed is not None
         and observed.tzinfo is not None
         and observed <= now.astimezone(UTC)
         and observed.astimezone(_NEW_YORK).date() == current_date
-        and isinstance(count, int)
-        and not isinstance(count, bool)
-        and count >= 0
         and receipt_integrity_ok
     )
+    return (receipt, observed) if valid and observed is not None else None
+
+
+def _trusted_today_session_receipt(
+    payload: Mapping[str, object],
+    *,
+    now: datetime,
+) -> dict[str, object]:
+    """Project only bounded facts from a verified terminal session receipt."""
+
+    verified = _today_hash_verified_session_receipt(payload, now=now)
+    if verified is None:
+        return {
+            "status": "NOT_VERIFIED",
+            "terminal_status": None,
+            "terminal_reason": None,
+            "observed_at_utc": None,
+            "receipt_sha256": None,
+        }
+    receipt, observed = verified
+    terminal_status = receipt["status"]
+    terminal_reason = receipt["reason_code"]
     return {
-        "status": "TRUSTED_TODAY_SESSION_RECEIPT" if valid else "NOT_VERIFIED",
-        "orders_submitted": count if valid else None,
+        "status": "TRUSTED_TODAY_SESSION_RECEIPT",
+        "terminal_status": terminal_status,
+        "terminal_reason": terminal_reason,
+        "observed_at_utc": _utc_text(observed),
+        "receipt_sha256": receipt["receipt_sha256"],
+    }
+
+
+def _terminal_session_display(status: str, reason: str) -> str:
+    if status == "TRUSTED_SESSION_NO_TRADE":
+        return f"SESSION COMPLETE — NO TRADE (HASH-VERIFIED) — {reason}"
+    return f"SESSION COMPLETE (HASH-VERIFIED) — {reason}"
+
+
+def _trusted_session_order_evidence(
+    payload: Mapping[str, object],
+    *,
+    now: datetime,
+) -> dict[str, object]:
+    """Return only a hash-verified current-session receipt order count."""
+
+    verified = _today_hash_verified_session_receipt(payload, now=now)
+    current_date = now.astimezone(_NEW_YORK).date()
+    if verified is None:
+        return {
+            "status": "NOT_VERIFIED",
+            "orders_submitted": None,
+            "session_date": current_date.isoformat(),
+            "receipt_observed_at_utc": None,
+            "receipt_sha256": None,
+        }
+    receipt, observed = verified
+    count = receipt.get("orders_submitted")
+    valid_count = (
+        isinstance(count, int)
+        and not isinstance(count, bool)
+        and count >= 0
+    )
+    return {
+        "status": "TRUSTED_TODAY_SESSION_RECEIPT" if valid_count else "NOT_VERIFIED",
+        "orders_submitted": count if valid_count else None,
         "session_date": current_date.isoformat(),
-        "receipt_observed_at_utc": (
-            _utc_text(observed) if valid and observed is not None else None
-        ),
-        "receipt_sha256": receipt_sha256 if valid else None,
+        "receipt_observed_at_utc": _utc_text(observed) if valid_count else None,
+        "receipt_sha256": receipt["receipt_sha256"] if valid_count else None,
     }
 
 
@@ -729,6 +826,15 @@ def build_status_document(
     refresh_status = _display(refresh.get("status"), "UNVERIFIED")
     authority = _display(autonomy.get("paper_order_authority"), "DISABLED")
     order_evidence = _trusted_session_order_evidence(payload, now=observed)
+    today_session_receipt = _trusted_today_session_receipt(payload, now=observed)
+    terminal_status = today_session_receipt["terminal_status"]
+    terminal_reason = today_session_receipt["terminal_reason"]
+    if (
+        not current_session_active
+        and isinstance(terminal_status, str)
+        and isinstance(terminal_reason, str)
+    ):
+        session_phase = _terminal_session_display(terminal_status, terminal_reason)
     orders_submitted = order_evidence["orders_submitted"]
     last_reconciliation = (
         compact.broker
@@ -748,6 +854,7 @@ def build_status_document(
         "paper_order_authority": authority,
         "orders_submitted": orders_submitted,
         "orders_evidence": order_evidence,
+        "today_session_receipt": today_session_receipt,
         "live_money": "STRUCTURALLY_FORBIDDEN",
         "overall_status": compact.lamp,
         "reason_code": compact.reason_code,

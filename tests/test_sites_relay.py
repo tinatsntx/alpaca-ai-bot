@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 
 import alpaca_bot.sites_relay as sites_relay_module
+from alpaca_bot import autonomy_runtime
+from alpaca_bot.autonomy import AutonomyState
 from alpaca_bot.brain_operator import seal_operator_document
 from alpaca_bot.draft_approvals import EXPECTED_AUTHORITY
 from alpaca_bot.sites_relay import (
@@ -38,6 +40,32 @@ class _State:
 
     def sanitized(self) -> dict[str, object]:
         return self.payload
+
+
+def _trusted_session_receipt(
+    *,
+    status: str = "TRUSTED_SESSION_NO_TRADE",
+    reason_code: str = "NO_QUALIFYING_BREAKOUT",
+    orders_submitted: int | None = None,
+    workflow: str | None = None,
+) -> dict[str, object]:
+    """Build the exact receipt shape emitted by the trusted phase runtime."""
+
+    return autonomy_runtime.TrustedPhaseResult(
+        phase="session",
+        status=status,
+        reason_code=reason_code,
+        observed_at_utc=T0 - timedelta(minutes=1),
+        source_state=AutonomyState.NO_NEW_ENTRIES,
+        orders_submitted=orders_submitted,
+        workflow=workflow,
+    ).receipt
+
+
+def _reseal_receipt(receipt: dict[str, object]) -> dict[str, object]:
+    material = dict(receipt)
+    material.pop("receipt_sha256", None)
+    return {**material, "receipt_sha256": autonomy_runtime._sha256(material)}
 
 
 def _operator_payload() -> dict[str, object]:
@@ -193,19 +221,11 @@ class StatusProjectionTests(unittest.TestCase):
 
     def test_today_hash_verified_session_receipt_can_report_order_count(self) -> None:
         payload = _operator_payload()
-        receipt = {
-            "phase": "session",
-            "observed_at_utc": "2026-08-27T14:29:00Z",
-            "orders_submitted": 1,
-        }
-        receipt["receipt_sha256"] = hashlib.sha256(
-            json.dumps(
-                receipt,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode()
-        ).hexdigest()
+        receipt = _trusted_session_receipt(
+            status="TRUSTED_SESSION_COMPLETE",
+            reason_code="SESSION_COMPLETE",
+            orders_submitted=1,
+        )
         payload["autonomy"] = {
             "phase_work": {
                 "integrity_ok": True,
@@ -221,6 +241,133 @@ class StatusProjectionTests(unittest.TestCase):
             "TRUSTED_TODAY_SESSION_RECEIPT",
             document["orders_evidence"]["status"],
         )
+
+    def test_terminal_receipt_projects_without_order_count_or_reconciliation(self) -> None:
+        payload = _operator_payload()
+        receipt = _trusted_session_receipt(workflow="session-café")
+        with tempfile.TemporaryDirectory() as directory:
+            store = autonomy_runtime.PhaseWorkStore(Path(directory) / "phase_work.sqlite3")
+            store.append_receipt(receipt)
+            payload["autonomy"] = {"phase_work": store.status()}
+            with patch(
+                "alpaca_bot.sites_relay.build_live_state", return_value=_State(payload)
+            ):
+                document = build_status_document(Path("unused"), now=T0)
+
+        self.assertIsNone(document["orders_submitted"])
+        self.assertEqual("NOT_VERIFIED", document["orders_evidence"]["status"])
+        self.assertEqual(
+            {
+                "status": "TRUSTED_TODAY_SESSION_RECEIPT",
+                "terminal_status": "TRUSTED_SESSION_NO_TRADE",
+                "terminal_reason": "NO_QUALIFYING_BREAKOUT",
+                "observed_at_utc": "2026-08-27T14:29:00Z",
+                "receipt_sha256": receipt["receipt_sha256"],
+            },
+            document["today_session_receipt"],
+        )
+        self.assertEqual(
+            "SESSION COMPLETE — NO TRADE (HASH-VERIFIED) — NO_QUALIFYING_BREAKOUT",
+            document["session_phase"],
+        )
+        self.assertEqual("NOT VERIFIED FOR CURRENT SESSION", document["last_reconciliation"])
+
+    def test_active_session_overrides_trusted_terminal_receipt_display(self) -> None:
+        payload = _operator_payload()
+        receipt = _trusted_session_receipt(
+            status="TRUSTED_SESSION_COMPLETE", reason_code="SESSION_COMPLETE"
+        )
+        payload["autonomy"] = {
+            "phase_work": {
+                "integrity_ok": True,
+                "latest_receipts_by_phase": {"session": receipt},
+            }
+        }
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state", return_value=_State(payload)
+        ):
+            document = build_status_document(
+                Path("unused"),
+                now=T0,
+                runtime_evidence={"active_phase": "session"},
+            )
+
+        self.assertEqual(
+            "TRUSTED_TODAY_SESSION_RECEIPT",
+            document["today_session_receipt"]["status"],
+        )
+        self.assertEqual("SESSION ACTIVE — phase process running", document["session_phase"])
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state", return_value=_State(payload)
+        ):
+            watchdog_document = build_status_document(
+                Path("unused"),
+                now=T0,
+                runtime_evidence={"watchdog_active": True},
+            )
+        self.assertEqual(
+            "SESSION COMPLETE (HASH-VERIFIED) — SESSION_COMPLETE",
+            watchdog_document["session_phase"],
+        )
+        raw_autonomy = payload["autonomy"]
+        assert isinstance(raw_autonomy, dict)
+        raw_autonomy["full_autonomy"] = {"current_session_active": True}
+        with patch(
+            "alpaca_bot.sites_relay.build_live_state", return_value=_State(payload)
+        ):
+            watchdog_owned_document = build_status_document(
+                Path("unused"),
+                now=T0,
+                runtime_evidence={"watchdog_active": True},
+            )
+        self.assertEqual(
+            "SESSION ACTIVE — watchdog recovery process running",
+            watchdog_owned_document["session_phase"],
+        )
+
+    def test_terminal_receipt_projection_fails_closed_for_invalid_evidence(self) -> None:
+        cases = {
+            "prior_day": ({"observed_at_utc": "2026-08-26T14:29:00Z"}, None),
+            "future": ({"observed_at_utc": "2026-08-27T14:31:00Z"}, None),
+            "wrong_phase": ({"phase": "watchdog"}, None),
+            "lowercase_status": ({"status": "trusted_session_complete"}, None),
+            "missing_schema": ({}, "schema_version"),
+            "wrong_schema": ({"schema_version": 2}, None),
+            "wrong_producer": ({"producer_id": "UNTRUSTED"}, None),
+            "wrong_policy": ({"policy_hash": "0" * 64}, None),
+            "wrong_strategy": ({"strategy_id": "OTHER"}, None),
+            "wrong_authority": ({"github_runtime_authority": "WRITE"}, None),
+            "bad_hash": ({}, None),
+            "integrity": ({}, None),
+        }
+        for name, (update, remove) in cases.items():
+            with self.subTest(name=name):
+                payload = _operator_payload()
+                receipt = _trusted_session_receipt(
+                    status="TRUSTED_SESSION_COMPLETE", reason_code="SESSION_COMPLETE"
+                )
+                receipt.update(update)
+                if remove is not None:
+                    receipt.pop(remove)
+                receipt = _reseal_receipt(receipt)
+                if name == "bad_hash":
+                    receipt["receipt_sha256"] = "0" * 64
+                payload["autonomy"] = {
+                    "phase_work": {
+                        "integrity_ok": name != "integrity",
+                        "latest_receipts_by_phase": {"session": receipt},
+                    }
+                }
+                with patch(
+                    "alpaca_bot.sites_relay.build_live_state",
+                    return_value=_State(payload),
+                ):
+                    document = build_status_document(Path("unused"), now=T0)
+                self.assertEqual("NOT_VERIFIED", document["today_session_receipt"]["status"])
+                self.assertIsNone(document["today_session_receipt"]["terminal_status"])
+                self.assertEqual(
+                    "SCANNING — 3 symbols remaining", document["session_phase"]
+                )
 
     def test_degraded_local_refresh_cannot_be_relabelled_green(self) -> None:
         payload = _operator_payload()
