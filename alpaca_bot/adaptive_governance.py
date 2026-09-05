@@ -1044,7 +1044,8 @@ class AutomaticAdaptiveGovernance:
             "last_reason_code": str(row["last_reason_code"]),
         }
 
-    def _verify_locked(self, connection: sqlite3.Connection) -> None:
+    @staticmethod
+    def _verify_locked(connection: sqlite3.Connection) -> None:
         policy = connection.execute(
             "SELECT policy_sha256,schema_version FROM adaptive_governance_policy_v1 WHERE singleton=1"
         ).fetchone()
@@ -1088,7 +1089,10 @@ class AutomaticAdaptiveGovernance:
                 "SELECT * FROM adaptive_governance_artifacts_v1 ORDER BY artifact_id"
             )
         )
-        database_states = {str(row["artifact_id"]): self._state_dict(row) for row in database_rows}
+        database_states = {
+            str(row["artifact_id"]): AutomaticAdaptiveGovernance._state_dict(row)
+            for row in database_rows
+        }
         if set(database_states) != set(journal_states):
             raise GovernanceIntegrityError("materialized artifact set differs from journal")
         for artifact_id, state in database_states.items():

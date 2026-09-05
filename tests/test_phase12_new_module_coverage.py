@@ -47,11 +47,13 @@ class LinuxHostContractCoverageTests(unittest.TestCase):
                     "runtime_source_authority": "NONE",
                 },
                 "immutable_predecessor": {
-                    "path": linux_host_contract.R38_SOURCE_MANIFEST,
+                    "path": linux_host_contract.R24_PREDECESSOR_SOURCE_MANIFEST,
                     "manifest_byte_sha256": (
-                        linux_host_contract.R38_MANIFEST_BYTE_SHA256
+                        linux_host_contract.R24_PREDECESSOR_MANIFEST_BYTE_SHA256
                     ),
-                    "content_sha256": linux_host_contract.R38_MANIFEST_CONTENT_SHA256,
+                    "content_sha256": (
+                        linux_host_contract.R24_PREDECESSOR_MANIFEST_CONTENT_SHA256
+                    ),
                 },
                 "bound_files": [row],
             }
@@ -106,6 +108,45 @@ class LinuxHostContractCoverageTests(unittest.TestCase):
                 ["sealed.json", "tools/approved.py", "windows-release.json"],
                 [path.relative_to(root).as_posix() for path in paths],
             )
+
+    def test_current_linux_source_contract_rejects_stale_predecessor(self) -> None:
+        document: dict[str, object] = {
+            "schema_version": linux_host_contract.R24_SCHEMA,
+            "manifest_id": linux_host_contract.R24_MANIFEST_ID,
+            "status": "SEALED_ADDITIVE_PAPER_ONLY",
+            "authority": {
+                "paper_only": True,
+                "live_money_execution": "STRUCTURALLY_FORBIDDEN",
+                "runtime_source_authority": "NONE",
+            },
+            "immutable_predecessor": {
+                "path": linux_host_contract.R40_SOURCE_MANIFEST,
+                "manifest_byte_sha256": linux_host_contract.R40_MANIFEST_BYTE_SHA256,
+                "content_sha256": linux_host_contract.R40_MANIFEST_CONTENT_SHA256,
+            },
+            "bound_files": [
+                {
+                    "path": "tools/approved.py",
+                    "length_bytes": 1,
+                    "role": "TEST",
+                    "sha256": "0" * 64,
+                }
+            ],
+        }
+        material = dict(document)
+        document["integrity"] = {
+            "algorithm": "sha256",
+            "scope": "canonical_json_excluding_top_level_integrity",
+            "content_sha256": hashlib.sha256(
+                linux_host_contract._canonical_content(material)
+            ).hexdigest(),
+        }
+
+        with self.assertRaisesRegex(
+            linux_host_contract.LinuxSourceClosureError,
+            "source manifest predecessor differs",
+        ):
+            linux_host_contract.r24_bound_paths_from_document(document)
 
     def test_installation_receipt_accepts_exact_root_bound_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -142,6 +142,51 @@ R39_SOURCE_MANIFEST = (
 )
 R39_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v39"
 R39_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260902-r39"
+R40_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260903_r40.json"
+)
+R40_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v40"
+R40_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260903-r40"
+R41_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r41.json"
+)
+R41_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v41"
+R41_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r41"
+R42_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r42.json"
+)
+R42_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v42"
+R42_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r42"
+R43_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r43.json"
+)
+R43_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v43"
+R43_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r43"
+R44_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r44.json"
+)
+R44_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v44"
+R44_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r44"
+R45_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r45.json"
+)
+R45_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v45"
+R45_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r45"
+R46_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r46.json"
+)
+R46_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v46"
+R46_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r46"
+R47_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r47.json"
+)
+R47_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v47"
+R47_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260904-r47"
+R48_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260905_r48.json"
+)
+R48_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v48"
+R48_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260905-r48"
 R35_MANIFEST_LENGTH_BYTES = 80_986
 R35_MANIFEST_BYTE_SHA256 = (
     "9998bb5f8f3c2e48955f603def4e4c3080bc25f840b7570a4368870a2baab214"
@@ -170,12 +215,79 @@ R38_MANIFEST_BYTE_SHA256 = (
 R38_MANIFEST_CONTENT_SHA256 = (
     "a8aabbca10d4818c4e565a6d23a47a7339bdec068dedba13b003bc533f25efb5"
 )
+R39_MANIFEST_LENGTH_BYTES = 86_353
+R39_MANIFEST_BYTE_SHA256 = (
+    "e2d2e4c04b41ca0ad7faf4e14ba400e42f66839fd3a15e4fafb829285fe90a4e"
+)
+R39_MANIFEST_CONTENT_SHA256 = (
+    "d80cbe3c62a41f866db6502d9d2f92e5d573a0ac190aa7f4fed45390ef7c6e88"
+)
+R40_MANIFEST_LENGTH_BYTES = 87_788
+R40_MANIFEST_BYTE_SHA256 = (
+    "076d0d71dea2f8ef14061169040aac91a52998d827251c8da84a32c42f8c6fab"
+)
+R40_MANIFEST_CONTENT_SHA256 = (
+    "7ef202d087183f4f6a944c6160aae52d208acdb15196e6d9b222c3ac2e2c05c9"
+)
+R41_MANIFEST_LENGTH_BYTES = 88_434
+R41_MANIFEST_BYTE_SHA256 = (
+    "68416916b18958002881ac537ddfbda0358e88fd807abb270a980013ae00cfb3"
+)
+R41_MANIFEST_CONTENT_SHA256 = (
+    "13dfbd5323c4a14d43f2a8daf5ee2947d13238b307ed28df4d815ca7c256e41a"
+)
+R42_MANIFEST_LENGTH_BYTES = 89_018
+R42_MANIFEST_BYTE_SHA256 = (
+    "7678de20983a269a083ab7085ce7181201d44f0a2a8b43b9674a1a52d152a65f"
+)
+R42_MANIFEST_CONTENT_SHA256 = (
+    "ee5e7e33a35584dae731afc630bc82cec40098f1f5e5ad12f85b1a957efaf85e"
+)
+R43_MANIFEST_LENGTH_BYTES = 89_874
+R43_MANIFEST_BYTE_SHA256 = (
+    "46ab09bc7531b1051e76866af249be05dafa4c61efd950ffc14cc384d067c05a"
+)
+R43_MANIFEST_CONTENT_SHA256 = (
+    "3b616fc899c2ba29a91b219c93ca01302ccea1fb98731f7ae2a829c1aaff3443"
+)
+R44_MANIFEST_LENGTH_BYTES = 90_452
+R44_MANIFEST_BYTE_SHA256 = (
+    "55104fac0dd0e31671f65c8bc622aec77af1d24a9d78457f9496ce236c6d947b"
+)
+R44_MANIFEST_CONTENT_SHA256 = (
+    "3071c5b2a8ea9a48f94d4594049a82c1dcbff914988f351b0310282a0b4558a1"
+)
+R45_MANIFEST_LENGTH_BYTES = 91_003
+R45_MANIFEST_BYTE_SHA256 = (
+    "2af63e30b06adcc0dde1396f48ae0294515a34ab3371270997a9c867d4b6b5e5"
+)
+R45_MANIFEST_CONTENT_SHA256 = (
+    "2a13253dfbe773ffc2c84b8a1ea8a5f719266f3301c82ad6a0604fb8369505a5"
+)
+R46_MANIFEST_LENGTH_BYTES = 91_544
+R46_MANIFEST_BYTE_SHA256 = (
+    "3a7f6cc14a07e353c1db70ccbab586f2ee8e46472d24e746bb701471058da6df"
+)
+R46_MANIFEST_CONTENT_SHA256 = (
+    "e19769d7e9b8eee164f418344dd0c66d5fb5b73430c83e7a2a9cbe0186898049"
+)
+R47_MANIFEST_LENGTH_BYTES = 92_135
+R47_MANIFEST_BYTE_SHA256 = (
+    "106ad4ca7f80f3604f4df2dc1fb1e785dc8b38d913329c90280d65a61eb6d2a2"
+)
+R47_MANIFEST_CONTENT_SHA256 = (
+    "9525292e71b12ce8f4927b070400c1c57988845ab66d5bca6b95d381932b3887"
+)
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R39; R38 remains an
+# Linux source topology.  The current additive seal is R48; R47 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R39_SOURCE_MANIFEST
-R24_SCHEMA = R39_SCHEMA
-R24_MANIFEST_ID = R39_MANIFEST_ID
+R24_SOURCE_MANIFEST = R48_SOURCE_MANIFEST
+R24_SCHEMA = R48_SCHEMA
+R24_MANIFEST_ID = R48_MANIFEST_ID
+R24_PREDECESSOR_SOURCE_MANIFEST = R47_SOURCE_MANIFEST
+R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R47_MANIFEST_LENGTH_BYTES
+R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R47_MANIFEST_BYTE_SHA256
+R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R47_MANIFEST_CONTENT_SHA256
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -188,6 +300,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "render.yaml",
         "requirements-render.lock",
         "requirements-cloud-operator.lock",
+        "test_connection.py",
         "docs/RENDER_BACKGROUND_WORKER_MIGRATION.md",
         "alpaca_bot/render_host_contract.py",
         "alpaca_bot/render_research_capacity.py",
@@ -217,6 +330,15 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r37.py",
         "tests/test_build_runtime_source_successor_r38.py",
         "tests/test_build_runtime_source_successor_r39.py",
+        "tests/test_build_runtime_source_successor_r40.py",
+        "tests/test_build_runtime_source_successor_r41.py",
+        "tests/test_build_runtime_source_successor_r42.py",
+        "tests/test_build_runtime_source_successor_r43.py",
+        "tests/test_build_runtime_source_successor_r44.py",
+        "tests/test_build_runtime_source_successor_r45.py",
+        "tests/test_build_runtime_source_successor_r46.py",
+        "tests/test_build_runtime_source_successor_r47.py",
+        "tests/test_build_runtime_source_successor_r48.py",
         "tests/test_r37_windows_checkout_portability.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
@@ -237,6 +359,15 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r37.py",
         "tools/build_runtime_source_successor_r38.py",
         "tools/build_runtime_source_successor_r39.py",
+        "tools/build_runtime_source_successor_r40.py",
+        "tools/build_runtime_source_successor_r41.py",
+        "tools/build_runtime_source_successor_r42.py",
+        "tools/build_runtime_source_successor_r43.py",
+        "tools/build_runtime_source_successor_r44.py",
+        "tools/build_runtime_source_successor_r45.py",
+        "tools/build_runtime_source_successor_r46.py",
+        "tools/build_runtime_source_successor_r47.py",
+        "tools/build_runtime_source_successor_r48.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }
@@ -392,9 +523,9 @@ def r24_bound_paths_from_document(document: object) -> tuple[str, ...]:
     ):
         raise LinuxSourceClosureError("r24 source manifest authority differs")
     if document.get("immutable_predecessor") != {
-        "path": R38_SOURCE_MANIFEST,
-        "manifest_byte_sha256": R38_MANIFEST_BYTE_SHA256,
-        "content_sha256": R38_MANIFEST_CONTENT_SHA256,
+        "path": R24_PREDECESSOR_SOURCE_MANIFEST,
+        "manifest_byte_sha256": R24_PREDECESSOR_MANIFEST_BYTE_SHA256,
+        "content_sha256": R24_PREDECESSOR_MANIFEST_CONTENT_SHA256,
     }:
         raise LinuxSourceClosureError("r24 source manifest predecessor differs")
     rows = document.get("bound_files")

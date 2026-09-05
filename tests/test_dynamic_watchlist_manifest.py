@@ -148,6 +148,7 @@ R24_SUPERSEDED_DYNAMIC_PATHS = frozenset(
     {
         "alpaca_bot/autonomy_service.py",
         "alpaca_bot/dashboard.py",
+        "alpaca_bot/live_dashboard.py",
         "alpaca_bot/static_guard.py",
         "pyproject.toml",
     }
@@ -1277,11 +1278,17 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         retained_hash = audit["snapshot_file_hashes"][
             "alpaca_bot/adaptive_governance.py"
         ]
-        current_hash = hashlib.sha256(
-            (ROOT / mapping["current_source_path"]).read_bytes()
-        ).hexdigest()
+        current_body = (ROOT / mapping["current_source_path"]).read_bytes()
+        current_hash = hashlib.sha256(current_body).hexdigest()
         self.assertEqual(mapping["retained_snapshot_sha256"], retained_hash)
-        self.assertEqual(mapping["current_source_sha256_at_review"], current_hash)
+        self.assertNotEqual(mapping["current_source_sha256_at_review"], current_hash)
+        self.assertEqual(
+            current_body,
+            load_latest_current_bound_file(
+                repository_root=ROOT,
+                relative_path=mapping["current_source_path"],
+            ),
+        )
         self.assertNotEqual(retained_hash, current_hash)
         self.assertFalse(mapping["hash_matches_retained_snapshot"])
         self.assertTrue(

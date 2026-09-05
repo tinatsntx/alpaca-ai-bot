@@ -93,7 +93,7 @@ from alpaca_bot.autonomy_runtime import (
     R22_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R23_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R24_SOURCE_BINDING_AMENDMENT_MANIFEST,
-    R39_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     ROOT_SOURCE_BINDING_AMENDMENT_MANIFEST,
     SOURCE_BINDING_AMENDMENT_MANIFEST,
     ProductionCanaryStack,
@@ -108,6 +108,7 @@ from alpaca_bot.autonomy_runtime import (
     _derive_canary_stage_evidence,
     _derive_live_endpoint_reachability_from_local_config,
     load_frozen_strategy_manifest_binding,
+    load_latest_current_bound_file,
     load_production_runtime_v9_binding,
 )
 from alpaca_bot.broker import EndpointGuardedBroker
@@ -1884,7 +1885,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             Path(DYNAMIC_CAPTURE_R7_PINS_MODULE),
             *(Path(str(row["path"])) for row in dynamic_document["replacements"]),
         ]
-        latest_manifest_relative = Path(R39_SOURCE_BINDING_AMENDMENT_MANIFEST)
+        latest_manifest_relative = Path(CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST)
         latest_document = json.loads(
             (self.repo / latest_manifest_relative).read_text(encoding="utf-8")
         )
@@ -1961,7 +1962,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self, relative: str, *, legacy: dict[str, object] | None = None
     ) -> None:
         latest = json.loads(
-            (self.repo / R39_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -3868,8 +3869,13 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.assertEqual(binding["sha256"], successor_binding["prior_sha256"])
             else:
                 body = (self.repo / binding["path"]).read_bytes()
-                self.assertEqual(len(body), binding["length_bytes"])
-                self.assertEqual(hashlib.sha256(body).hexdigest(), binding["sha256"])
+                self.assertEqual(
+                    body,
+                    load_latest_current_bound_file(
+                        repository_root=self.repo,
+                        relative_path=binding["path"],
+                    ),
+                )
         load_frozen_strategy_manifest_binding(repository_root=self.repo)
 
     def test_r13_source_binding_seals_grammar_operator_and_lf_predecessor(self) -> None:
@@ -3950,7 +3956,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             for row in r23_document["phase8_stage2_framework_successor_bindings"]
         }
         current_document = json.loads(
-            (self.repo / R39_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -5908,7 +5914,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         )
         self.assertEqual(r22_research["effective_sha256"], r23_research["prior_sha256"])
         r30 = json.loads(
-            (self.repo / R39_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
+            (self.repo / CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST).read_text(
                 encoding="utf-8"
             )
         )
@@ -6069,7 +6075,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         copied_root = self.copy_source_binding_repository("r24-source-tamper")
         source = copied_root / "alpaca_bot/session_evidence_integrity.py"
         source.write_bytes(source.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r39 bound file"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r48 bound file"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
         copied_root = self.copy_source_binding_repository("r24-source-missing")
@@ -6084,7 +6090,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             / "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
         )
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(TrustedRuntimeError, "r39 bound file|integrity"):
+        with self.assertRaisesRegex(TrustedRuntimeError, "r48 bound file|integrity"):
             load_production_runtime_v9_binding(repository_root=copied_root)
 
     def test_r24_rejects_resealed_ambiguity_and_r23_predecessor_tamper(
@@ -6274,7 +6280,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
                 self.subTest(workflow=workflow),
                 patch("alpaca_bot.autonomy_runtime.subprocess.run") as run,
                 self.assertRaisesRegex(
-                    TrustedRuntimeError, "r39 bound file integrity differs"
+                    TrustedRuntimeError, "r48 bound file integrity differs"
                 ),
             ):
                 invoker.invoke(workflow, ())

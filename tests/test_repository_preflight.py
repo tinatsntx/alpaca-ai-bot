@@ -33,6 +33,15 @@ from tools.repository_preflight import (
     RUNTIME_R37_ARTIFACT_PATH,
     RUNTIME_R38_ARTIFACT_PATH,
     RUNTIME_R39_ARTIFACT_PATH,
+    RUNTIME_R40_ARTIFACT_PATH,
+    RUNTIME_R41_ARTIFACT_PATH,
+    RUNTIME_R42_ARTIFACT_PATH,
+    RUNTIME_R43_ARTIFACT_PATH,
+    RUNTIME_R44_ARTIFACT_PATH,
+    RUNTIME_R45_ARTIFACT_PATH,
+    RUNTIME_R46_ARTIFACT_PATH,
+    RUNTIME_R47_ARTIFACT_PATH,
+    RUNTIME_R48_ARTIFACT_PATH,
     WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
     _scan_bytes,
     is_private_path,
@@ -51,6 +60,72 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_r48_post_review_security_closure_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R48_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R48_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R48_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R48_ARTIFACT_PATH))
+
+    def test_r47_combined_security_governance_closure_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R47_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R47_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R47_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R47_ARTIFACT_PATH))
+
+    def test_r46_current_successor_compatibility_closure_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R46_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R46_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R46_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R46_ARTIFACT_PATH))
+
+    def test_r45_linux_current_predecessor_closure_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R45_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R45_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R45_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R45_ARTIFACT_PATH))
+
+    def test_r44_auxiliary_current_loader_closure_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R44_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R44_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R44_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R44_ARTIFACT_PATH))
+
+    def test_r43_sensitive_output_security_closure_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R43_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R43_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R43_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R43_ARTIFACT_PATH))
+
+    def test_r42_nightly_operator_relay_security_closure_is_release_allowlisted(
+        self,
+    ) -> None:
+        self.assertIn(RUNTIME_R42_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R42_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R42_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R42_ARTIFACT_PATH))
+
+    def test_r41_final_protocol_projection_repair_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R41_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R41_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R41_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R41_ARTIFACT_PATH))
+
+    def test_r40_nightly_ai_growth_governance_repair_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R40_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R40_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R40_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R40_ARTIFACT_PATH))
+
     def test_r39_session_receipt_projection_repair_is_release_allowlisted(self) -> None:
         self.assertIn(RUNTIME_R39_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
         self.assertIn(RUNTIME_R39_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)

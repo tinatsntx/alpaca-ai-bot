@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from .advancement_evidence import load_advancement_evidence
+from .autonomy_progression import load_autonomy_progression
 from .brain import load_brain_snapshot
 from .cli import _status_payload
 from .dashboard import DashboardState, build_server, load_session_resilience_status
@@ -934,6 +935,7 @@ def build_live_state(state_root: Path) -> DashboardState:
     def load() -> dict[str, object]:
         payload = _status_payload(root)
         payload["advancement_evidence"] = load_advancement_evidence(root)
+        payload["autonomy_progression"] = load_autonomy_progression(root)
         payload["brain"] = _brain_projection(root)
         market = _hybrid_market_projection(root)
         if market is not None:

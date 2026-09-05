@@ -27,6 +27,10 @@ services:
         sync: false
       - key: AAB4_SITES_BYPASS_TOKEN
         sync: false
+      # Dedicated HMAC key for the worker's signed v2 observability envelope.
+      # It is distinct from both hosting and relay bearer tokens.
+      - key: AAB4_SITES_SIGNING_KEY
+        sync: false
     disk:
       name: alpaca-paper-state
       mountPath: /var/lib/aab4
@@ -34,8 +38,8 @@ services:
 
   # Read-only AI interpretation runs in a separate diskless process with no
   # Alpaca credentials, paper ledger, Git token, or deployment authority.
-  # The Site claim is exactly-once, so repeated night-window polls can make at
-  # most one model request for each completed nightly work item.
+  # The Site's durable pre-provider fence means repeated night-window polls can
+  # make at most one model request for each completed nightly work item.
   - type: cron
     name: alpaca-cloud-operator
     runtime: python
@@ -44,7 +48,7 @@ services:
     region: oregon
     branch: main
     autoDeployTrigger: off
-    schedule: "*/30 1-5 * * *"
+    schedule: "*/10 0-7 * * *"
     buildCommand: python -m pip install --require-hashes --only-binary=:all: -r requirements-cloud-operator.lock
     startCommand: python -I -B ops/cloud_operator/run_once.py
     envVars:
@@ -53,6 +57,10 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: AAB4_OPERATOR_RELAY_TOKEN
+        sync: false
+      # Dedicated HMAC key for signed v2 lifecycle requests. It must match the
+      # private Site's OPERATOR_SIGNING_KEY and is distinct from both bearers.
+      - key: AAB4_OPERATOR_SIGNING_KEY
         sync: false
       # Hosting-gate bypass only; the distinct operator token still authorizes
       # each claim/result request inside the private Site application.

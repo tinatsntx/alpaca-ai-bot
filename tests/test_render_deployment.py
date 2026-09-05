@@ -1267,6 +1267,7 @@ class RenderPackageTests(unittest.TestCase):
         self.assertIn("autoDeployTrigger: off", blueprint)
         self.assertIn("numInstances: 1", blueprint)
         self.assertIn("key: AAB4_RENDER_CUTOVER_EPOCH", blueprint)
+        self.assertIn("key: AAB4_SITES_SIGNING_KEY", blueprint)
         self.assertIn("sync: false", blueprint)
         self.assertIn("mountPath: /var/lib/aab4", blueprint)
         self.assertIn("sizeGB: 1", blueprint)
@@ -1282,7 +1283,7 @@ class RenderPackageTests(unittest.TestCase):
         marker = "  - type: cron\n    name: alpaca-cloud-operator\n"
         self.assertIn(marker, blueprint)
         operator = marker + blueprint.split(marker, 1)[1]
-        self.assertIn('schedule: "*/30 1-5 * * *"', operator)
+        self.assertIn('schedule: "*/10 0-7 * * *"', operator)
         self.assertIn(
             "buildCommand: python -m pip install --require-hashes "
             "--only-binary=:all: -r requirements-cloud-operator.lock",
@@ -1294,6 +1295,7 @@ class RenderPackageTests(unittest.TestCase):
         )
         self.assertIn("key: OPENAI_API_KEY", operator)
         self.assertIn("key: AAB4_OPERATOR_RELAY_TOKEN", operator)
+        self.assertIn("key: AAB4_OPERATOR_SIGNING_KEY", operator)
         self.assertIn("key: AAB4_SITES_BYPASS_TOKEN", operator)
         self.assertIn("value: 3.12.11", operator)
         self.assertNotIn("disk:", operator)
@@ -1454,6 +1456,7 @@ class RenderPackageTests(unittest.TestCase):
                     {
                         "AAB4_SITES_RELAY_TOKEN": "A" * 64,
                         "AAB4_SITES_BYPASS_TOKEN": "B" * 64,
+                        "AAB4_SITES_SIGNING_KEY": "C" * 64,
                     },
                     clear=True,
                 ),
@@ -1495,7 +1498,7 @@ class RenderPackageTests(unittest.TestCase):
                 patch(
                     "alpaca_bot.sites_relay.SitesRelaySupervisor",
                     return_value=relay,
-                ),
+                ) as relay_factory,
             ):
                 self.assertEqual(0, render_worker_module.run_worker())
 
@@ -1507,6 +1510,7 @@ class RenderPackageTests(unittest.TestCase):
         dashboard.stop.assert_called_once()
         relay.start.assert_called_once()
         relay.stop.assert_called_once()
+        self.assertEqual("C" * 64, relay_factory.call_args.kwargs["signing_key"])
         self.assertEqual("AAB4_RENDER_WORKER_READY", emit.call_args_list[0].args[0])
         self.assertEqual("AAB4_RENDER_WORKER_STOPPED", emit.call_args_list[-1].args[0])
         degraded = [call.args[0] for call in emit.call_args_list]
@@ -1514,6 +1518,7 @@ class RenderPackageTests(unittest.TestCase):
         self.assertIn("AAB4_SITES_RELAY_DEGRADED", degraded)
         self.assertNotIn("AAB4_SITES_RELAY_TOKEN", os.environ)
         self.assertNotIn("AAB4_SITES_BYPASS_TOKEN", os.environ)
+        self.assertNotIn("AAB4_SITES_SIGNING_KEY", os.environ)
 
     def test_worker_isolates_optional_view_failures_from_paper_worker_shutdown(
         self,

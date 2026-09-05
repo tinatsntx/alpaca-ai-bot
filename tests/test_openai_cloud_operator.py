@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -13,6 +14,7 @@ from tools.openai_cloud_operator import (
     CloudOperatorError,
     MAX_OUTPUT_TOKENS,
     OpenAICloudOperator,
+    PINNED_API_BASE_URL,
     PINNED_MODEL,
     SDKResponsesTransport,
     SDK_TIMEOUT_SECONDS,
@@ -77,21 +79,56 @@ def _generate(operator: OpenAICloudOperator, evidence: dict[str, bytes]) -> dict
 
 
 class OpenAICloudOperatorTests(unittest.TestCase):
-    def test_sdk_transport_is_explicit_key_default_endpoint_and_zero_retry(self) -> None:
+    def test_sdk_transport_is_explicit_key_zero_retry_and_no_redirects(self) -> None:
         responses = Mock()
         responses.create.return_value = object()
         client = SimpleNamespace(responses=responses)
-        with patch("tools.openai_cloud_operator.OpenAI", return_value=client) as factory:
+        http_client = object()
+        with (
+            patch(
+                "tools.openai_cloud_operator.DefaultHttpxClient",
+                return_value=http_client,
+            ) as http_factory,
+            patch("tools.openai_cloud_operator.OpenAI", return_value=client) as factory,
+        ):
             transport = SDKResponsesTransport(api_key="test-only-key")
             result = transport.create(model="test-model")
 
+        http_factory.assert_called_once_with(follow_redirects=False)
         factory.assert_called_once_with(
             api_key="test-only-key",
+            base_url=PINNED_API_BASE_URL,
             timeout=SDK_TIMEOUT_SECONDS,
             max_retries=0,
+            http_client=http_client,
         )
         responses.create.assert_called_once_with(model="test-model")
         self.assertIs(result, responses.create.return_value)
+
+    def test_sdk_transport_ignores_hostile_openai_base_url_environment(self) -> None:
+        client = SimpleNamespace(responses=Mock())
+        http_client = object()
+        with (
+            patch.dict(
+                os.environ,
+                {"OPENAI_BASE_URL": "https://attacker.invalid/v1"},
+                clear=False,
+            ),
+            patch(
+                "tools.openai_cloud_operator.DefaultHttpxClient",
+                return_value=http_client,
+            ),
+            patch("tools.openai_cloud_operator.OpenAI", return_value=client) as factory,
+        ):
+            SDKResponsesTransport(api_key="test-only-key")
+
+        factory.assert_called_once_with(
+            api_key="test-only-key",
+            base_url="https://api.openai.com/v1",
+            timeout=SDK_TIMEOUT_SECONDS,
+            max_retries=0,
+            http_client=http_client,
+        )
 
     def test_request_is_one_shot_pinned_tool_free_and_non_persistent(self) -> None:
         evidence, digest = _evidence()
@@ -114,17 +151,20 @@ class OpenAICloudOperatorTests(unittest.TestCase):
         self.assertIsInstance(text, dict)
         response_format = text["format"]  # type: ignore[index]
         self.assertTrue(response_format["strict"])
-        self.assertFalse(response_format["schema"]["additionalProperties"])
-        rendered_schema = json.dumps(response_format["schema"], sort_keys=True)
-        for unsupported_keyword in (
-            '"maxItems"',
-            '"maxLength"',
-            '"minItems"',
-            '"minLength"',
-            '"pattern"',
-            '"uniqueItems"',
-        ):
-            self.assertNotIn(unsupported_keyword, rendered_schema)
+        schema = response_format["schema"]
+        self.assertFalse(schema["additionalProperties"])
+        summary_schema = schema["properties"]["summary"]
+        self.assertEqual(1, summary_schema["minLength"])
+        self.assertEqual(512, summary_schema["maxLength"])
+        observations_schema = schema["properties"]["search_observations"]
+        self.assertEqual(5, observations_schema["maxItems"])
+        properties = observations_schema["items"]["properties"]
+        self.assertEqual(0, properties["weight_bps"]["minimum"])
+        self.assertEqual(5_000, properties["weight_bps"]["maximum"])
+        evidence_schema = properties["evidence_sha256s"]
+        self.assertEqual(1, evidence_schema["minItems"])
+        self.assertTrue(evidence_schema["uniqueItems"])
+        self.assertEqual([digest], evidence_schema["items"]["enum"])
 
     def test_report_identity_authority_integrity_and_sync_are_local(self) -> None:
         evidence, digest = _evidence()
@@ -194,6 +234,148 @@ class OpenAICloudOperatorTests(unittest.TestCase):
             _generate(OpenAICloudOperator(transport), evidence)
         self.assertEqual(1, len(transport.calls))
 
+    def test_credential_shaped_provider_output_is_sanitized_and_never_retried(
+        self,
+    ) -> None:
+        evidence, digest = _evidence()
+        synthetic_openai_project_key = "sk-" + "proj-" + ("A" * 64)
+        unsafe_summaries = (
+            "apiKeys=x",
+            "account[id]=ABC123",
+            'account["id"]=ABC123',
+            "account['id']=ABC123",
+            "broker[order][id]=BO123",
+            'broker["order"]["id"]=BO123',
+            "client[order][uuid]=CO123",
+            "client['order']['uuid']=CO123",
+            "order[id]=O123",
+            "account/id=ABC123",
+            "apiKey sk-test",
+            "clientSecret x",
+            "password x",
+            "relayToken x",
+            "accountId ABC123",
+            "brokerOrderId BO123",
+            "clientOrderId CO123",
+            "orderId O123",
+            "Bearer\nx",
+            "Account ID\nABC123",
+            "apiKey\nsk-test",
+            "clientSecrets='tiny'",
+            "passwords=q",
+            "relayTokens=abc",
+            "databasePasswords=z",
+            "accountId=x",
+            "broker.UUID=x",
+            "client-order-ids=x",
+            "order_uuid=x",
+            "providerApiKeyId=x",
+            "--acct-id x",
+            "Authorization: Bearer x",
+            "prefix Bearer x suffix",
+            "postgres://" + "user:p@example.test/db",
+            "-----BEGIN " + "PRIVATE KEY-----",
+            "Account ID ABC123",
+            "Account ID ABC",
+            "Account ID is ABC123",
+            "Broker order identifier BO123",
+            "Broker order ID 2f1dfb6e-8cc4-444e-a7aa-7530ad3f8a0c",
+            "Client order ID aab4-run-123",
+            "Order UUID <2f1dfb6e-8cc4-444e-a7aa-7530ad3f8a0c>",
+            r"C:\Users\operator\runtime.json",
+            r"\\server\share\runtime.json",
+            "/var/lib/aab4/autonomy.sqlite3",
+            "/custom/runtime/operator.json",
+            "cwd:/home/operator/secret",
+            "path:/custom/secret",
+            "cwd://server/share/x",
+            "path:\\\\server\\share\\x",
+            "/dev/null",
+            "../private/runtime.json",
+            "file:///tmp/operator-result.json",
+            "api&lowbar;key&equals;x",
+            "api&#95;key&#61;x",
+            "ａｐｉＫｅｙ＝ｘ",
+            "api%25254Bey%252549d=x",
+            r'\u0061ccountId=x',
+            r'\"orderId\":\"x\"',
+            "provider accepted output " + synthetic_openai_project_key,
+        )
+        for unsafe_summary in unsafe_summaries:
+            with self.subTest(unsafe_summary=unsafe_summary):
+                payload = _payload(digest)
+                payload["summary"] = unsafe_summary
+                transport = FakeResponsesTransport(_response(payload))
+                with self.assertRaises(CloudOperatorError) as raised:
+                    _generate(OpenAICloudOperator(transport), evidence)
+                self.assertEqual(1, len(transport.calls))
+                self.assertEqual(
+                    "PROVIDER_OUTPUT_SENSITIVE_CONTENT",
+                    raised.exception.reason_code,
+                )
+                self.assertNotIn(unsafe_summary, str(raised.exception))
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertIsNone(raised.exception.__context__)
+
+        payload = _payload(digest)
+        payload["apiKeys"] = "x"
+        transport = FakeResponsesTransport(_response(payload))
+        with self.assertRaises(CloudOperatorError) as raised:
+            _generate(OpenAICloudOperator(transport), evidence)
+        self.assertEqual("PROVIDER_OUTPUT_SENSITIVE_CONTENT", raised.exception.reason_code)
+        self.assertEqual(1, len(transport.calls))
+
+        payload = _payload(digest)
+        payload["account"] = {"id": "hidden"}
+        transport = FakeResponsesTransport(_response(payload))
+        with self.assertRaises(CloudOperatorError) as raised:
+            _generate(OpenAICloudOperator(transport), evidence)
+        self.assertEqual("PROVIDER_OUTPUT_SENSITIVE_CONTENT", raised.exception.reason_code)
+        self.assertEqual(1, len(transport.calls))
+
+    def test_safe_security_prose_is_not_rejected_by_substring_matching(self) -> None:
+        evidence, digest = _evidence()
+        payload = _payload(digest)
+        payload["summary"] = (
+            "Passwordless research in alpaca_bot/sites_relay.py and /api/operator "
+            "remains ordinary safe output."
+        )
+        transport = FakeResponsesTransport(_response(payload))
+        report = _generate(OpenAICloudOperator(transport), evidence)
+        self.assertEqual(payload["summary"], report["summary"])
+        self.assertEqual(1, len(transport.calls))
+
+    def test_invalid_json_does_not_survive_in_exception_context(self) -> None:
+        evidence, _ = _evidence()
+        private_output = '{"summary":"apiKeys=x"'
+        transport = FakeResponsesTransport(
+            _response({}, output_text=private_output)
+        )
+        with self.assertRaises(CloudOperatorError) as raised:
+            _generate(OpenAICloudOperator(transport), evidence)
+        self.assertEqual("PROVIDER_OUTPUT_JSON_INVALID", raised.exception.reason_code)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertIsNone(raised.exception.__context__)
+        self.assertNotIn(private_output, repr(raised.exception))
+        self.assertEqual(1, len(transport.calls))
+
+    def test_duplicate_key_output_does_not_hide_or_retain_sensitive_content(self) -> None:
+        evidence, _ = _evidence()
+        private_output = (
+            '{"summary":"safe","summary":"accountId=never-retain",'
+            '"search_observations":[]}'
+        )
+        transport = FakeResponsesTransport(
+            _response({}, output_text=private_output)
+        )
+        with self.assertRaises(CloudOperatorError) as raised:
+            _generate(OpenAICloudOperator(transport), evidence)
+        self.assertEqual("PROVIDER_OUTPUT_JSON_INVALID", raised.exception.reason_code)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertIsNone(raised.exception.__context__)
+        self.assertNotIn("never-retain", repr(raised.exception))
+        self.assertEqual(1, len(transport.calls))
+
     def test_invalid_local_hash_never_calls_transport(self) -> None:
         raw = b"{}\n"
         transport = FakeResponsesTransport(_response({}))
@@ -201,12 +383,45 @@ class OpenAICloudOperatorTests(unittest.TestCase):
             _generate(OpenAICloudOperator(transport), {"0" * 64: raw})
         self.assertEqual([], transport.calls)
 
+    def test_unsafe_local_evidence_never_calls_or_retains_input(self) -> None:
+        synthetic_openai_project_key = "sk-" + "proj-" + ("Z" * 64)
+        nested_credential_evidence = json.dumps(
+            {"evidence": {"provider": {"summary": synthetic_openai_project_key}}},
+            sort_keys=True,
+        ).encode("utf-8")
+        unsafe_inputs = (
+            b'{"headline":"safe","headline":"duplicate"}',
+            b'{"metric":NaN}',
+            b'{"apiKeys":"never-retain"}',
+            nested_credential_evidence,
+        )
+        for raw in unsafe_inputs:
+            with self.subTest(digest=hashlib.sha256(raw).hexdigest()[:8]):
+                transport = FakeResponsesTransport(_response({}))
+                evidence = {hashlib.sha256(raw).hexdigest(): raw}
+
+                with self.assertRaises(CloudOperatorError) as raised:
+                    _generate(OpenAICloudOperator(transport), evidence)
+
+                self.assertEqual(
+                    "LOCAL_INPUT_VALIDATION_FAILED",
+                    raised.exception.reason_code,
+                )
+                self.assertEqual([], transport.calls)
+                self.assertNotIn("never-retain", repr(raised.exception))
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertIsNone(raised.exception.__context__)
+
     def test_transport_error_is_not_retried(self) -> None:
         evidence, _ = _evidence()
-        transport = FakeResponsesTransport(error=TimeoutError("offline fake"))
-        with self.assertRaisesRegex(CloudOperatorError, "request failed"):
+        private_error = "raw provider body apiKeys=never-retain"
+        transport = FakeResponsesTransport(error=TimeoutError(private_error))
+        with self.assertRaisesRegex(CloudOperatorError, "request failed") as raised:
             _generate(OpenAICloudOperator(transport), evidence)
         self.assertEqual(1, len(transport.calls))
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertIsNone(raised.exception.__context__)
+        self.assertNotIn(private_error, repr(raised.exception))
 
 
 if __name__ == "__main__":

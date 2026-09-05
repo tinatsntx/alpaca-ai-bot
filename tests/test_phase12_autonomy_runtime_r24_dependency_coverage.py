@@ -69,14 +69,15 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
 
         cls.r24_document = json.loads(
             (
-                REPOSITORY_ROOT / autonomy_runtime.R39_SOURCE_BINDING_AMENDMENT_MANIFEST
+                REPOSITORY_ROOT
+                / autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST
             ).read_text(encoding="utf-8")
         )
         cls.strategy_document = json.loads(
             (REPOSITORY_ROOT / STRATEGY_MANIFEST).read_text(encoding="utf-8")
         )
         copy_paths = {
-            autonomy_runtime.R39_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
             STRATEGY_MANIFEST,
             *(str(row["path"]) for row in cls.r24_document["bound_files"]),
             *(
@@ -103,7 +104,7 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
                     or hashlib.sha256(raw).hexdigest() != row["sha256"]
                 ):
                     raise AssertionError(
-                        f"current r39 row did not authenticate {relative}"
+                        f"current r48 row did not authenticate {relative}"
                     )
 
         cls.amendment = autonomy_runtime._load_source_binding_amendment(
@@ -185,7 +186,7 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
             tuple(amendment.replacements),
         )
         self.assertEqual(
-            autonomy_runtime.R39_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
             amendment.path.relative_to(self.clean_root).as_posix(),
         )
 
@@ -204,12 +205,14 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
 
     def test_r24_rejects_resealed_policy_tamper_and_missing_exact_file(self) -> None:
         tampered = self.clone_authenticated_root("r24-policy-tamper")
-        r24_path = tampered / autonomy_runtime.R39_SOURCE_BINDING_AMENDMENT_MANIFEST
+        r24_path = (
+            tampered / autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST
+        )
         document = json.loads(r24_path.read_text(encoding="utf-8"))
         document["phase12_contract"]["risk_policy_changed"] = True
         _reseal_json(r24_path, document)
         with self.assertRaisesRegex(
-            autonomy_runtime.TrustedRuntimeError, "r39 Phase 12 contract differs"
+            autonomy_runtime.TrustedRuntimeError, "r48 Phase 12 contract differs"
         ):
             autonomy_runtime._load_source_binding_amendment(repository_root=tampered)
 
@@ -221,9 +224,20 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
         ):
             autonomy_runtime._load_source_binding_amendment(repository_root=missing)
 
-    def test_r39_rejects_resealed_structural_and_policy_drift(self) -> None:
-        copied = self.clone_authenticated_root("r39-structural-policy-drift")
-        manifest = copied / autonomy_runtime.R39_SOURCE_BINDING_AMENDMENT_MANIFEST
+    def test_r48_rejects_pinned_r47_predecessor_tamper(self) -> None:
+        tampered = self.clone_authenticated_root("r48-r47-predecessor-tamper")
+        predecessor = (
+            tampered / autonomy_runtime.R47_SOURCE_BINDING_AMENDMENT_MANIFEST
+        )
+        predecessor.write_bytes(predecessor.read_bytes() + b"\n")
+        with self.assertRaisesRegex(
+            autonomy_runtime.TrustedRuntimeError, "r47 predecessor bytes changed"
+        ):
+            autonomy_runtime._load_source_binding_amendment(repository_root=tampered)
+
+    def test_r48_rejects_resealed_structural_and_policy_drift(self) -> None:
+        copied = self.clone_authenticated_root("r48-structural-policy-drift")
+        manifest = copied / autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST
         pristine = json.loads(manifest.read_text(encoding="utf-8"))
 
         def remove_role(document: dict[str, Any]) -> None:
@@ -246,20 +260,20 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
         ] = (
             (
                 "empty bound-file set",
-                "r39 bound-file set is invalid",
+                "r48 bound-file set is invalid",
                 lambda document: document.__setitem__("bound_files", []),
             ),
-            ("malformed bound-file row", "r39 bound-file row is invalid", remove_role),
+            ("malformed bound-file row", "r48 bound-file row is invalid", remove_role),
             (
                 "duplicate bound-file row",
-                "r39 bound-file set is ambiguous or differs",
+                "r48 bound-file set is ambiguous or differs",
                 duplicate_first_row,
             ),
-            ("incomplete bound-file set", "r39 bound-file set differs", remove_last_row),
-            ("expanded authority", "r39 paper-only authority differs", expand_authority),
+            ("incomplete bound-file set", "r48 bound-file set differs", remove_last_row),
+            ("expanded authority", "r48 paper-only authority differs", expand_authority),
             (
                 "weakened verification",
-                "r39 verification policy differs",
+                "r48 verification policy differs",
                 weaken_verification,
             ),
         )
@@ -379,14 +393,15 @@ class Phase12AutonomyRuntimeDependencyCoverageTests(unittest.TestCase):
             with self.subTest(field=field):
                 tampered = self.clone_authenticated_root(f"r36-contract-{index}")
                 manifest = (
-                    tampered / autonomy_runtime.R39_SOURCE_BINDING_AMENDMENT_MANIFEST
+                    tampered
+                    / autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST
                 )
                 document = json.loads(manifest.read_text(encoding="utf-8"))
                 document["phase12_contract"][field] = value
                 _reseal_json(manifest, document)
                 with self.assertRaisesRegex(
                     autonomy_runtime.TrustedRuntimeError,
-                    "r39 Phase 12 contract differs",
+                    "r48 Phase 12 contract differs",
                 ):
                     autonomy_runtime._load_source_binding_amendment(
                         repository_root=tampered

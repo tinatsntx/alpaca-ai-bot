@@ -11,6 +11,8 @@ import tempfile
 from typing import cast
 import unittest
 
+from alpaca_bot import autonomy_runtime
+
 
 ROOT = Path(__file__).resolve().parents[1]
 R37_MANIFEST = (
@@ -228,6 +230,36 @@ class R37WindowsCheckoutPortabilityTests(unittest.TestCase):
             completed.returncode,
             f"R37 clean-checkout loader failed:\n{completed.stdout}\n{completed.stderr}",
         )
+
+    def test_r37_historical_closure_loads_with_all_later_seals_present(self) -> None:
+        source_manifest_raw = (ROOT / R37_MANIFEST).read_bytes()
+        document = json.loads(source_manifest_raw.decode("utf-8"))
+        rows = document.get("bound_files")
+        self.assertIsInstance(rows, list)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            historical_root = Path(temporary) / "r37-with-later-successors"
+            historical_root.mkdir()
+            self._copy_closure_into_seed(
+                historical_root,
+                cast(list[dict[str, object]], rows),
+            )
+            later_manifests = (
+                autonomy_runtime._R36_THROUGH_CURRENT_SOURCE_BINDING_MANIFESTS[2:]
+            )
+            for relative in later_manifests:
+                destination = historical_root.joinpath(*PurePosixPath(relative).parts)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / relative, destination)
+
+            binding = autonomy_runtime._load_source_binding_amendment_r37(
+                repository_root=historical_root
+            )
+
+            self.assertEqual(
+                R37_MANIFEST,
+                binding.path.relative_to(historical_root).as_posix(),
+            )
 
 
 if __name__ == "__main__":

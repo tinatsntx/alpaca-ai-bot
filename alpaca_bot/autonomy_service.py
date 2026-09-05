@@ -1375,13 +1375,18 @@ def _verify_dynamic_cohort_capture_source_successor(
                 "dynamic cohort capture r6 source successor row is invalid"
             )
         if relative_path not in downstream_replacement_paths:
-            body = _verified_repository_file(
+            body = _verified_repository_file_with_r24_successor(
                 repository_root,
                 relative_path,
                 effective_sha256,
                 name="dynamic cohort capture r6 successor implementation",
             )
-            if len(body) != effective_length:
+            if (
+                secrets.compare_digest(
+                    hashlib.sha256(body).hexdigest(), str(effective_sha256)
+                )
+                and len(body) != effective_length
+            ):
                 raise AutonomyServiceError(
                     "dynamic cohort capture r6 successor implementation length "
                     "is invalid"

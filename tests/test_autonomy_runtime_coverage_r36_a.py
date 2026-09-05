@@ -149,6 +149,12 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
         shutil.copytree(self.clean_root, target)
         return target
 
+    def copy_later_source_binding_manifests(self, target: Path) -> None:
+        for relative in autonomy_runtime._R36_THROUGH_CURRENT_SOURCE_BINDING_MANIFESTS[1:]:
+            destination = target.joinpath(*PurePosixPath(relative).parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPOSITORY_ROOT / relative, destination)
+
     def test_r36_loader_authenticates_current_closure_and_r35_history(self) -> None:
         amendment = autonomy_runtime._load_source_binding_amendment_r36(
             repository_root=self.clean_root
@@ -194,6 +200,84 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
             autonomy_runtime.SOURCE_BINDING_AMENDMENT_CHAIN_REPLACEMENTS,
             tuple(historical.replacements),
         )
+
+    def test_historical_loader_ignores_every_later_source_binding_manifest(
+        self,
+    ) -> None:
+        historical_root = self.clone_authenticated_root("r36-with-later-successors")
+        self.copy_later_source_binding_manifests(historical_root)
+
+        amendment = autonomy_runtime._load_source_binding_amendment_r36(
+            repository_root=historical_root
+        )
+
+        self.assertEqual(
+            autonomy_runtime.R36_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            amendment.path.relative_to(historical_root).as_posix(),
+        )
+        self.assertEqual(
+            self.r36_document["integrity"]["content_sha256"],
+            amendment.content_sha256,
+        )
+
+    def test_historical_loader_with_later_successors_still_fails_closed(
+        self,
+    ) -> None:
+        for case in ("tampered", "missing"):
+            with self.subTest(case=case):
+                historical_root = self.clone_authenticated_root(
+                    f"r36-later-successors-{case}"
+                )
+                self.copy_later_source_binding_manifests(historical_root)
+                predecessor = historical_root.joinpath(
+                    *PurePosixPath(
+                        autonomy_runtime.R35_SOURCE_BINDING_AMENDMENT_MANIFEST
+                    ).parts
+                )
+                if case == "tampered":
+                    predecessor.write_bytes(predecessor.read_bytes() + b"\n")
+                else:
+                    predecessor.unlink()
+                with self.assertRaisesRegex(
+                    autonomy_runtime.TrustedRuntimeError,
+                    "r35 predecessor",
+                ):
+                    autonomy_runtime._load_source_binding_amendment_r36(
+                        repository_root=historical_root
+                    )
+
+    def test_revision_aware_exclusions_cover_each_historical_loader(self) -> None:
+        manifests = autonomy_runtime._R36_THROUGH_CURRENT_SOURCE_BINDING_MANIFESTS
+        release_manifest = "ops/autonomy/windows-release-source-manifest.json"
+        for index, manifest in enumerate(manifests):
+            with self.subTest(manifest=manifest):
+                excluded = autonomy_runtime._source_binding_topology_exclusions(
+                    manifest
+                )
+                self.assertEqual(
+                    frozenset({*manifests[index:], release_manifest}),
+                    excluded,
+                )
+                self.assertTrue(set(manifests[:index]).isdisjoint(excluded))
+        self.assertEqual(
+            frozenset(
+                {
+                    autonomy_runtime.R47_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    release_manifest,
+                }
+            ),
+            autonomy_runtime._source_binding_topology_exclusions(
+                autonomy_runtime.R47_SOURCE_BINDING_AMENDMENT_MANIFEST
+            ),
+        )
+        with self.assertRaisesRegex(
+            autonomy_runtime.TrustedRuntimeError,
+            "source-binding topology revision is unsupported",
+        ):
+            autonomy_runtime._source_binding_topology_exclusions(
+                "artifacts/baselines/unreviewed-successor.json"
+            )
 
     def test_discovery_respects_exclusions_and_rejects_duplicate_r36_paths(self) -> None:
         excluded = frozenset(

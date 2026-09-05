@@ -141,6 +141,33 @@ RUNTIME_R38_ARTIFACT_PATH = (
 RUNTIME_R39_ARTIFACT_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260902_r39.json"
 )
+RUNTIME_R40_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260903_r40.json"
+)
+RUNTIME_R41_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r41.json"
+)
+RUNTIME_R42_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r42.json"
+)
+RUNTIME_R43_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r43.json"
+)
+RUNTIME_R44_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r44.json"
+)
+RUNTIME_R45_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r45.json"
+)
+RUNTIME_R46_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r46.json"
+)
+RUNTIME_R47_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260904_r47.json"
+)
+RUNTIME_R48_ARTIFACT_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260905_r48.json"
+)
 WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH = (
     "ops/autonomy/windows-cp312-offline-runtime-manifest.json"
 )
@@ -179,6 +206,15 @@ REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
         RUNTIME_R37_ARTIFACT_PATH,
         RUNTIME_R38_ARTIFACT_PATH,
         RUNTIME_R39_ARTIFACT_PATH,
+        RUNTIME_R40_ARTIFACT_PATH,
+        RUNTIME_R41_ARTIFACT_PATH,
+        RUNTIME_R42_ARTIFACT_PATH,
+        RUNTIME_R43_ARTIFACT_PATH,
+        RUNTIME_R44_ARTIFACT_PATH,
+        RUNTIME_R45_ARTIFACT_PATH,
+        RUNTIME_R46_ARTIFACT_PATH,
+        RUNTIME_R47_ARTIFACT_PATH,
+        RUNTIME_R48_ARTIFACT_PATH,
         WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
         WINDOWS_RELEASE_SOURCE_MANIFEST_PATH,
     }
@@ -212,6 +248,15 @@ REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
         RUNTIME_R37_ARTIFACT_PATH,
         RUNTIME_R38_ARTIFACT_PATH,
         RUNTIME_R39_ARTIFACT_PATH,
+        RUNTIME_R40_ARTIFACT_PATH,
+        RUNTIME_R41_ARTIFACT_PATH,
+        RUNTIME_R42_ARTIFACT_PATH,
+        RUNTIME_R43_ARTIFACT_PATH,
+        RUNTIME_R44_ARTIFACT_PATH,
+        RUNTIME_R45_ARTIFACT_PATH,
+        RUNTIME_R46_ARTIFACT_PATH,
+        RUNTIME_R47_ARTIFACT_PATH,
+        RUNTIME_R48_ARTIFACT_PATH,
     }
 )
 REVIEWED_ARTIFACT_PATHS = frozenset(
@@ -274,6 +319,15 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         RUNTIME_R37_ARTIFACT_PATH,
         RUNTIME_R38_ARTIFACT_PATH,
         RUNTIME_R39_ARTIFACT_PATH,
+        RUNTIME_R40_ARTIFACT_PATH,
+        RUNTIME_R41_ARTIFACT_PATH,
+        RUNTIME_R42_ARTIFACT_PATH,
+        RUNTIME_R43_ARTIFACT_PATH,
+        RUNTIME_R44_ARTIFACT_PATH,
+        RUNTIME_R45_ARTIFACT_PATH,
+        RUNTIME_R46_ARTIFACT_PATH,
+        RUNTIME_R47_ARTIFACT_PATH,
+        RUNTIME_R48_ARTIFACT_PATH,
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",
