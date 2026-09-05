@@ -187,6 +187,11 @@ R48_SOURCE_MANIFEST = (
 )
 R48_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v48"
 R48_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260905-r48"
+R49_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260905_r49.json"
+)
+R49_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v49"
+R49_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260905-r49"
 R35_MANIFEST_LENGTH_BYTES = 80_986
 R35_MANIFEST_BYTE_SHA256 = (
     "9998bb5f8f3c2e48955f603def4e4c3080bc25f840b7570a4368870a2baab214"
@@ -278,16 +283,23 @@ R47_MANIFEST_BYTE_SHA256 = (
 R47_MANIFEST_CONTENT_SHA256 = (
     "9525292e71b12ce8f4927b070400c1c57988845ab66d5bca6b95d381932b3887"
 )
+R48_MANIFEST_LENGTH_BYTES = 92_696
+R48_MANIFEST_BYTE_SHA256 = (
+    "1f32e60a85afc148b76c20543ca0b8c7579368cb0534168932e67ba20c7b534d"
+)
+R48_MANIFEST_CONTENT_SHA256 = (
+    "ea02b4a9fbecc4596f39f019432bd428f970ea34c0ecd673c971586950faf4fe"
+)
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R48; R47 remains an
+# Linux source topology.  The current additive seal is R49; R48 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R48_SOURCE_MANIFEST
-R24_SCHEMA = R48_SCHEMA
-R24_MANIFEST_ID = R48_MANIFEST_ID
-R24_PREDECESSOR_SOURCE_MANIFEST = R47_SOURCE_MANIFEST
-R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R47_MANIFEST_LENGTH_BYTES
-R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R47_MANIFEST_BYTE_SHA256
-R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R47_MANIFEST_CONTENT_SHA256
+R24_SOURCE_MANIFEST = R49_SOURCE_MANIFEST
+R24_SCHEMA = R49_SCHEMA
+R24_MANIFEST_ID = R49_MANIFEST_ID
+R24_PREDECESSOR_SOURCE_MANIFEST = R48_SOURCE_MANIFEST
+R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R48_MANIFEST_LENGTH_BYTES
+R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R48_MANIFEST_BYTE_SHA256
+R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R48_MANIFEST_CONTENT_SHA256
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -339,6 +351,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r46.py",
         "tests/test_build_runtime_source_successor_r47.py",
         "tests/test_build_runtime_source_successor_r48.py",
+        "tests/test_build_runtime_source_successor_r49.py",
         "tests/test_r37_windows_checkout_portability.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
@@ -368,6 +381,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r46.py",
         "tools/build_runtime_source_successor_r47.py",
         "tools/build_runtime_source_successor_r48.py",
+        "tools/build_runtime_source_successor_r49.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }

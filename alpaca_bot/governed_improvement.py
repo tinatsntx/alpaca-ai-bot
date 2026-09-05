@@ -57,7 +57,7 @@ EXISTING_GATES_REQUIRED = "EXISTING_ADAPTIVE_GOVERNANCE_GATES_REQUIRED"
 MAX_RECORD_BYTES = 512 * 1024
 MAX_EVIDENCE_AGE = timedelta(hours=6)
 # R46 is the last independently sealed external source base available to this
-# source proposal controller.  The current R48 seal includes this module, so it
+# source proposal controller.  The current R49 seal includes this module, so it
 # cannot be used here without creating a self-referential hash cycle.
 BASE_IMMUTABLE_SOURCE_HEAD_PATH = (
     "artifacts/baselines/"

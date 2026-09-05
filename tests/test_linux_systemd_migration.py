@@ -59,6 +59,29 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             self.assertIn("          TEMP: ${{ runner.temp }}\n", step)
             self.assertIn("          TMP: ${{ runner.temp }}\n", step)
 
+    def test_ci_provisions_fixed_linux_helper_directories_before_install(self) -> None:
+        workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        linux_job = workflow.split("  linux-systemd-contract:\n", maxsplit=1)[1]
+        linux_job = linux_job.split("  offline-verification:\n", maxsplit=1)[0]
+        provisioning = """\
+      - name: Provision fixed Linux helper directories
+        run: |
+          for helper_directory in /usr/local/libexec /usr/local/sbin; do
+            sudo test ! -L "$helper_directory"
+            sudo install -d -o root -g root -m 0755 "$helper_directory"
+            test "$(sudo stat -c '%u:%g:%a:%F' "$helper_directory")" = '0:0:755:directory'
+          done"""
+        self.assertEqual(linux_job.count(provisioning), 1)
+        provisioned_at = linux_job.index(provisioning)
+        for consumer in (
+            "      - name: Render exact target package and verify syntax",
+            '"$stage/aab4-runtime-gate.c" /usr/local/libexec/aab4-runtime-gate.c',
+            '"$stage/aab4-seal-runtime.sh" /usr/local/sbin/aab4-seal-runtime',
+        ):
+            self.assertLess(provisioned_at + len(provisioning), linux_job.index(consumer))
+
     def test_ci_reproves_complete_pyvenv_ancestor_chain_before_sealing(
         self,
     ) -> None:
@@ -677,12 +700,12 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
         self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
         self.assertEqual(
-            linux_host_contract.R48_SOURCE_MANIFEST,
+            linux_host_contract.R49_SOURCE_MANIFEST,
             linux_host_contract.R24_SOURCE_MANIFEST,
         )
-        self.assertEqual(linux_host_contract.R48_SCHEMA, linux_host_contract.R24_SCHEMA)
+        self.assertEqual(linux_host_contract.R49_SCHEMA, linux_host_contract.R24_SCHEMA)
         self.assertEqual(
-            linux_host_contract.R48_MANIFEST_ID,
+            linux_host_contract.R49_MANIFEST_ID,
             linux_host_contract.R24_MANIFEST_ID,
         )
         self.assertEqual(
@@ -698,23 +721,23 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             manifest["immutable_predecessor"],
         )
         predecessor_bytes = (
-            REPOSITORY_ROOT / linux_host_contract.R47_SOURCE_MANIFEST
+            REPOSITORY_ROOT / linux_host_contract.R48_SOURCE_MANIFEST
         ).read_bytes()
-        self.assertEqual(92_135, linux_host_contract.R47_MANIFEST_LENGTH_BYTES)
+        self.assertEqual(92_696, linux_host_contract.R48_MANIFEST_LENGTH_BYTES)
         self.assertEqual(
-            "106ad4ca7f80f3604f4df2dc1fb1e785dc8b38d913329c90280d65a61eb6d2a2",
-            linux_host_contract.R47_MANIFEST_BYTE_SHA256,
+            "1f32e60a85afc148b76c20543ca0b8c7579368cb0534168932e67ba20c7b534d",
+            linux_host_contract.R48_MANIFEST_BYTE_SHA256,
         )
         self.assertEqual(
-            "9525292e71b12ce8f4927b070400c1c57988845ab66d5bca6b95d381932b3887",
-            linux_host_contract.R47_MANIFEST_CONTENT_SHA256,
+            "ea02b4a9fbecc4596f39f019432bd428f970ea34c0ecd673c971586950faf4fe",
+            linux_host_contract.R48_MANIFEST_CONTENT_SHA256,
         )
         self.assertEqual(
-            linux_host_contract.R47_MANIFEST_LENGTH_BYTES,
+            linux_host_contract.R48_MANIFEST_LENGTH_BYTES,
             len(predecessor_bytes),
         )
         self.assertEqual(
-            linux_host_contract.R47_MANIFEST_BYTE_SHA256,
+            linux_host_contract.R48_MANIFEST_BYTE_SHA256,
             hashlib.sha256(predecessor_bytes).hexdigest(),
         )
         predecessor_document = json.loads(predecessor_bytes.decode("utf-8"))
@@ -724,7 +747,7 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             if key != "integrity"
         }
         self.assertEqual(
-            linux_host_contract.R47_MANIFEST_CONTENT_SHA256,
+            linux_host_contract.R48_MANIFEST_CONTENT_SHA256,
             hashlib.sha256(
                 linux_host_contract._canonical_content(predecessor_material)
             ).hexdigest(),

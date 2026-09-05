@@ -93,6 +93,14 @@ jobs:
           sudo chmod 0755 /opt
           test "$(sudo stat -c '%u:%g:%a:%F' /opt)" = '0:0:755:directory'
 
+      - name: Provision fixed Linux helper directories
+        run: |
+          for helper_directory in /usr/local/libexec /usr/local/sbin; do
+            sudo test ! -L "$helper_directory"
+            sudo install -d -o root -g root -m 0755 "$helper_directory"
+            test "$(sudo stat -c '%u:%g:%a:%F' "$helper_directory")" = '0:0:755:directory'
+          done
+
       - name: Install pinned offline test tools
         run: |
           python -m pip install --disable-pip-version-check -r requirements-ci.lock
