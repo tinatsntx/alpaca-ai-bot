@@ -81,6 +81,15 @@ DYNAMIC_CAPTURE_R10_ARTIFACT_PATH = (
     "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_"
     "20260825_r10-6199fa45413b08952ea9259b00317967f37b7a69b26df4603b1ac7107ca1baad.json"
 )
+DYNAMIC_CAPTURE_R11_ARTIFACT_PATH = "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r11-c0e20c40fdaef9f7d1c59811ce9e8c3fb7b785aa2e7120f4916e7b9631d1ac8e.json"
+DYNAMIC_CAPTURE_R12_ARTIFACT_PATH = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r12-6dbe4f939667e2366ded9c4c3ac16cae388134755d3c7fbbe6b6749095c45b21.json'
+RUNTIME_R52_ARTIFACT_PATH = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r52.json"
+DYNAMIC_CAPTURE_R13_ARTIFACT_PATH = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r13-f79315747cbe316b58d303c50201b48dacd56db78a88bf4101930aba188e7f08.json'
+RUNTIME_R53_ARTIFACT_PATH = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r53.json"
+DYNAMIC_CAPTURE_R14_ARTIFACT_PATH = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r14-bb6b9329aa77f93e8d96db50c59810fb8974323a8adaf81d3abe25e53f287ad3.json'
+RUNTIME_R54_ARTIFACT_PATH = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r54.json"
+DYNAMIC_CAPTURE_R15_ARTIFACT_PATH = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r15-fe0977b5c671f269f4974ae4cad77b985021eb42741a79cb261ebe6146c4fadf.json'
+RUNTIME_R55_ARTIFACT_PATH = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r55.json"
 PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH = (
     "artifacts/baselines/paper_execution_authority_source_binding_20260814_r1.json"
 )
@@ -189,10 +198,38 @@ REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
         "alpaca_bot/dynamic_capture_r8_pins.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
         "alpaca_bot/dynamic_capture_r10_pins.py",
+        "alpaca_bot/dynamic_capture_r11_pins.py",
+        "alpaca_bot/dynamic_capture_r12_pins.py",
+        "alpaca_bot/dynamic_capture_r13_pins.py",
+        "alpaca_bot/dynamic_capture_r14_pins.py",
+        "tools/build_dynamic_capture_source_successor_r14.py",
+        "tools/build_runtime_source_successor_r54.py",
+        "tests/test_dynamic_capture_r14.py",
+        "tests/test_build_runtime_source_successor_r54.py",
+        "alpaca_bot/dynamic_capture_r15_pins.py",
+        "tools/build_dynamic_capture_source_successor_r15.py",
+        "tools/build_runtime_source_successor_r55.py",
+        "tests/test_dynamic_capture_r15.py",
+        "tests/test_build_runtime_source_successor_r55.py",
+        "tools/build_dynamic_capture_source_successor_r13.py",
+        "tools/build_runtime_source_successor_r53.py",
+        "tests/test_dynamic_capture_r13.py",
+        "tests/test_build_runtime_source_successor_r53.py",
+        "tools/build_dynamic_capture_source_successor_r11.py",
+        "tools/build_dynamic_capture_source_successor_r12.py",
+        "tools/build_runtime_source_successor_r52.py",
+        "tests/test_dynamic_capture_r11.py",
+        "tests/test_dynamic_capture_r12.py",
+        "tests/test_build_runtime_source_successor_r52.py",
         DYNAMIC_CAPTURE_R7_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R11_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R12_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R13_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R14_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R15_ARTIFACT_PATH,
         "tests/test_build_dynamic_capture_source_successor_r10.py",
         "tools/build_dynamic_capture_source_successor_r10.py",
         PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
@@ -227,6 +264,10 @@ REQUIRED_TRACKED_RELEASE_PATHS = frozenset(
         RUNTIME_R49_ARTIFACT_PATH,
         RUNTIME_R50_ARTIFACT_PATH,
         RUNTIME_R51_ARTIFACT_PATH,
+        RUNTIME_R52_ARTIFACT_PATH,
+        RUNTIME_R53_ARTIFACT_PATH,
+        RUNTIME_R54_ARTIFACT_PATH,
+        RUNTIME_R55_ARTIFACT_PATH,
         WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
         WINDOWS_RELEASE_SOURCE_MANIFEST_PATH,
     }
@@ -240,6 +281,11 @@ REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
         DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R11_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R12_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R13_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R14_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R15_ARTIFACT_PATH,
         PAPER_EXECUTION_AUTHORITY_R1_ARTIFACT_PATH,
         RUNTIME_R21_ARTIFACT_PATH,
         RUNTIME_R22_ARTIFACT_PATH,
@@ -272,6 +318,10 @@ REQUIRED_RELEASE_ARTIFACT_PATHS = frozenset(
         RUNTIME_R49_ARTIFACT_PATH,
         RUNTIME_R50_ARTIFACT_PATH,
         RUNTIME_R51_ARTIFACT_PATH,
+        RUNTIME_R52_ARTIFACT_PATH,
+        RUNTIME_R53_ARTIFACT_PATH,
+        RUNTIME_R54_ARTIFACT_PATH,
+        RUNTIME_R55_ARTIFACT_PATH,
     }
 )
 REVIEWED_ARTIFACT_PATHS = frozenset(
@@ -346,6 +396,10 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         RUNTIME_R49_ARTIFACT_PATH,
         RUNTIME_R50_ARTIFACT_PATH,
         RUNTIME_R51_ARTIFACT_PATH,
+        RUNTIME_R52_ARTIFACT_PATH,
+        RUNTIME_R53_ARTIFACT_PATH,
+        RUNTIME_R54_ARTIFACT_PATH,
+        RUNTIME_R55_ARTIFACT_PATH,
         "artifacts/baselines/adaptive_machine_gate_policy_v1.json",
         "artifacts/coverage_baseline.json",
         "artifacts/experiments/initial_registry.json",
@@ -366,6 +420,11 @@ REVIEWED_ARTIFACT_PATHS = frozenset(
         DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
         DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R11_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R12_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R13_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R14_ARTIFACT_PATH,
+        DYNAMIC_CAPTURE_R15_ARTIFACT_PATH,
         "artifacts/research/dynamic_catalyst_watchlist_v10_completion.json",
         "artifacts/research/dynamic_catalyst_watchlist_v10_completion.md",
         "artifacts/research/dynamic_catalyst_watchlist_v10_manifest-890540932b53db5cae11886c67e519cb753ee6709129ba334f8ab4dbc06ff98b.json",

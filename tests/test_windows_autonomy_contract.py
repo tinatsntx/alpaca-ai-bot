@@ -886,6 +886,41 @@ if (-not $poisonRejected -or (Test-Path -LiteralPath '{str(poison_destination).r
         self.assertNotIn("[IO.File]::Copy($sourcePath", installer)
         self.assertIn("$pythonSourcePaths.Count -gt 512", installer)
         self.assertIn("$sourceBindingPaths.Count -gt 256", installer)
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260824_r24.json",
+            installer,
+        )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260908_r50.json",
+            installer,
+        )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260908_r51.json",
+            installer,
+        )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260908_r52.json",
+            installer,
+        )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260908_r53.json",
+            installer,
+        )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260908_r54.json",
+            installer,
+        )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260908_r55.json",
+            installer,
+        )
+        self.assertIn("$r24BindingCount -ne 1", installer)
+        self.assertIn("$r50BindingCount -ne 1", installer)
+        self.assertIn("$r51BindingCount -ne 1", installer)
+        self.assertIn("$r52BindingCount -ne 1", installer)
+        self.assertIn("$r53BindingCount -ne 1", installer)
+        self.assertIn("$r54BindingCount -ne 1", installer)
+        self.assertIn("$r55BindingCount -ne 1", installer)
         self.assertIn("Get-FileHash -LiteralPath $path -Algorithm SHA256", installer)
         self.assertLess(
             installer.index("$releaseSource = Open-TrustedReleaseSource"),

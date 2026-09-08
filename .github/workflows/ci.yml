@@ -157,6 +157,9 @@ jobs:
       - name: Render, receipt, watchdog dependency, and runner contract
         run: python -m unittest tests.test_linux_systemd_migration -v
 
+      - name: Prove scanner process-group cleanup on Linux
+        run: python -m unittest tests.test_phase13_linux_cleanup -v
+
       - name: Install exact target package without activation
         run: |
           stage="$HOME/aab4-systemd-ci-stage"

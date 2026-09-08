@@ -69,6 +69,26 @@ REVISIONS = (
     _Revision(
         51,
         autonomy_runtime.R51_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        autonomy_runtime._load_source_binding_amendment_r51,
+    ),
+    _Revision(
+        52,
+        autonomy_runtime.R52_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        autonomy_runtime._load_source_binding_amendment_r52,
+    ),
+    _Revision(
+        53,
+        autonomy_runtime.R53_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        autonomy_runtime._load_source_binding_amendment_r53,
+    ),
+    _Revision(
+        54,
+        autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        autonomy_runtime._load_source_binding_amendment_r54,
+    ),
+    _Revision(
+        55,
+        autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
         autonomy_runtime._load_source_binding_amendment,
     ),
 )
@@ -107,12 +127,12 @@ def _write_resealed_json(path: Path, document: dict[str, Any]) -> None:
 
 
 class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
-    """Cover the immutable r44-r50 loaders and the current r51 closure."""
+    """Cover the immutable r44-r54 loaders and the current r55 closure."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls._temporary_directory = tempfile.TemporaryDirectory(
-            prefix="runtime-source-r44-r51-"
+            prefix="runtime-source-r44-r55-"
         )
         cls.roots: dict[int, Path] = {}
         cls.documents: dict[int, dict[str, Any]] = {}
@@ -221,7 +241,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
                     tuple(amendment.replacements),
                 )
 
-    def test_current_r51_loader_authenticates_every_real_bound_file(self) -> None:
+    def test_current_r55_loader_authenticates_every_real_bound_file(self) -> None:
         revision = REVISIONS[-1]
         amendment = revision.loader(repository_root=self.roots[revision.number])
         document = self.documents[revision.number]
@@ -369,6 +389,34 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
                     "offline_network_free", False
                 ),
             ),
+            (
+                REVISIONS[8],
+                "r52 verification policy differs",
+                lambda document: document["verification_scope"].__setitem__(
+                    "offline_network_free", False
+                ),
+            ),
+            (
+                REVISIONS[9],
+                "r53 verification policy differs",
+                lambda document: document["verification_scope"].__setitem__(
+                    "offline_network_free", False
+                ),
+            ),
+            (
+                REVISIONS[10],
+                "r54 verification policy differs",
+                lambda document: document["verification_scope"].__setitem__(
+                    "offline_network_free", False
+                ),
+            ),
+            (
+                REVISIONS[11],
+                "r55 verification policy differs",
+                lambda document: document["verification_scope"].__setitem__(
+                    "offline_network_free", False
+                ),
+            ),
         )
         for revision, error, mutate in policy_cases:
             with (
@@ -393,7 +441,33 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
         finally:
             predecessor.write_bytes(pristine)
 
-    def test_current_r51_rejects_missing_and_tampered_bound_files(self) -> None:
+        predecessor = root.joinpath(
+            *PurePosixPath(autonomy_runtime.R53_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+        )
+        pristine = predecessor.read_bytes()
+        predecessor.write_bytes(pristine + b"\n")
+        try:
+            with self.assertRaisesRegex(
+                autonomy_runtime.TrustedRuntimeError, "r53 predecessor bytes changed"
+            ):
+                current.loader(repository_root=root)
+        finally:
+            predecessor.write_bytes(pristine)
+
+        predecessor = root.joinpath(
+            *PurePosixPath(autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST).parts
+        )
+        pristine = predecessor.read_bytes()
+        predecessor.write_bytes(pristine + b"\n")
+        try:
+            with self.assertRaisesRegex(
+                autonomy_runtime.TrustedRuntimeError, "r54 predecessor bytes changed"
+            ):
+                current.loader(repository_root=root)
+        finally:
+            predecessor.write_bytes(pristine)
+
+    def test_current_r55_rejects_missing_and_tampered_bound_files(self) -> None:
         revision = REVISIONS[-1]
         root = self.roots[revision.number]
         relative = "README.md"
@@ -413,7 +487,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
         try:
             with self.assertRaisesRegex(
                 autonomy_runtime.TrustedRuntimeError,
-                "r51 bound file integrity differs",
+                "r55 bound file integrity differs",
             ):
                 revision.loader(repository_root=root)
         finally:
@@ -450,7 +524,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
                 )
 
     def test_latest_bound_file_helper_checks_row_uniqueness_and_identity(self) -> None:
-        root = self.roots[51]
+        root = self.roots[55]
         relative = "README.md"
         expected = (root / relative).read_bytes()
         self.assertEqual(
@@ -461,14 +535,14 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             autonomy_runtime.TrustedRuntimeError,
-            "r51 requested bound file is unavailable",
+            "r55 requested bound file is unavailable",
         ):
             autonomy_runtime.load_latest_current_bound_file(
                 repository_root=root, relative_path="README-missing.md"
             )
 
-        helper_manifest = root / "helper-r51-manifest.json"
-        pristine = copy.deepcopy(self.documents[51])
+        helper_manifest = root / "helper-r55-manifest.json"
+        pristine = copy.deepcopy(self.documents[55])
         row = next(row for row in pristine["bound_files"] if row["path"] == relative)
         cases: tuple[tuple[str, str, Callable[[dict[str, Any]], None]], ...] = (
             (
@@ -522,12 +596,12 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
     def test_historical_bound_file_helpers_use_their_historical_loaders(self) -> None:
         cases = (
             (
-                REVISIONS[-3],
+                REVISIONS[5],
                 autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 autonomy_runtime.load_r49_current_bound_file,
             ),
             (
-                REVISIONS[-2],
+                REVISIONS[6],
                 autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
                 autonomy_runtime.load_r50_current_bound_file,
             ),

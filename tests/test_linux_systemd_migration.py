@@ -697,15 +697,35 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         bound = set(linux_host_contract.r24_bound_paths_from_document(manifest))
         self.assertTrue(linux_host_contract.REQUIRED_R24_RELEASE_INPUTS.issubset(bound))
         self.assertTrue(linux_host_contract.REQUIRED_R24_CONTENT_PINS.issubset(bound))
+        self.assertTrue(
+            {
+                "alpaca_bot/dynamic_capture_r14_pins.py",
+                "tools/build_dynamic_capture_source_successor_r14.py",
+                "tests/test_dynamic_capture_r14.py",
+                "tools/build_runtime_source_successor_r54.py",
+                "tests/test_build_runtime_source_successor_r54.py",
+                "alpaca_bot/dynamic_capture_r15_pins.py",
+                "tools/build_dynamic_capture_source_successor_r15.py",
+                "tests/test_dynamic_capture_r15.py",
+                "tools/build_runtime_source_successor_r55.py",
+                "tests/test_build_runtime_source_successor_r55.py",
+            }.issubset(linux_host_contract.REQUIRED_R24_RELEASE_INPUTS)
+        )
+        self.assertTrue(
+            {
+                linux_host_contract.R14_SOURCE_SUCCESSOR_ARTIFACT,
+                linux_host_contract.R15_SOURCE_SUCCESSOR_ARTIFACT,
+            }.issubset(linux_host_contract.REQUIRED_R24_CONTENT_PINS)
+        )
         self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
         self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
         self.assertEqual(
-            linux_host_contract.R51_SOURCE_MANIFEST,
+            linux_host_contract.R55_SOURCE_MANIFEST,
             linux_host_contract.R24_SOURCE_MANIFEST,
         )
-        self.assertEqual(linux_host_contract.R51_SCHEMA, linux_host_contract.R24_SCHEMA)
+        self.assertEqual(linux_host_contract.R55_SCHEMA, linux_host_contract.R24_SCHEMA)
         self.assertEqual(
-            linux_host_contract.R51_MANIFEST_ID,
+            linux_host_contract.R55_MANIFEST_ID,
             linux_host_contract.R24_MANIFEST_ID,
         )
         self.assertEqual(

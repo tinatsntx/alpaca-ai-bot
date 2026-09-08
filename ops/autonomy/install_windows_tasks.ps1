@@ -780,6 +780,12 @@ function Open-TrustedReleaseSource {
         [StringComparer]::Ordinal
     )
     $r24BindingCount = 0
+    $r50BindingCount = 0
+    $r51BindingCount = 0
+    $r52BindingCount = 0
+    $r53BindingCount = 0
+    $r54BindingCount = 0
+    $r55BindingCount = 0
     foreach ($record in $records) {
         $relative = Get-TrustedManifestRelativePath -Value $record.relative_path
         $role = [string]$record.role
@@ -799,8 +805,28 @@ function Open-TrustedReleaseSource {
                     '^artifacts/research/[A-Za-z0-9_.-]+\.json$'
                 $r24Binding = $relative -ceq `
                     'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json'
+                $r50Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r50.json'
+                $r51Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r51.json'
+                $r52Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r52.json'
+                $r53Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r53.json'
+                $r54Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r54.json'
+                $r55Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r55.json'
                 if ($r24Binding) { $r24BindingCount += 1 }
-                $ordinaryResearchBinding -or $r24Binding
+                if ($r50Binding) { $r50BindingCount += 1 }
+                if ($r51Binding) { $r51BindingCount += 1 }
+                if ($r52Binding) { $r52BindingCount += 1 }
+                if ($r53Binding) { $r53BindingCount += 1 }
+                if ($r54Binding) { $r54BindingCount += 1 }
+                if ($r55Binding) { $r55BindingCount += 1 }
+                $ordinaryResearchBinding -or $r24Binding -or $r50Binding -or `
+                    $r51Binding -or $r52Binding -or $r53Binding -or $r54Binding -or `
+                    $r55Binding
             }
             default { $false }
         }
@@ -829,7 +855,13 @@ function Open-TrustedReleaseSource {
         @($records | Where-Object { [string]$_.role -ceq "bootstrap" }).Count -ne 1 -or
         @($records | Where-Object { [string]$_.role -ceq "application" }).Count -lt 1 -or
         @($records | Where-Object { [string]$_.role -ceq "research_binding" }).Count -lt 1 -or
-        $r24BindingCount -ne 1) {
+        $r24BindingCount -ne 1 -or
+        $r50BindingCount -ne 1 -or
+        $r51BindingCount -ne 1 -or
+        $r52BindingCount -ne 1 -or
+        $r53BindingCount -ne 1 -or
+        $r54BindingCount -ne 1 -or
+        $r55BindingCount -ne 1) {
         throw "The reviewed release manifest is not the complete scheduled source set."
     }
     return [pscustomobject]@{

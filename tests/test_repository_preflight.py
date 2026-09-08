@@ -8,6 +8,8 @@ import unittest
 
 from tools.repository_preflight import (
     DYNAMIC_CAPTURE_R10_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R14_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R15_ARTIFACT_PATH,
     DYNAMIC_CAPTURE_R8_ARTIFACT_PATH,
     DYNAMIC_CAPTURE_R9_ARTIFACT_PATH,
     FORBIDDEN_WORKFLOW_COMMANDS,
@@ -45,6 +47,10 @@ from tools.repository_preflight import (
     RUNTIME_R49_ARTIFACT_PATH,
     RUNTIME_R50_ARTIFACT_PATH,
     RUNTIME_R51_ARTIFACT_PATH,
+    RUNTIME_R52_ARTIFACT_PATH,
+    RUNTIME_R53_ARTIFACT_PATH,
+    RUNTIME_R54_ARTIFACT_PATH,
+    RUNTIME_R55_ARTIFACT_PATH,
     WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
     _scan_bytes,
     is_private_path,
@@ -63,11 +69,52 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_r15_dynamic_capture_artifact_is_release_allowlisted(self) -> None:
+        self.assertIn(DYNAMIC_CAPTURE_R15_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(DYNAMIC_CAPTURE_R15_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(DYNAMIC_CAPTURE_R15_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(DYNAMIC_CAPTURE_R15_ARTIFACT_PATH))
+        self.assertTrue(
+            is_private_path(
+                DYNAMIC_CAPTURE_R15_ARTIFACT_PATH.replace(".json", "_copy.json")
+            )
+        )
+
+    def test_r55_phase13_preflight_correction_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R55_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R55_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R55_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R55_ARTIFACT_PATH))
+
+    def test_r14_dynamic_capture_artifact_is_release_allowlisted(self) -> None:
+        self.assertIn(DYNAMIC_CAPTURE_R14_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(DYNAMIC_CAPTURE_R14_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(DYNAMIC_CAPTURE_R14_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(DYNAMIC_CAPTURE_R14_ARTIFACT_PATH))
+
     def test_r51_final_tests_only_coverage_closure_is_release_allowlisted(self) -> None:
         self.assertIn(RUNTIME_R51_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
         self.assertIn(RUNTIME_R51_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
         self.assertIn(RUNTIME_R51_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
         self.assertFalse(is_private_path(RUNTIME_R51_ARTIFACT_PATH))
+
+    def test_r52_phase13_reliability_scanner_closure_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R52_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R52_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R52_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R52_ARTIFACT_PATH))
+
+    def test_r53_phase13_reliability_scanner_closure_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R53_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R53_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R53_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R53_ARTIFACT_PATH))
+
+    def test_r54_phase13_reliability_scanner_closure_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R54_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R54_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R54_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R54_ARTIFACT_PATH))
 
     def test_r50_tests_only_coverage_closure_is_release_allowlisted(self) -> None:
         self.assertIn(RUNTIME_R50_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
+from alpaca_bot.autonomy_service import _verify_dynamic_cohort_capture_runtime_integrity
 from alpaca_bot.autonomy_runtime import (
     PINNED_RUNTIME_V9_MANIFEST_BYTE_SHA256,
     PINNED_STRATEGY_V1_MANIFEST_BYTE_SHA256,
@@ -454,6 +455,30 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
         r10_replacements = {
             item["path"]: item for item in self.capture_source_r10["replacements"]
         }
+        # Authenticate the complete current chain first, then extend the frozen
+        # r1-r10 assertion through its externally pinned additive successors.
+        verified = _verify_dynamic_cohort_capture_runtime_integrity(ROOT)
+        revisions = sorted(
+            int(key.removeprefix("source_successor_r").removesuffix("_path"))
+            for key in verified
+            if key.startswith("source_successor_r")
+            and key.endswith("_path")
+            and key.removeprefix("source_successor_r").removesuffix("_path").isdigit()
+            and int(key.removeprefix("source_successor_r").removesuffix("_path")) >= 11
+        )
+        self.assertTrue({11, 12, 13}.issubset(revisions))
+        current_replacement_maps = []
+        for revision in revisions:
+            prefix = f"source_successor_r{revision}"
+            raw = (ROOT / verified[f"{prefix}_path"]).read_bytes()
+            self.assertEqual(
+                verified[f"{prefix}_manifest_byte_sha256"],
+                hashlib.sha256(raw).hexdigest(),
+            )
+            successor = json.loads(raw)
+            current_replacement_maps.append(
+                {item["path"]: item for item in successor["replacements"]}
+            )
         for binding in self.capture_manifest["source_binding_amendment"][
             "implementation_bindings"
         ]:
@@ -469,6 +494,7 @@ class DynamicWatchlistManifestTests(unittest.TestCase):
                         r8_replacements,
                         r9_replacements,
                         r10_replacements,
+                        *current_replacement_maps,
                     ),
                 )
                 self._assert_current_or_historical_binding(

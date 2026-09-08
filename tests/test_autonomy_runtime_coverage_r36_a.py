@@ -266,6 +266,11 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
                     autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R51_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R52_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R53_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     release_manifest,
                 }
@@ -280,6 +285,11 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
                     autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R51_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R52_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R53_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     release_manifest,
                 }
@@ -293,6 +303,11 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
                 {
                     autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R51_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R52_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R53_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     release_manifest,
                 }
@@ -305,6 +320,11 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
             frozenset(
                 {
                     autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R51_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R52_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R53_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     release_manifest,
                 }

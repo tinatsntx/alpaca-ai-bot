@@ -137,6 +137,34 @@ class DynamicCohortCaptureError(RuntimeError):
     """The cohort cutoff capture failed closed."""
 
 
+CAPTURE_ATTEMPT_SCHEMA = "dynamic-cohort-capture-attempt-v1"
+CAPTURE_STAGES = frozenset({
+    "credentials", "calendar", "connection", "authentication", "subscription",
+    "handoff", "backfill", "cutoff", "persistence", "unexpected",
+})
+_ATTEMPT_STATUSES = frozenset({
+    "NOT_ATTEMPTED", "RUNNING", "CAPTURE_SUCCEEDED", "CAPTURE_EMPTY",
+    "CAPTURE_FAILED", "REUSED_TERMINAL_FAILURE", "HOLIDAY_SKIPPED",
+})
+_INTERRUPTION_CODES = frozenset({
+    "CAPTURE_DEADLINE_EXCEEDED", "CAPTURE_PROCESS_INTERRUPTED",
+})
+_ATTEMPT_FAILURE_CODES = frozenset(
+    {f"CAPTURE_{stage.upper()}_FAILED" for stage in CAPTURE_STAGES}
+) | _INTERRUPTION_CODES
+
+
+class _CaptureStageError(DynamicCohortCaptureError):
+    def __init__(self, stage: str) -> None:
+        self.stage = stage if stage in CAPTURE_STAGES else "unexpected"
+        super().__init__(f"CAPTURE_{self.stage.upper()}_FAILED")
+
+
+@dataclass(slots=True)
+class _CaptureProgress:
+    stage: str = "credentials"
+
+
 @dataclass(frozen=True, slots=True)
 class CohortBackfillRow:
     symbol: str
@@ -517,7 +545,10 @@ def read_private_env(path: Path) -> dict[str, str]:
     selected = unresolved.resolve()
     if not selected.is_file():
         raise DynamicCohortCaptureError("the fixed local credential file is unavailable")
-    raw = selected.read_bytes()
+    return _parse_private_env_bytes(selected.read_bytes())
+
+
+def _parse_private_env_bytes(raw: bytes) -> dict[str, str]:
     if not 1 <= len(raw) <= MAX_PRIVATE_ENV_BYTES:
         raise DynamicCohortCaptureError("the fixed local credential file is invalid")
     try:
@@ -549,7 +580,10 @@ def read_private_env(path: Path) -> dict[str, str]:
 
 
 def require_rotated_market_data_credentials(path: Path) -> tuple[str, str]:
-    values = read_private_env(path)
+    return _market_data_credentials(read_private_env(path))
+
+
+def _market_data_credentials(values: Mapping[str, str]) -> tuple[str, str]:
     if values.get("AAB4_CREDENTIALS_ROTATED") != "true":
         raise DynamicCohortCaptureError("credential rotation is not confirmed")
     api_key = values.get("ALPACA_API_KEY", "")
@@ -1665,31 +1699,36 @@ async def _receive_until(
             collector.ingest(item)
     if not backfill_task.done():
         backfill_task.cancel()
-        raise DynamicCohortCaptureError("backfill did not complete before cutoff")
-    return backfill_task.result(), disconnects
+        raise _CaptureStageError("connection" if disconnects else "backfill")
+    try:
+        return backfill_task.result(), disconnects
+    except Exception as exc:
+        raise _CaptureStageError("backfill") from exc
 
 
-async def _run_provider_capture_async(
+async def _run_provider_capture_impl(
     *,
     api_key: str,
     secret_key: str,
     session_date: date,
     state_root: Path,
     clock: Callable[[], datetime],
+    progress: _CaptureProgress,
 ) -> PublishedCohortCapture:
     import websockets
 
+    progress.stage = "cutoff"
     now = require_utc(clock(), "capture start")
     cutoff_at = cutoff_utc(session_date)
     if now >= cutoff_at - MINIMUM_HANDOFF_LEAD:
-        return publish_cohort_capture(
-            build_blocked_capture(
-                session_date=session_date,
-                observed_at_utc=now,
-                reason_code="CAPTURE_STARTED_AFTER_SAFE_CUTOFF_BOUNDARY",
-            ),
-            state_root,
+        document = build_blocked_capture(
+            session_date=session_date,
+            observed_at_utc=now,
+            reason_code="CAPTURE_STARTED_AFTER_SAFE_CUTOFF_BOUNDARY",
         )
+        progress.stage = "persistence"
+        return publish_cohort_capture(document, state_root)
+    progress.stage = "calendar"
     adapter = AlpacaDynamicMarketDataRest(
         api_key=api_key,
         secret_key=secret_key,
@@ -1706,10 +1745,25 @@ async def _run_provider_capture_async(
         received_at_utc=calendar_received,
         cutoff_utc=cutoff_at,
     )
-    try:
-        official_session = calendar.calendar.require_session(session_date)
-    except Exception as exc:
-        raise DynamicCohortCaptureError("official session is unavailable") from exc
+    official_session = calendar.calendar.session_on(session_date)
+    if official_session is None:
+        document = build_blocked_capture(
+            session_date=session_date,
+            observed_at_utc=calendar_received,
+            reason_code="OFFICIAL_CALENDAR_NON_SESSION",
+        )
+        document["official_calendar"] = {
+            "calendar_source": calendar.calendar.source,
+            "calendar_version": calendar.calendar.calendar_version,
+            "calendar_sha256": calendar.calendar.checksum,
+        }
+        document.pop("content_sha256")
+        document["content_sha256"] = hashlib.sha256(
+            canonical_json(document).encode("utf-8")
+        ).hexdigest()
+        progress.stage = "persistence"
+        return publish_cohort_capture(document, state_root)
+    progress.stage = "connection"
     origin = "wss://stream.data.alpaca.markets/v2/iex"
     try:
         async with websockets.connect(
@@ -1724,6 +1778,7 @@ async def _run_provider_capture_async(
             connected = _strict_ws_json(await asyncio.wait_for(websocket.recv(), 10))
             if connected != [{"T": "success", "msg": "connected"}]:
                 raise DynamicCohortCaptureError("IEX websocket connection was not acknowledged")
+            progress.stage = "authentication"
             await websocket.send(
                 canonical_json(
                     {"action": "auth", "key": api_key, "secret": secret_key}
@@ -1734,6 +1789,7 @@ async def _run_provider_capture_async(
             )
             if authenticated != [{"T": "success", "msg": "authenticated"}]:
                 raise DynamicCohortCaptureError("IEX websocket authentication failed")
+            progress.stage = "subscription"
             subscription: dict[str, object] = {"action": "subscribe"}
             for channel in REQUESTED_STREAM_CHANNELS:
                 subscription[channel] = list(FROZEN_COHORT)
@@ -1752,6 +1808,7 @@ async def _run_provider_capture_async(
                     raise DynamicCohortCaptureError(
                         "IEX websocket subscription coverage is incomplete"
                     )
+            progress.stage = "handoff"
             subscribed_at = require_utc(clock(), "subscription availability")
             handoff = _ceil_minute(subscribed_at) + timedelta(minutes=1)
             if handoff > cutoff_at - MINIMUM_HANDOFF_LEAD:
@@ -1773,6 +1830,7 @@ async def _run_provider_capture_async(
                     continue
                 for item in _strict_ws_json(raw):
                     collector.ingest(item)
+            progress.stage = "cutoff"
             backfill_task = asyncio.create_task(
                 asyncio.to_thread(
                     _fetch_backfill,
@@ -1793,8 +1851,10 @@ async def _run_provider_capture_async(
             stopped = require_utc(clock(), "stream stopped_at_utc")
     except DynamicCohortCaptureError:
         raise
+    except (TypeError, ValueError, AttributeError, AssertionError) as exc:
+        raise _CaptureStageError("unexpected") from exc
     except Exception as exc:
-        raise DynamicCohortCaptureError("IEX websocket capture failed") from exc
+        raise _CaptureStageError(progress.stage) from exc
     stream = CohortStreamEvidence(
         websocket_origin=origin,
         subscribed_at_utc=subscribed_at,
@@ -1818,13 +1878,321 @@ async def _run_provider_capture_async(
         backfill=backfill,
         stream=stream,
     )
-    return publish_cohort_capture(
-        freeze_cohort_capture(
-            capture_input,
-            persisted_at_utc=require_utc(clock(), "capture persisted_at_utc"),
-        ),
-        state_root,
+    document = freeze_cohort_capture(
+        capture_input,
+        persisted_at_utc=require_utc(clock(), "capture persisted_at_utc"),
     )
+    progress.stage = "persistence"
+    return publish_cohort_capture(document, state_root)
+
+
+async def _run_provider_capture_async(
+    *,
+    api_key: str,
+    secret_key: str,
+    session_date: date,
+    state_root: Path,
+    clock: Callable[[], datetime],
+) -> PublishedCohortCapture:
+    progress = _CaptureProgress()
+    try:
+        return await _run_provider_capture_impl(
+            api_key=api_key, secret_key=secret_key, session_date=session_date,
+            state_root=state_root, clock=clock, progress=progress,
+        )
+    except _CaptureStageError:
+        raise
+    except (DynamicCohortCaptureError, DynamicMarketDataAdapterError, OSError) as exc:
+        raise _CaptureStageError(progress.stage) from exc
+    except Exception as exc:
+        raise _CaptureStageError("unexpected") from exc
+
+
+def _attempt_root(state_root: Path, session_date: date) -> Path:
+    root = _validated_state_root(state_root)
+    path = root / "research" / "dynamic_cohort_captures" / session_date.isoformat()
+    path = path / "attempt-v1"
+    # Reject links before creating or reading any receipt, including dangling links.
+    if any(
+        item.is_symlink() or (os.name == "nt" and item.is_junction())
+        for item in (path, *path.parents)
+    ):
+        raise DynamicCohortCaptureError("capture attempt path is linked")
+    return path
+
+
+def _attempt_document(
+    session_date: date, status: str, stage: str, observed_at: datetime,
+    artifact_sha256: str | None = None,
+    failure_code: str | None = None,
+    source_revision: str = "UNKNOWN",
+) -> dict[str, object]:
+    if status not in _ATTEMPT_STATUSES or stage not in CAPTURE_STAGES:
+        raise DynamicCohortCaptureError("capture attempt classification differs")
+    failed = status in {"CAPTURE_FAILED", "REUSED_TERMINAL_FAILURE"}
+    if failed and failure_code is None:
+        failure_code = f"CAPTURE_{stage.upper()}_FAILED"
+    if (failed and failure_code not in _ATTEMPT_FAILURE_CODES) or (
+        not failed and failure_code is not None
+    ):
+        raise DynamicCohortCaptureError("capture attempt failure code differs")
+    if source_revision != "UNKNOWN" and re.fullmatch(r"[0-9a-f]{40}", source_revision) is None:
+        raise DynamicCohortCaptureError("capture attempt source revision differs")
+    document: dict[str, object] = {
+        "schema_version": CAPTURE_ATTEMPT_SCHEMA,
+        "session_date": session_date.isoformat(),
+        "status": status,
+        "stage": stage,
+        "observed_at_utc": _utc_text(require_utc(observed_at, "attempt time")),
+        "capture_artifact_sha256": artifact_sha256,
+        "failure_code": failure_code,
+        "source_revision": source_revision,
+        "authority": CAPTURE_AUTHORITY,
+        "edge_claim": "NO_EDGE_CLAIM",
+        "execution_authority": dict(_ZERO_AUTHORITY),
+        "credential_values_included": False,
+        "raw_provider_payloads_included": False,
+    }
+    document["content_sha256"] = hashlib.sha256(
+        canonical_json(document).encode("utf-8")
+    ).hexdigest()
+    return document
+
+
+def _write_attempt(path: Path, document: Mapping[str, object]) -> None:
+    if path.is_symlink() or (os.name == "nt" and path.is_junction()):
+        raise DynamicCohortCaptureError("capture attempt receipt is linked")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (canonical_json(document) + "\n").encode("utf-8")
+    # Exclusive creation is the daily attempt claim. Never recover or replace it.
+    with path.open("xb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _read_attempt(path: Path, session_date: date) -> dict[str, object]:
+    if path.is_symlink() or (os.name == "nt" and path.is_junction()):
+        raise DynamicCohortCaptureError("capture attempt receipt is linked")
+    try:
+        if path.stat().st_size > 16384 or path.stat().st_nlink != 1:
+            raise DynamicCohortCaptureError("capture attempt receipt bounds differ")
+        document = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise DynamicCohortCaptureError("capture attempt receipt shape differs")
+        expected = _attempt_document(
+            session_date, document["status"], document["stage"],
+            _parse_utc(document["observed_at_utc"], "attempt time"),
+            document["capture_artifact_sha256"],
+            document["failure_code"],
+            document["source_revision"],
+        )
+        digest = document["capture_artifact_sha256"]
+        if document != expected or (
+            digest is not None and (not isinstance(digest, str) or not _SHA256.fullmatch(digest))
+        ):
+            raise DynamicCohortCaptureError("capture attempt receipt integrity differs")
+        return document
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise DynamicCohortCaptureError("capture attempt receipt is unavailable") from exc
+
+
+def _capture_outcome(result: PublishedCohortCapture) -> tuple[str, str]:
+    document = result.document
+    if document.get("cutoff_capture_complete") is True:
+        return (
+            "CAPTURE_SUCCEEDED" if document.get("capture_shortlist_count") else "CAPTURE_EMPTY",
+            "persistence",
+        )
+    reasons = document.get("reason_codes", [])
+    if not isinstance(reasons, list):
+        raise DynamicCohortCaptureError("capture outcome reasons differ")
+    if "OFFICIAL_CALENDAR_NON_SESSION" in reasons and document.get("official_calendar"):
+        return "HOLIDAY_SKIPPED", "calendar"
+    if "PRIVATE_ENV_REJECTED" in reasons:
+        return "CAPTURE_FAILED", "credentials"
+    if "STREAM_DISCONNECT_OR_RECONNECT_SEEN" in reasons:
+        return "CAPTURE_FAILED", "connection"
+    return "CAPTURE_FAILED", "cutoff"
+
+
+def load_capture_attempt_status(state_root: Path, session_date: date) -> dict[str, object]:
+    """Read the immutable outcome; missing evidence never implies a capture ran."""
+    path = _attempt_root(state_root, session_date)
+    for name in ("reused-terminal-failure.json", "outcome.json", "started.json"):
+        receipt = path / name
+        if receipt.exists() or receipt.is_symlink():
+            document = _read_attempt(receipt, session_date)
+            if name == "reused-terminal-failure.json":
+                original = _read_attempt(path / "outcome.json", session_date)
+                if original["status"] != "CAPTURE_FAILED" or document["status"] != "REUSED_TERMINAL_FAILURE" or any(
+                    document[key] != original[key]
+                    for key in ("capture_artifact_sha256", "stage", "failure_code", "source_revision")
+                ):
+                    raise DynamicCohortCaptureError("capture reused failure differs from original")
+            digest = document["capture_artifact_sha256"]
+            if digest is not None:
+                capture = load_session_cohort_capture(state_root, session_date)
+                status, _stage = _capture_outcome(capture)
+                claimed_status = document["status"]
+                if claimed_status == "REUSED_TERMINAL_FAILURE":
+                    claimed_status = "CAPTURE_FAILED"
+                if capture.artifact_sha256 != digest or status != claimed_status:
+                    raise DynamicCohortCaptureError("capture attempt outcome differs")
+            elif document["status"] not in {"RUNNING", "CAPTURE_FAILED", "REUSED_TERMINAL_FAILURE"}:
+                raise DynamicCohortCaptureError("capture attempt artifact is absent")
+            return document
+    return {
+        "schema_version": CAPTURE_ATTEMPT_SCHEMA,
+        "session_date": session_date.isoformat(), "status": "NOT_ATTEMPTED",
+        "stage": "credentials", "authority": CAPTURE_AUTHORITY,
+        "edge_claim": "NO_EDGE_CLAIM", "credential_values_included": False,
+        "failure_code": None,
+        "source_revision": "UNKNOWN",
+    }
+
+
+def finalize_interrupted_capture_attempt(
+    state_root: Path,
+    session_date: date,
+    *,
+    observed_at_utc: datetime,
+    reason_code: str,
+) -> dict[str, object]:
+    """Supervisor-only finalization AFTER every child descendant is proven gone.
+
+    This records termination, never proves cleanup or retries provider work.
+    Callers must retain their safety blocker when cleanup cannot be proven.
+    """
+    if reason_code not in _INTERRUPTION_CODES:
+        raise DynamicCohortCaptureError("capture interruption code differs")
+    path = _attempt_root(state_root, session_date)
+    outcome = path / "outcome.json"
+    if outcome.exists() or outcome.is_symlink():
+        return load_capture_attempt_status(state_root, session_date)
+    started = path / "started.json"
+    frozen = path.parent / "frozen.json"
+    if not (started.exists() or started.is_symlink() or frozen.exists() or frozen.is_symlink()):
+        # A rejected host/launcher never entered capture orchestration. The
+        # supervisor retains its terminal scheduling failure independently.
+        return load_capture_attempt_status(state_root, session_date)
+    source_revision = "UNKNOWN"
+    if started.exists() or started.is_symlink():
+        source_revision = str(_read_attempt(started, session_date)["source_revision"])
+    stage = "cutoff" if reason_code == "CAPTURE_DEADLINE_EXCEEDED" else "unexpected"
+    status = "CAPTURE_FAILED"
+    digest = None
+    if frozen.exists() or frozen.is_symlink():
+        result = load_session_cohort_capture(state_root, session_date)
+        status, artifact_stage = _capture_outcome(result)
+        digest = result.artifact_sha256
+        if status != "CAPTURE_FAILED":
+            stage = artifact_stage
+    document = _attempt_document(
+        session_date, status, stage, observed_at_utc, digest,
+        failure_code=reason_code if status == "CAPTURE_FAILED" else None,
+        source_revision=source_revision,
+    )
+    try:
+        _write_attempt(outcome, document)
+    except FileExistsError:
+        pass
+    return load_capture_attempt_status(state_root, session_date)
+
+
+def _run_capture_attempt(
+    *,
+    credentials_loader: Callable[[], tuple[str, str]],
+    session_date: date,
+    state_root: Path,
+    clock: Callable[[], datetime] | None = None,
+    source_revision: str = "UNKNOWN",
+) -> PublishedCohortCapture:
+    """Credential-location-independent orchestration; one immutable daily attempt."""
+    selected_clock = clock or (lambda: datetime.now(UTC))
+    now = require_utc(selected_clock(), "capture observed_at_utc")
+    root = _validated_state_root(state_root)
+    path = _attempt_root(root, session_date)
+    session_claim = path.parent / "frozen.json"
+    if session_claim.exists() or session_claim.is_symlink():
+        result = load_session_cohort_capture(root, session_date)
+        status, stage = _capture_outcome(result)
+        failure_code: str | None = None
+        original_source = "UNKNOWN"
+        outcome_path = path / "outcome.json"
+        if outcome_path.exists():
+            prior = _read_attempt(outcome_path, session_date)
+            if prior["capture_artifact_sha256"] != result.artifact_sha256:
+                raise DynamicCohortCaptureError("capture attempt artifact differs")
+            status, stage = str(prior["status"]), str(prior["stage"])
+            failure_code = str(prior["failure_code"]) if prior["failure_code"] is not None else None
+            original_source = str(prior["source_revision"])
+        else:
+            if (path / "started.json").exists():
+                raise DynamicCohortCaptureError("capture outcome receipt is pending")
+            try:
+                _write_attempt(outcome_path, _attempt_document(
+                    session_date, status, stage, now, result.artifact_sha256,
+                ))
+            except FileExistsError:
+                _read_attempt(outcome_path, session_date)
+        if status == "CAPTURE_FAILED":
+            try:
+                _write_attempt(path / "reused-terminal-failure.json", _attempt_document(
+                    session_date, "REUSED_TERMINAL_FAILURE", stage, now, result.artifact_sha256,
+                    failure_code=failure_code,
+                    source_revision=original_source,
+                ))
+            except FileExistsError:
+                _read_attempt(path / "reused-terminal-failure.json", session_date)
+        return result
+    if (path / "outcome.json").exists():
+        prior = _read_attempt(path / "outcome.json", session_date)
+        if prior["status"] != "CAPTURE_FAILED" or prior["capture_artifact_sha256"] is not None:
+            raise DynamicCohortCaptureError("capture terminal attempt artifact is missing")
+        try:
+            _write_attempt(path / "reused-terminal-failure.json", _attempt_document(
+                session_date, "REUSED_TERMINAL_FAILURE", str(prior["stage"]), now,
+                failure_code=str(prior["failure_code"]),
+                source_revision=str(prior["source_revision"]),
+            ))
+        except FileExistsError:
+            _read_attempt(path / "reused-terminal-failure.json", session_date)
+        raise _CaptureStageError(str(prior["stage"]))
+    _write_attempt(path / "started.json", _attempt_document(
+        session_date, "RUNNING", "credentials", now,
+        source_revision=source_revision,
+    ))
+    stage = "credentials"
+    try:
+        api_key, secret_key = credentials_loader()
+        stage = "unexpected"
+        result = asyncio.run(_run_provider_capture_async(
+            api_key=api_key, secret_key=secret_key, session_date=session_date,
+            state_root=root, clock=selected_clock,
+        ))
+        status, stage = _capture_outcome(result)
+    except Exception as exc:
+        if isinstance(exc, _CaptureStageError):
+            stage = exc.stage
+        try:
+            result = publish_cohort_capture(build_blocked_capture(
+                session_date=session_date,
+                observed_at_utc=require_utc(selected_clock(), "capture failed_at_utc"),
+                reason_code="PRIVATE_ENV_REJECTED" if stage == "credentials" else "CAUSAL_COHORT_CAPTURE_FAILED",
+            ), root)
+        except Exception as persistence_exc:
+            _write_attempt(path / "outcome.json", _attempt_document(
+                session_date, "CAPTURE_FAILED", "persistence", selected_clock(),
+                source_revision=source_revision,
+            ))
+            raise _CaptureStageError("persistence") from persistence_exc
+        status = "CAPTURE_FAILED"
+    _write_attempt(path / "outcome.json", _attempt_document(
+        session_date, status, stage, selected_clock(), result.artifact_sha256,
+        source_revision=source_revision,
+    ))
+    return result
 
 
 def run_provider_capture(
@@ -1834,51 +2202,10 @@ def run_provider_capture(
     state_root: Path,
     clock: Callable[[], datetime] | None = None,
 ) -> PublishedCohortCapture:
-    selected_clock = clock or (lambda: datetime.now(UTC))
-    _now = require_utc(selected_clock(), "capture observed_at_utc")
-    root = _validated_state_root(state_root)
-    session_claim = (
-        root
-        / "research"
-        / "dynamic_cohort_captures"
-        / session_date.isoformat()
-        / "frozen.json"
+    return _run_capture_attempt(
+        credentials_loader=lambda: require_rotated_market_data_credentials(env_file),
+        session_date=session_date, state_root=state_root, clock=clock,
     )
-    if session_claim.exists():
-        return load_session_cohort_capture(root, session_date)
-    try:
-        api_key, secret_key = require_rotated_market_data_credentials(env_file)
-        return asyncio.run(
-            _run_provider_capture_async(
-                api_key=api_key,
-                secret_key=secret_key,
-                session_date=session_date,
-                state_root=state_root,
-                clock=selected_clock,
-            )
-        )
-    except (
-        DynamicCohortCaptureError,
-        DynamicMarketDataAdapterError,
-        OSError,
-        TypeError,
-        ValueError,
-    ) as exc:
-        reason = (
-            "PRIVATE_ENV_REJECTED"
-            if "credential" in str(exc).casefold()
-            else "CAUSAL_COHORT_CAPTURE_FAILED"
-        )
-        return publish_cohort_capture(
-            build_blocked_capture(
-                session_date=session_date,
-                observed_at_utc=require_utc(
-                    selected_clock(), "capture failed_at_utc"
-                ),
-                reason_code=reason,
-            ),
-            root,
-        )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1949,6 +2276,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "CAPTURE_ATTEMPT_SCHEMA",
     "CAPTURE_AUTHORITY",
     "CAPTURE_CLASSIFICATION",
     "CAPTURE_POLICY_ID",
@@ -1965,6 +2293,8 @@ __all__ = [
     "build_blocked_capture",
     "cutoff_utc",
     "freeze_cohort_capture",
+    "finalize_interrupted_capture_attempt",
+    "load_capture_attempt_status",
     "load_latest_cohort_capture",
     "load_session_cohort_capture",
     "main",

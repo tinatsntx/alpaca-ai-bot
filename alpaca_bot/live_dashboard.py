@@ -12,10 +12,12 @@ import argparse
 from collections import Counter
 import json
 import os
+import re
 import stat
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from .advancement_evidence import load_advancement_evidence
 from .autonomy_progression import load_autonomy_progression
@@ -24,7 +26,10 @@ from .cli import _status_payload
 from .dashboard import DashboardState, build_server, load_session_resilience_status
 from .draft_approvals import DraftApprovalBackend
 from .dynamic_cohort_capture import (
+    CAPTURE_ATTEMPT_SCHEMA,
+    CAPTURE_STAGES,
     DynamicCohortCaptureError,
+    load_capture_attempt_status,
     load_latest_cohort_capture,
 )
 from .dynamic_provider_scanner import (
@@ -39,6 +44,11 @@ from .production_session_market_data import (
     ProductionSessionMarketDataError,
     load_verified_hybrid_health,
 )
+from .render_scanner_state import (
+    SCHEMA as SCANNER_WORKER_SCHEMA,
+    STATUSES as SCANNER_WORKER_STATUSES,
+    load_scanner_worker_status,
+)
 
 
 _BRAIN_RECORD_DIRECTORIES = (
@@ -47,6 +57,20 @@ _BRAIN_RECORD_DIRECTORIES = (
     "lessons",
 )
 _BRAIN_WIKI_PAGES = ("Brain.md", "Failures.md", "Performance.md", "Lessons.md")
+_NEW_YORK = ZoneInfo("America/New_York")
+_CAPTURE_ATTEMPT_STATUSES = frozenset(
+    {
+        "NOT_ATTEMPTED",
+        "RUNNING",
+        "CAPTURE_SUCCEEDED",
+        "CAPTURE_EMPTY",
+        "CAPTURE_FAILED",
+        "REUSED_TERMINAL_FAILURE",
+        "HOLIDAY_SKIPPED",
+    }
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _absolute_without_resolution(path: Path) -> Path:
@@ -316,7 +340,11 @@ def _cohort_capture_projection(
                 ],
             }
         )
-    projected_candidates.sort(key=lambda item: int(item["rank"]))
+    projected_candidates.sort(
+        key=lambda item: (
+            item["rank"] if isinstance(item["rank"], int) else 999999
+        )
+    )
     if [item["symbol"] for item in projected_candidates] != list(
         shortlist_symbols
     ):
@@ -407,6 +435,215 @@ def _exact_session_date(value: object, name: str) -> date:
     if parsed.isoformat() != value:
         raise DynamicWatchlistError(f"{name} is noncanonical")
     return parsed
+
+
+def _capture_attempt_projection(
+    value: Mapping[str, object],
+) -> dict[str, object]:
+    """Project only the validated, non-secret capture-attempt receipt fields."""
+
+    session_date = _exact_session_date(
+        value.get("session_date"), "capture attempt session"
+    )
+    status = value.get("status")
+    stage = value.get("stage")
+    failure_code = value.get("failure_code")
+    source_revision = value.get("source_revision")
+    receipt_sha256 = value.get("content_sha256")
+    artifact_sha256 = value.get("capture_artifact_sha256")
+    if (
+        value.get("schema_version") != CAPTURE_ATTEMPT_SCHEMA
+        or status not in _CAPTURE_ATTEMPT_STATUSES
+        or stage not in CAPTURE_STAGES
+        or value.get("authority") != "SHADOW_ONLY"
+        or value.get("edge_claim") != "NO_EDGE_CLAIM"
+        or value.get("credential_values_included") is not False
+        or (
+            value.get("raw_provider_payloads_included") is not None
+            and value.get("raw_provider_payloads_included") is not False
+        )
+        or (
+            failure_code is not None
+            and (
+                not isinstance(failure_code, str)
+                or re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", failure_code) is None
+            )
+        )
+        or (
+            source_revision != "UNKNOWN"
+            and (
+                not isinstance(source_revision, str)
+                or _REVISION_RE.fullmatch(source_revision) is None
+            )
+        )
+        or (
+            receipt_sha256 is not None
+            and (
+                not isinstance(receipt_sha256, str)
+                or _SHA256_RE.fullmatch(receipt_sha256) is None
+            )
+        )
+        or (
+            artifact_sha256 is not None
+            and (
+                not isinstance(artifact_sha256, str)
+                or _SHA256_RE.fullmatch(artifact_sha256) is None
+            )
+        )
+    ):
+        raise DynamicWatchlistError("capture attempt projection is invalid")
+    return {
+        "schema_version": CAPTURE_ATTEMPT_SCHEMA,
+        "session_date": session_date.isoformat(),
+        "status": status,
+        "stage": stage,
+        "failure_code": failure_code,
+        "observed_at_utc": value.get("observed_at_utc"),
+        "source_revision": source_revision,
+        "receipt_sha256": receipt_sha256,
+        "capture_artifact_sha256": artifact_sha256,
+        "reused_terminal_failure": status == "REUSED_TERMINAL_FAILURE",
+        "verified_non_session_skip": status == "HOLIDAY_SKIPPED",
+        "authority": "SHADOW_ONLY",
+        "edge_claim": "NO_EDGE_CLAIM",
+    }
+
+
+def _scanner_worker_projection(value: Mapping[str, object]) -> dict[str, object]:
+    """Project one verified scanner supervisor receipt or explicit absence."""
+
+    expected_keys = {
+        "schema_version",
+        "phase",
+        "session_date",
+        "status",
+        "reason_code",
+        "observed_at_utc",
+        "receipt_sha256",
+    }
+    status = value.get("status")
+    reason_code = value.get("reason_code")
+    observed_at = value.get("observed_at_utc")
+    receipt_sha256 = value.get("receipt_sha256")
+    session_date = _exact_session_date(
+        value.get("session_date"), "scanner worker session"
+    )
+    missing = status == "NOT_REPORTED"
+    if (
+        set(value) != expected_keys
+        or value.get("schema_version") != SCANNER_WORKER_SCHEMA
+        or value.get("phase") != "scanner"
+        or (not missing and status not in SCANNER_WORKER_STATUSES)
+        or (
+            not missing
+            and (
+                not isinstance(reason_code, str)
+                or re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", reason_code) is None
+                or not isinstance(observed_at, str)
+                or not isinstance(receipt_sha256, str)
+                or _SHA256_RE.fullmatch(receipt_sha256) is None
+            )
+        )
+        or (
+            missing
+            and any(
+                item is not None
+                for item in (reason_code, observed_at, receipt_sha256)
+            )
+        )
+    ):
+        raise DynamicWatchlistError("scanner worker projection is invalid")
+    return {
+        "schema_version": SCANNER_WORKER_SCHEMA,
+        "phase": "scanner",
+        "session_date": session_date.isoformat(),
+        "status": status,
+        "reason_code": reason_code,
+        "observed_at_utc": observed_at,
+        "receipt_sha256": receipt_sha256,
+    }
+
+
+def _attempt_only_watchlist_projection(
+    attempt: Mapping[str, object],
+    scanner_worker: Mapping[str, object],
+) -> Mapping[str, object]:
+    """Show a current attempt even when no frozen capture artifact exists."""
+
+    projected_attempt = _capture_attempt_projection(attempt)
+    projected_scanner = _scanner_worker_projection(scanner_worker)
+    failure_code = projected_attempt["failure_code"]
+    reason_codes = [failure_code] if isinstance(failure_code, str) else []
+    scanner_reason = projected_scanner["reason_code"]
+    if isinstance(scanner_reason, str) and scanner_reason not in reason_codes:
+        reason_codes.append(scanner_reason)
+    status = (
+        projected_attempt["status"]
+        if projected_attempt["status"] != "NOT_ATTEMPTED"
+        else projected_scanner["status"]
+    )
+    projection = dict(_invalid_watchlist_projection())
+    projection.update(
+        {
+            "status": status,
+            "artifact_sha256": projected_attempt["capture_artifact_sha256"],
+            "provider_scan_reason_codes": reason_codes,
+            "evidence_classification": "CAPTURE_ATTEMPT_RECEIPT_ONLY",
+            "capture_architecture": (
+                "FROZEN_30_COHORT_REST_TO_WEBSOCKET_CUTOFF_CAPTURE"
+            ),
+            "denominator_source": "CAPTURE_ATTEMPT_RECEIPT_ONLY",
+            "session_date": projected_attempt["session_date"],
+            "capture_attempt": projected_attempt,
+            "scanner_worker": projected_scanner,
+        }
+    )
+    projection["entitlement"] = {
+        "market_data_plan": "UNKNOWN",
+        "real_time_equity_feed": "IEX",
+        "scanner_data_status": status,
+        "promotion_eligibility": "INELIGIBLE_ATTEMPT_ONLY",
+    }
+    return projection
+
+
+def _with_capture_attempt(
+    projection: Mapping[str, object],
+    attempt: Mapping[str, object],
+    scanner_worker: Mapping[str, object],
+) -> Mapping[str, object]:
+    selected = dict(projection)
+    projected_attempt = _capture_attempt_projection(attempt)
+    projected_scanner = _scanner_worker_projection(scanner_worker)
+    selected["capture_attempt"] = projected_attempt
+    selected["scanner_worker"] = projected_scanner
+    raw_entitlement = selected.get("entitlement")
+    entitlement = (
+        dict(raw_entitlement) if isinstance(raw_entitlement, Mapping) else {}
+    )
+    display_status = None
+    if projected_scanner["status"] != "NOT_REPORTED":
+        display_status = projected_scanner["status"]
+    elif projected_attempt["status"] != "NOT_ATTEMPTED":
+        display_status = projected_attempt["status"]
+    if display_status is not None:
+        entitlement["scanner_data_status"] = display_status
+    selected["entitlement"] = entitlement
+    raw_reasons = selected.get("provider_scan_reason_codes")
+    reasons = (
+        [str(reason) for reason in raw_reasons]
+        if isinstance(raw_reasons, Sequence)
+        and not isinstance(raw_reasons, (str, bytes, bytearray))
+        else []
+    )
+    for reason in (
+        projected_attempt["failure_code"],
+        projected_scanner["reason_code"],
+    ):
+        if isinstance(reason, str) and reason not in reasons:
+            reasons.append(reason)
+    selected["provider_scan_reason_codes"] = reasons
+    return selected
 
 
 def _provider_rejection_counts(audit: Mapping[str, object]) -> dict[str, int]:
@@ -546,8 +783,14 @@ def _watchlist_candidate_projection(value: object) -> dict[str, object] | None:
 
 def _premarket_watchlist_projection(
     state_root: Path,
+    *,
+    current_session_date: date | None = None,
 ) -> Mapping[str, object] | None:
     """Return the newest verified watchlist/provider-scan shadow evidence."""
+
+    selected_session_date = current_session_date or datetime.now(UTC).astimezone(
+        _NEW_YORK
+    ).date()
 
     watchlist_pointer = (
         state_root / "research" / "dynamic_watchlists" / "latest.json"
@@ -571,11 +814,33 @@ def _premarket_watchlist_projection(
         return True
 
     try:
+        current_attempt = load_capture_attempt_status(
+            state_root, selected_session_date
+        )
+        current_attempt_status = current_attempt.get("status")
+        if current_attempt_status not in _CAPTURE_ATTEMPT_STATUSES:
+            raise DynamicWatchlistError("capture attempt status is invalid")
+        current_scanner = load_scanner_worker_status(
+            state_root, selected_session_date
+        )
+        current_scanner_status = current_scanner.get("status")
+        if (
+            current_scanner_status != "NOT_REPORTED"
+            and current_scanner_status not in SCANNER_WORKER_STATUSES
+        ):
+            raise DynamicWatchlistError("scanner worker status is invalid")
         has_watchlist = pointer_is_present(watchlist_pointer)
         has_provider = pointer_is_present(provider_pointer)
         has_cohort = pointer_is_present(cohort_pointer)
         if not has_watchlist and not has_provider and not has_cohort:
-            return None
+            return (
+                None
+                if current_attempt_status == "NOT_ATTEMPTED"
+                and current_scanner_status == "NOT_REPORTED"
+                else _attempt_only_watchlist_projection(
+                    current_attempt, current_scanner
+                )
+            )
         document = load_latest_watchlist(state_root) if has_watchlist else None
         provider = (
             load_latest_provider_scan_audit(state_root) if has_provider else None
@@ -613,6 +878,24 @@ def _premarket_watchlist_projection(
                 cohort_document.get("session_date"), "latest cohort session"
             )
         )
+        evidence_dates = tuple(
+            item
+            for item in (watchlist_date, provider_date, cohort_date)
+            if item is not None
+        )
+        if (
+            (
+                current_attempt_status != "NOT_ATTEMPTED"
+                or current_scanner_status != "NOT_REPORTED"
+            )
+            and (
+                not evidence_dates
+                or selected_session_date > max(evidence_dates)
+            )
+        ):
+            return _attempt_only_watchlist_projection(
+                current_attempt, current_scanner
+            )
         # Evidence is ordered first by session and then by completeness:
         # full V10 watchlist, fixed 30-symbol cohort capture, blocked provider
         # audit.  A same-session provider failure must not hide a valid cohort.
@@ -628,10 +911,22 @@ def _premarket_watchlist_projection(
             )
         )
         if cohort_is_current and cohort_document is not None and cohort is not None:
-            return _cohort_capture_projection(
+            if cohort_date is None:
+                raise DynamicWatchlistError("cohort capture date is unavailable")
+            cohort_attempt = (
+                current_attempt
+                if cohort_date == selected_session_date
+                else load_capture_attempt_status(state_root, cohort_date)
+            )
+            cohort_scanner = (
+                current_scanner
+                if cohort_date == selected_session_date
+                else load_scanner_worker_status(state_root, cohort_date)
+            )
+            return _with_capture_attempt(_cohort_capture_projection(
                 cohort_document,
                 artifact_sha256=cohort.artifact_sha256,
-            )
+            ), cohort_attempt, cohort_scanner)
         provider_is_current = provider_date is not None and (
             watchlist_date is None or provider_date >= watchlist_date
         )
@@ -639,9 +934,27 @@ def _premarket_watchlist_projection(
             provider_status = provider_audit.get("status")
             if provider_status == "BLOCKED":
                 if document is None or watchlist_date != provider_date:
-                    return _blocked_provider_projection(
-                        provider_audit,
-                        artifact_sha256=provider.artifact_sha256,
+                    if provider is None or provider_date is None:
+                        raise DynamicWatchlistError(
+                            "provider scan artifact is unavailable"
+                        )
+                    provider_attempt = (
+                        current_attempt
+                        if provider_date == selected_session_date
+                        else load_capture_attempt_status(state_root, provider_date)
+                    )
+                    provider_scanner = (
+                        current_scanner
+                        if provider_date == selected_session_date
+                        else load_scanner_worker_status(state_root, provider_date)
+                    )
+                    return _with_capture_attempt(
+                        _blocked_provider_projection(
+                            provider_audit,
+                            artifact_sha256=provider.artifact_sha256,
+                        ),
+                        provider_attempt,
+                        provider_scanner,
                     )
             elif provider_status != "COMPLETED":
                 raise DynamicWatchlistError("latest provider status is invalid")
@@ -682,7 +995,11 @@ def _premarket_watchlist_projection(
             for candidate in candidates
             if (projected := _watchlist_candidate_projection(candidate)) is not None
         ]
-        projected_candidates.sort(key=lambda item: int(item["rank"]))
+        projected_candidates.sort(
+            key=lambda item: (
+                item["rank"] if isinstance(item["rank"], int) else 999999
+            )
+        )
         if len(projected_candidates) > 5:
             raise DynamicWatchlistError("latest watchlist exceeds five symbols")
         final_count = document.get("final_watchlist_count")
@@ -695,6 +1012,12 @@ def _premarket_watchlist_projection(
             and not isinstance(final_count, bool)
             and eligible_count >= final_count
             else None
+        )
+        raw_execution_authority = document.get("execution_authority")
+        execution_authority = (
+            raw_execution_authority
+            if isinstance(raw_execution_authority, Mapping)
+            else {}
         )
         projection = {
             "status": document.get("status"),
@@ -749,7 +1072,7 @@ def _premarket_watchlist_projection(
             },
             "candidates": projected_candidates,
             "execution_authority": {
-                key: document.get("execution_authority", {}).get(key)
+                key: execution_authority.get(key)
                 for key in (
                     "individual_stock_paper_orders",
                     "gap_down_execution",
@@ -769,8 +1092,11 @@ def _premarket_watchlist_projection(
             provider_is_current
             and provider_audit is not None
             and provider_audit.get("status") == "COMPLETED"
-            and provider is not None
         ):
+            if provider is None:
+                raise DynamicWatchlistError(
+                    "provider scan artifact is unavailable"
+                )
             denominator = provider_audit.get("full_denominator")
             reasons = provider_audit.get("reason_codes")
             if (
@@ -805,7 +1131,23 @@ def _premarket_watchlist_projection(
                     ),
                 }
             )
-        return projection
+        if watchlist_date is None:
+            raise DynamicWatchlistError("watchlist date is unavailable")
+        watchlist_attempt = (
+            current_attempt
+            if watchlist_date == selected_session_date
+            else load_capture_attempt_status(state_root, watchlist_date)
+        )
+        watchlist_scanner = (
+            current_scanner
+            if watchlist_date == selected_session_date
+            else load_scanner_worker_status(state_root, watchlist_date)
+        )
+        return _with_capture_attempt(
+            projection,
+            watchlist_attempt,
+            watchlist_scanner,
+        )
     except (
         DynamicCohortCaptureError,
         DynamicProviderScanError,

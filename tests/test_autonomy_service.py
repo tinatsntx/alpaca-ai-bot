@@ -413,6 +413,36 @@ class AutonomyServiceTests(unittest.TestCase):
                 "strategy_v1_runtime_v9_source_amendment_20260824_r24.json",
                 "research_binding",
             ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260908_r50.json",
+                "research_binding",
+            ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260908_r51.json",
+                "research_binding",
+            ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260908_r52.json",
+                "research_binding",
+            ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260908_r53.json",
+                "research_binding",
+            ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260908_r54.json",
+                "research_binding",
+            ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260908_r55.json",
+                "research_binding",
+            ),
         )
         release_files = []
         for index, (relative_path, role) in enumerate(release_roles):
@@ -845,6 +875,11 @@ class AutonomyServiceTests(unittest.TestCase):
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R8_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_GLOB,
         ):
             source_amendments = tuple(
                 (
@@ -1690,6 +1725,12 @@ if ($failed) { exit 1 }
             / "dynamic_capture_r10_pins.py",
             required_paths,
         )
+        self.assertIn(
+            autonomy_service_module.REPOSITORY_ROOT
+            / "alpaca_bot"
+            / "dynamic_capture_r11_pins.py",
+            required_paths,
+        )
         self.assertNotIn(
             autonomy_service_module.REPOSITORY_ROOT
             / ".venv"
@@ -2077,7 +2118,7 @@ if ($failed) { exit 1 }
         nested_file.write_text("{}\n", encoding="utf-8")
         hardlink_file = nested_directory / "evidence-hardlink.json"
         os.link(nested_file, hardlink_file)
-        unicode_file = nested_directory / "evidence-测试-é.json"
+        unicode_file = nested_directory / "evidence-æµ‹è¯•-Ã©.json"
         unicode_file.write_text("{}\n", encoding="utf-8")
         long_name_file = nested_directory / (("long-path-" * 12) + ".json")
         long_name_file.write_text("{}\n", encoding="utf-8")
@@ -3224,6 +3265,87 @@ public static class ReparseMutation
         self.assertEqual(0, task_queries)
         self.assertFalse(service.paths.task_receipt.exists())
 
+    def test_release_source_requires_r24_r50_r51_r52_r53_r54_and_current_r55(
+        self,
+    ) -> None:
+        verified, verified_sha256 = (
+            autonomy_service_module._trusted_release_source_manifest(
+                self.release_manifest_sha256
+            )
+        )
+        files = cast(list[dict[str, object]], verified["files"])
+        paths = {str(entry["relative_path"]) for entry in files}
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R24_RELEASE_BINDING,
+            paths,
+        )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R50_RELEASE_BINDING,
+            paths,
+        )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R51_RELEASE_BINDING,
+            paths,
+        )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R52_RELEASE_BINDING,
+            paths,
+        )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R53_RELEASE_BINDING,
+            paths,
+        )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R54_RELEASE_BINDING,
+            paths,
+        )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R55_RELEASE_BINDING,
+            paths,
+        )
+        self.assertEqual(self.release_manifest_sha256, verified_sha256)
+
+        original_manifest = self.release_manifest_path.read_text(encoding="utf-8")
+        for removed_binding in (
+            autonomy_service_module.WINDOWS_R54_RELEASE_BINDING,
+            autonomy_service_module.WINDOWS_R55_RELEASE_BINDING,
+        ):
+            with self.subTest(removed_binding=removed_binding):
+                document = json.loads(original_manifest)
+                document["files"] = [
+                    entry
+                    for entry in document["files"]
+                    if entry["relative_path"]
+                    != removed_binding
+                ]
+                document["file_count"] = len(document["files"])
+                document["aggregate_sha256"] = hashlib.sha256(
+                    "\n".join(
+                        sorted(
+                            "\0".join(
+                                (
+                                    str(entry["relative_path"]),
+                                    str(entry["role"]),
+                                    str(entry["size"]),
+                                    str(entry["sha256"]),
+                                )
+                            )
+                            for entry in document["files"]
+                        )
+                    ).encode("utf-8")
+                ).hexdigest()
+                self.release_manifest_path.write_text(
+                    json.dumps(document, sort_keys=True), encoding="utf-8"
+                )
+                incomplete_sha256 = hashlib.sha256(
+                    self.release_manifest_path.read_bytes()
+                ).hexdigest()
+                with self.assertRaisesRegex(
+                    AutonomyServiceError,
+                    "release source manifest inventory drifted",
+                ):
+                    autonomy_service_module._trusted_release_source_manifest(incomplete_sha256)
+
     def test_pinned_offline_manifest_recomputes_extracted_inventories(self) -> None:
         task_queries = 0
 
@@ -3656,6 +3778,18 @@ public static class ReparseMutation
         result = _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
         self.assertEqual(manifest_sha256, result["manifest_byte_sha256"])
         self.assertEqual(specification_sha256, result["specification_sha256"])
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R15_ARTIFACT_PATH,
+            result["source_successor_r15_path"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R14_ARTIFACT_PATH,
+            result["source_successor_r15_predecessor_path"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R14_ARTIFACT_CONTENT_SHA256,
+            result["source_successor_r15_predecessor_content_sha256"],
+        )
         self.assertEqual("SHADOW_ONLY", result["authority"])
         self.assertEqual(11, result["verified_bound_file_count"])
         self.assertEqual(8, result["verified_implementation_binding_count"])

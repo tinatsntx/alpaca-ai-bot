@@ -314,16 +314,40 @@ R50_MANIFEST_BYTE_SHA256 = (
 R50_MANIFEST_CONTENT_SHA256 = (
     "f296484feef4953bae74be12dfb2bade47aface40498271b8937d55d1238d99a"
 )
+R52_SOURCE_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r52.json"
+R52_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v52"
+R52_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r52"
+R51_MANIFEST_LENGTH_BYTES = 94659
+R51_MANIFEST_BYTE_SHA256 = "8e469afe0e88ef7a216bf1f50c56427ffaed13445bc22d05303ef33bb315c06c"
+R51_MANIFEST_CONTENT_SHA256 = "edff6c285b899e8cc3ac32a8a3c05527a3f0da8a87214ebf90e904eecbe57bf4"
+R53_SOURCE_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r53.json"
+R53_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v53"
+R53_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r53"
+R52_MANIFEST_LENGTH_BYTES = 99094
+R52_MANIFEST_BYTE_SHA256 = "7864a6ae15c96ada17699a73bad3a6b9fa4515a3b00b0b0bd45a58777d77f7d6"
+R52_MANIFEST_CONTENT_SHA256 = "7282c0075d0909d8131f355b0d6b964820518655ee1f8397196754e6a69a937c"
+R54_SOURCE_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r54.json"
+R54_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v54"
+R54_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r54"
+R53_MANIFEST_LENGTH_BYTES = 100409
+R53_MANIFEST_BYTE_SHA256 = "ec627974e4e4571510c733df89057ee28794f061c725e1b6a24b2180e905ffff"
+R53_MANIFEST_CONTENT_SHA256 = "859981209fc093e5a7a034591e3abc63cae63c019112a950b6f43945f0192217"
+R55_SOURCE_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r55.json"
+R55_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v55"
+R55_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r55"
+R54_MANIFEST_LENGTH_BYTES = 101759
+R54_MANIFEST_BYTE_SHA256 = "ce86d12fa60d03d7bd7036e7fe2fce108faa208d271d365fb1b18837f64533cd"
+R54_MANIFEST_CONTENT_SHA256 = "2f0b28195da80924f739db0e1afdf3ddd2899626a190d54876334d9f8d68e41c"
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R51; R50 remains an
+# Linux source topology.  The current additive seal is R55; R54 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R51_SOURCE_MANIFEST
-R24_SCHEMA = R51_SCHEMA
-R24_MANIFEST_ID = R51_MANIFEST_ID
-R24_PREDECESSOR_SOURCE_MANIFEST = R50_SOURCE_MANIFEST
-R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R50_MANIFEST_LENGTH_BYTES
-R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R50_MANIFEST_BYTE_SHA256
-R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R50_MANIFEST_CONTENT_SHA256
+R24_SOURCE_MANIFEST = R55_SOURCE_MANIFEST
+R24_SCHEMA = R55_SCHEMA
+R24_MANIFEST_ID = R55_MANIFEST_ID
+R24_PREDECESSOR_SOURCE_MANIFEST = R54_SOURCE_MANIFEST
+R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R54_MANIFEST_LENGTH_BYTES
+R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R54_MANIFEST_BYTE_SHA256
+R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R54_MANIFEST_CONTENT_SHA256
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -378,6 +402,16 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r49.py",
         "tests/test_build_runtime_source_successor_r50.py",
         "tests/test_build_runtime_source_successor_r51.py",
+        "tests/test_build_runtime_source_successor_r52.py",
+        "tests/test_build_runtime_source_successor_r53.py",
+        "tests/test_build_runtime_source_successor_r54.py",
+        "alpaca_bot/dynamic_capture_r14_pins.py",
+        "tools/build_dynamic_capture_source_successor_r14.py",
+        "tests/test_dynamic_capture_r14.py",
+        "tests/test_build_runtime_source_successor_r55.py",
+        "alpaca_bot/dynamic_capture_r15_pins.py",
+        "tools/build_dynamic_capture_source_successor_r15.py",
+        "tests/test_dynamic_capture_r15.py",
         "tests/test_autonomy_runtime.py",
         "tests/test_autonomy_runtime_coverage_r36_a.py",
         "tests/test_autonomy_runtime_historical_r37_r43.py",
@@ -414,6 +448,10 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r49.py",
         "tools/build_runtime_source_successor_r50.py",
         "tools/build_runtime_source_successor_r51.py",
+        "tools/build_runtime_source_successor_r52.py",
+        "tools/build_runtime_source_successor_r53.py",
+        "tools/build_runtime_source_successor_r54.py",
+        "tools/build_runtime_source_successor_r55.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }
@@ -428,8 +466,10 @@ R9_SOURCE_SUCCESSOR_ARTIFACT = (
     "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260824_r9-"
     "06e829fd0f3342628d469e0bd97249bf9fdbb91220696258bda1a803bd727d92.json"
 )
+R14_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r14-bb6b9329aa77f93e8d96db50c59810fb8974323a8adaf81d3abe25e53f287ad3.json'
+R15_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r15-fe0977b5c671f269f4974ae4cad77b985021eb42741a79cb261ebe6146c4fadf.json'
 REQUIRED_R24_CONTENT_PINS = REQUIRED_R24_RELEASE_INPUTS.union(
-    {R8_SOURCE_SUCCESSOR_ARTIFACT, R9_SOURCE_SUCCESSOR_ARTIFACT}
+    {R8_SOURCE_SUCCESSOR_ARTIFACT, R9_SOURCE_SUCCESSOR_ARTIFACT, R14_SOURCE_SUCCESSOR_ARTIFACT, R15_SOURCE_SUCCESSOR_ARTIFACT}
 )
 
 _LEGACY_SUPPLEMENTAL_FILES = frozenset(

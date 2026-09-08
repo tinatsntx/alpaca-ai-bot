@@ -33,6 +33,10 @@ WATCHDOG_INTERVAL_SECONDS = 300
 POLL_SECONDS = 15
 _LAUNCHER = RENDER_REPOSITORY_ROOT / "ops" / "render_worker" / "isolated_launcher.py"
 _BACKFILL_TOOL = RENDER_REPOSITORY_ROOT / "tools" / "backfill_history.py"
+_SCANNER_TOOL = RENDER_REPOSITORY_ROOT / "tools" / "render_scanner_capture.py"
+_SCANNER_ADMISSION_TOOL = (
+    RENDER_REPOSITORY_ROOT / "tools" / "render_scanner_admission.py"
+)
 _BACKFILL_SYMBOLS = "SPY,QQQ,IWM,DIA"
 _BACKFILL_CAPTURE_DEADLINE_SECONDS = 300
 _BACKFILL_PAUSE_SECONDS = 20
@@ -51,6 +55,7 @@ _PHASE_TIMEOUT_SECONDS = {
     # GET-only cells with a 5,400-second outer wall).  The supervisor retains
     # a short cleanup margin without allowing the phase to run indefinitely.
     "backfill": 6_000,
+    "scanner": 1_620,
     # A watchdog can repair a missed same-day session, pass the preserved
     # lifecycle gate, and intentionally become that continuous session in the
     # same isolated child.  Give that recovery path the same bounded lifetime
@@ -68,6 +73,10 @@ RENDER_ENROLLMENT_CONFIRMATION = "ENROLL_DEDICATED_ALPACA_PAPER_ACCOUNT_READ_ONL
 
 class RenderWorkerError(RuntimeError):
     """The fixed worker scheduler could not retain safe execution."""
+
+
+class RenderProcessCleanupError(RenderWorkerError):
+    """A group may still own streams; the shared lane must stay blocked."""
 
 
 def _effective_uid() -> int:
@@ -160,6 +169,7 @@ SCHEDULE = (
     ScheduleSpec(
         "session-end", frozenset(range(5)), wall_time(15, 5), timedelta(hours=2)
     ),
+    ScheduleSpec("scanner", frozenset(range(5)), wall_time(8, 0), timedelta(minutes=5)),
     ScheduleSpec("nightly", frozenset(range(5)), wall_time(19, 0), timedelta(hours=8)),
     # Historical reconstruction is deliberately later than the nightly slot
     # and outside regular and extended market hours.  Weekdays advance one
@@ -223,6 +233,8 @@ def scheduled_phases_due(now: datetime) -> tuple[ScheduledPhase, ...]:
         "weekly": 4,
         "backfill": 5,
         "watchdog": 6,
+        # Protection/recovery is always considered before optional capture.
+        "scanner": 7,
     }
     return tuple(sorted(due, key=lambda item: priority[item.phase]))
 
@@ -250,6 +262,18 @@ def _backfill_bounds(item: ScheduledPhase) -> tuple[int, int, str, str]:
 def _phase_arguments(item: ScheduledPhase) -> list[str]:
     """Build one fixed child command without adding execution authority."""
 
+    if item.phase == "scanner":
+        local = _utc(item.scheduled_for_utc).astimezone(CHICAGO)
+        if local.weekday() >= 5 or local.time() != wall_time(8, 0):
+            raise RenderWorkerError("scanner schedule identity differs")
+        return [
+            sys.executable,
+            "-I",
+            "-B",
+            str(_SCANNER_TOOL),
+            "--session-date",
+            local.date().isoformat(),
+        ]
     if item.phase != "backfill":
         return [
             sys.executable,
@@ -289,6 +313,13 @@ def _phase_arguments(item: ScheduledPhase) -> list[str]:
 
 
 def _phase_evidence(item: ScheduledPhase) -> dict[str, object]:
+    if item.phase == "scanner":
+        return {
+            "classification": "SHADOW_RESEARCH_ONLY",
+            "feed": "iex",
+            "orders_submitted": 0,
+            "live_money_authority": "STRUCTURALLY_FORBIDDEN",
+        }
     if item.phase != "backfill":
         return {}
     max_runs, wall_seconds, start_date, end_date = _backfill_bounds(item)
@@ -314,6 +345,9 @@ class ScheduleLedger:
         self.database = database
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.database) as connection:
+            from .render_scanner_state import initialize
+
+            initialize(connection)
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
@@ -348,7 +382,11 @@ class ScheduleLedger:
                 connection.execute("COMMIT")
                 return True
             status, attempts = str(row[0]), int(row[1])
-            if status == "completed" or attempts >= _RETRY_LIMIT:
+            if (
+                status in {"completed", "skipped", "cleanup_blocked"}
+                or (item.phase == "scanner" and attempts > 0)
+                or attempts >= _RETRY_LIMIT
+            ):
                 connection.execute("COMMIT")
                 return False
             connection.execute(
@@ -369,6 +407,26 @@ class ScheduleLedger:
 
         if exclusive_runtime_claimed is not True:
             raise ValueError("schedule recovery requires exclusive runtime ownership")
+        from .render_scanner_state import recovery_proven
+
+        with sqlite3.connect(self.database) as check:
+            scanner_rows = check.execute(
+                "SELECT scheduled_for_utc FROM render_schedule_v1 WHERE phase='scanner' "
+                "AND status IN ('running','interrupted','cleanup_blocked')"
+            ).fetchall()
+        for row in scanner_rows:
+            scheduled = str(row[0])
+            if not recovery_proven(self.database, scheduled):
+                raise RenderProcessCleanupError(
+                    "Render prior scanner group absence is unproven"
+                )
+            self.record_scanner(
+                ScheduledPhase("scanner", datetime.fromisoformat(scheduled)),
+                status="RESTART_CLEANUP_PROVEN",
+                reason="PRIOR_GROUP_ABSENCE_VERIFIED",
+                now=now,
+            )
+            self._finalize_recovered_scanner(datetime.fromisoformat(scheduled), now=now)
         with sqlite3.connect(
             self.database, timeout=5, isolation_level=None
         ) as connection:
@@ -382,7 +440,8 @@ class ScheduleLedger:
             recovered = connection.execute(
                 "UPDATE render_schedule_v1 SET status='interrupted_released', "
                 "attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
-                "updated_at_utc=? WHERE status IN ('running', 'interrupted')",
+                "updated_at_utc=? WHERE status IN ('running', 'interrupted') "
+                "AND phase != 'scanner'",
                 (_utc(now).isoformat(),),
             ).rowcount
             connection.execute(
@@ -420,11 +479,93 @@ class ScheduleLedger:
             "repair_reason_code": "OWNER_AUTHORIZED_STALE_STATE_REPAIR_RETRY",
         }
 
+    def _finalize_recovered_scanner(
+        self, scheduled: datetime, *, now: datetime
+    ) -> None:
+        """Terminalize only after restart has independently proved group absence."""
+        from .dynamic_cohort_capture import (
+            finalize_interrupted_capture_attempt,
+            load_capture_attempt_status,
+        )
+
+        session_date = _utc(scheduled).astimezone(CHICAGO).date()
+        state_root = self.database.parent
+        worker_status = "INTERRUPTED_CLEANED"
+        reason = "SCANNER_INTERRUPTED_BEFORE_CAPTURE"
+        status = "failed"
+        try:
+            terminal = load_capture_attempt_status(state_root, session_date)
+            if terminal.get("status") == "RUNNING":
+                terminal = finalize_interrupted_capture_attempt(
+                    state_root,
+                    session_date,
+                    observed_at_utc=now,
+                    reason_code="CAPTURE_PROCESS_INTERRUPTED",
+                )
+            if terminal.get("status") in {
+                "CAPTURE_SUCCEEDED",
+                "CAPTURE_EMPTY",
+                "HOLIDAY_SKIPPED",
+            }:
+                worker_status, reason, status = (
+                    "SCANNER_COMPLETED",
+                    "VERIFIED_TERMINAL_CAPTURE",
+                    "completed",
+                )
+            elif terminal.get("status") != "NOT_ATTEMPTED":
+                worker_status, reason = (
+                    "CAPTURE_FAILED",
+                    "CAPTURE_TERMINAL_FAILURE_RETAINED",
+                )
+        except Exception:
+            # Optional capture evidence cannot stop trading after cleanup is
+            # independently proven. Preserve the fault as an explicit receipt.
+            worker_status, reason = "CAPTURE_FAILED", "CAPTURE_FINALIZATION_UNAVAILABLE"
+        self.record_scanner(
+            ScheduledPhase("scanner", scheduled),
+            status=worker_status,
+            reason=reason,
+            now=now,
+        )
+        with sqlite3.connect(self.database) as db:
+            cursor = db.execute(
+                "UPDATE render_schedule_v1 SET status=?,updated_at_utc=? WHERE phase='scanner' AND scheduled_for_utc=? AND status IN ('running','interrupted','cleanup_blocked')",
+                (status, _utc(now).isoformat(), _utc(scheduled).isoformat()),
+            )
+            if cursor.rowcount != 1:
+                raise RenderWorkerError("Render recovered scanner claim changed")
+
+    def record_scanner(
+        self,
+        item: ScheduledPhase,
+        *,
+        status: str,
+        reason: str,
+        now: datetime,
+        group: Mapping[str, object] | None = None,
+    ) -> str:
+        from .render_scanner_state import record
+
+        return record(
+            self.database,
+            scheduled_for_utc=item.scheduled_for_utc,
+            status=status,
+            reason_code=reason,
+            now=now,
+            group=group,
+        )
+
     def finish(self, item: ScheduledPhase, *, status: str, now: datetime) -> None:
-        if status not in {"completed", "failed", "interrupted"}:
+        if status not in {
+            "completed",
+            "failed",
+            "interrupted",
+            "skipped",
+            "cleanup_blocked",
+        }:
             raise ValueError("schedule status is not allowlisted")
         with sqlite3.connect(self.database) as connection:
-            if status == "interrupted":
+            if status == "interrupted" and item.phase != "scanner":
                 cursor = connection.execute(
                     "UPDATE render_schedule_v1 SET status='interrupted_released', "
                     "attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
@@ -458,6 +599,10 @@ class PhaseProcess:
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
         self._active_phase: str | None = None
+        self._cleanup_blocked = False
+        self.scanner_ledger: ScheduleLedger | None = None
+        self.scanner_group: Mapping[str, object] | None = None
+        self.scanner_reason = "CAPTURE_PROCESS_FAILED"
 
     @property
     def active_phase(self) -> str | None:
@@ -466,15 +611,125 @@ class PhaseProcess:
         with self._lock:
             process = self._process
             phase = self._active_phase
-        return phase if process is not None and process.poll() is None else None
+        return (
+            phase
+            if process is not None and (phase == "scanner" or process.poll() is None)
+            else None
+        )
 
     def run(self, item: ScheduledPhase, stop: threading.Event) -> int:
+        if item.phase == "scanner":
+            from .render_scanner_admission import scanner_admission
+
+            arguments = _phase_arguments(item)
+            arguments[3] = str(_SCANNER_ADMISSION_TOOL)
+            self.scanner_reason = "ADMISSION_PROBE_FAILED"
+            result = self._run_child(
+                item, stop, arguments=arguments, maximum_seconds=60
+            )
+            if result != 0 or stop.is_set():
+                self.scanner_reason = (
+                    "ADMISSION_PROBE_TIMEOUT"
+                    if result == 124
+                    else "ADMISSION_PROBE_FAILED"
+                )
+                if result != 124 and self.scanner_ledger is not None:
+                    from .render_scanner_state import admission_failure_reason
+
+                    retained = admission_failure_reason(
+                        self.scanner_ledger.database, item.scheduled_for_utc
+                    )
+                    if retained is not None:
+                        self.scanner_reason = retained
+                return result
+            admission = scanner_admission(RENDER_STATE_ROOT, now=datetime.now(UTC))
+            if admission["status"] != "SCANNER_ADMITTED":
+                self.scanner_reason = str(admission["reason_code"])
+                _emit("AAB4_RENDER_SCANNER_SKIPPED", **admission)
+                return 2
+            self.scanner_reason = "CAPTURE_PROCESS_FAILED"
+        result = self._run_child(item, stop)
+        if item.phase == "scanner" and result == 0:
+            from .dynamic_cohort_capture import load_capture_attempt_status
+
+            try:
+                terminal = load_capture_attempt_status(
+                    RENDER_STATE_ROOT,
+                    _utc(item.scheduled_for_utc).astimezone(CHICAGO).date(),
+                )
+                if terminal.get("status") not in {
+                    "CAPTURE_SUCCEEDED",
+                    "CAPTURE_EMPTY",
+                    "HOLIDAY_SKIPPED",
+                }:
+                    result = 2
+            except Exception:
+                result = 2
+        if item.phase == "scanner" and result != 0:
+            # _run_child cannot return until the entire capture group is gone.
+            # Only an actual persisted capture claim may be finalized. A host
+            # contract failure can exit before orchestration starts and must
+            # remain NOT_ATTEMPTED, even though this scheduler attempt failed.
+            from .dynamic_cohort_capture import (
+                finalize_interrupted_capture_attempt,
+                load_capture_attempt_status,
+            )
+
+            try:
+                terminal = load_capture_attempt_status(
+                    RENDER_STATE_ROOT,
+                    _utc(item.scheduled_for_utc).astimezone(CHICAGO).date(),
+                )
+                if terminal.get("status") == "RUNNING":
+                    terminal = finalize_interrupted_capture_attempt(
+                        RENDER_STATE_ROOT,
+                        _utc(item.scheduled_for_utc).astimezone(CHICAGO).date(),
+                        observed_at_utc=datetime.now(UTC),
+                        reason_code=(
+                            "CAPTURE_DEADLINE_EXCEEDED"
+                            if result == 124
+                            else "CAPTURE_PROCESS_INTERRUPTED"
+                        ),
+                    )
+                    _emit(
+                        "AAB4_RENDER_SCANNER_CAPTURE_FINALIZED",
+                        status=terminal.get("status"),
+                    )
+                elif terminal.get("status") == "NOT_ATTEMPTED":
+                    self.scanner_reason = "CAPTURE_NOT_ATTEMPTED"
+            except Exception:
+                _emit(
+                    "AAB4_RENDER_SCANNER_CAPTURE_STATUS_UNAVAILABLE", status="UNKNOWN"
+                )
+        return result
+
+    def _run_child(
+        self,
+        item: ScheduledPhase,
+        stop: threading.Event,
+        *,
+        arguments: list[str] | None = None,
+        maximum_seconds: int | None = None,
+    ) -> int:
+        if self._cleanup_blocked:
+            raise RenderProcessCleanupError("Render process cleanup remains unproven")
+        if item.phase == "scanner" and stop.is_set():
+            return 143
         phase = item.phase
-        arguments = _phase_arguments(item)
+        if arguments is None:
+            arguments = _phase_arguments(item)
         child_environment = dict(os.environ)
         child_environment.pop("AAB4_SITES_RELAY_TOKEN", None)
         child_environment.pop("AAB4_SITES_BYPASS_TOKEN", None)
         child_environment.pop("AAB4_SITES_SIGNING_KEY", None)
+        if phase == "scanner" and self.scanner_ledger is not None:
+            self.scanner_group = None
+            self.scanner_ledger.record_scanner(
+                item,
+                status="GROUP_START_INTENT",
+                reason="CHILD_LAUNCH_RESERVED",
+                now=datetime.now(UTC),
+            )
         process = subprocess.Popen(
             arguments,
             cwd=RENDER_REPOSITORY_ROOT,
@@ -487,20 +742,77 @@ class PhaseProcess:
         with self._lock:
             self._process = process
             self._active_phase = phase
-        deadline = time.monotonic() + _PHASE_TIMEOUT_SECONDS[phase]
+        deadline = time.monotonic() + (maximum_seconds or _PHASE_TIMEOUT_SECONDS[phase])
+        scanner_cleanup = (
+            # One second reserves the polling interval before the 09:27 bound.
+            _utc(item.scheduled_for_utc) + timedelta(minutes=27, seconds=-1)
+            if phase == "scanner"
+            else None
+        )
+        if scanner_cleanup is not None:
+            deadline = min(
+                deadline,
+                time.monotonic()
+                + max(0.0, (scanner_cleanup - datetime.now(UTC)).total_seconds()),
+            )
         try:
+            if phase == "scanner" and self.scanner_ledger is not None:
+                from .render_scanner_state import group_identity
+
+                self.scanner_group = group_identity(process.pid)
+                self.scanner_ledger.record_scanner(
+                    item,
+                    status="GROUP_STARTED",
+                    reason="CHILD_GROUP_IDENTITY_PERSISTED",
+                    now=datetime.now(UTC),
+                    group=self.scanner_group,
+                )
             while process.poll() is None:
                 if stop.wait(0.5):
                     self.terminate()
+                    self._record_scanner_group_cleaned(item)
                     return 143
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= deadline or (
+                    scanner_cleanup is not None and datetime.now(UTC) >= scanner_cleanup
+                ):
                     self.terminate()
+                    self._record_scanner_group_cleaned(item)
                     return 124
-            return int(process.returncode)
+            result = int(process.returncode)
+            if phase == "scanner":
+                # The leader's exit does not establish descendant/stream cleanup.
+                self.terminate()
+                self._record_scanner_group_cleaned(item)
+            return result
+        except RenderProcessCleanupError:
+            self._cleanup_blocked = True
+            raise
+        except Exception:
+            if phase == "scanner":
+                try:
+                    self.terminate()
+                    self._record_scanner_group_cleaned(item)
+                except Exception as exc:
+                    self._cleanup_blocked = True
+                    raise RenderProcessCleanupError(
+                        "Render scanner cleanup unproven"
+                    ) from exc
+            raise
         finally:
             with self._lock:
-                self._process = None
-                self._active_phase = None
+                if not self._cleanup_blocked:
+                    self._process = None
+                    self._active_phase = None
+
+    def _record_scanner_group_cleaned(self, item: ScheduledPhase) -> None:
+        if item.phase == "scanner" and self.scanner_ledger is not None:
+            self.scanner_ledger.record_scanner(
+                item,
+                status="GROUP_CLEANED",
+                reason="ENTIRE_GROUP_ABSENCE_VERIFIED",
+                now=datetime.now(UTC),
+                group=self.scanner_group,
+            )
 
     def terminate(self) -> None:
         with self._lock:
@@ -508,35 +820,83 @@ class PhaseProcess:
         if process is None:
             return
 
+        def reap_group_children() -> None:
+            # Render may run this worker as PID 1: orphaned descendants then
+            # become our children. Reap only this exact owned process group,
+            # never another lane/companion. Zombies cannot satisfy group-gone.
+            process.poll()
+            waitpid = getattr(os, "waitpid", None)
+            nohang = getattr(os, "WNOHANG", None)
+            if not callable(waitpid) or nohang is None:
+                return
+            for _ in range(256):
+                try:
+                    waited = waitpid(-process.pid, nohang)
+                except ChildProcessError:
+                    return
+                except OSError as exc:
+                    raise RenderProcessCleanupError(
+                        "Render group reap unavailable"
+                    ) from exc
+                if not isinstance(waited, tuple) or len(waited) != 2:
+                    raise RenderProcessCleanupError("Render group reap result invalid")
+                if waited[0] == 0:
+                    return
+
         def group_alive() -> bool:
+            reap_group_children()
             try:
                 getattr(os, "killpg")(process.pid, 0)
                 return True
             except ProcessLookupError:
                 return False
+            except (OSError, AttributeError) as exc:
+                raise RenderProcessCleanupError(
+                    "Render process group proof unavailable"
+                ) from exc
 
         try:
             getattr(os, "killpg")(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             return
+        except (OSError, AttributeError) as exc:
+            raise RenderProcessCleanupError(
+                "Render phase group termination unavailable"
+            ) from exc
         graceful_deadline = time.monotonic() + 20
         while group_alive() and time.monotonic() < graceful_deadline:
             process.poll()
             time.sleep(0.1)
         if not group_alive():
-            process.wait(timeout=1)
+            try:
+                process.wait(timeout=1)
+            except Exception as exc:
+                raise RenderProcessCleanupError(
+                    "Render phase leader reap unproven"
+                ) from exc
             return
         try:
             getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
         except ProcessLookupError:
             return
+        except (OSError, AttributeError) as exc:
+            raise RenderProcessCleanupError(
+                "Render phase group kill unavailable"
+            ) from exc
         forced_deadline = time.monotonic() + 15
         while group_alive() and time.monotonic() < forced_deadline:
             process.poll()
             time.sleep(0.1)
         if group_alive():
-            raise RenderWorkerError("Render phase process group did not terminate")
-        process.wait(timeout=1)
+            raise RenderProcessCleanupError(
+                "Render phase process group did not terminate"
+            )
+        try:
+            process.wait(timeout=1)
+        except Exception as exc:
+            raise RenderProcessCleanupError(
+                "Render phase leader reap unproven"
+            ) from exc
 
 
 class PhaseArbiter:
@@ -569,10 +929,43 @@ def _run_serialized_phase(
 
     if stop.is_set() or not arbiter.try_acquire():
         return False
+    release_lane = True
     try:
         now = datetime.now(UTC)
+        if item.phase == "scanner" and not (
+            timedelta(0) <= now - _utc(item.scheduled_for_utc) <= timedelta(minutes=5)
+        ):
+            if now > _utc(item.scheduled_for_utc) and ledger.claim(item, now=now):
+                ledger.record_scanner(
+                    item,
+                    status="SCANNER_SKIPPED",
+                    reason="START_GRACE_EXPIRED",
+                    now=now,
+                )
+                ledger.finish(item, status="skipped", now=now)
+            return False
         if stop.is_set() or not ledger.claim(item, now=now):
             return False
+        if item.phase == "scanner":
+            process.scanner_ledger = ledger
+            ledger.record_scanner(
+                item, status="STARTED", reason="DURABLE_SCANNER_CLAIM", now=now
+            )
+            from .render_scanner_admission import scanner_local_admission
+
+            admission = scanner_local_admission(RENDER_STATE_ROOT, now=now)
+            if admission["status"] != "SCANNER_LOCAL_ADMITTED":
+                ledger.record_scanner(
+                    item,
+                    status="SCANNER_SKIPPED",
+                    reason=str(admission["reason_code"]),
+                    now=now,
+                )
+                ledger.finish(item, status="skipped", now=now)
+                _emit(
+                    "AAB4_RENDER_SCANNER_SKIPPED", **admission, **_phase_evidence(item)
+                )
+                return True
         _emit(
             "AAB4_RENDER_PHASE_STARTED",
             phase=item.phase,
@@ -580,12 +973,47 @@ def _run_serialized_phase(
             status="RUNNING",
             **_phase_evidence(item),
         )
-        result = process.run(item, stop)
+        try:
+            result = process.run(item, stop)
+        except RenderProcessCleanupError:
+            raise
+        except Exception:
+            if item.phase != "scanner":
+                raise
+            try:
+                process.terminate()
+                process._record_scanner_group_cleaned(item)
+            except Exception as exc:
+                raise RenderProcessCleanupError(
+                    "Render scanner exception cleanup unproven"
+                ) from exc
+            result = 126
         status = (
             "interrupted"
             if stop.is_set()
             else ("completed" if result == 0 else "failed")
         )
+        if item.phase == "scanner":
+            reason = (
+                process.scanner_reason
+                if isinstance(process.scanner_reason, str)
+                else "CAPTURE_PROCESS_FAILED"
+            )
+            scanner_status = (
+                "INTERRUPTED_CLEANED"
+                if stop.is_set()
+                else "SCANNER_COMPLETED"
+                if result == 0
+                else "ADMISSION_PROBE_FAILED"
+                if reason.startswith("ADMISSION_") or reason.startswith("SCANNER_")
+                else "CAPTURE_FAILED"
+            )
+            ledger.record_scanner(
+                item,
+                status=scanner_status,
+                reason="VERIFIED_TERMINAL_CAPTURE" if result == 0 else reason,
+                now=datetime.now(UTC),
+            )
         ledger.finish(item, status=status, now=datetime.now(UTC))
         _emit(
             "AAB4_RENDER_PHASE_COMPLETED",
@@ -594,11 +1022,32 @@ def _run_serialized_phase(
             status=status.upper(),
             **_phase_evidence(item),
         )
-        if result != 0 and not stop.is_set() and item.phase != "backfill":
+        if (
+            result != 0
+            and not stop.is_set()
+            and item.phase not in {"backfill", "scanner"}
+        ):
             raise RenderWorkerError(f"Render {item.phase} phase failed safely")
         return True
+    except RenderProcessCleanupError:
+        release_lane = False
+        stop.set()
+        if item.phase == "scanner":
+            ledger.record_scanner(
+                item,
+                status="CLEANUP_BLOCKED",
+                reason="ENTIRE_GROUP_ABSENCE_UNPROVEN",
+                now=datetime.now(UTC),
+                group=process.scanner_group
+                if isinstance(process.scanner_group, Mapping)
+                else None,
+            )
+        ledger.finish(item, status="cleanup_blocked", now=datetime.now(UTC))
+        _emit("AAB4_RENDER_CLEANUP_BLOCKED", phase=item.phase, status="BLOCKED_SAFELY")
+        raise
     finally:
-        arbiter.release()
+        if release_lane:
+            arbiter.release()
 
 
 def _run_due_phases(
@@ -621,6 +1070,45 @@ def _run_due_phases(
             stop=stop,
             arbiter=arbiter,
         )
+    # Expired scanner slots are deliberately absent from launchable phases.
+    # After all higher-priority work, record only today's missed slot. This
+    # path never calls a child and durable claims suppress subsequent polls.
+    _record_missed_scanner_slot(
+        now=datetime.now(UTC), ledger=ledger, stop=stop, arbiter=arbiter
+    )
+
+
+def _record_missed_scanner_slot(
+    *,
+    now: datetime,
+    ledger: ScheduleLedger,
+    stop: threading.Event,
+    arbiter: PhaseArbiter,
+) -> None:
+    local = _utc(now).astimezone(CHICAGO)
+    slot = datetime.combine(local.date(), wall_time(8, 0), tzinfo=CHICAGO).astimezone(
+        UTC
+    )
+    if local.weekday() >= 5 or _utc(now) <= slot + timedelta(minutes=5):
+        return
+    if stop.is_set() or not arbiter.try_acquire():
+        return
+    try:
+        item = ScheduledPhase("scanner", slot)
+        if stop.is_set() or not ledger.claim(item, now=now):
+            return
+        ledger.record_scanner(
+            item, status="SCANNER_SKIPPED", reason="START_GRACE_EXPIRED", now=now
+        )
+        ledger.finish(item, status="skipped", now=now)
+        _emit(
+            "AAB4_RENDER_SCANNER_SKIPPED",
+            status="SCANNER_SKIPPED",
+            reason_code="START_GRACE_EXPIRED",
+            **_phase_evidence(item),
+        )
+    finally:
+        arbiter.release()
 
 
 def authorize_bootstrap(exact_acknowledgement: str) -> dict[str, object]:

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Build the exact Windows Stage-0 release-source manifest after r24.
+"""Build the exact Windows Stage-0 release-source manifest after r55.
 
 The manifest directly binds the protected Python import closure, the fixed
 scheduled wrappers/bootstrap, every public research JSON dependency, and the
-additive r24 artifact.  r24 transitively seals the remaining reviewed Phase 12
-operations, documentation, tests, and CI bytes.  This output never includes
-itself; its exact SHA-256 is an out-of-band Stage-0 trust input.
+fixed r24 artifact plus the additive r50 through r55 artifacts.  R24 preserves
+the reviewed Phase 12 closure, r50 through r54 preserve their successor
+history, and r55 authenticates the current source topology.  This output never
+includes itself; its exact SHA-256 is an out-of-band Stage-0 trust input.
 """
 
 from __future__ import annotations
@@ -21,6 +22,24 @@ import sys
 OUTPUT_PATH = "ops/autonomy/windows-release-source-manifest.json"
 R24_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260824_r24.json"
+)
+R50_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r50.json"
+)
+R51_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r51.json"
+)
+R52_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r52.json"
+)
+R53_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r53.json"
+)
+R54_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r54.json"
+)
+R55_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r55.json"
 )
 BOOTSTRAP_PATH = "ops/autonomy/Invoke-TrustedAutonomyBootstrap.ps1"
 WRAPPER_PATHS = (
@@ -100,6 +119,12 @@ def _discover(root: Path) -> tuple[tuple[str, str], ...]:
         for candidate in sorted(directory.rglob(pattern)):
             add(candidate.relative_to(root).as_posix(), role)
     add(R24_PATH, "research_binding")
+    add(R50_PATH, "research_binding")
+    add(R51_PATH, "research_binding")
+    add(R52_PATH, "research_binding")
+    add(R53_PATH, "research_binding")
+    add(R54_PATH, "research_binding")
+    add(R55_PATH, "research_binding")
     return tuple(sorted(rows.values(), key=lambda item: item[0]))
 
 
@@ -144,6 +169,60 @@ def build_manifest(root: Path) -> dict[str, object]:
                 for row in rows
                 if row["role"] == "research_binding"
                 and row["relative_path"] == R24_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R50_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R51_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R52_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R53_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R54_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R55_PATH
             ]
         )
         != 1

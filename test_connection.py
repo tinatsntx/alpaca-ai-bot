@@ -307,7 +307,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 repository_root=self.repository_root
             )
 
-    def test_latest_current_bound_file_accepts_only_the_exact_r51_row(self) -> None:
+    def test_latest_current_bound_file_accepts_only_the_exact_r55_row(self) -> None:
         """Current bound-file reads require one matching row and matching bytes."""
 
         relative = "ops/cloud_operator/runner.py"
@@ -344,7 +344,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         self.assertEqual(raw, load([correct_row], relative, raw))
         with self.assertRaisesRegex(
             autonomy_runtime.TrustedRuntimeError,
-            "r51 requested bound file is unavailable",
+            "r55 requested bound file is unavailable",
         ):
             load([correct_row], "ops/cloud_operator/missing.py", raw)
 
@@ -362,13 +362,13 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 self.subTest(case=name),
                 self.assertRaisesRegex(
                     autonomy_runtime.TrustedRuntimeError,
-                    "r51 requested bound file integrity differs",
+                    "r55 requested bound file integrity differs",
                 ),
             ):
                 load([row], relative, raw)
 
     def test_r41_bound_file_helper_stays_on_the_historical_r41_loader(self) -> None:
-        """The R51 head must not redirect an explicit R41 compatibility read."""
+        """The R55 head must not redirect an explicit R41 compatibility read."""
 
         relative = "ops/cloud_operator/runner.py"
         raw = b"historical read-only fixture\n"
@@ -410,7 +410,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         historical_loader.assert_called_once_with(repository_root=self.repository_root)
 
     def test_r43_bound_file_helper_stays_on_the_historical_r43_loader(self) -> None:
-        """The R51 head must not redirect an explicit R43 compatibility read."""
+        """The R55 head must not redirect an explicit R43 compatibility read."""
 
         relative = "ops/cloud_operator/runner.py"
         raw = b"historical r43 read-only fixture\n"
@@ -452,7 +452,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         historical_loader.assert_called_once_with(repository_root=self.repository_root)
 
     def test_r47_bound_file_helper_stays_on_the_historical_r47_loader(self) -> None:
-        """The R51 head must not redirect an explicit R47 compatibility read."""
+        """The R55 head must not redirect an explicit R47 compatibility read."""
 
         relative = "ops/cloud_operator/runner.py"
         raw = b"historical r47 read-only fixture\n"
@@ -494,7 +494,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         historical_loader.assert_called_once_with(repository_root=self.repository_root)
 
     def test_r48_bound_file_helper_stays_on_the_historical_r48_loader(self) -> None:
-        """The R51 head must not redirect an explicit R48 compatibility read."""
+        """The R55 head must not redirect an explicit R48 compatibility read."""
 
         relative = "ops/cloud_operator/runner.py"
         raw = b"historical r48 read-only fixture\n"
@@ -536,7 +536,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         historical_loader.assert_called_once_with(repository_root=self.repository_root)
 
     def test_r50_bound_file_helper_stays_on_the_historical_r50_loader(self) -> None:
-        """The R51 head must not redirect an explicit R50 compatibility read."""
+        """The R55 head must not redirect an explicit R50 compatibility read."""
 
         relative = "ops/cloud_operator/runner.py"
         raw = b"historical r50 read-only fixture\n"
