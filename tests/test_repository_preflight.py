@@ -43,6 +43,8 @@ from tools.repository_preflight import (
     RUNTIME_R47_ARTIFACT_PATH,
     RUNTIME_R48_ARTIFACT_PATH,
     RUNTIME_R49_ARTIFACT_PATH,
+    RUNTIME_R50_ARTIFACT_PATH,
+    RUNTIME_R51_ARTIFACT_PATH,
     WINDOWS_CP312_OFFLINE_RUNTIME_MANIFEST_PATH,
     _scan_bytes,
     is_private_path,
@@ -61,6 +63,18 @@ def _git(root: Path, *arguments: str) -> None:
 
 
 class RepositoryPreflightTests(unittest.TestCase):
+    def test_r51_final_tests_only_coverage_closure_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R51_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R51_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R51_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R51_ARTIFACT_PATH))
+
+    def test_r50_tests_only_coverage_closure_is_release_allowlisted(self) -> None:
+        self.assertIn(RUNTIME_R50_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
+        self.assertIn(RUNTIME_R50_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)
+        self.assertIn(RUNTIME_R50_ARTIFACT_PATH, REVIEWED_ARTIFACT_PATHS)
+        self.assertFalse(is_private_path(RUNTIME_R50_ARTIFACT_PATH))
+
     def test_r49_linux_ci_directory_closure_is_release_allowlisted(self) -> None:
         self.assertIn(RUNTIME_R49_ARTIFACT_PATH, REQUIRED_TRACKED_RELEASE_PATHS)
         self.assertIn(RUNTIME_R49_ARTIFACT_PATH, REQUIRED_RELEASE_ARTIFACT_PATHS)

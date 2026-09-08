@@ -700,12 +700,12 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
         self.assertNotIn(linux_host_contract.R24_SOURCE_MANIFEST, bound)
         self.assertNotIn(linux_host_contract.WINDOWS_RELEASE_SOURCE_MANIFEST, bound)
         self.assertEqual(
-            linux_host_contract.R49_SOURCE_MANIFEST,
+            linux_host_contract.R51_SOURCE_MANIFEST,
             linux_host_contract.R24_SOURCE_MANIFEST,
         )
-        self.assertEqual(linux_host_contract.R49_SCHEMA, linux_host_contract.R24_SCHEMA)
+        self.assertEqual(linux_host_contract.R51_SCHEMA, linux_host_contract.R24_SCHEMA)
         self.assertEqual(
-            linux_host_contract.R49_MANIFEST_ID,
+            linux_host_contract.R51_MANIFEST_ID,
             linux_host_contract.R24_MANIFEST_ID,
         )
         self.assertEqual(
@@ -721,23 +721,23 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             manifest["immutable_predecessor"],
         )
         predecessor_bytes = (
-            REPOSITORY_ROOT / linux_host_contract.R48_SOURCE_MANIFEST
+            REPOSITORY_ROOT / linux_host_contract.R50_SOURCE_MANIFEST
         ).read_bytes()
-        self.assertEqual(92_696, linux_host_contract.R48_MANIFEST_LENGTH_BYTES)
+        self.assertEqual(94_121, linux_host_contract.R50_MANIFEST_LENGTH_BYTES)
         self.assertEqual(
-            "1f32e60a85afc148b76c20543ca0b8c7579368cb0534168932e67ba20c7b534d",
-            linux_host_contract.R48_MANIFEST_BYTE_SHA256,
+            "2bb93945f3fb34693342a0dfa65bd3ed08312b78db50fc6d32dda5c06801f5d6",
+            linux_host_contract.R50_MANIFEST_BYTE_SHA256,
         )
         self.assertEqual(
-            "ea02b4a9fbecc4596f39f019432bd428f970ea34c0ecd673c971586950faf4fe",
-            linux_host_contract.R48_MANIFEST_CONTENT_SHA256,
+            "f296484feef4953bae74be12dfb2bade47aface40498271b8937d55d1238d99a",
+            linux_host_contract.R50_MANIFEST_CONTENT_SHA256,
         )
         self.assertEqual(
-            linux_host_contract.R48_MANIFEST_LENGTH_BYTES,
+            linux_host_contract.R50_MANIFEST_LENGTH_BYTES,
             len(predecessor_bytes),
         )
         self.assertEqual(
-            linux_host_contract.R48_MANIFEST_BYTE_SHA256,
+            linux_host_contract.R50_MANIFEST_BYTE_SHA256,
             hashlib.sha256(predecessor_bytes).hexdigest(),
         )
         predecessor_document = json.loads(predecessor_bytes.decode("utf-8"))
@@ -747,7 +747,7 @@ class LinuxSystemdMigrationTests(unittest.TestCase):
             if key != "integrity"
         }
         self.assertEqual(
-            linux_host_contract.R48_MANIFEST_CONTENT_SHA256,
+            linux_host_contract.R50_MANIFEST_CONTENT_SHA256,
             hashlib.sha256(
                 linux_host_contract._canonical_content(predecessor_material)
             ).hexdigest(),

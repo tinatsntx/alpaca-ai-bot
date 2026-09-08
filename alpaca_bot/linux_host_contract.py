@@ -192,6 +192,16 @@ R49_SOURCE_MANIFEST = (
 )
 R49_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v49"
 R49_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260905-r49"
+R50_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r50.json"
+)
+R50_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v50"
+R50_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r50"
+R51_SOURCE_MANIFEST = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r51.json"
+)
+R51_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v51"
+R51_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r51"
 R35_MANIFEST_LENGTH_BYTES = 80_986
 R35_MANIFEST_BYTE_SHA256 = (
     "9998bb5f8f3c2e48955f603def4e4c3080bc25f840b7570a4368870a2baab214"
@@ -290,16 +300,30 @@ R48_MANIFEST_BYTE_SHA256 = (
 R48_MANIFEST_CONTENT_SHA256 = (
     "ea02b4a9fbecc4596f39f019432bd428f970ea34c0ecd673c971586950faf4fe"
 )
+R49_MANIFEST_LENGTH_BYTES = 93_232
+R49_MANIFEST_BYTE_SHA256 = (
+    "f7b1db5c5d50ec121a3a40f4bcd483f40cc2427baf8345c5b59933b133f4d2f1"
+)
+R49_MANIFEST_CONTENT_SHA256 = (
+    "87f09760a6e4c2223b5f3030ab3d6541e3fa2e4b8cf26819c67b3dbe10080949"
+)
+R50_MANIFEST_LENGTH_BYTES = 94_121
+R50_MANIFEST_BYTE_SHA256 = (
+    "2bb93945f3fb34693342a0dfa65bd3ed08312b78db50fc6d32dda5c06801f5d6"
+)
+R50_MANIFEST_CONTENT_SHA256 = (
+    "f296484feef4953bae74be12dfb2bade47aface40498271b8937d55d1238d99a"
+)
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R49; R48 remains an
+# Linux source topology.  The current additive seal is R51; R50 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R49_SOURCE_MANIFEST
-R24_SCHEMA = R49_SCHEMA
-R24_MANIFEST_ID = R49_MANIFEST_ID
-R24_PREDECESSOR_SOURCE_MANIFEST = R48_SOURCE_MANIFEST
-R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R48_MANIFEST_LENGTH_BYTES
-R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R48_MANIFEST_BYTE_SHA256
-R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R48_MANIFEST_CONTENT_SHA256
+R24_SOURCE_MANIFEST = R51_SOURCE_MANIFEST
+R24_SCHEMA = R51_SCHEMA
+R24_MANIFEST_ID = R51_MANIFEST_ID
+R24_PREDECESSOR_SOURCE_MANIFEST = R50_SOURCE_MANIFEST
+R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R50_MANIFEST_LENGTH_BYTES
+R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R50_MANIFEST_BYTE_SHA256
+R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R50_MANIFEST_CONTENT_SHA256
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -352,6 +376,12 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r47.py",
         "tests/test_build_runtime_source_successor_r48.py",
         "tests/test_build_runtime_source_successor_r49.py",
+        "tests/test_build_runtime_source_successor_r50.py",
+        "tests/test_build_runtime_source_successor_r51.py",
+        "tests/test_autonomy_runtime.py",
+        "tests/test_autonomy_runtime_coverage_r36_a.py",
+        "tests/test_autonomy_runtime_historical_r37_r43.py",
+        "tests/test_autonomy_runtime_historical_r44_r49.py",
         "tests/test_r37_windows_checkout_portability.py",
         "tests/test_build_windows_release_source_manifest.py",
         "tools/build_dynamic_capture_source_successor_r8.py",
@@ -382,6 +412,8 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r47.py",
         "tools/build_runtime_source_successor_r48.py",
         "tools/build_runtime_source_successor_r49.py",
+        "tools/build_runtime_source_successor_r50.py",
+        "tools/build_runtime_source_successor_r51.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }

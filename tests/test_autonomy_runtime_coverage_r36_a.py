@@ -265,6 +265,8 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
                     autonomy_runtime.R47_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     release_manifest,
                 }
             ),
@@ -277,11 +279,38 @@ class AutonomyRuntimeR36LoaderCoverageTests(unittest.TestCase):
                 {
                     autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     release_manifest,
                 }
             ),
             autonomy_runtime._source_binding_topology_exclusions(
                 autonomy_runtime.R48_SOURCE_BINDING_AMENDMENT_MANIFEST
+            ),
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    release_manifest,
+                }
+            ),
+            autonomy_runtime._source_binding_topology_exclusions(
+                autonomy_runtime.R49_SOURCE_BINDING_AMENDMENT_MANIFEST
+            ),
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    autonomy_runtime.CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    release_manifest,
+                }
+            ),
+            autonomy_runtime._source_binding_topology_exclusions(
+                autonomy_runtime.R50_SOURCE_BINDING_AMENDMENT_MANIFEST
             ),
         )
         with self.assertRaisesRegex(
