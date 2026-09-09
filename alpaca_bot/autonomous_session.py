@@ -128,6 +128,15 @@ FRACTIONAL_QUANTITY_STEP = Decimal("0.000001")
 SESSION_RISK_POLICY = paper_canary_policy()
 SESSION_RISK_POLICY_SHA256 = SESSION_RISK_POLICY.policy_sha256
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_RENDER_SHUTDOWN_NO_EXPOSURE_TERMINAL_REASONS = frozenset(
+    {
+        "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+        (
+            "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED_"
+            "_RenderPhaseInterrupted"
+        ),
+    }
+)
 _ACTIVE_AUTONOMY_STATES = frozenset(
     {
         AutonomyState.DETERMINISTIC_CANARY_ACTIVE,
@@ -1285,7 +1294,8 @@ class SessionStateStore:
         )
         if (
             record.state != "BLOCKED_SAFE"
-            or record.terminal_reason != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+            or record.terminal_reason
+            not in _RENDER_SHUTDOWN_NO_EXPOSURE_TERMINAL_REASONS
             or record.locked_symbols
             or any(value is not None for value in absent)
             or record.receipt_sha256 is None

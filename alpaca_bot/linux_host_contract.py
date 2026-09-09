@@ -338,16 +338,22 @@ R55_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260908-r55"
 R54_MANIFEST_LENGTH_BYTES = 101759
 R54_MANIFEST_BYTE_SHA256 = "ce86d12fa60d03d7bd7036e7fe2fce108faa208d271d365fb1b18837f64533cd"
 R54_MANIFEST_CONTENT_SHA256 = "2f0b28195da80924f739db0e1afdf3ddd2899626a190d54876334d9f8d68e41c"
+R56_SOURCE_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260909_r56.json"
+R56_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v56"
+R56_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260909-r56"
+R55_MANIFEST_LENGTH_BYTES = 103089
+R55_MANIFEST_BYTE_SHA256 = "7da0d908c9205da29b5ba0b3fa03261da94b41daaf24194e5c008bd4ddcc94dc"
+R55_MANIFEST_CONTENT_SHA256 = "c2a8c5625818007ee5f0dae8b2f12b3f0d7c007eac6482f083a9532c6a46f1f7"
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R55; R54 remains an
+# Linux source topology.  The current additive seal is R56; R55 remains an
 # immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R55_SOURCE_MANIFEST
-R24_SCHEMA = R55_SCHEMA
-R24_MANIFEST_ID = R55_MANIFEST_ID
-R24_PREDECESSOR_SOURCE_MANIFEST = R54_SOURCE_MANIFEST
-R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R54_MANIFEST_LENGTH_BYTES
-R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R54_MANIFEST_BYTE_SHA256
-R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R54_MANIFEST_CONTENT_SHA256
+R24_SOURCE_MANIFEST = R56_SOURCE_MANIFEST
+R24_SCHEMA = R56_SCHEMA
+R24_MANIFEST_ID = R56_MANIFEST_ID
+R24_PREDECESSOR_SOURCE_MANIFEST = R55_SOURCE_MANIFEST
+R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R55_MANIFEST_LENGTH_BYTES
+R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R55_MANIFEST_BYTE_SHA256
+R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R55_MANIFEST_CONTENT_SHA256
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -409,9 +415,13 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_dynamic_capture_source_successor_r14.py",
         "tests/test_dynamic_capture_r14.py",
         "tests/test_build_runtime_source_successor_r55.py",
+        "tests/test_build_runtime_source_successor_r56.py",
         "alpaca_bot/dynamic_capture_r15_pins.py",
         "tools/build_dynamic_capture_source_successor_r15.py",
         "tests/test_dynamic_capture_r15.py",
+        "alpaca_bot/dynamic_capture_r16_pins.py",
+        "tools/build_dynamic_capture_source_successor_r16.py",
+        "tests/test_dynamic_capture_r16.py",
         "tests/test_autonomy_runtime.py",
         "tests/test_autonomy_runtime_coverage_r36_a.py",
         "tests/test_autonomy_runtime_historical_r37_r43.py",
@@ -452,6 +462,7 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r53.py",
         "tools/build_runtime_source_successor_r54.py",
         "tools/build_runtime_source_successor_r55.py",
+        "tools/build_runtime_source_successor_r56.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
     }
@@ -468,8 +479,9 @@ R9_SOURCE_SUCCESSOR_ARTIFACT = (
 )
 R14_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r14-bb6b9329aa77f93e8d96db50c59810fb8974323a8adaf81d3abe25e53f287ad3.json'
 R15_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r15-fe0977b5c671f269f4974ae4cad77b985021eb42741a79cb261ebe6146c4fadf.json'
+R16_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260909_r16-0943089e0a84fa2c22c1b7be90c77f7405b94ae501ebce7b8cc195a93940fa87.json'
 REQUIRED_R24_CONTENT_PINS = REQUIRED_R24_RELEASE_INPUTS.union(
-    {R8_SOURCE_SUCCESSOR_ARTIFACT, R9_SOURCE_SUCCESSOR_ARTIFACT, R14_SOURCE_SUCCESSOR_ARTIFACT, R15_SOURCE_SUCCESSOR_ARTIFACT}
+    {R8_SOURCE_SUCCESSOR_ARTIFACT, R9_SOURCE_SUCCESSOR_ARTIFACT, R14_SOURCE_SUCCESSOR_ARTIFACT, R15_SOURCE_SUCCESSOR_ARTIFACT, R16_SOURCE_SUCCESSOR_ARTIFACT}
 )
 
 _LEGACY_SUPPLEMENTAL_FILES = frozenset(

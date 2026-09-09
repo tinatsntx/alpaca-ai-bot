@@ -169,28 +169,28 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
         return amendment
 
     @staticmethod
-    def _synthetic_r55_document() -> dict[str, Any]:
+    def _synthetic_r56_document() -> dict[str, Any]:
         document = Phase13HistoricalSourceBindingCoverageTests._document(
-            autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST
+            autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST
         )
         document.update(
             {
-                "schema_version": "strategy-v1-runtime-v9-source-amendment-v55",
+                "schema_version": "strategy-v1-runtime-v9-source-amendment-v56",
                 "manifest_id": (
-                    "strategy-v1-runtime-v9-source-amendment-20260908-r55"
+                    "strategy-v1-runtime-v9-source-amendment-20260909-r56"
                 ),
                 "approval_origin": (
-                    "HUMAN_AUTHORIZED_PHASE_13_RELIABILITY_SCANNER_CLOSURE"
+                    "HUMAN_AUTHORIZED_RENDER_SHUTDOWN_RECOVERY_20260909"
                 ),
-                "approval_timestamp_utc": "2026-09-08T12:00:00Z",
-                "reason": "Synthetic mechanics-only terminal closure verification",
+                "approval_timestamp_utc": "2026-09-09T12:00:00Z",
+                "reason": "Synthetic bounded shutdown recovery proof verification",
                 "immutable_predecessor": {
-                    "path": autonomy_runtime.R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    "path": autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
                     "manifest_byte_sha256": (
-                        autonomy_runtime.PINNED_R54_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+                        autonomy_runtime.PINNED_R55_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
                     ),
                     "content_sha256": (
-                        autonomy_runtime.PINNED_R54_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+                        autonomy_runtime.PINNED_R55_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
                     ),
                 },
             }
@@ -799,8 +799,8 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
                 repository_root=REPOSITORY_ROOT
             )
 
-    def test_r55_current_loader_authenticates_predecessor_policy_and_rows(self) -> None:
-        document = self._synthetic_r55_document()
+    def test_r56_current_loader_authenticates_predecessor_policy_and_rows(self) -> None:
+        document = self._synthetic_r56_document()
         raw = _sealed_bytes(document)
         roles = {
             str(row["path"]): str(row["role"])
@@ -816,7 +816,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
             maximum_bytes: int,
             label: str,
         ) -> bytes:
-            if relative == autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST:
+            if relative == autonomy_runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST:
                 return raw
             return original_reader(
                 root,
@@ -839,7 +839,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
             self.assertEqual(REPOSITORY_ROOT.resolve(), repository_root)
             self.assertEqual(row["length_bytes"], expected_length)
             self.assertEqual(row["sha256"], expected_sha256)
-            self.assertEqual("r55 bound file", label)
+            self.assertEqual("r56 bound file", label)
             observed.append(relative)
 
         with (
@@ -849,7 +849,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
                 side_effect=read_public_file,
             ),
             patch.object(
-                autonomy_runtime, "_discover_r55_bound_file_roles", return_value=roles
+                autonomy_runtime, "_discover_r56_bound_file_roles", return_value=roles
             ),
             patch.object(
                 autonomy_runtime,
@@ -865,12 +865,12 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
         self.assertEqual(document["integrity"]["content_sha256"], amendment.content_sha256)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), amendment.manifest_byte_sha256)
         self.assertEqual(
-            autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            autonomy_runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
             amendment.path.relative_to(REPOSITORY_ROOT).as_posix(),
         )
 
-    def test_r55_current_loader_rejects_resealed_contract_drift(self) -> None:
-        document = self._synthetic_r55_document()
+    def test_r56_current_loader_rejects_resealed_contract_drift(self) -> None:
+        document = self._synthetic_r56_document()
         document["phase12_contract"]["risk_policy_changed"] = True
         raw = _sealed_bytes(document)
         original_reader = autonomy_runtime._read_sealed_public_file
@@ -882,7 +882,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
             maximum_bytes: int,
             label: str,
         ) -> bytes:
-            if relative == autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST:
+            if relative == autonomy_runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST:
                 return raw
             return original_reader(
                 root,
@@ -897,7 +897,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
             side_effect=read_public_file,
         ), self.assertRaisesRegex(
             autonomy_runtime.TrustedRuntimeError,
-            "r55 Phase 12 contract differs",
+            "r56 Phase 12 contract differs",
         ):
             autonomy_runtime._load_source_binding_amendment(
                 repository_root=REPOSITORY_ROOT

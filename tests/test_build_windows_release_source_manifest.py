@@ -34,6 +34,7 @@ class WindowsReleaseSourceManifestBuilderTests(unittest.TestCase):
             builder.R53_PATH: b"synthetic-mechanics-only-r53\n",
             builder.R54_PATH: b"synthetic-mechanics-only-r54\n",
             builder.R55_PATH: b"synthetic-mechanics-only-r55\n",
+            builder.R56_PATH: b"synthetic-mechanics-only-r56\n",
         }
 
         def read_public(root: Path, relative: str) -> bytes:
@@ -66,6 +67,7 @@ class WindowsReleaseSourceManifestBuilderTests(unittest.TestCase):
         self.assertIn(builder.R53_PATH, paths)
         self.assertIn(builder.R54_PATH, paths)
         self.assertIn(builder.R55_PATH, paths)
+        self.assertIn(builder.R56_PATH, paths)
         for relative in (
             builder.R24_PATH,
             builder.R50_PATH,
@@ -74,6 +76,7 @@ class WindowsReleaseSourceManifestBuilderTests(unittest.TestCase):
             builder.R53_PATH,
             builder.R54_PATH,
             builder.R55_PATH,
+            builder.R56_PATH,
         ):
             self.assertEqual(
                 "research_binding",
@@ -219,8 +222,13 @@ class WindowsReleaseSourceManifestBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(builder.ReleaseManifestBuildError, "unavailable"):
             builder.build_manifest(self.root)
 
-    def test_builder_rejects_missing_current_r55(self) -> None:
+    def test_builder_rejects_missing_r55_predecessor(self) -> None:
         (self.root / builder.R55_PATH).unlink()
+        with self.assertRaisesRegex(builder.ReleaseManifestBuildError, "unavailable"):
+            builder.build_manifest(self.root)
+
+    def test_builder_rejects_missing_current_r56(self) -> None:
+        (self.root / builder.R56_PATH).unlink()
         with self.assertRaisesRegex(builder.ReleaseManifestBuildError, "unavailable"):
             builder.build_manifest(self.root)
 

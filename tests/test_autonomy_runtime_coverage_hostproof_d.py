@@ -176,6 +176,7 @@ class RuntimeHostProofCoverageTests(unittest.TestCase):
             open_utc=NOW,
             close_utc=NOW + timedelta(hours=6),
             calendar_sha256="b" * 64,
+            terminal_reason="SESSION_CONTROLLER_AUTHORITY_REVOKED",
         )
         common: dict[str, object] = {
             "run_id": record.run_id,
@@ -229,12 +230,14 @@ class RuntimeHostProofCoverageTests(unittest.TestCase):
             record, SimpleNamespace(read_document=read_revocation)
         )
 
+        pre_stack_reason = (
+            "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED__"
+            "RenderPhaseInterrupted"
+        )
         failure_sha = "d" * 64
         pre_stack = {
             **common,
-            "reason_codes": [
-                "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED__RenderPhaseInterrupted"
-            ],
+            "reason_codes": [pre_stack_reason],
             "evidence_references": [{"kind": "session_engine_failure", "sha256": failure_sha}],
             "evidence_sha256s": [failure_sha],
         }
@@ -257,9 +260,18 @@ class RuntimeHostProofCoverageTests(unittest.TestCase):
         def read_pre_stack(kind: str, _sha: str) -> dict[str, object]:
             return {"payload": pre_stack} if kind == "session_receipt" else failure
 
+        record.terminal_reason = pre_stack_reason
         runtime.ProductionPhaseRunner._validate_render_shutdown_session_receipt(
             record, SimpleNamespace(read_document=read_pre_stack)
         )
+
+        # The persisted terminal must bind exactly to the immutable receipt; a
+        # receipt from the other allowed no-exposure path cannot be substituted.
+        record.terminal_reason = "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+        with self.assertRaisesRegex(Exception, "terminal reason differs"):
+            runtime.ProductionPhaseRunner._validate_render_shutdown_session_receipt(
+                record, SimpleNamespace(read_document=read_pre_stack)
+            )
 
         malformed = dict(revoked)
         malformed["selected_symbol"] = "SPY"
@@ -284,6 +296,7 @@ class RuntimeHostProofCoverageTests(unittest.TestCase):
                 ),
             )
 
+        record.terminal_reason = pre_stack_reason
         bad_pre_stack = dict(pre_stack)
         bad_pre_stack["evidence_sha256s"] = [failure_sha, failure_sha]
         with self.assertRaisesRegex(Exception, "evidence references differ"):
@@ -315,6 +328,7 @@ class RuntimeHostProofCoverageTests(unittest.TestCase):
                     )
                 ),
             )
+        record.terminal_reason = "SESSION_CONTROLLER_AUTHORITY_REVOKED"
         wrong_reason = dict(revoked)
         wrong_reason["reason_codes"] = ["UNTRUSTED_REASON"]
         with self.assertRaisesRegex(Exception, "reason differs"):

@@ -89,6 +89,11 @@ REVISIONS = (
     _Revision(
         55,
         autonomy_runtime.R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        autonomy_runtime._load_source_binding_amendment_r55,
+    ),
+    _Revision(
+        56,
+        autonomy_runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
         autonomy_runtime._load_source_binding_amendment,
     ),
 )
@@ -127,12 +132,12 @@ def _write_resealed_json(path: Path, document: dict[str, Any]) -> None:
 
 
 class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
-    """Cover the immutable r44-r54 loaders and the current r55 closure."""
+    """Cover immutable r44-r55 loaders and the current r56 closure."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls._temporary_directory = tempfile.TemporaryDirectory(
-            prefix="runtime-source-r44-r55-"
+            prefix="runtime-source-r44-r56-"
         )
         cls.roots: dict[int, Path] = {}
         cls.documents: dict[int, dict[str, Any]] = {}
@@ -241,7 +246,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
                     tuple(amendment.replacements),
                 )
 
-    def test_current_r55_loader_authenticates_every_real_bound_file(self) -> None:
+    def test_current_r56_loader_authenticates_every_real_bound_file(self) -> None:
         revision = REVISIONS[-1]
         amendment = revision.loader(repository_root=self.roots[revision.number])
         document = self.documents[revision.number]
@@ -467,7 +472,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
         finally:
             predecessor.write_bytes(pristine)
 
-    def test_current_r55_rejects_missing_and_tampered_bound_files(self) -> None:
+    def test_current_r56_rejects_missing_and_tampered_bound_files(self) -> None:
         revision = REVISIONS[-1]
         root = self.roots[revision.number]
         relative = "README.md"
@@ -487,7 +492,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
         try:
             with self.assertRaisesRegex(
                 autonomy_runtime.TrustedRuntimeError,
-                "r55 bound file integrity differs",
+                "r56 bound file integrity differs",
             ):
                 revision.loader(repository_root=root)
         finally:
@@ -524,7 +529,7 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
                 )
 
     def test_latest_bound_file_helper_checks_row_uniqueness_and_identity(self) -> None:
-        root = self.roots[55]
+        root = self.roots[56]
         relative = "README.md"
         expected = (root / relative).read_bytes()
         self.assertEqual(
@@ -535,14 +540,14 @@ class HistoricalCurrentSourceBindingLoaderTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             autonomy_runtime.TrustedRuntimeError,
-            "r55 requested bound file is unavailable",
+            "r56 requested bound file is unavailable",
         ):
             autonomy_runtime.load_latest_current_bound_file(
                 repository_root=root, relative_path="README-missing.md"
             )
 
-        helper_manifest = root / "helper-r55-manifest.json"
-        pristine = copy.deepcopy(self.documents[55])
+        helper_manifest = root / "helper-r56-manifest.json"
+        pristine = copy.deepcopy(self.documents[56])
         row = next(row for row in pristine["bound_files"] if row["path"] == relative)
         cases: tuple[tuple[str, str, Callable[[dict[str, Any]], None]], ...] = (
             (

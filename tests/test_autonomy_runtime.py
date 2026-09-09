@@ -2160,7 +2160,7 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
             record,
             state=record.state,
             next_run_at_utc=record.next_run_at_utc,
-            terminal_reason=record.terminal_reason,
+            terminal_reason=receipt_reason,
             receipt_sha256=receipt_sha,
         )
         core = CoreStore(self.state / "core.sqlite3")
@@ -2206,6 +2206,34 @@ class ProductionPhaseRunnerTests(unittest.TestCase):
         self.assertEqual(AutonomyState.NO_NEW_ENTRIES, controller.status().state)
         self.assertEqual("DISABLED", controller.status().paper_order_authority)
         self.assertEqual(0, result.orders_submitted)
+
+    def test_render_shutdown_receipt_must_match_persisted_terminal_reason(self) -> None:
+        runner, _controller, fence = self.render_shutdown_no_exposure_fixture(
+            receipt_variant="render_pre_stack_interruption"
+        )
+        sessions = SessionStateStore(self.state / "autonomy" / "session_engine.sqlite3")
+        record = sessions.get(NOW.date())
+        assert record is not None
+        sessions.update(
+            record,
+            state=record.state,
+            next_run_at_utc=record.next_run_at_utc,
+            terminal_reason="SESSION_CONTROLLER_AUTHORITY_REVOKED",
+            receipt_sha256=record.receipt_sha256,
+        )
+        with (
+            patch("alpaca_bot.render_shutdown.require_render_shutdown_fence", return_value=fence),
+            patch.object(runner, "_control_plane_recovery_observer") as observer,
+        ):
+            result = runner.run_phase(
+                "watchdog",
+                state=AutonomyState.NO_NEW_ENTRIES,
+                scheduled_for_utc=NOW,
+            )
+        self.assertEqual("BLOCKED_SAFE", result.status)
+        self.assertFalse(result.credentials_read)
+        self.assertEqual(0, result.orders_submitted)
+        observer.assert_not_called()
 
     def test_render_shutdown_pre_stack_receipt_rejects_mutation(self) -> None:
         runner, _controller, fence = self.render_shutdown_no_exposure_fixture(

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build the exact Windows Stage-0 release-source manifest after r55.
+"""Build the exact Windows Stage-0 release-source manifest after R56.
 
 The manifest directly binds the protected Python import closure, the fixed
 scheduled wrappers/bootstrap, every public research JSON dependency, and the
-fixed r24 artifact plus the additive r50 through r55 artifacts.  R24 preserves
+fixed r24 artifact plus the additive r50 through r56 artifacts.  R24 preserves
 the reviewed Phase 12 closure, r50 through r54 preserve their successor
-history, and r55 authenticates the current source topology.  This output never
+history, and R56 authenticates the current source topology.  This output never
 includes itself; its exact SHA-256 is an out-of-band Stage-0 trust input.
 """
 
@@ -40,6 +40,9 @@ R54_PATH = (
 )
 R55_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r55.json"
+)
+R56_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260909_r56.json"
 )
 BOOTSTRAP_PATH = "ops/autonomy/Invoke-TrustedAutonomyBootstrap.ps1"
 WRAPPER_PATHS = (
@@ -125,6 +128,7 @@ def _discover(root: Path) -> tuple[tuple[str, str], ...]:
     add(R53_PATH, "research_binding")
     add(R54_PATH, "research_binding")
     add(R55_PATH, "research_binding")
+    add(R56_PATH, "research_binding")
     return tuple(sorted(rows.values(), key=lambda item: item[0]))
 
 
@@ -169,6 +173,15 @@ def build_manifest(root: Path) -> dict[str, object]:
                 for row in rows
                 if row["role"] == "research_binding"
                 and row["relative_path"] == R24_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R56_PATH
             ]
         )
         != 1

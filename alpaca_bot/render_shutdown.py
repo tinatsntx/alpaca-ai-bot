@@ -26,6 +26,12 @@ class RenderShutdownError(RuntimeError):
     """Render shutdown state or its durable receipt did not verify."""
 
 
+_RENDER_PRE_STACK_INTERRUPTION_REASON = (
+    "SESSION_ENGINE_EXCEPTION_BEFORE_STACK_REFERENCE_ACQUIRED_"
+    "_RenderPhaseInterrupted"
+)
+
+
 def request_render_shutdown() -> None:
     _STOP.set()
     with _CHILD_LOCK:
@@ -407,6 +413,7 @@ def _require_no_exposure_proof_artifacts(
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RenderShutdownError("Render no-exposure proof is unreadable") from exc
     payload = document.get("payload") if isinstance(document, dict) else None
+    session_terminal_reason = payload.get("session_terminal_reason") if isinstance(payload, dict) else None
     if (
         proof.is_symlink()
         or not proof.is_file()
@@ -429,8 +436,11 @@ def _require_no_exposure_proof_artifacts(
         or payload.get("controller_reason_code")
         != "RENDER_SHUTDOWN_RECONCILIATION_REQUIRED"
         or payload.get("session_state") != "BLOCKED_SAFE"
-        or payload.get("session_terminal_reason")
-        != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+        or session_terminal_reason
+        not in {
+            "SESSION_CONTROLLER_AUTHORITY_REVOKED",
+            _RENDER_PRE_STACK_INTERRUPTION_REASON,
+        }
         or payload.get("all_candidate_and_risk_fields_absent") is not True
         or payload.get("exact_run_intents") != 0
         or payload.get("exact_run_owned_positions") != 0
@@ -450,6 +460,8 @@ def _require_no_exposure_proof_artifacts(
         or payload.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
     ):
         raise RenderShutdownError("Render no-exposure proof differs")
+    if session_terminal_reason == _RENDER_PRE_STACK_INTERRUPTION_REASON:
+        _require_render_pre_stack_receipt(root, payload)
 
     controller_database = root / "autonomy" / "autonomy.sqlite3"
     session_database = root / "autonomy" / "session_engine.sqlite3"
@@ -534,12 +546,108 @@ def _require_no_exposure_proof_artifacts(
         or sessions[0][1] != payload.get("session_date")
         or sessions[0][2] != payload.get("session_revision")
         or sessions[0][3] != "BLOCKED_SAFE"
-        or sessions[0][4] != "SESSION_CONTROLLER_AUTHORITY_REVOKED"
+        or sessions[0][4] != session_terminal_reason
         or sessions[0][5] != payload.get("session_receipt_sha256")
         or sessions[0][9] != "[]"
         or any(value is not None for value in (*sessions[0][6:9], *sessions[0][10:]))
     ):
         raise RenderShutdownError("Render no-exposure durable state differs")
+
+
+def _require_render_pre_stack_receipt(
+    root: Path,
+    proof_payload: Mapping[str, object],
+) -> None:
+    """Re-open the exact pre-stack receipt and failure before clearing a fence."""
+
+    receipt_sha256 = proof_payload.get("session_receipt_sha256")
+    if (
+        not isinstance(receipt_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None
+    ):
+        raise RenderShutdownError("Render pre-stack receipt identity differs")
+    try:
+        from .autonomous_session import ImmutableSessionEvidence
+
+        evidence = ImmutableSessionEvidence(root / "autonomy" / "session_evidence")
+        receipt = evidence.read_document("session_receipt", receipt_sha256)
+    except Exception as exc:
+        raise RenderShutdownError("Render pre-stack receipt is unavailable") from exc
+    receipt_payload = receipt.get("payload") if isinstance(receipt, Mapping) else None
+    if (
+        not isinstance(receipt_payload, Mapping)
+        or receipt_payload.get("run_id") != proof_payload.get("run_id")
+        or receipt_payload.get("session_date") != proof_payload.get("session_date")
+        or receipt_payload.get("status") != "BLOCKED_SAFE"
+        or receipt_payload.get("reason_codes") != [_RENDER_PRE_STACK_INTERRUPTION_REASON]
+        or receipt_payload.get("selected_symbol") is not None
+        or receipt_payload.get("selected_signal_event_id") is not None
+        or receipt_payload.get("locked_symbols") != []
+        or receipt_payload.get("candidate_lock_count") != 0
+        or receipt_payload.get("last_candidate_lock_sha256") is not None
+        or receipt_payload.get("last_candidate_release_sha256") is not None
+        or receipt_payload.get("broker_mutations") != 0
+        or receipt_payload.get("percentage_risk_authority") is not False
+        or receipt_payload.get("risk_budget_snapshot_sha256") is not None
+        or receipt_payload.get("percentage_risk_request_sha256") is not None
+        or receipt_payload.get("percentage_risk_decision_sha256") is not None
+        or receipt_payload.get("source_candidate_sha256") is not None
+        or receipt_payload.get("candidate_proof_sha256") is not None
+        or receipt_payload.get("approved_quantity") is not None
+        or receipt_payload.get("live_money_authority") != "STRUCTURALLY_FORBIDDEN"
+    ):
+        raise RenderShutdownError("Render pre-stack receipt differs")
+    references = receipt_payload.get("evidence_references")
+    evidence_sha256s = receipt_payload.get("evidence_sha256s")
+    allowed_kinds = {
+        "bar_batch",
+        "candidate_quote_admission",
+        "risk_budget_snapshot",
+        "session_engine_failure",
+        "symbol_data_no_trade",
+    }
+    if (
+        not isinstance(references, list)
+        or not isinstance(evidence_sha256s, list)
+        or len(evidence_sha256s) != len(references)
+        or any(
+            not isinstance(item, Mapping)
+            or item.get("kind") not in allowed_kinds
+            or not isinstance(item.get("sha256"), str)
+            for item in references
+        )
+        or [item["sha256"] for item in references] != evidence_sha256s
+        or len(set(evidence_sha256s)) != len(evidence_sha256s)
+    ):
+        raise RenderShutdownError("Render pre-stack receipt references differ")
+    failures = tuple(
+        item for item in references if item.get("kind") == "session_engine_failure"
+    )
+    if len(failures) != 1:
+        raise RenderShutdownError("Render pre-stack failure evidence differs")
+    try:
+        failure = evidence.read_document(
+            "session_engine_failure", str(failures[0]["sha256"])
+        )
+    except Exception as exc:
+        raise RenderShutdownError("Render pre-stack failure evidence is unavailable") from exc
+    failure_payload = failure.get("payload") if isinstance(failure, Mapping) else None
+    if (
+        not isinstance(failure_payload, Mapping)
+        or failure_payload.get("run_id") != proof_payload.get("run_id")
+        or failure_payload.get("session_date") != proof_payload.get("session_date")
+        or failure_payload.get("failing_step") != "BEFORE_STACK_REFERENCE_ACQUIRED"
+        or failure_payload.get("failure_boundary") != "BEFORE_STACK_FACTORY_INVOCATION"
+        or failure_payload.get("exception_class") != "_RenderPhaseInterrupted"
+        or failure_payload.get("exception_message_recorded") is not False
+        or "raw_provider_payload_recorded" in failure_payload
+        or failure_payload.get("broker_stack_reference_acquired") is not False
+        or failure_payload.get("broker_stack_construction_status") != "NOT_STARTED"
+        or failure_payload.get("broker_mutations") != 0
+        or failure_payload.get("timestamp_diagnostics_available") is not False
+        or failure_payload.get("timestamp_diagnostics") != {}
+    ):
+        raise RenderShutdownError("Render pre-stack failure proof differs")
 
 
 def require_render_shutdown_no_exposure_recovery(
