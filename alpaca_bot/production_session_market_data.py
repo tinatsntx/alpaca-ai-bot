@@ -46,6 +46,7 @@ from .session_market_stream import (
     BarEvidenceHeadV3,
     BarEvidenceSource,
     PersistentIexEventBuffer,
+    SessionBarRevision,
     SessionMarketLineage,
     SessionMarketStreamError,
     StreamFirstSessionDataSource,
@@ -77,6 +78,32 @@ StreamLeaseFactory = Callable[[str], StreamOwnershipLease]
 
 class ProductionSessionMarketDataError(RuntimeError):
     """Hybrid session data could not preserve its immutable binding."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self._market_codes = (reason_code, error_code)
+
+    def to_market_evidence(self) -> dict[str, object]:
+        reason, error = self._market_codes
+        if (
+            not reason
+            or not error
+            or not _ERROR_CODE.fullmatch(reason)
+            or not _ERROR_CODE.fullmatch(error)
+        ):
+            return {}
+        return {
+            "reason_code": reason,
+            "error_code": error,
+            "exception_message_recorded": False,
+            "raw_provider_payload_recorded": False,
+        }
 
 
 class _RestSessionSource(Protocol):
@@ -591,6 +618,8 @@ class ProductionSessionMarketDataCoordinator:
             error_code = "HYBRID_MARKET_DATA_FAILURE"
         with self._lock:
             self._decision_authority = REST_AUTHORITY
+            if reason == "COORDINATOR_CLOSED" and self._last_error_code is not None:
+                return
             self._degraded_reason = reason
             self._last_error_code = error_code
 
@@ -1071,6 +1100,7 @@ class ProductionSessionMarketDataCoordinator:
         generation = self._ensure_generation(session=session, run_id=run_id)
         stream_bars: tuple[MarketBar, ...] | None = None
         if generation is not None:
+            self._require_symbol_not_quarantined(generation, symbol)
             health_before = generation.supervisor.health()
             if health_before.status is SessionStreamStatus.RUNNING:
                 try:
@@ -1082,6 +1112,9 @@ class ProductionSessionMarketDataCoordinator:
                         as_of_utc=as_of_utc,
                         run_id=run_id,
                     )
+                except SessionBarRevision:
+                    self._persist_bar_revision_health()
+                    raise
                 except SessionMarketStreamError as exc:
                     self._set_degraded(
                         "STREAM_CACHE_REPAIR_FAILED",
@@ -1140,6 +1173,9 @@ class ProductionSessionMarketDataCoordinator:
                 session=session,
                 as_of_utc=durable_as_of,
             )
+        except SessionBarRevision:
+            self._persist_bar_revision_health()
+            raise
         except SessionMarketStreamError as exc:
             self._set_degraded(
                 "REST_BAR_FALLBACK_PERSIST_FAILED",
@@ -1147,7 +1183,9 @@ class ProductionSessionMarketDataCoordinator:
             )
             self.persist_health()
             raise ProductionSessionMarketDataError(
-                "REST fallback bars did not persist to the durable buffer"
+                "REST fallback bars did not persist to the durable buffer",
+                reason_code="REST_BAR_FALLBACK_PERSIST_FAILED",
+                error_code=_error_code("REST_BAR_PERSIST", exc),
             ) from exc
         self.persist_health()
         return self._normalize_closed_bars(
@@ -1190,9 +1228,7 @@ class ProductionSessionMarketDataCoordinator:
                 "bar reference buffer escaped the runtime root"
             ) from None
         material = {
-            key: value
-            for key, value in reference.items()
-            if key != "reference_sha256"
+            key: value for key, value in reference.items() if key != "reference_sha256"
         }
         material["buffer_relative_path"] = relative.as_posix()
         return {**material, "reference_sha256": canonical_sha256(material)}
@@ -1213,6 +1249,26 @@ class ProductionSessionMarketDataCoordinator:
                 "bar evidence heads require the exact active session buffer"
             )
         return generation
+
+    def _persist_bar_revision_health(self) -> None:
+        self._set_degraded(
+            "BAR_REVISION_SESSION_QUARANTINED",
+            error_code="BAR_REVISION_NO_TRADE",
+        )
+        self.persist_health()
+
+    def _require_symbol_not_quarantined(
+        self,
+        generation: _OwnedGeneration,
+        symbol: str,
+    ) -> None:
+        """Persist the typed durable quarantine cause before preserving it."""
+
+        try:
+            generation.buffer.require_symbol_not_quarantined(symbol)
+        except SessionBarRevision:
+            self._persist_bar_revision_health()
+            raise
 
     def load_bar_evidence_head(
         self,
@@ -1273,6 +1329,20 @@ class ProductionSessionMarketDataCoordinator:
             run_id=run_id,
             symbol=symbol,
         )
+
+    def require_symbol_data_integrity(
+        self,
+        *,
+        run_id: str,
+        session: MarketSession,
+        symbol: str,
+    ) -> None:
+        """Re-read the durable symbol fence without any provider request."""
+
+        generation = self._bar_evidence_generation(run_id=run_id)
+        if generation.binding.session != session:
+            raise ProductionSessionMarketDataError("symbol integrity session differs")
+        self._require_symbol_not_quarantined(generation, symbol)
 
     def bar_evidence_heads_v3(
         self,
@@ -1349,9 +1419,7 @@ class ProductionSessionMarketDataCoordinator:
             appended_sources=appended_sources,
             observed_bar_count=observed_bar_count,
             imputed_bar_count=imputed_bar_count,
-            maximum_consecutive_imputed_bars=(
-                maximum_consecutive_imputed_bars
-            ),
+            maximum_consecutive_imputed_bars=(maximum_consecutive_imputed_bars),
             lineage_material=lineage_material,
         )
 

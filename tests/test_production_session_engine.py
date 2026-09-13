@@ -124,6 +124,12 @@ def test_bar_buffer_reference(
 
 
 class DurableReferenceTestMixin:
+    def require_symbol_data_integrity(self, *, run_id: str, session: Any, symbol: str) -> None:
+        del run_id, session
+        failure = getattr(self, "integrity_failures", {}).get(symbol)
+        if failure is not None:
+            raise failure
+
     def exact_bar_batch_reference(
         self,
         *,

@@ -253,7 +253,8 @@ R53_SOURCE_BINDING_AMENDMENT_MANIFEST = "artifacts/baselines/strategy_v1_runtime
 R54_SOURCE_BINDING_AMENDMENT_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r54.json"
 R55_SOURCE_BINDING_AMENDMENT_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260908_r55.json"
 R56_SOURCE_BINDING_AMENDMENT_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260909_r56.json"
-CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST = R56_SOURCE_BINDING_AMENDMENT_MANIFEST
+R57_SOURCE_BINDING_AMENDMENT_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260910_r57.json"
+CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST = R57_SOURCE_BINDING_AMENDMENT_MANIFEST
 PINNED_R27_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = (
     "55b44108f0e311df7c095cabba7cb67ac67673f9a0a35f88a81657194716d935"
 )
@@ -412,6 +413,9 @@ PINNED_R54_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = "2f0b28195da80924f739db0e1a
 PINNED_R55_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = "7da0d908c9205da29b5ba0b3fa03261da94b41daaf24194e5c008bd4ddcc94dc"
 PINNED_R55_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES = 103_089
 PINNED_R55_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = "c2a8c5625818007ee5f0dae8b2f12b3f0d7c007eac6482f083a9532c6a46f1f7"
+PINNED_R56_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = "453294862cc454e981382d379cea318eed5c963974b22a835f831bf410eb0fce"
+PINNED_R56_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES = 104_853
+PINNED_R56_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = "9a7d92afd5cf756105767c435ad7bca029c873b009381ed0c37c3af30033cfc7"
 PINNED_R53_SOURCE_BINDING_AMENDMENT_BYTE_SHA256 = "ec627974e4e4571510c733df89057ee28794f061c725e1b6a24b2180e905ffff"
 PINNED_R53_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES = 100409
 PINNED_R53_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256 = "859981209fc093e5a7a034591e3abc63cae63c019112a950b6f43945f0192217"
@@ -1423,6 +1427,7 @@ R53_EXACT_BOUND_FILES = R52_EXACT_BOUND_FILES
 R54_EXACT_BOUND_FILES = R53_EXACT_BOUND_FILES
 R55_EXACT_BOUND_FILES = R54_EXACT_BOUND_FILES
 R56_EXACT_BOUND_FILES = R55_EXACT_BOUND_FILES
+R57_EXACT_BOUND_FILES = R56_EXACT_BOUND_FILES
 _R36_THROUGH_CURRENT_SOURCE_BINDING_MANIFESTS = (
     R36_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R37_SOURCE_BINDING_AMENDMENT_MANIFEST,
@@ -1445,6 +1450,7 @@ _R36_THROUGH_CURRENT_SOURCE_BINDING_MANIFESTS = (
     R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R57_SOURCE_BINDING_AMENDMENT_MANIFEST,
 )
 R24_EXCLUDED_BOUND_FILES = frozenset(
     {
@@ -1478,6 +1484,7 @@ R24_EXCLUDED_BOUND_FILES = frozenset(
     R54_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R55_SOURCE_BINDING_AMENDMENT_MANIFEST,
     R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
+    R57_SOURCE_BINDING_AMENDMENT_MANIFEST,
         "ops/autonomy/windows-release-source-manifest.json",
     }
 )
@@ -10557,6 +10564,34 @@ def _discover_r56_bound_file_roles(
     return dict(sorted(observed.items()))
 
 
+def _discover_r57_bound_file_roles(
+    root: Path,
+    *,
+    excluded_bound_files: frozenset[str],
+) -> dict[str, str]:
+    """Enumerate the complete R57 closure without self-including its seal."""
+
+    observed = _discover_r36_bound_file_roles(
+        root,
+        excluded_bound_files=excluded_bound_files,
+    )
+    for relative, role in R57_EXACT_BOUND_FILES:
+        if relative in excluded_bound_files:
+            continue
+        if relative in observed or any(
+            existing.casefold() == relative.casefold() for existing in observed
+        ):
+            raise TrustedRuntimeError("r57 bound-file closure is ambiguous")
+        _read_sealed_public_file(
+            root,
+            relative,
+            maximum_bytes=MAX_STRATEGY_BOUND_FILE_BYTES,
+            label="r57 exact bound file",
+        )
+        observed[relative] = role
+    return dict(sorted(observed.items()))
+
+
 def _verify_r24_predecessor_artifact_dag(
     root: Path,
     *,
@@ -14599,15 +14634,15 @@ def _load_source_binding_amendment_r55(
     )
 
 
-def _load_source_binding_amendment(
+def _load_source_binding_amendment_r56(
     *, repository_root: Path
 ) -> SourceBindingAmendment:
-    """Verify current additive paper-only R56 and its immutable R55 predecessor."""
+    """Verify historical additive paper-only R56 and its immutable R55 predecessor."""
 
     root = Path(repository_root).resolve()
     raw = _read_sealed_public_file(
         root,
-        CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
         maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
         label="r56 source-binding amendment",
     )
@@ -14723,6 +14758,131 @@ def _load_source_binding_amendment(
     )
 
 
+def _load_source_binding_amendment(
+    *, repository_root: Path
+) -> SourceBindingAmendment:
+    """Verify current additive paper-only R57 and its immutable R56 predecessor."""
+
+    root = Path(repository_root).resolve()
+    raw = _read_sealed_public_file(
+        root,
+        CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+        label="r57 source-binding amendment",
+    )
+    document = _parse_sealed_json(raw, "r57 source-binding amendment")
+    if set(document) != {
+        "schema_version",
+        "manifest_id",
+        "status",
+        "approval_origin",
+        "approval_timestamp_utc",
+        "reason",
+        "immutable_predecessor",
+        "authority",
+        "phase12_contract",
+        "bound_files",
+        "private_material",
+        "verification_scope",
+        "integrity",
+    }:
+        raise TrustedRuntimeError("r57 source-binding amendment schema differs")
+    claimed = _verify_canonical_integrity(
+        document, expected_content_sha256=None, label="r57 source-binding amendment"
+    )
+    reason = document.get("reason")
+    if (
+        document.get("schema_version") != "strategy-v1-runtime-v9-source-amendment-v57"
+        or document.get("manifest_id")
+        != "strategy-v1-runtime-v9-source-amendment-20260910-r57"
+        or document.get("status") != "SEALED_ADDITIVE_PAPER_ONLY"
+        or document.get("approval_origin")
+        != "HUMAN_AUTHORIZED_RENDER_STARTUP_REPAIR_20260910"
+        or re.fullmatch(
+            r"20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
+            str(document.get("approval_timestamp_utc")),
+        )
+        is None
+        or not str(document.get("approval_timestamp_utc")).startswith("2026-09-10T")
+        or not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or any(character in reason for character in "\x00\r\n")
+        or document.get("immutable_predecessor")
+        != {
+            "path": R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            "manifest_byte_sha256": PINNED_R56_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+            "content_sha256": PINNED_R56_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+        }
+    ):
+        raise TrustedRuntimeError("r57 source-binding amendment identity differs")
+    _verify_r24_predecessor_artifact_dag(
+        root,
+        relative=R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
+        expected_length=PINNED_R56_SOURCE_BINDING_AMENDMENT_LENGTH_BYTES,
+        expected_byte_sha256=PINNED_R56_SOURCE_BINDING_AMENDMENT_BYTE_SHA256,
+        expected_content_sha256=PINNED_R56_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256,
+    )
+    r56_document = _parse_sealed_json(
+        _read_sealed_public_file(
+            root,
+            R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            maximum_bytes=MAX_STRATEGY_MANIFEST_BYTES,
+            label="r56 source-binding amendment",
+        ),
+        "r56 source-binding amendment",
+    )
+    if document.get("authority") != r56_document.get("authority"):
+        raise TrustedRuntimeError("r57 paper-only authority differs")
+    if document.get("phase12_contract") != r56_document.get("phase12_contract"):
+        raise TrustedRuntimeError("r57 Phase 12 contract differs")
+    if document.get("private_material") != r56_document.get("private_material") or document.get(
+        "verification_scope"
+    ) != r56_document.get("verification_scope"):
+        raise TrustedRuntimeError("r57 verification policy differs")
+    expected_roles = _discover_r57_bound_file_roles(
+        root,
+        excluded_bound_files=_source_binding_topology_exclusions(
+            R57_SOURCE_BINDING_AMENDMENT_MANIFEST
+        ),
+    )
+    rows = document.get("bound_files")
+    if not isinstance(rows, list) or not 10 <= len(rows) <= 4_096:
+        raise TrustedRuntimeError("r57 bound-file set is invalid")
+    observed: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {
+            "path",
+            "role",
+            "length_bytes",
+            "sha256",
+        }:
+            raise TrustedRuntimeError("r57 bound-file row is invalid")
+        relative = row.get("path")
+        role = row.get("role")
+        if (
+            not isinstance(relative, str)
+            or relative in observed
+            or expected_roles.get(relative) != role
+        ):
+            raise TrustedRuntimeError("r57 bound-file set is ambiguous or differs")
+        _verify_current_bound_file(
+            root,
+            relative=relative,
+            expected_length=row.get("length_bytes"),
+            expected_sha256=row.get("sha256"),
+            label="r57 bound file",
+        )
+        observed[relative] = row
+    if tuple(observed) != tuple(expected_roles):
+        raise TrustedRuntimeError("r57 bound-file set differs")
+    return SourceBindingAmendment(
+        content_sha256=claimed,
+        manifest_byte_sha256=hashlib.sha256(raw).hexdigest(),
+        replacements=_r24_parent_replacements(root, observed),
+        path=root.joinpath(*PurePosixPath(R57_SOURCE_BINDING_AMENDMENT_MANIFEST).parts),
+    )
+
+
 def _load_current_bound_file(
     *,
     repository_root: Path,
@@ -14785,7 +14945,7 @@ def load_latest_current_bound_file(
     Older research manifests still authenticate their immutable lineage, but
     a later additive runtime seal can legitimately supersede a file they once
     treated as current.  This helper supplies that narrow bridge without
-    accepting a self-computed hash: r56's complete fixed closure and every
+    accepting a self-computed hash: r57's complete fixed closure and every
     current byte are verified first, then this exact row is checked again.
     """
 
@@ -14793,7 +14953,7 @@ def load_latest_current_bound_file(
         repository_root=repository_root,
         relative_path=relative_path,
         manifest_relative=CURRENT_SOURCE_BINDING_AMENDMENT_MANIFEST,
-        manifest_label="r56 source-binding amendment",
+        manifest_label="r57 source-binding amendment",
         loader=_load_source_binding_amendment,
     )
 

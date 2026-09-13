@@ -42,10 +42,11 @@ from .market_data_adapter import AlpacaEventContext, EventBatch
 from .live_bar_gap_normalization import bar_is_imputed
 from .path_identity import canonical_path, path_has_link_component
 from .strategy import RESEARCH_UNIVERSE
+from .bar_revision_quarantine import build_revision, validate_revision
 
 
 UTC = timezone.utc
-BUFFER_SCHEMA_VERSION = "iex-session-event-buffer-v2"
+BUFFER_SCHEMA_VERSION = "iex-session-event-buffer-v3"
 BATCH_SCHEMA_VERSION = "iex-session-rest-batch-v2"
 SOURCE_VERSION = "stream-first-session-source-v2"
 BAR_EVIDENCE_STATE_SCHEMA_VERSION = "iex-bar-evidence-state-v1"
@@ -66,6 +67,30 @@ class SessionMarketConflict(SessionMarketStreamError):
     """The same event identity was observed with different immutable bytes."""
 
 
+class SessionBarRevision(SessionMarketConflict):
+    """A durably quarantined symbol; never a generic integrity exception."""
+
+    def __init__(self, evidence: Mapping[str, object]) -> None:
+        validated = validate_revision(
+            evidence,
+            symbol=str(evidence["symbol"]),
+            session_date=date.fromisoformat(str(evidence["session_date"])),
+            lineage_sha256=str(evidence["lineage_sha256"]),
+        )
+        self._evidence_json = canonical_json(validated)
+        self.quarantine_sha256 = canonical_sha256(validated)
+        super().__init__("conflicting semantic bar identity; symbol quarantined")
+
+    def to_market_evidence(self) -> dict[str, object]:
+        return {
+            "reason_code": "BAR_REVISION_SESSION_QUARANTINED",
+            "quarantine_sha256": self.quarantine_sha256,
+            "quarantine": json.loads(self._evidence_json),
+            "exception_message_recorded": False,
+            "raw_provider_payload_recorded": False,
+        }
+
+
 class SessionMarketCoverageError(SessionMarketStreamError):
     """Required closed-bar coverage could not be proven."""
 
@@ -79,6 +104,7 @@ class RestBatchStatus(StrEnum):
 class IngestDisposition(StrEnum):
     INSERTED = "INSERTED"
     DUPLICATE = "DUPLICATE"
+    QUARANTINED = "QUARANTINED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +784,27 @@ class PersistentIexEventBuffer:
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         try:
+            if (
+                self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='buffer_scope'"
+                ).fetchone()
+                is not None
+            ):
+                scope = self._connection.execute(
+                    "SELECT schema_version FROM buffer_scope WHERE singleton=1"
+                ).fetchone()
+                if scope is None or scope[0] != BUFFER_SCHEMA_VERSION:
+                    raise SessionMarketConflict("persistent IEX buffer scope differs")
+                if (
+                    self._connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='bar_revision_quarantines_v1'"
+                    ).fetchone()
+                    is None
+                ):
+                    raise SessionMarketConflict(
+                        "bar revision quarantine table is absent"
+                    )
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA synchronous=FULL")
             self._initialize()
@@ -795,6 +842,11 @@ class PersistentIexEventBuffer:
                     max_quotes_per_symbol INTEGER NOT NULL,
                     quote_gap_seconds TEXT NOT NULL,
                     lineage_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bar_revision_quarantines_v1(
+                    symbol TEXT PRIMARY KEY,
+                    evidence_json TEXT NOT NULL,
+                    evidence_sha256 TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS bars(
                     event_id TEXT PRIMARY KEY,
@@ -970,6 +1022,7 @@ class PersistentIexEventBuffer:
             if not observed_cursor_index_preexisting:
                 self._rebuild_bar_observed_cursor_index()
             self._validate_bar_observed_cursor_index()
+            self._validate_revision_quarantines()
 
     def _expected_bar_observed_cursor_rows(
         self,
@@ -1099,6 +1152,144 @@ class PersistentIexEventBuffer:
             raise ValueError("event origin is invalid")
         return selected
 
+    def _validate_revision_quarantines(self) -> None:
+        rows = self._connection.execute(
+            "SELECT symbol FROM bar_revision_quarantines_v1 LIMIT ?",
+            (len(self.symbols) + 1,),
+        ).fetchall()
+        if len(rows) > len(self.symbols) or len(rows) != self._counter(
+            "quarantined_symbol_count"
+        ):
+            raise SessionMarketConflict("bar revision quarantine inventory differs")
+        for row in rows:
+            self.bar_revision_evidence(str(row["symbol"]))
+
+    def _validated_revision_evidence(
+        self,
+        *,
+        symbol: str,
+        evidence_json: object,
+        evidence_sha256: object,
+    ) -> dict[str, object]:
+        try:
+            if not isinstance(evidence_json, str) or len(evidence_json) > 4096:
+                raise ValueError("bound")
+            evidence = validate_revision(
+                json.loads(evidence_json),
+                symbol=symbol,
+                session_date=self.lineage.session_date,
+                lineage_sha256=canonical_sha256(self.lineage),
+            )
+            if (
+                canonical_sha256(evidence) != evidence_sha256
+                or canonical_json(evidence) != evidence_json
+            ):
+                raise ValueError("digest")
+            original = self._connection.execute(
+                "SELECT * FROM bars WHERE symbol=? AND start_at=?",
+                (
+                    symbol,
+                    _utc_text(_utc_value(evidence["start_at_utc"], "revision start")),
+                ),
+            ).fetchone()
+            if original is None or (
+                self._bar_from_row(original).checksum
+                != evidence["original_record_sha256"]
+                or original["origin"] != evidence["original_origin"]
+            ):
+                raise ValueError("original")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise SessionMarketConflict(
+                "bar revision quarantine evidence differs"
+            ) from exc
+        return evidence
+
+    def _bar_evidence_head_v3_with_revision_fence(
+        self,
+        *,
+        run_id: str,
+        symbol: str,
+    ) -> BarEvidenceHeadV3 | None:
+        """Load a scalar head and the durable symbol fence in one statement."""
+
+        row = self._connection.execute(
+            "SELECT h.run_id,h.symbol,h.revision,h.head_sha256,h.state_count,"
+            "h.state_lineage_sha256,h.observed_bar_count,h.imputed_bar_count,"
+            "h.maximum_consecutive_imputed_bars,h.observed_rowid_cursor,"
+            "q.evidence_json AS quarantine_evidence_json,"
+            "q.evidence_sha256 AS quarantine_evidence_sha256,"
+            "(SELECT COUNT(*) FROM bar_revision_quarantines_v1) "
+            "AS quarantine_count,"
+            "(SELECT value FROM counters WHERE name='quarantined_symbol_count') "
+            "AS quarantine_counter FROM (SELECT 1) AS seed "
+            "LEFT JOIN bar_evidence_heads_v3 AS h ON h.run_id=? AND h.symbol=? "
+            "LEFT JOIN bar_revision_quarantines_v1 AS q ON q.symbol=?",
+            (run_id, symbol, symbol),
+        ).fetchone()
+        if row is None:
+            raise SessionMarketConflict("bar revision quarantine inventory differs")
+        evidence = self._revision_evidence_from_fence_row(row=row, symbol=symbol)
+        if evidence is not None:
+            raise SessionBarRevision(evidence)
+        return (
+            None
+            if row["run_id"] is None
+            else self._bar_evidence_head_v3_scalar_from_row(row)
+        )
+
+    def _revision_evidence_from_fence_row(
+        self,
+        *,
+        row: sqlite3.Row,
+        symbol: str,
+    ) -> dict[str, object] | None:
+        count = row["quarantine_count"]
+        counter_value = row["quarantine_counter"]
+        counter = 0 if counter_value is None else counter_value
+        if (
+            type(count) is not int or type(counter) is not int
+            or count > len(self.symbols) or count != counter
+        ):
+            raise SessionMarketConflict("bar revision quarantine inventory differs")
+        evidence_json = row["quarantine_evidence_json"]
+        evidence_sha256 = row["quarantine_evidence_sha256"]
+        if evidence_json is not None or evidence_sha256 is not None:
+            if evidence_json is None or evidence_sha256 is None:
+                raise SessionMarketConflict("bar revision quarantine evidence differs")
+            evidence = self._validated_revision_evidence(
+                symbol=symbol,
+                evidence_json=evidence_json,
+                evidence_sha256=evidence_sha256,
+            )
+            return evidence
+        return None
+
+    def bar_revision_evidence(self, symbol: str) -> dict[str, object] | None:
+        selected = _symbol(symbol, self.symbols)
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT q.evidence_json AS quarantine_evidence_json,"
+                "q.evidence_sha256 AS quarantine_evidence_sha256,"
+                "(SELECT COUNT(*) FROM bar_revision_quarantines_v1) "
+                "AS quarantine_count,"
+                "(SELECT value FROM counters "
+                "WHERE name='quarantined_symbol_count') AS quarantine_counter "
+                "FROM (SELECT 1) AS seed LEFT JOIN "
+                "bar_revision_quarantines_v1 AS q ON q.symbol=?",
+                (selected,),
+            ).fetchone()
+            if row is None:
+                raise SessionMarketConflict("bar revision quarantine inventory differs")
+            return self._revision_evidence_from_fence_row(
+                row=row,
+                symbol=selected,
+            )
+
+    def require_symbol_not_quarantined(self, symbol: str) -> None:
+        evidence = self.bar_revision_evidence(symbol)
+        if evidence is not None:
+            raise SessionBarRevision(evidence)
+
     def ingest_bar(
         self, bar: MarketBar, *, origin: str = "stream"
     ) -> IngestDisposition:
@@ -1107,6 +1298,7 @@ class PersistentIexEventBuffer:
         semantic_digest = _bar_semantic_sha256(bar)
         now = require_utc(self._clock(), "buffer clock")
         with self._lock, self._connection:
+            self.require_symbol_not_quarantined(symbol)
             prior = self._connection.execute(
                 "SELECT * FROM bars WHERE event_id=? OR (symbol=? AND start_at=?)",
                 (bar.event_id, symbol, _utc_text(bar.start_at)),
@@ -1116,7 +1308,33 @@ class PersistentIexEventBuffer:
                 if prior[
                     "semantic_sha256"
                 ] != semantic_digest and not _bars_semantically_equal(persisted, bar):
-                    raise SessionMarketConflict("conflicting semantic bar identity")
+                    try:
+                        evidence = build_revision(
+                            persisted,
+                            bar,
+                            original_origin=prior["origin"],
+                            incoming_origin=origin,
+                            observed_at_utc=now,
+                            session_date=self.lineage.session_date,
+                            lineage=self.lineage,
+                        )
+                    except (ValueError, TypeError) as exc:
+                        raise SessionMarketConflict(
+                            "conflicting semantic bar identity"
+                        ) from exc
+                    inserted = self._connection.execute(
+                        "INSERT OR IGNORE INTO bar_revision_quarantines_v1 VALUES(?,?,?)",
+                        (symbol, canonical_json(evidence), canonical_sha256(evidence)),
+                    )
+                    if inserted.rowcount == 1:
+                        self._increment("quarantined_symbol_count")
+                    # Commit before raising: the surrounding context would otherwise
+                    # roll back the very evidence that makes the quarantine durable.
+                    self._connection.commit()
+                    self.require_symbol_not_quarantined(symbol)
+                    raise SessionMarketConflict(
+                        "bar revision quarantine was not persisted"
+                    )
                 self._increment("duplicate_bar_count")
                 return IngestDisposition.DUPLICATE
             inserted = self._connection.execute(
@@ -2045,12 +2263,9 @@ class PersistentIexEventBuffer:
             raise SessionMarketConflict("v3 bar evidence batch scope differs")
 
         with self._lock:
-            row = self._connection.execute(
-                "SELECT * FROM bar_evidence_heads_v3 WHERE run_id=? AND symbol=?",
-                (normalized_run_id, selected),
-            ).fetchone()
-            persisted_head = (
-                None if row is None else self._bar_evidence_head_v3_scalar_from_row(row)
+            persisted_head = self._bar_evidence_head_v3_with_revision_fence(
+                run_id=normalized_run_id,
+                symbol=selected,
             )
             if persisted_head != prior_head:
                 raise SessionMarketConflict("v3 bar evidence plan predecessor differs")
@@ -2486,14 +2701,9 @@ class PersistentIexEventBuffer:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
                 self._validate_bar_evidence_head_v3_bound()
-                prior_row = self._connection.execute(
-                    "SELECT * FROM bar_evidence_heads_v3 WHERE run_id=? AND symbol=?",
-                    (normalized_run_id, selected),
-                ).fetchone()
-                prior_head = (
-                    None
-                    if prior_row is None
-                    else self._bar_evidence_head_v3_scalar_from_row(prior_row)
+                prior_head = self._bar_evidence_head_v3_with_revision_fence(
+                    run_id=normalized_run_id,
+                    symbol=selected,
                 )
                 if expected_revision == 0:
                     if prior_head is not None or base_count != 0:
@@ -3014,7 +3224,11 @@ class StreamFirstSessionDataSource:
         )
 
     def ingest_stream_bar(self, bar: MarketBar) -> IngestDisposition:
-        return self.buffer.ingest_bar(bar, origin="stream")
+        try:
+            return self.buffer.ingest_bar(bar, origin="stream")
+        except SessionBarRevision:
+            # The durable per-symbol decision fence must not kill other callbacks.
+            return IngestDisposition.QUARANTINED
 
     def ingest_stream_quote(self, quote: MarketQuote) -> IngestDisposition:
         return self.buffer.ingest_quote(quote, origin="stream")
@@ -3325,6 +3539,8 @@ class StreamFirstSessionDataSource:
         )
         self.buffer.record_batch(evidence)
         if error is not None:
+            if isinstance(error, SessionBarRevision):
+                raise error
             raise SessionMarketStreamError(
                 f"{kind} failed after bounded evidence was persisted: {type(error).__name__}"
             ) from None
@@ -3381,6 +3597,7 @@ class StreamFirstSessionDataSource:
         run_id: str,
     ) -> tuple[MarketBar, ...]:
         selected = _symbol(symbol, self.symbols)
+        self.buffer.require_symbol_not_quarantined(selected)
         if (
             session.session_date != self.buffer.lineage.session_date
             or session.checksum != self.buffer.lineage.session_checksum

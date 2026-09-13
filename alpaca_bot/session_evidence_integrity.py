@@ -20,7 +20,7 @@ import time
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterator, Mapping, Protocol, Sequence
@@ -30,7 +30,7 @@ from .bar_gap_policy import (
     MAX_IMPUTED_FRACTION_BPS,
     MAX_TOTAL_IMPUTED_BARS,
 )
-from .data import Feed, MarketBar, canonical_sha256
+from .data import Feed, MarketBar, canonical_json, canonical_sha256
 from .live_bar_gap_normalization import (
     BAR_GAP_FILL_CONTRACT,
     ImputedLiveMarketBar,
@@ -2038,10 +2038,56 @@ class _Resolver:
             "model_id": binding.model_id,
         }
         if (
-            scope["schema_version"] != "iex-session-event-buffer-v2"
+            scope["schema_version"] not in {"iex-session-event-buffer-v2", "iex-session-event-buffer-v3"}
             or lineage != expected
         ):
             raise SessionEvidenceIntegrityError("observed buffer lineage differs")
+        if scope["schema_version"] == "iex-session-event-buffer-v3":
+            # v2 remains read-only historical evidence. New writable buffers must
+            # carry the durable revision fence; an absent table is not an empty one.
+            from .bar_revision_quarantine import validate_revision
+
+            rows = connection.execute(
+                "SELECT symbol,evidence_json,evidence_sha256 "
+                "FROM bar_revision_quarantines_v1 LIMIT 5"
+            ).fetchall()
+            count = connection.execute(
+                "SELECT value FROM counters WHERE name='quarantined_symbol_count'"
+            ).fetchone()
+            counter = 0 if count is None else count[0]
+            if type(counter) is not int or len(rows) > 4 or len(rows) != counter:
+                raise SessionEvidenceIntegrityError("buffer quarantine inventory differs")
+            for row in rows:
+                if row["symbol"] not in _FROZEN_SESSION_SYMBOLS:
+                    raise SessionEvidenceIntegrityError("buffer quarantine symbol differs")
+                raw = str(row["evidence_json"]).encode("utf-8")
+                if len(raw) > 4096:
+                    raise SessionEvidenceIntegrityError("buffer quarantine exceeds bound")
+                self.budget.add_bytes(len(raw))
+                try:
+                    material = validate_revision(
+                        _strict_json(raw, "bar revision quarantine"), symbol=row["symbol"],
+                        session_date=date.fromisoformat(binding.session_date),
+                        lineage_sha256=canonical_sha256(lineage),
+                    )
+                except (TypeError, ValueError, KeyError) as exc:
+                    raise SessionEvidenceIntegrityError("buffer quarantine differs") from exc
+                if (
+                    canonical_json(material).encode("utf-8") != raw
+                    or canonical_sha256(material) != row["evidence_sha256"]
+                ):
+                    raise SessionEvidenceIntegrityError("buffer quarantine digest differs")
+                original = connection.execute(
+                    "SELECT event_id,origin FROM bars WHERE symbol=? AND start_at=?",
+                    (row["symbol"], str(material["start_at_utc"]).replace("+00:00", "Z")),
+                ).fetchone()
+                if original is None or original["origin"] != material["original_origin"]:
+                    raise SessionEvidenceIntegrityError("buffer quarantine original differs")
+                self.budget.add_reference()
+                self._validate_observed_row(
+                    connection, event_id=original["event_id"], symbol=row["symbol"],
+                    record_sha256=str(material["original_record_sha256"]),
+                )
 
     def _validate_delta_sources(
         self,

@@ -99,22 +99,41 @@ class RuntimeSourceSuccessorR56Tests(unittest.TestCase):
         required = {"alpaca_bot/dynamic_capture_r15_pins.py", "tools/build_dynamic_capture_source_successor_r15.py", "tests/test_dynamic_capture_r15.py", "tests/test_build_runtime_source_successor_r55.py"}
         self.assertTrue(required.issubset(linux.REQUIRED_R24_RELEASE_INPUTS))
 
-    def test_current_runtime_and_linux_accept_same_complete_successor(self) -> None:
+    def test_historical_r56_loader_accepts_synthetic_shape_with_current_bytes(
+        self,
+    ) -> None:
+        """Exercise the immutable R56 verifier without invoking current R57."""
         from alpaca_bot import autonomy_runtime as runtime
-        from alpaca_bot import linux_host_contract as linux
 
-        document = builder.build_successor(ROOT, approved_at_utc="2026-09-08T16:00:00Z", reason="SYNTHETIC_COMPLETE_CLOSURE")
+        roles = runtime._discover_r56_bound_file_roles(
+            ROOT,
+            excluded_bound_files=runtime._source_binding_topology_exclusions(
+                runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST
+            ),
+        )
+        with patch.object(
+            builder, "discover_bound_files", return_value=tuple(roles.items())
+        ):
+            document = builder.build_successor(
+                ROOT,
+                approved_at_utc="2026-09-08T16:00:00Z",
+                reason="SYNTHETIC_HISTORICAL_R56_CLOSURE",
+            )
         raw = builder.closure_builder._canonical(document)
         original = runtime._read_sealed_public_file
+
         def read(root, relative, **kwargs):
             if relative == builder.OUTPUT_PATH:
                 return raw
             return original(root, relative, **kwargs)
+
         with patch.object(runtime, "_read_sealed_public_file", side_effect=read):
-            loaded = runtime._load_source_binding_amendment(repository_root=ROOT)
+            loaded = runtime._load_source_binding_amendment_r56(repository_root=ROOT)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), loaded.manifest_byte_sha256)
         self.assertEqual(ROOT / builder.OUTPUT_PATH, loaded.path)
-        self.assertEqual(tuple(row["path"] for row in document["bound_files"]), linux.r24_bound_paths_from_document(document))
+        self.assertEqual(
+            tuple(row["path"] for row in document["bound_files"]), tuple(roles)
+        )
 
     def test_lf_declared_text_cannot_be_sealed_with_crlf(self) -> None:
         for relative in ("alpaca_bot/example.py", "docs/evidence.md", "render.yaml", "requirements-render.lock", "Dockerfile.render"):

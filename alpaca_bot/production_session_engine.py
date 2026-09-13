@@ -12,7 +12,7 @@ the frozen engine for its existing immediate durable candidate lock.
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Mapping, Sequence
 
 from .bar_gap_policy import BAR_GAP_FILL_CONTRACT
@@ -37,11 +37,13 @@ from .evidence_ledgers import EvidenceLedgerKind, ImmutableEvidenceLedger
 from .live_bar_gap_normalization import (
     LiveBarGapError,
     bar_is_imputed,
+    normalize_live_closed_bars,
     summarize_live_bar_batch,
 )
 from .market_calendar import MarketSession
 from .market_data_adapter import MAX_PROVIDER_CLOCK_SKEW, MarketDataUnavailableError
 from .strategy import OpeningRangeMomentumStrategy, QualifyingSignalSelection
+from .session_market_stream import SessionBarRevision, SessionMarketConflict
 from .timestamp_diagnostics import (
     SanitizedTimestampFailure,
     TimestampFailureStage,
@@ -111,6 +113,28 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
     """Use actual post-read availability without changing frozen V1 code."""
 
     _quote_completability_lock_in_scan = True
+
+    def _require_symbol_data_integrity(
+        self, *, run_id: str, session: MarketSession, symbol: str,
+    ) -> None:
+        checker = getattr(self.data_source, "require_symbol_data_integrity", None)
+        if not callable(checker):
+            raise SessionEngineError("production symbol integrity capability is unavailable")
+        checker(run_id=run_id, session=session, symbol=symbol)
+
+    def _candidate_market_data_rejection(
+        self, *, run_id: str, session: MarketSession, symbol: str,
+        requested_at: datetime, decision_at: datetime,
+    ) -> tuple[QualifyingSignalSelection, str] | None:
+        try:
+            self._require_symbol_data_integrity(run_id=run_id, session=session, symbol=symbol)
+        except SessionBarRevision as error:
+            return self._record_bar_revision_no_trade(
+                run_id=run_id, session=session, symbol=symbol,
+                requested_at=requested_at, decision_at=decision_at,
+                error=error,
+            )
+        return None
 
     def _bar_batch_evidence_payload(
         self,
@@ -668,6 +692,63 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
             lineage_sha256s=(source_evidence_sha256,),
         ).record_sha256
 
+    def _record_market_no_trade(
+        self, *, session: MarketSession, run_id: str, symbol: str,
+        requested_at: datetime, decision_at: datetime, reason_code: str,
+        diagnostics: Mapping[str, object] | None = None,
+    ) -> tuple[QualifyingSignalSelection, str]:
+        source_sha256 = self.evidence.append("symbol_data_no_trade", {
+            "run_id": run_id, "session_date": session.session_date.isoformat(),
+            "symbol": symbol, "feed": "iex", "requested_as_of_utc": requested_at,
+            "observed_at_utc": decision_at, "reason_code": reason_code,
+            "retryable": reason_code == "market_data_availability_retry_no_trade",
+            "market_data_diagnostics": dict(diagnostics or {}),
+            "exception_message_recorded": False,
+        })
+        selection = QualifyingSignalSelection(
+            signal=None, frozen_features=(), opening_bars=(), opening_high=None,
+            breakout_threshold=None, reason_code=reason_code, session=session,
+            evaluated_at_utc=decision_at,
+        )
+        self._append_causal_decision_ledger(
+            run_id=run_id, session=session, symbol=symbol, decision_at=decision_at,
+            latest_available_at=requested_at, selection=selection,
+            source_evidence_sha256=source_sha256,
+        )
+        return selection, source_sha256
+
+    def _record_bar_revision_no_trade(
+        self, *, session: MarketSession, run_id: str, symbol: str,
+        requested_at: datetime, decision_at: datetime, error: SessionBarRevision,
+    ) -> tuple[QualifyingSignalSelection, str]:
+        # Each call follows a fresh durable fence read. Reuse its first decision
+        # rather than spending the bounded terminal receipt budget every poll.
+        key = (run_id, session.checksum, symbol)
+        cache = getattr(self, "_bar_revision_no_trade_cache", None)
+        if cache is None:
+            cache = {}
+            self._bar_revision_no_trade_cache = cache
+        existing = cache.get(key)
+        if existing is not None:
+            if existing[0] != error.quarantine_sha256:
+                raise SessionMarketConflict("first bar revision quarantine changed")
+            return existing[1]
+        recorded = self._record_market_no_trade(
+            session=session, run_id=run_id, symbol=symbol,
+            requested_at=requested_at, decision_at=decision_at,
+            reason_code="bar_revision_no_trade", diagnostics=error.to_market_evidence(),
+        )
+        cache[key] = (error.quarantine_sha256, recorded)
+        return recorded
+
+    def _require_empty_batch_has_no_head(self, *, run_id: str, session: MarketSession, symbol: str) -> None:
+        read_head = getattr(self.data_source, "load_bar_evidence_head_v3", None)
+        if not callable(read_head):
+            raise SessionEngineError("empty production batch requires a durable v3 delta store")
+        cache = getattr(self, "_bar_evidence_v3_head_cache", {})
+        if read_head(run_id=run_id, symbol=symbol) is not None or cache.get((run_id, session.checksum, symbol)) is not None:
+            raise SessionMarketConflict("v3 bar evidence cannot shrink")
+
     def _scan_universe(
         self,
         *,
@@ -690,6 +771,7 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         batches = {}
         availability_failures: dict[str, BaseException] = {}
         gap_failures: dict[str, DataGapError] = {}
+        revision_failures: dict[str, SessionBarRevision] = {}
         for symbol in FROZEN_UNIVERSE:
             try:
                 batches[symbol] = self.data_source.closed_bars(
@@ -698,6 +780,8 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     as_of_utc=requested_at,
                     run_id=run_id,
                 )
+            except SessionBarRevision as error:
+                revision_failures[symbol] = error
             except DataGapError as error:
                 gap_failures[symbol] = error
             except TimestampIntegrityError as error:
@@ -726,6 +810,33 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
         hashes: list[str] = []
         feed = require_feed(strategy.config.expected_feed)
         for symbol in FROZEN_UNIVERSE:
+            revision_failure = revision_failures.get(symbol)
+            if revision_failure is not None:
+                selections[symbol], source_hash = self._record_bar_revision_no_trade(
+                    session=session, run_id=run_id, symbol=symbol, requested_at=requested_at,
+                    decision_at=decision_at, error=revision_failure,
+                )
+                hashes.append(source_hash)
+                continue
+            if batches.get(symbol) == ():
+                self._require_empty_batch_has_no_head(run_id=run_id, session=session, symbol=symbol)
+                try:
+                    normalize_live_closed_bars((), symbol=symbol, session=session,
+                                              as_of_utc=decision_at, expected_feed=feed)
+                except DataGapError as error:
+                    gap_failures[symbol] = error
+                else:
+                    grace = getattr(self.data_source, "bar_arrival_grace", timedelta(seconds=2))
+                    if not isinstance(grace, timedelta) or not timedelta(0) <= grace <= timedelta(seconds=10):
+                        raise SessionEngineError("bar arrival grace differs")
+                    waiting = decision_at < session.open_utc + timedelta(minutes=1) + grace
+                    selections[symbol], source_hash = self._record_market_no_trade(
+                        session=session, run_id=run_id, symbol=symbol, requested_at=requested_at,
+                        decision_at=decision_at, reason_code=("market_data_waiting_no_trade" if waiting
+                                                            else "market_data_availability_retry_no_trade"),
+                    )
+                    hashes.append(source_hash)
+                    continue
             gap_failure = gap_failures.get(symbol)
             if gap_failure is not None:
                 live_gap = (
@@ -843,14 +954,18 @@ class ProductionCausalSessionEngine(ScheduledPaperSessionEngine):
                     max(bar.end_at for bar in bars),
                     max(bar.available_at for bar in bars),
                 )
-            bar_batch_sha256 = self._append_bar_batch_evidence(
-                run_id=run_id,
-                session=session,
-                calendar_sha256=calendar_sha256,
-                symbol=symbol,
-                bars=bars,
-                observed_at_utc=decision_at,
-            )
+            try:
+                bar_batch_sha256 = self._append_bar_batch_evidence(
+                    run_id=run_id, session=session, calendar_sha256=calendar_sha256,
+                    symbol=symbol, bars=bars, observed_at_utc=decision_at,
+                )
+            except SessionBarRevision as error:
+                selections[symbol], source_hash = self._record_bar_revision_no_trade(
+                    session=session, run_id=run_id, symbol=symbol, requested_at=requested_at,
+                    decision_at=decision_at, error=error,
+                )
+                hashes.append(source_hash)
+                continue
             hashes.append(bar_batch_sha256)
             try:
                 selections[symbol] = strategy.select_qualifying_signal(

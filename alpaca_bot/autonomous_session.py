@@ -2837,6 +2837,15 @@ class ScheduledPaperSessionEngine:
                         calendar_sha256=record.calendar_sha256,
                     )
                     evidence_hashes.extend(batches)
+                    if all(
+                        selections.get(symbol) is not None
+                        and selections[symbol].reason_code == "bar_revision_no_trade"
+                        for symbol in FROZEN_UNIVERSE
+                    ):
+                        return self._terminal_no_trade(
+                            record, session, evidence_hashes,
+                            "ALL_SYMBOLS_QUARANTINED_NO_TRADE",
+                        )
                     eligible = tuple(
                         (symbol, selection)
                         for symbol, selection in selections.items()
@@ -3502,6 +3511,12 @@ class ScheduledPaperSessionEngine:
                             "PERCENTAGE_RISK_NO_TRADE_" + preview_decision.action.value,
                         )
 
+                    # Re-read the session data fence after quote/risk/sizing work.
+                    # A revision discovered during those reads must not enter the
+                    # executor; after possible execution, normal owner recovery wins.
+                    self._require_symbol_data_integrity(
+                        run_id=record.run_id, session=session, symbol=symbol,
+                    )
                     # From this point forward the executor may persist an intent or
                     # reach submission before an exception returns control here.
                     # Earlier failures have only a fenced read stack and therefore
@@ -3760,6 +3775,25 @@ class ScheduledPaperSessionEngine:
                 self._sleep(self.poll_interval.total_seconds())
         except Exception as error:
             exception_class = self._sanitized_exception_class(error)
+            market_diagnostics: dict[str, object] = {}
+            # Only these internal, validated types may supply market diagnostics.
+            # An arbitrary provider exception with a similarly named method must
+            # never be able to add private fields to immutable failure evidence.
+            from .production_session_market_data import ProductionSessionMarketDataError
+            from .session_market_stream import SessionBarRevision
+
+            if type(error) in (SessionBarRevision, ProductionSessionMarketDataError):
+                try:
+                    candidate_market_evidence = error.to_market_evidence()
+                    if (
+                        isinstance(candidate_market_evidence, dict)
+                        and candidate_market_evidence.get("exception_message_recorded") is False
+                        and candidate_market_evidence.get("raw_provider_payload_recorded") is False
+                        and len(canonical_json(candidate_market_evidence)) <= 4096
+                    ):
+                        market_diagnostics = candidate_market_evidence
+                except Exception:
+                    pass
             sanitized_timestamp_evidence: dict[str, object] = {}
             to_evidence = getattr(error, "to_evidence", None)
             if callable(to_evidence):
@@ -3808,6 +3842,7 @@ class ScheduledPaperSessionEngine:
                                 sanitized_timestamp_evidence
                             ),
                             "timestamp_diagnostics": sanitized_timestamp_evidence,
+                            "market_data_diagnostics": market_diagnostics,
                         },
                     )
                 )
@@ -3845,7 +3880,7 @@ class ScheduledPaperSessionEngine:
         session: MarketSession,
         strategy: OpeningRangeMomentumStrategy,
         run_id: str,
-        selections: Mapping[str, QualifyingSignalSelection],
+        selections: dict[str, QualifyingSignalSelection],
     ) -> tuple[str, ...]:
         """Lock the first anchored symbol with a causal decision-grade quote."""
 
@@ -4025,6 +4060,14 @@ class ScheduledPaperSessionEngine:
                     )
                 )
                 continue
+            market_rejection = self._candidate_market_data_rejection(
+                run_id=run_id, session=session, symbol=symbol,
+                requested_at=quote_requested_at, decision_at=quote_observed_at,
+            )
+            if market_rejection is not None:
+                selections[symbol], market_hash = market_rejection
+                hashes.append(market_hash)
+                continue
             quote_age = quote_observed_at - quote.event_at
             quote_age_microseconds = (
                 quote_age.days * 86_400_000_000
@@ -4072,6 +4115,18 @@ class ScheduledPaperSessionEngine:
             )
             return tuple(hashes)
         return tuple(hashes)
+
+    def _require_symbol_data_integrity(
+        self, *, run_id: str, session: MarketSession, symbol: str,
+    ) -> None:
+        """Legacy injected sources have no writable production stream buffer."""
+
+    def _candidate_market_data_rejection(
+        self, *, run_id: str, session: MarketSession, symbol: str,
+        requested_at: datetime, decision_at: datetime,
+    ) -> tuple[QualifyingSignalSelection, str] | None:
+        self._require_symbol_data_integrity(run_id=run_id, session=session, symbol=symbol)
+        return None
 
     def _quote_admission_observed_at(
         self,
@@ -4618,6 +4673,16 @@ class ScheduledPaperSessionEngine:
                 ),
                 None,
             )
+        # ``startup_reconcile``, risk-context construction, intent lookup, and
+        # controller reads above are all read-only, but a durable revision may
+        # become known while they run.  Re-read the exact run/session/symbol
+        # fence at the final pre-submit boundary; the earlier outer fence
+        # remains necessary for the quote/risk/sizing interval.
+        self._require_symbol_data_integrity(
+            run_id=record.run_id,
+            session=session,
+            symbol=candidate.symbol,
+        )
         outcome = stack.start_percentage_entry(
             candidate,
             context,

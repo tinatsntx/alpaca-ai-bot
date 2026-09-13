@@ -448,6 +448,11 @@ class AutonomyServiceTests(unittest.TestCase):
                 "strategy_v1_runtime_v9_source_amendment_20260909_r56.json",
                 "research_binding",
             ),
+            (
+                "artifacts/baselines/"
+                "strategy_v1_runtime_v9_source_amendment_20260910_r57.json",
+                "research_binding",
+            ),
         )
         release_files = []
         for index, (relative_path, role) in enumerate(release_roles):
@@ -886,6 +891,7 @@ class AutonomyServiceTests(unittest.TestCase):
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_GLOB,
             autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_GLOB,
+            autonomy_service_module.DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_GLOB,
         ):
             source_amendments = tuple(
                 (
@@ -3271,7 +3277,7 @@ public static class ReparseMutation
         self.assertEqual(0, task_queries)
         self.assertFalse(service.paths.task_receipt.exists())
 
-    def test_release_source_requires_r24_r50_r51_r52_r53_r54_r55_and_current_r56(
+    def test_release_source_requires_r24_r50_r51_r52_r53_r54_r55_r56_and_current_r57(
         self,
     ) -> None:
         verified, verified_sha256 = (
@@ -3313,6 +3319,10 @@ public static class ReparseMutation
             autonomy_service_module.WINDOWS_R56_RELEASE_BINDING,
             paths,
         )
+        self.assertIn(
+            autonomy_service_module.WINDOWS_R57_RELEASE_BINDING,
+            paths,
+        )
         self.assertEqual(self.release_manifest_sha256, verified_sha256)
 
         original_manifest = self.release_manifest_path.read_text(encoding="utf-8")
@@ -3320,6 +3330,7 @@ public static class ReparseMutation
             autonomy_service_module.WINDOWS_R54_RELEASE_BINDING,
             autonomy_service_module.WINDOWS_R55_RELEASE_BINDING,
             autonomy_service_module.WINDOWS_R56_RELEASE_BINDING,
+            autonomy_service_module.WINDOWS_R57_RELEASE_BINDING,
         ):
             with self.subTest(removed_binding=removed_binding):
                 document = json.loads(original_manifest)
@@ -3789,6 +3800,30 @@ public static class ReparseMutation
         result = _verify_dynamic_cohort_capture_runtime_integrity(repository_root)
         self.assertEqual(manifest_sha256, result["manifest_byte_sha256"])
         self.assertEqual(specification_sha256, result["specification_sha256"])
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R17_ARTIFACT_PATH,
+            result["source_successor_r17_path"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R17_ARTIFACT_BYTE_SHA256,
+            result["source_successor_r17_manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R17_ARTIFACT_CONTENT_SHA256,
+            result["source_successor_r17_content_sha256"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R16_ARTIFACT_PATH,
+            result["source_successor_r17_predecessor_path"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R16_ARTIFACT_BYTE_SHA256,
+            result["source_successor_r17_predecessor_manifest_byte_sha256"],
+        )
+        self.assertEqual(
+            autonomy_service_module.DYNAMIC_CAPTURE_R16_ARTIFACT_CONTENT_SHA256,
+            result["source_successor_r17_predecessor_content_sha256"],
+        )
         self.assertEqual(
             autonomy_service_module.DYNAMIC_CAPTURE_R16_ARTIFACT_PATH,
             result["source_successor_r16_path"],

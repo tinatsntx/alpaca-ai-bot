@@ -197,6 +197,35 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
         )
         return document
 
+    @staticmethod
+    def _synthetic_r57_document() -> dict[str, Any]:
+        document = Phase13HistoricalSourceBindingCoverageTests._document(
+            autonomy_runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST
+        )
+        document.update(
+            {
+                "schema_version": "strategy-v1-runtime-v9-source-amendment-v57",
+                "manifest_id": (
+                    "strategy-v1-runtime-v9-source-amendment-20260910-r57"
+                ),
+                "approval_origin": (
+                    "HUMAN_AUTHORIZED_RENDER_STARTUP_REPAIR_20260910"
+                ),
+                "approval_timestamp_utc": "2026-09-10T19:49:00Z",
+                "reason": "Synthetic bounded startup repair source verification",
+                "immutable_predecessor": {
+                    "path": autonomy_runtime.R56_SOURCE_BINDING_AMENDMENT_MANIFEST,
+                    "manifest_byte_sha256": (
+                        autonomy_runtime.PINNED_R56_SOURCE_BINDING_AMENDMENT_BYTE_SHA256
+                    ),
+                    "content_sha256": (
+                        autonomy_runtime.PINNED_R56_SOURCE_BINDING_AMENDMENT_CONTENT_SHA256
+                    ),
+                },
+            }
+        )
+        return document
+
     def test_r40_through_r49_historical_loaders_authenticate_every_declared_row(
         self,
     ) -> None:
@@ -799,7 +828,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
                 repository_root=REPOSITORY_ROOT
             )
 
-    def test_r56_current_loader_authenticates_predecessor_policy_and_rows(self) -> None:
+    def test_r56_historical_loader_authenticates_predecessor_policy_and_rows(self) -> None:
         document = self._synthetic_r56_document()
         raw = _sealed_bytes(document)
         roles = {
@@ -857,7 +886,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
                 side_effect=verify_current_bound_file,
             ),
         ):
-            amendment = autonomy_runtime._load_source_binding_amendment(
+            amendment = autonomy_runtime._load_source_binding_amendment_r56(
                 repository_root=REPOSITORY_ROOT
             )
 
@@ -869,7 +898,7 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
             amendment.path.relative_to(REPOSITORY_ROOT).as_posix(),
         )
 
-    def test_r56_current_loader_rejects_resealed_contract_drift(self) -> None:
+    def test_r56_historical_loader_rejects_resealed_contract_drift(self) -> None:
         document = self._synthetic_r56_document()
         document["phase12_contract"]["risk_policy_changed"] = True
         raw = _sealed_bytes(document)
@@ -899,9 +928,165 @@ class Phase13HistoricalSourceBindingCoverageTests(unittest.TestCase):
             autonomy_runtime.TrustedRuntimeError,
             "r56 Phase 12 contract differs",
         ):
+            autonomy_runtime._load_source_binding_amendment_r56(
+                repository_root=REPOSITORY_ROOT
+            )
+
+
+    def test_r57_current_loader_authenticates_predecessor_policy_and_rows(self) -> None:
+        document = self._synthetic_r57_document()
+        raw = _sealed_bytes(document)
+        roles = {
+            str(row["path"]): str(row["role"])
+            for row in cast(list[dict[str, object]], document["bound_files"])
+        }
+        original_reader = autonomy_runtime._read_sealed_public_file
+        observed: list[str] = []
+
+        def read_public_file(
+            root: Path,
+            relative: str,
+            *,
+            maximum_bytes: int,
+            label: str,
+        ) -> bytes:
+            if relative == autonomy_runtime.R57_SOURCE_BINDING_AMENDMENT_MANIFEST:
+                return raw
+            return original_reader(
+                root,
+                relative,
+                maximum_bytes=maximum_bytes,
+                label=label,
+            )
+
+        def verify_current_bound_file(
+            repository_root: Path,
+            *,
+            relative: str,
+            expected_length: object,
+            expected_sha256: object,
+            label: str,
+        ) -> None:
+            row = next(
+                row for row in document["bound_files"] if row["path"] == relative
+            )
+            self.assertEqual(REPOSITORY_ROOT.resolve(), repository_root)
+            self.assertEqual(row["length_bytes"], expected_length)
+            self.assertEqual(row["sha256"], expected_sha256)
+            self.assertEqual("r57 bound file", label)
+            observed.append(relative)
+
+        with (
+            patch.object(
+                autonomy_runtime,
+                "_read_sealed_public_file",
+                side_effect=read_public_file,
+            ),
+            patch.object(
+                autonomy_runtime, "_discover_r57_bound_file_roles", return_value=roles
+            ),
+            patch.object(
+                autonomy_runtime,
+                "_verify_current_bound_file",
+                side_effect=verify_current_bound_file,
+            ),
+        ):
+            amendment = autonomy_runtime._load_source_binding_amendment(
+                repository_root=REPOSITORY_ROOT
+            )
+
+        self.assertEqual(list(roles), observed)
+        self.assertEqual(document["integrity"]["content_sha256"], amendment.content_sha256)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), amendment.manifest_byte_sha256)
+        self.assertEqual(
+            autonomy_runtime.R57_SOURCE_BINDING_AMENDMENT_MANIFEST,
+            amendment.path.relative_to(REPOSITORY_ROOT).as_posix(),
+        )
+
+    def test_r57_current_loader_rejects_resealed_contract_drift(self) -> None:
+        document = self._synthetic_r57_document()
+        document["phase12_contract"]["risk_policy_changed"] = True
+        raw = _sealed_bytes(document)
+        original_reader = autonomy_runtime._read_sealed_public_file
+
+        def read_public_file(
+            root: Path,
+            relative: str,
+            *,
+            maximum_bytes: int,
+            label: str,
+        ) -> bytes:
+            if relative == autonomy_runtime.R57_SOURCE_BINDING_AMENDMENT_MANIFEST:
+                return raw
+            return original_reader(
+                root,
+                relative,
+                maximum_bytes=maximum_bytes,
+                label=label,
+            )
+
+        with patch.object(
+            autonomy_runtime,
+            "_read_sealed_public_file",
+            side_effect=read_public_file,
+        ), self.assertRaisesRegex(
+            autonomy_runtime.TrustedRuntimeError,
+            "r57 Phase 12 contract differs",
+        ):
             autonomy_runtime._load_source_binding_amendment(
                 repository_root=REPOSITORY_ROOT
             )
+
+
+    def test_r57_current_loader_rejects_resealed_identity_policy_and_rows(self) -> None:
+        """Synthetic shapes exercise fail-closed branches, not current-source proof."""
+        pristine = self._synthetic_r57_document()
+        roles = {str(row["path"]): str(row["role"]) for row in pristine["bound_files"]}
+        mutations: tuple[tuple[str, Callable[[dict[str, Any]], None]], ...] = (
+            ("schema differs", lambda d: d.pop("reason")),
+            ("identity differs", lambda d: d.__setitem__("schema_version", "v56")),
+            ("identity differs", lambda d: d.__setitem__("manifest_id", "forged-r57")),
+            ("identity differs", lambda d: d.__setitem__("status", "UNSEALED")),
+            ("identity differs", lambda d: d.__setitem__("approval_origin", "UNAUTHORIZED")),
+            ("identity differs", lambda d: d.__setitem__("approval_timestamp_utc", "invalid")),
+            ("identity differs", lambda d: d.__setitem__("approval_timestamp_utc", "2026-09-09T19:49:00Z")),
+            ("identity differs", lambda d: d.__setitem__("reason", None)),
+            ("identity differs", lambda d: d.__setitem__("reason", "")),
+            ("identity differs", lambda d: d.__setitem__("reason", "bad\nreason")),
+            ("identity differs", lambda d: d["immutable_predecessor"].__setitem__("content_sha256", "0" * 64)),
+            ("paper-only authority differs", lambda d: d["authority"].__setitem__("paper_only", False)),
+            ("Phase 12 contract differs", lambda d: d["phase12_contract"].__setitem__("risk_policy_changed", True)),
+            ("verification policy differs", lambda d: d["private_material"].__setitem__("credential_values_included", True)),
+            ("verification policy differs", lambda d: d["verification_scope"].__setitem__("offline_network_free", False)),
+            ("bound-file set is invalid", lambda d: d.__setitem__("bound_files", None)),
+            ("bound-file set is invalid", lambda d: d.__setitem__("bound_files", [])),
+            ("bound-file row is invalid", lambda d: d["bound_files"].__setitem__(0, None)),
+            ("bound-file row is invalid", lambda d: d["bound_files"][0].pop("role")),
+            ("bound-file set is ambiguous or differs", lambda d: d["bound_files"][0].__setitem__("path", None)),
+            ("bound-file set is ambiguous or differs", lambda d: d["bound_files"][0].__setitem__("role", "UNAUTHORIZED")),
+            ("bound-file set is ambiguous or differs", lambda d: d["bound_files"].append(copy.deepcopy(d["bound_files"][0]))),
+            ("bound-file set differs", lambda d: d["bound_files"].pop()),
+            ("bound-file set differs", lambda d: d["bound_files"].reverse()),
+        )
+        original_reader = autonomy_runtime._read_sealed_public_file
+        for index, (error, mutate) in enumerate(mutations):
+            document = copy.deepcopy(pristine)
+            mutate(document)
+            raw = _sealed_bytes(document)
+
+            def read(root: Path, relative: str, **kwargs: Any) -> bytes:
+                if relative == autonomy_runtime.R57_SOURCE_BINDING_AMENDMENT_MANIFEST:
+                    return raw
+                return original_reader(root, relative, **kwargs)
+
+            with (
+                self.subTest(case=index, error=error),
+                patch.object(autonomy_runtime, "_read_sealed_public_file", side_effect=read),
+                patch.object(autonomy_runtime, "_discover_r57_bound_file_roles", return_value=roles),
+                patch.object(autonomy_runtime, "_verify_current_bound_file"),
+                self.assertRaisesRegex(autonomy_runtime.TrustedRuntimeError, "r57 .*" + error),
+            ):
+                autonomy_runtime._load_source_binding_amendment(repository_root=REPOSITORY_ROOT)
 
 
 if __name__ == "__main__":
