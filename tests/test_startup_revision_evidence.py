@@ -13,7 +13,12 @@ import unittest
 from alpaca_bot.data import canonical_json, canonical_sha256
 from alpaca_bot.session_evidence_integrity import verify_promotion_session_evidence
 from alpaca_bot.session_market_stream import (
-    PersistentIexEventBuffer, SessionBarRevision, SessionMarketConflict, SessionMarketLineage,
+    IngestDisposition,
+    PersistentIexEventBuffer,
+    SessionBarRevision,
+    SessionMarketConflict,
+    SessionMarketLineage,
+    _bar_evidence_state_lineage_sha256,
 )
 from tests.test_session_evidence_integrity import (
     CALENDAR_SHA256, CLOSE, EvidenceFixture, MANIFEST_SHA256, RISK_POLICY_SHA256,
@@ -42,6 +47,16 @@ def quarantine(fixture: EvidenceFixture) -> None:
         except SessionBarRevision:
             return
         raise AssertionError("fixture revision did not quarantine")
+
+
+def open_fixture_buffer(fixture: EvidenceFixture) -> PersistentIexEventBuffer:
+    assert fixture.buffer_path is not None
+    return PersistentIexEventBuffer(
+        fixture.buffer_path,
+        symbols=("SPY", "QQQ", "IWM", "DIA"),
+        lineage=fixture_lineage(),
+        clock=lambda: CLOSE,
+    )
 
 
 class StartupRevisionEvidenceTests(unittest.TestCase):
@@ -118,6 +133,156 @@ class StartupRevisionEvidenceTests(unittest.TestCase):
                 self.assertFalse(result.complete)
                 self.assertEqual((), result.receipts)
                 self.assertNotIn("provider-private-data", str(result))
+
+    def test_valid_quarantine_remains_symbol_scoped(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = EvidenceFixture(root)
+            fixture.write_terminal_receipt()
+            quarantine(fixture)
+            with open_fixture_buffer(fixture) as buffer:
+                self.assertIsNotNone(buffer.bar_revision_evidence("SPY"))
+                with self.assertRaises(SessionBarRevision):
+                    buffer.require_symbol_not_quarantined("SPY")
+                self.assertIsNone(buffer.bar_revision_evidence("QQQ"))
+                buffer.require_symbol_not_quarantined("QQQ")
+                peer = replace(
+                    fixture.observed_bars()[0],
+                    symbol="QQQ",
+                    event_id="peer-qqq-0",
+                )
+                self.assertEqual(
+                    IngestDisposition.INSERTED,
+                    buffer.ingest_bar(peer),
+                )
+                self.assertIsNone(
+                    buffer.load_bar_evidence_head(run_id="run-1", symbol="QQQ")
+                )
+                self.assertIsNone(
+                    buffer.load_bar_evidence_head_v3(run_id="run-1", symbol="QQQ")
+                )
+                self.assertEqual((), buffer.bar_evidence_heads(run_id="run-1"))
+                self.assertEqual((), buffer.bar_evidence_heads_v3(run_id="run-1"))
+                head = buffer.compare_and_swap_bar_evidence_head(
+                    run_id="run-1",
+                    symbol="QQQ",
+                    expected_revision=0,
+                    expected_head_sha256=None,
+                    head_sha256="a" * 64,
+                    state_count=0,
+                    state_lineage_sha256=_bar_evidence_state_lineage_sha256(()),
+                    state=(),
+                )
+                self.assertEqual(1, head.revision)
+
+    def test_corrupt_peer_quarantine_fails_closed_same_process(self):
+        for mutation in (
+            "UPDATE bar_revision_quarantines_v1 SET evidence_sha256='bad'",
+            "UPDATE bar_revision_quarantines_v1 SET evidence_json='{}'",
+            "UPDATE bar_revision_quarantines_v1 "
+            "SET evidence_json=CAST(evidence_json AS BLOB)",
+            "UPDATE counters SET value=value+1 "
+            "WHERE name='quarantined_symbol_count'",
+            "INSERT INTO bar_revision_quarantines_v1(symbol,evidence_json,"
+            "evidence_sha256) SELECT 'ZZZ',evidence_json,evidence_sha256 "
+            "FROM bar_revision_quarantines_v1",
+            "DELETE FROM bar_revision_quarantines_v1",
+        ):
+            with self.subTest(mutation=mutation), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                fixture = EvidenceFixture(root)
+                fixture.write_terminal_receipt()
+                quarantine(fixture)
+                with open_fixture_buffer(fixture) as buffer:
+                    # Corruption lands while the buffer stays open: no process
+                    # restart may be required for detection.
+                    with buffer._connection:
+                        buffer._connection.execute(mutation)
+                    with self.assertRaises(SessionMarketConflict):
+                        buffer.bar_revision_evidence("QQQ")
+                    with self.assertRaises(SessionMarketConflict):
+                        buffer.require_symbol_not_quarantined("QQQ")
+                    # Scalar head reads remain evidence introspection: they
+                    # stay readable while every fence/CAS write path fails.
+                    self.assertIsNone(
+                        buffer.load_bar_evidence_head(
+                            run_id="run-1", symbol="QQQ"
+                        )
+                    )
+                    self.assertIsNone(
+                        buffer.load_bar_evidence_head_v3(
+                            run_id="run-1", symbol="QQQ"
+                        )
+                    )
+                    self.assertEqual(
+                        (), buffer.bar_evidence_heads(run_id="run-1")
+                    )
+                    self.assertEqual(
+                        (), buffer.bar_evidence_heads_v3(run_id="run-1")
+                    )
+                    peer = replace(
+                        fixture.observed_bars()[0],
+                        symbol="QQQ",
+                        event_id="peer-qqq-0",
+                    )
+                    with self.assertRaises(SessionMarketConflict):
+                        buffer.plan_bar_evidence_delta_v3(
+                            run_id="run-1",
+                            symbol="QQQ",
+                            prior_head=None,
+                            bars=(peer,),
+                        )
+                    with self.assertRaises(SessionMarketConflict):
+                        buffer.ingest_bar(peer)
+                    with self.assertRaises(SessionMarketConflict):
+                        buffer.compare_and_swap_bar_evidence_head(
+                            run_id="run-1",
+                            symbol="QQQ",
+                            expected_revision=0,
+                            expected_head_sha256=None,
+                            head_sha256="a" * 64,
+                            state_count=0,
+                            state_lineage_sha256=(
+                                _bar_evidence_state_lineage_sha256(())
+                            ),
+                            state=(),
+                        )
+
+    def test_blob_quarantine_is_rejected_for_same_symbol_and_on_reopen(self):
+        with TemporaryDirectory() as temporary:
+            fixture = EvidenceFixture(Path(temporary))
+            fixture.write_terminal_receipt()
+            quarantine(fixture)
+            with open_fixture_buffer(fixture) as buffer:
+                before = buffer._connection.execute(
+                    "SELECT hex(evidence_json),evidence_sha256 "
+                    "FROM bar_revision_quarantines_v1 WHERE symbol='SPY'"
+                ).fetchone()
+                with buffer._connection:
+                    buffer._connection.execute(
+                        "UPDATE bar_revision_quarantines_v1 "
+                        "SET evidence_json=CAST(evidence_json AS BLOB) "
+                        "WHERE symbol='SPY'"
+                    )
+                after = buffer._connection.execute(
+                    "SELECT hex(evidence_json),evidence_sha256 "
+                    "FROM bar_revision_quarantines_v1 WHERE symbol='SPY'"
+                ).fetchone()
+                self.assertEqual(tuple(before), tuple(after))
+                self.assertEqual(
+                    "blob",
+                    buffer._connection.execute(
+                        "SELECT typeof(evidence_json) "
+                        "FROM bar_revision_quarantines_v1 WHERE symbol='SPY'"
+                    ).fetchone()[0],
+                )
+                for symbol in ("SPY", "QQQ"):
+                    with self.subTest(symbol=symbol):
+                        with self.assertRaises(SessionMarketConflict):
+                            buffer.bar_revision_evidence(symbol)
+            with self.assertRaises(SessionMarketConflict):
+                with open_fixture_buffer(fixture):
+                    pass
 
 
 if __name__ == "__main__":

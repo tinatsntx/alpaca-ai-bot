@@ -788,6 +788,7 @@ function Open-TrustedReleaseSource {
     $r55BindingCount = 0
     $r56BindingCount = 0
     $r57BindingCount = 0
+    $r61BindingCount = 0
     foreach ($record in $records) {
         $relative = Get-TrustedManifestRelativePath -Value $record.relative_path
         $role = [string]$record.role
@@ -823,6 +824,8 @@ function Open-TrustedReleaseSource {
                     'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260909_r56.json'
                 $r57Binding = $relative -ceq `
                     'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260910_r57.json'
+                $r61Binding = $relative -ceq `
+                    'artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260914_r61.json'
                 if ($r24Binding) { $r24BindingCount += 1 }
                 if ($r50Binding) { $r50BindingCount += 1 }
                 if ($r51Binding) { $r51BindingCount += 1 }
@@ -832,9 +835,10 @@ function Open-TrustedReleaseSource {
                 if ($r55Binding) { $r55BindingCount += 1 }
                 if ($r56Binding) { $r56BindingCount += 1 }
                 if ($r57Binding) { $r57BindingCount += 1 }
+                if ($r61Binding) { $r61BindingCount += 1 }
                 $ordinaryResearchBinding -or $r24Binding -or $r50Binding -or `
                     $r51Binding -or $r52Binding -or $r53Binding -or $r54Binding -or `
-                    $r55Binding -or $r56Binding -or $r57Binding
+                    $r55Binding -or $r56Binding -or $r57Binding -or $r61Binding
             }
             default { $false }
         }
@@ -871,7 +875,8 @@ function Open-TrustedReleaseSource {
         $r54BindingCount -ne 1 -or
         $r55BindingCount -ne 1 -or
         $r56BindingCount -ne 1 -or
-        $r57BindingCount -ne 1) {
+        $r57BindingCount -ne 1 -or
+        $r61BindingCount -ne 1) {
         throw "The reviewed release manifest is not the complete scheduled source set."
     }
     return [pscustomobject]@{

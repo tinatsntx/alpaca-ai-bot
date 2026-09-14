@@ -110,6 +110,46 @@ class StartupRevisionHealthTests(unittest.TestCase):
 
             self._assert_persisted_quarantine_health(coordinator)
 
+    def test_healthy_symbol_read_preserves_quarantine_diagnosis(self) -> None:
+        with TemporaryDirectory() as temporary:
+            coordinator, quarantine_sha256 = self._create_stream_quarantine(
+                Path(temporary),
+                run_id="quarantine-scope-run",
+            )
+            try:
+                with self.assertRaises(SessionBarRevision) as caught:
+                    coordinator.closed_bars(
+                        "SPY",
+                        session=SESSION,
+                        as_of_utc=OPEN + timedelta(minutes=2, seconds=1),
+                        run_id="quarantine-scope-run",
+                    )
+                self.assertEqual(
+                    quarantine_sha256,
+                    caught.exception.quarantine_sha256,
+                )
+                # A legitimate quarantine isolates only its symbol: the peer
+                # read may proceed, but its health persistence must not erase
+                # the original quarantine diagnosis.
+                coordinator.closed_bars(
+                    "QQQ",
+                    session=SESSION,
+                    as_of_utc=OPEN + timedelta(minutes=2, seconds=1),
+                    run_id="quarantine-scope-run",
+                )
+                self._assert_persisted_quarantine_health(coordinator)
+                health = coordinator.health()
+                self.assertTrue(health.degraded)
+                self.assertFalse(health.stream_ready)
+                self.assertEqual(
+                    "BAR_REVISION_SESSION_QUARANTINED",
+                    health.degraded_reason,
+                )
+            finally:
+                coordinator.close()
+
+            self._assert_persisted_quarantine_health(coordinator)
+
 
 if __name__ == "__main__":
     unittest.main()

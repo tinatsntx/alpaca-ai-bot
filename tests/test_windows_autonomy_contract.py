@@ -922,6 +922,10 @@ if (-not $poisonRejected -or (Test-Path -LiteralPath '{str(poison_destination).r
             "strategy_v1_runtime_v9_source_amendment_20260910_r57.json",
             installer,
         )
+        self.assertIn(
+            "strategy_v1_runtime_v9_source_amendment_20260914_r61.json",
+            installer,
+        )
         self.assertIn("$r24BindingCount -ne 1", installer)
         self.assertIn("$r50BindingCount -ne 1", installer)
         self.assertIn("$r51BindingCount -ne 1", installer)
@@ -931,6 +935,7 @@ if (-not $poisonRejected -or (Test-Path -LiteralPath '{str(poison_destination).r
         self.assertIn("$r55BindingCount -ne 1", installer)
         self.assertIn("$r56BindingCount -ne 1", installer)
         self.assertIn("$r57BindingCount -ne 1", installer)
+        self.assertIn("$r61BindingCount -ne 1", installer)
         self.assertIn("Get-FileHash -LiteralPath $path -Algorithm SHA256", installer)
         self.assertLess(
             installer.index("$releaseSource = Open-TrustedReleaseSource"),

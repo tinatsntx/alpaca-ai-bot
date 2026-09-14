@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build the exact Windows Stage-0 release-source manifest after R57.
+"""Build the exact Windows Stage-0 release-source manifest after R61.
 
 The manifest directly binds the protected Python import closure, the fixed
 scheduled wrappers/bootstrap, every public research JSON dependency, and the
-fixed r24 artifact plus the additive r50 through r57 artifacts.  R24 preserves
-the reviewed Phase 12 closure, r50 through r54 preserve their successor
-history, and R57 authenticates the current source topology.  This output never
-includes itself; its exact SHA-256 is an out-of-band Stage-0 trust input.
+fixed r24 artifact, the additive r50 through r57 artifacts, and startup-only
+R61 over immutable R57. R58 through R60 are an unrelated line and are not part
+of this release. This output never includes itself; its exact SHA-256 is an
+out-of-band Stage-0 trust input.
 """
 
 from __future__ import annotations
@@ -46,6 +46,9 @@ R56_PATH = (
 )
 R57_PATH = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260910_r57.json"
+)
+R61_PATH = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260914_r61.json"
 )
 BOOTSTRAP_PATH = "ops/autonomy/Invoke-TrustedAutonomyBootstrap.ps1"
 WRAPPER_PATHS = (
@@ -133,6 +136,7 @@ def _discover(root: Path) -> tuple[tuple[str, str], ...]:
     add(R55_PATH, "research_binding")
     add(R56_PATH, "research_binding")
     add(R57_PATH, "research_binding")
+    add(R61_PATH, "research_binding")
     return tuple(sorted(rows.values(), key=lambda item: item[0]))
 
 
@@ -195,6 +199,15 @@ def build_manifest(root: Path) -> dict[str, object]:
                 for row in rows
                 if row["role"] == "research_binding"
                 and row["relative_path"] == R57_PATH
+            ]
+        )
+        != 1
+        or len(
+            [
+                row
+                for row in rows
+                if row["role"] == "research_binding"
+                and row["relative_path"] == R61_PATH
             ]
         )
         != 1

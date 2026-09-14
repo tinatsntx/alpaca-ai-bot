@@ -600,6 +600,7 @@ class ProductionSessionMarketDataCoordinator:
         self._decision_authority = REST_AUTHORITY
         self._degraded_reason: str | None = "STARTUP_ANCHOR_UNAVAILABLE"
         self._last_error_code: str | None = None
+        self._quarantine_evidence: tuple[str, str] | None = None
         self.persist_health()
 
     def _now(self) -> datetime:
@@ -648,6 +649,7 @@ class ProductionSessionMarketDataCoordinator:
             authority = self._decision_authority
             reason = self._degraded_reason
             last_error = self._last_error_code
+            quarantine = self._quarantine_evidence
 
         supervisor_health: SessionStreamHealthEvidence | None = None
         open_bar_gap_ids: tuple[str, ...] = ()
@@ -673,9 +675,13 @@ class ProductionSessionMarketDataCoordinator:
             and supervisor_health.ready
             and authority == STREAM_ASSISTED_AUTHORITY
         )
+        if quarantine is not None:
+            stream_ready = False
         if not stream_ready:
             authority = REST_AUTHORITY
-            if reason is None:
+            if quarantine is not None:
+                reason, last_error = quarantine
+            elif reason is None:
                 reason = "STREAM_NOT_READY"
         else:
             authority = STREAM_ASSISTED_AUTHORITY
@@ -1004,6 +1010,9 @@ class ProductionSessionMarketDataCoordinator:
             self._generation_starting = False
             closed_during_start = self._closed
             if not closed_during_start:
+                # A fresh generation reopens the buffer and re-detects any
+                # still-durable quarantine on its next fence read.
+                self._quarantine_evidence = None
                 self._generation = candidate
         if closed_during_start:
             try:
@@ -1251,6 +1260,14 @@ class ProductionSessionMarketDataCoordinator:
         return generation
 
     def _persist_bar_revision_health(self) -> None:
+        # The durable quarantine outlives any single read: preserve its
+        # diagnosis independently so a later healthy-symbol read or a
+        # coordinator shutdown cannot erase the original cause.
+        with self._lock:
+            self._quarantine_evidence = (
+                "BAR_REVISION_SESSION_QUARANTINED",
+                "BAR_REVISION_NO_TRADE",
+            )
         self._set_degraded(
             "BAR_REVISION_SESSION_QUARANTINED",
             error_code="BAR_REVISION_NO_TRADE",

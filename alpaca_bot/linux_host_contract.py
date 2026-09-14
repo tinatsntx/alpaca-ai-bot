@@ -350,16 +350,22 @@ R57_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260910-r57"
 R56_MANIFEST_LENGTH_BYTES = 104853
 R56_MANIFEST_BYTE_SHA256 = "453294862cc454e981382d379cea318eed5c963974b22a835f831bf410eb0fce"
 R56_MANIFEST_CONTENT_SHA256 = "9a7d92afd5cf756105767c435ad7bca029c873b009381ed0c37c3af30033cfc7"
+R61_SOURCE_MANIFEST = "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260914_r61.json"
+R61_SCHEMA = "strategy-v1-runtime-v9-source-amendment-v61"
+R61_MANIFEST_ID = "strategy-v1-runtime-v9-source-amendment-20260914-r61"
+R57_MANIFEST_LENGTH_BYTES = 107491
+R57_MANIFEST_BYTE_SHA256 = "845cebf9dbb3661a24bfab0394a668c8ce267e0c9f46096945571e8480ae08a5"
+R57_MANIFEST_CONTENT_SHA256 = "0ee6f5086caa3497cff0f7d93c734904f194ea78c3edaa90270c4ace94bf4a1f"
 # Keep the established R24 names as compatibility aliases for the current
-# Linux source topology.  The current additive seal is R57; R56 remains an
-# immutable predecessor and is never used as the host's current manifest.
-R24_SOURCE_MANIFEST = R57_SOURCE_MANIFEST
-R24_SCHEMA = R57_SCHEMA
-R24_MANIFEST_ID = R57_MANIFEST_ID
-R24_PREDECESSOR_SOURCE_MANIFEST = R56_SOURCE_MANIFEST
-R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R56_MANIFEST_LENGTH_BYTES
-R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R56_MANIFEST_BYTE_SHA256
-R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R56_MANIFEST_CONTENT_SHA256
+# Linux source topology.  The startup-only current additive seal is R61 over
+# immutable R57; the unrelated R58-R60 line is not part of this release.
+R24_SOURCE_MANIFEST = R61_SOURCE_MANIFEST
+R24_SCHEMA = R61_SCHEMA
+R24_MANIFEST_ID = R61_MANIFEST_ID
+R24_PREDECESSOR_SOURCE_MANIFEST = R57_SOURCE_MANIFEST
+R24_PREDECESSOR_MANIFEST_LENGTH_BYTES = R57_MANIFEST_LENGTH_BYTES
+R24_PREDECESSOR_MANIFEST_BYTE_SHA256 = R57_MANIFEST_BYTE_SHA256
+R24_PREDECESSOR_MANIFEST_CONTENT_SHA256 = R57_MANIFEST_CONTENT_SHA256
 WINDOWS_RELEASE_SOURCE_MANIFEST = "ops/autonomy/windows-release-source-manifest.json"
 
 # The generated Windows manifest is deliberately outside the current source
@@ -423,11 +429,16 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tests/test_build_runtime_source_successor_r55.py",
         "tests/test_build_runtime_source_successor_r56.py",
         "tests/test_build_runtime_source_successor_r57.py",
+        "tests/test_build_runtime_source_successor_r61.py",
         "tests/test_startup_revision_health.py",
         "tests/test_startup_revision_polling.py",
         "alpaca_bot/dynamic_capture_r17_pins.py",
         "tools/build_dynamic_capture_source_successor_r17.py",
         "tests/test_dynamic_capture_r17.py",
+        "alpaca_bot/dynamic_capture_r21_pins.py",
+        "tools/build_dynamic_capture_source_successor_r21.py",
+        "tests/test_build_dynamic_capture_source_successor_r21.py",
+        "tests/test_dynamic_capture_r21.py",
         "alpaca_bot/dynamic_capture_r15_pins.py",
         "tools/build_dynamic_capture_source_successor_r15.py",
         "tests/test_dynamic_capture_r15.py",
@@ -476,8 +487,11 @@ REQUIRED_R24_RELEASE_INPUTS = frozenset(
         "tools/build_runtime_source_successor_r55.py",
         "tools/build_runtime_source_successor_r56.py",
         "tools/build_runtime_source_successor_r57.py",
+        "tools/build_runtime_source_successor_r61.py",
         "tools/build_windows_release_source_manifest.py",
         "alpaca_bot/dynamic_capture_r9_pins.py",
+        "docs/codex/MARKET_RECOVERY_20260914.md",
+        "docs/codex/reports/MARKET_RECOVERY_20260914_REPORT.md",
     }
 )
 R8_SOURCE_SUCCESSOR_ARTIFACT = (
@@ -494,8 +508,19 @@ R14_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capt
 R15_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260908_r15-fe0977b5c671f269f4974ae4cad77b985021eb42741a79cb261ebe6146c4fadf.json'
 R16_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260909_r16-0943089e0a84fa2c22c1b7be90c77f7405b94ae501ebce7b8cc195a93940fa87.json'
 R17_SOURCE_SUCCESSOR_ARTIFACT = 'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260910_r17-74979497747e70083de82ce8f123f2ff9239f3fb385c2296c879e13eeb9ea587.json'
+R21_SOURCE_SUCCESSOR_ARTIFACT = (
+    'artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment_20260914_r21-1f39a08fa48627c93e9dabf4609b83e654b1effce35ad747c2f2124647cd8a2b.json'
+)
 REQUIRED_R24_CONTENT_PINS = REQUIRED_R24_RELEASE_INPUTS.union(
-    {R8_SOURCE_SUCCESSOR_ARTIFACT, R9_SOURCE_SUCCESSOR_ARTIFACT, R14_SOURCE_SUCCESSOR_ARTIFACT, R15_SOURCE_SUCCESSOR_ARTIFACT, R16_SOURCE_SUCCESSOR_ARTIFACT, R17_SOURCE_SUCCESSOR_ARTIFACT}
+    {
+        R8_SOURCE_SUCCESSOR_ARTIFACT,
+        R9_SOURCE_SUCCESSOR_ARTIFACT,
+        R14_SOURCE_SUCCESSOR_ARTIFACT,
+        R15_SOURCE_SUCCESSOR_ARTIFACT,
+        R16_SOURCE_SUCCESSOR_ARTIFACT,
+        R17_SOURCE_SUCCESSOR_ARTIFACT,
+        R21_SOURCE_SUCCESSOR_ARTIFACT,
+    }
 )
 
 _LEGACY_SUPPLEMENTAL_FILES = frozenset(

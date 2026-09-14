@@ -1153,16 +1153,97 @@ class PersistentIexEventBuffer:
         return selected
 
     def _validate_revision_quarantines(self) -> None:
-        rows = self._connection.execute(
-            "SELECT symbol FROM bar_revision_quarantines_v1 LIMIT ?",
+        self._validated_revision_inventory()
+
+    def _validated_revision_inventory(self) -> dict[str, dict[str, object]]:
+        """Re-validate the complete bounded quarantine inventory.
+
+        The durable quarantine is shared session evidence: a fence read for
+        any symbol must fail closed when *any* stored row is corrupt, not
+        only when the requested symbol's row is.  The inventory is bounded by
+        the configured universe, so the full re-validation stays small.
+        """
+        row = self._connection.execute(
+            "SELECT (SELECT value FROM counters "
+            "WHERE name='quarantined_symbol_count') AS quarantine_counter,"
+            "(SELECT json_group_array(json_object('symbol',symbol,"
+            "'evidence_json_type',typeof(evidence_json),"
+            "'evidence_json_hex',hex(evidence_json),"
+            "'evidence_sha256',evidence_sha256)) "
+            "FROM (SELECT symbol,evidence_json,evidence_sha256 "
+            "FROM bar_revision_quarantines_v1 ORDER BY symbol LIMIT ?)) "
+            "AS quarantine_inventory_json",
             (len(self.symbols) + 1,),
-        ).fetchall()
-        if len(rows) > len(self.symbols) or len(rows) != self._counter(
-            "quarantined_symbol_count"
+        ).fetchone()
+        if row is None:
+            raise SessionMarketConflict("bar revision quarantine inventory differs")
+        return self._validated_revision_inventory_entries(
+            self._revision_inventory_entries(row["quarantine_inventory_json"]),
+            counter=row["quarantine_counter"],
+        )
+
+    @staticmethod
+    def _revision_inventory_entries(raw: object) -> object:
+        try:
+            return json.loads(raw) if isinstance(raw, str) else None
+        except ValueError:
+            return None
+
+    def _validated_revision_inventory_entries(
+        self,
+        entries: object,
+        *,
+        counter: object,
+    ) -> dict[str, dict[str, object]]:
+        counter_value = 0 if counter is None else counter
+        if (
+            type(counter_value) is not int
+            or not isinstance(entries, list)
+            or len(entries) > len(self.symbols)
+            or len(entries) != counter_value
         ):
             raise SessionMarketConflict("bar revision quarantine inventory differs")
-        for row in rows:
-            self.bar_revision_evidence(str(row["symbol"]))
+        inventory: dict[str, dict[str, object]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise SessionMarketConflict(
+                    "bar revision quarantine inventory differs"
+                )
+            row_symbol = entry.get("symbol")
+            if (
+                not isinstance(row_symbol, str)
+                or row_symbol not in self.symbols
+                or row_symbol in inventory
+            ):
+                raise SessionMarketConflict(
+                    "bar revision quarantine inventory differs"
+                )
+            evidence_json_hex = entry.get("evidence_json_hex")
+            evidence_sha256 = entry.get("evidence_sha256")
+            # Hex preserves bytes but erases SQLite TEXT/BLOB storage type.
+            # Retain the original TEXT requirement before decoding inventory.
+            if entry.get("evidence_json_type") != "text":
+                raise SessionMarketConflict(
+                    "bar revision quarantine evidence differs"
+                )
+            try:
+                evidence_json = (
+                    bytes.fromhex(evidence_json_hex).decode("utf-8")
+                    if isinstance(evidence_json_hex, str)
+                    else None
+                )
+            except (ValueError, UnicodeDecodeError):
+                evidence_json = None
+            if evidence_json is None or evidence_sha256 is None:
+                raise SessionMarketConflict(
+                    "bar revision quarantine evidence differs"
+                )
+            inventory[row_symbol] = self._validated_revision_evidence(
+                symbol=row_symbol,
+                evidence_json=evidence_json,
+                evidence_sha256=evidence_sha256,
+            )
+        return inventory
 
     def _validated_revision_evidence(
         self,
@@ -1221,10 +1302,17 @@ class PersistentIexEventBuffer:
             "(SELECT COUNT(*) FROM bar_revision_quarantines_v1) "
             "AS quarantine_count,"
             "(SELECT value FROM counters WHERE name='quarantined_symbol_count') "
-            "AS quarantine_counter FROM (SELECT 1) AS seed "
+            "AS quarantine_counter,"
+            "(SELECT json_group_array(json_object('symbol',symbol,"
+            "'evidence_json_type',typeof(evidence_json),"
+            "'evidence_json_hex',hex(evidence_json),"
+            "'evidence_sha256',evidence_sha256)) "
+            "FROM (SELECT symbol,evidence_json,evidence_sha256 "
+            "FROM bar_revision_quarantines_v1 ORDER BY symbol LIMIT ?)) "
+            "AS quarantine_inventory_json FROM (SELECT 1) AS seed "
             "LEFT JOIN bar_evidence_heads_v3 AS h ON h.run_id=? AND h.symbol=? "
             "LEFT JOIN bar_revision_quarantines_v1 AS q ON q.symbol=?",
-            (run_id, symbol, symbol),
+            (len(self.symbols) + 1, run_id, symbol, symbol),
         ).fetchone()
         if row is None:
             raise SessionMarketConflict("bar revision quarantine inventory differs")
@@ -1251,18 +1339,18 @@ class PersistentIexEventBuffer:
             or count > len(self.symbols) or count != counter
         ):
             raise SessionMarketConflict("bar revision quarantine inventory differs")
-        evidence_json = row["quarantine_evidence_json"]
-        evidence_sha256 = row["quarantine_evidence_sha256"]
-        if evidence_json is not None or evidence_sha256 is not None:
-            if evidence_json is None or evidence_sha256 is None:
-                raise SessionMarketConflict("bar revision quarantine evidence differs")
-            evidence = self._validated_revision_evidence(
-                symbol=symbol,
-                evidence_json=evidence_json,
-                evidence_sha256=evidence_sha256,
-            )
-            return evidence
-        return None
+        inventory = self._validated_revision_inventory_entries(
+            self._revision_inventory_entries(row["quarantine_inventory_json"]),
+            counter=counter,
+        )
+        if len(inventory) != count:
+            raise SessionMarketConflict("bar revision quarantine inventory differs")
+        evidence = inventory.get(symbol)
+        if (row["quarantine_evidence_json"] is None) != (evidence is None) or (
+            row["quarantine_evidence_sha256"] is None
+        ) != (evidence is None):
+            raise SessionMarketConflict("bar revision quarantine evidence differs")
+        return evidence
 
     def bar_revision_evidence(self, symbol: str) -> dict[str, object] | None:
         selected = _symbol(symbol, self.symbols)
@@ -1273,10 +1361,17 @@ class PersistentIexEventBuffer:
                 "(SELECT COUNT(*) FROM bar_revision_quarantines_v1) "
                 "AS quarantine_count,"
                 "(SELECT value FROM counters "
-                "WHERE name='quarantined_symbol_count') AS quarantine_counter "
+                "WHERE name='quarantined_symbol_count') AS quarantine_counter,"
+                "(SELECT json_group_array(json_object('symbol',symbol,"
+                "'evidence_json_type',typeof(evidence_json),"
+                "'evidence_json_hex',hex(evidence_json),"
+                "'evidence_sha256',evidence_sha256)) "
+                "FROM (SELECT symbol,evidence_json,evidence_sha256 "
+                "FROM bar_revision_quarantines_v1 ORDER BY symbol LIMIT ?)) "
+                "AS quarantine_inventory_json "
                 "FROM (SELECT 1) AS seed LEFT JOIN "
                 "bar_revision_quarantines_v1 AS q ON q.symbol=?",
-                (selected,),
+                (len(self.symbols) + 1, selected),
             ).fetchone()
             if row is None:
                 raise SessionMarketConflict("bar revision quarantine inventory differs")
@@ -1828,6 +1923,9 @@ class PersistentIexEventBuffer:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
                 self._validate_bar_evidence_head_bound()
+                quarantine = self._validated_revision_inventory().get(selected)
+                if quarantine is not None:
+                    raise SessionBarRevision(quarantine)
                 prior_row = self._connection.execute(
                     "SELECT * FROM bar_evidence_heads WHERE run_id=? AND symbol=?",
                     (normalized_run_id, selected),

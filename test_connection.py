@@ -307,7 +307,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 repository_root=self.repository_root
             )
 
-    def test_latest_current_bound_file_accepts_only_the_exact_r57_row(self) -> None:
+    def test_latest_current_bound_file_accepts_only_the_exact_r61_row(self) -> None:
         """Current bound-file reads require one matching row and matching bytes."""
 
         relative = "ops/cloud_operator/runner.py"
@@ -344,7 +344,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
         self.assertEqual(raw, load([correct_row], relative, raw))
         with self.assertRaisesRegex(
             autonomy_runtime.TrustedRuntimeError,
-            "r57 requested bound file is unavailable",
+            "r61 requested bound file is unavailable",
         ):
             load([correct_row], "ops/cloud_operator/missing.py", raw)
 
@@ -362,7 +362,7 @@ class SourceBindingCompatibilityTests(unittest.TestCase):
                 self.subTest(case=name),
                 self.assertRaisesRegex(
                     autonomy_runtime.TrustedRuntimeError,
-                    "r57 requested bound file integrity differs",
+                    "r61 requested bound file integrity differs",
                 ),
             ):
                 load([row], relative, raw)

@@ -139,6 +139,16 @@ from .dynamic_capture_r17_pins import (
     DYNAMIC_CAPTURE_R17_REASON,
     DYNAMIC_CAPTURE_R17_SOURCE_REVISION,
 )
+from .dynamic_capture_r21_pins import (
+    DynamicCaptureR21ReplacementPin,
+    DYNAMIC_CAPTURE_R21_ARTIFACT_BYTE_SHA256,
+    DYNAMIC_CAPTURE_R21_ARTIFACT_CONTENT_SHA256,
+    DYNAMIC_CAPTURE_R21_ARTIFACT_PATH,
+    DYNAMIC_CAPTURE_R21_REPLACEMENT_PINS,
+    DYNAMIC_CAPTURE_R21_APPROVED_AT_UTC,
+    DYNAMIC_CAPTURE_R21_REASON,
+    DYNAMIC_CAPTURE_R21_SOURCE_REVISION,
+)
 from .percent_equity_risk import paper_canary_policy, paper_standard_policy
 from .path_identity import path_has_link_component
 from .scheduler import JobOverlap, LocalScheduler, SESSION_WORKER_LEASE_TTL
@@ -198,6 +208,9 @@ WINDOWS_R56_RELEASE_BINDING = (
 )
 WINDOWS_R57_RELEASE_BINDING = (
     "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260910_r57.json"
+)
+WINDOWS_R61_RELEASE_BINDING = (
+    "artifacts/baselines/strategy_v1_runtime_v9_source_amendment_20260914_r61.json"
 )
 WINDOWS_OFFLINE_RUNTIME_MANIFEST_SHA256 = (
     "0af8c14dc96c99b430e69a99a095ae159a44dc846b424eb005918896bab1d9ce"
@@ -471,6 +484,13 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_GLOB = (
     f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PREFIX}*.json"
 )
 
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PREFIX = (
+    "basic_iex_cohort_cutoff_capture_v1_source_amendment_20260914_r21-"
+)
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_GLOB = (
+    f"{DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PREFIX}*.json"
+)
+
 DYNAMIC_COHORT_CAPTURE_SOURCE_AMENDMENT_PREDECESSOR = (
     "artifacts/research/basic_iex_cohort_cutoff_capture_v1_source_amendment-"
     "eed2e926b3bcd2abd9e98d4fb4398e8b29f6a142fd431a7d35bdd76ea15684e3.json"
@@ -613,6 +633,13 @@ DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS = frozenset(
     DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_BINDINGS
 )
 
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_BINDINGS = {
+    "alpaca_bot/autonomy_service.py": "source_binding_amendment.replacements",
+}
+DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS = frozenset(
+    DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_BINDINGS
+)
+
 
 
 DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R5_PATHS = frozenset(
@@ -708,6 +735,11 @@ _WINDOWS_TRIGGER_BOUNDARY = re.compile(
 _FORBIDDEN_KEYS = ("secret", "password", "api_key", "token", "private_key")
 _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_NAME = re.compile(
     rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PREFIX)}"
+    r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
+)
+
+_DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_NAME = re.compile(
+    rf"^{re.escape(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PREFIX)}"
     r"(?P<byte_sha256>[0-9a-f]{64})\.json$"
 )
 
@@ -1459,6 +1491,51 @@ def _discover_dynamic_cohort_capture_source_successor_r17(
         relative_path,
         byte_sha256,
         name="dynamic cohort capture r17 source successor",
+    )
+    return relative_path, byte_sha256, raw
+
+
+def _discover_dynamic_cohort_capture_source_successor_r21(
+    repository_root: Path,
+) -> tuple[str, str, bytes]:
+    root = Path(repository_root)
+    directory = root.joinpath(
+        *PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY).parts
+    )
+    if path_has_link_component(directory):
+        raise AutonomyServiceError(
+            "dynamic cohort capture r21 source successor directory is unsafe"
+        )
+    try:
+        candidates = tuple(
+            directory.glob(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_GLOB)
+        )
+    except OSError as exc:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r21 source successor discovery failed"
+        ) from exc
+    if len(candidates) != 1:
+        raise AutonomyServiceError(
+            "dynamic cohort capture requires exactly one content-addressed "
+            "r21 source successor"
+        )
+    candidate = candidates[0]
+    match = _DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_NAME.fullmatch(
+        candidate.name
+    )
+    if match is None:
+        raise AutonomyServiceError(
+            "dynamic cohort capture r21 source successor filename is invalid"
+        )
+    byte_sha256 = match.group("byte_sha256")
+    relative_path = (
+        PurePosixPath(DYNAMIC_COHORT_CAPTURE_MANIFEST_DIRECTORY) / candidate.name
+    ).as_posix()
+    raw = _verified_repository_file(
+        root,
+        relative_path,
+        byte_sha256,
+        name="dynamic cohort capture r21 source successor",
     )
     return relative_path, byte_sha256, raw
 
@@ -2993,7 +3070,8 @@ def _verify_dynamic_cohort_capture_pinned_successor(
         | DynamicCaptureR14ReplacementPin
         | DynamicCaptureR15ReplacementPin
         | DynamicCaptureR16ReplacementPin
-        | DynamicCaptureR17ReplacementPin,
+        | DynamicCaptureR17ReplacementPin
+        | DynamicCaptureR21ReplacementPin,
         ...,
     ],
     binding_groups: Mapping[str, str],
@@ -3051,9 +3129,11 @@ def _verify_dynamic_cohort_capture_pinned_successor(
             f"dynamic cohort capture {revision} source successor is not canonicalizable"
         ) from exc
     claimed = str(integrity.get("content_sha256", ""))
-    release_date = {"r16": "20260909", "r17": "20260910"}.get(revision, "20260908")
+    release_date = {"r16": "20260909", "r17": "20260910", "r21": "20260914"}.get(revision, "20260908")
     approval_origin = (
-        "HUMAN_AUTHORIZED_RENDER_STARTUP_REPAIR_20260910"
+        "HUMAN_AUTHORIZED_STARTUP_ONLY_RECOVERY_20260914"
+        if revision == "r21"
+        else "HUMAN_AUTHORIZED_RENDER_STARTUP_REPAIR_20260910"
         if revision == "r17"
         else "HUMAN_AUTHORIZED_RENDER_SHUTDOWN_RECOVERY_20260909"
         if revision == "r16"
@@ -3426,6 +3506,36 @@ def _verify_dynamic_cohort_capture_source_successor_r17(
     )
 
 
+def _verify_dynamic_cohort_capture_source_successor_r21(
+    repository_root: Path,
+    *,
+    predecessor: Mapping[str, object],
+    effective_bindings: Mapping[str, tuple[str, object]],
+    downstream_replacement_paths: frozenset[str] = frozenset(),
+) -> dict[str, object]:
+    return _verify_dynamic_cohort_capture_pinned_successor(
+        repository_root,
+        predecessor=predecessor,
+        effective_bindings=effective_bindings,
+        revision="r21",
+        discover=_discover_dynamic_cohort_capture_source_successor_r21,
+        artifact_path=DYNAMIC_CAPTURE_R21_ARTIFACT_PATH,
+        artifact_byte_sha256=DYNAMIC_CAPTURE_R21_ARTIFACT_BYTE_SHA256,
+        artifact_content_sha256=DYNAMIC_CAPTURE_R21_ARTIFACT_CONTENT_SHA256,
+        approved_at_utc=DYNAMIC_CAPTURE_R21_APPROVED_AT_UTC,
+        reason=DYNAMIC_CAPTURE_R21_REASON,
+        source_revision_pin=DYNAMIC_CAPTURE_R21_SOURCE_REVISION,
+        replacement_pins=DYNAMIC_CAPTURE_R21_REPLACEMENT_PINS,
+        binding_groups=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_BINDINGS,
+        expected_predecessor={
+            "path": DYNAMIC_CAPTURE_R17_ARTIFACT_PATH,
+            "manifest_byte_sha256": DYNAMIC_CAPTURE_R17_ARTIFACT_BYTE_SHA256,
+            "content_sha256": DYNAMIC_CAPTURE_R17_ARTIFACT_CONTENT_SHA256,
+        },
+        downstream_replacement_paths=downstream_replacement_paths,
+    )
+
+
 
 def _verify_dynamic_cohort_capture_runtime_integrity(
     repository_root: Path,
@@ -3597,7 +3707,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS
-            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)
         ),
     )
     source_successor_r5_replacements = cast(
@@ -3620,7 +3730,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS
-            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)
         ),
     )
     source_successor_replacements = cast(
@@ -3641,7 +3751,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS
-            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)
             # r24 is the authenticated successor for the relay-specific
             # static-guard policy.  Its complete closure is verified below by
             # _verified_repository_file_with_r24_successor after every legacy
@@ -3666,7 +3776,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
             DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R9_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS
-            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)
         ),
     )
     source_successor_r8_replacements = cast(
@@ -3685,7 +3795,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         downstream_replacement_paths=(
             DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R10_PATHS
             | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS
-            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)
+            | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)
         ),
     )
     source_successor_r9_replacements = cast(
@@ -3701,7 +3811,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r9,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)),
+        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R11_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)),
     )
     source_successor_r10_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3716,7 +3826,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r10,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)),
+        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R12_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)),
     )
     source_successor_r11_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3731,7 +3841,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r11,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS)),
+        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R13_PATHS | (DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS)),
     )
     source_successor_r12_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3746,7 +3856,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r12,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS),
+        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R14_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS),
     )
     source_successor_r13_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3761,7 +3871,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r13,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS),
+        downstream_replacement_paths=(DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R15_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS),
     )
     source_successor_r14_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3776,7 +3886,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r14,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS,
+        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R16_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS,
     )
     source_successor_r15_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3791,7 +3901,7 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r15,
         effective_bindings=effective_bindings,
-        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS,
+        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R17_PATHS | DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS,
     )
     source_successor_r16_replacements = cast(
         Mapping[str, Mapping[str, object]],
@@ -3806,12 +3916,27 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         repository_root,
         predecessor=source_successor_r16,
         effective_bindings=effective_bindings,
+        downstream_replacement_paths=DYNAMIC_COHORT_CAPTURE_SOURCE_SUCCESSOR_R21_PATHS,
     )
     source_successor_r17_replacements = cast(
         Mapping[str, Mapping[str, object]],
         source_successor_r17["replacements"],
     )
     for relative_path, row in source_successor_r17_replacements.items():
+        effective_bindings[relative_path] = (
+            cast(str, row["binding_group"]),
+            row.get("effective_sha256"),
+        )
+    source_successor_r21 = _verify_dynamic_cohort_capture_source_successor_r21(
+        repository_root,
+        predecessor=source_successor_r17,
+        effective_bindings=effective_bindings,
+    )
+    source_successor_r21_replacements = cast(
+        Mapping[str, Mapping[str, object]],
+        source_successor_r21["replacements"],
+    )
+    for relative_path, row in source_successor_r21_replacements.items():
         effective_bindings[relative_path] = (
             cast(str, row["binding_group"]),
             row.get("effective_sha256"),
@@ -3945,6 +4070,13 @@ def _verify_dynamic_cohort_capture_runtime_integrity(
         "source_successor_r17_predecessor_path": source_successor_r16["path"],
         "source_successor_r17_predecessor_manifest_byte_sha256": source_successor_r16["manifest_byte_sha256"],
         "source_successor_r17_predecessor_content_sha256": source_successor_r16["content_sha256"],
+
+        "source_successor_r21_path": source_successor_r21["path"],
+        "source_successor_r21_manifest_byte_sha256": source_successor_r21["manifest_byte_sha256"],
+        "source_successor_r21_content_sha256": source_successor_r21["content_sha256"],
+        "source_successor_r21_predecessor_path": source_successor_r17["path"],
+        "source_successor_r21_predecessor_manifest_byte_sha256": source_successor_r17["manifest_byte_sha256"],
+        "source_successor_r21_predecessor_content_sha256": source_successor_r17["content_sha256"],
 
     }
 
@@ -4589,6 +4721,7 @@ def _trusted_release_source_manifest(
     r55_binding_count = 0
     r56_binding_count = 0
     r57_binding_count = 0
+    r61_binding_count = 0
     root = path.parents[2]
     for entry in files:
         if (
@@ -4640,6 +4773,7 @@ def _trusted_release_source_manifest(
             r55_binding = relative_path == WINDOWS_R55_RELEASE_BINDING
             r56_binding = relative_path == WINDOWS_R56_RELEASE_BINDING
             r57_binding = relative_path == WINDOWS_R57_RELEASE_BINDING
+            r61_binding = relative_path == WINDOWS_R61_RELEASE_BINDING
             valid_role_path = (
                 ordinary_research_binding
                 or r24_binding
@@ -4651,6 +4785,7 @@ def _trusted_release_source_manifest(
                 or r55_binding
                 or r56_binding
                 or r57_binding
+                or r61_binding
             )
             research_binding_count += 1
             if r24_binding:
@@ -4671,6 +4806,8 @@ def _trusted_release_source_manifest(
                 r56_binding_count += 1
             if r57_binding:
                 r57_binding_count += 1
+            if r61_binding:
+                r61_binding_count += 1
         else:
             valid_role_path = False
         if not valid_role_path:
@@ -4716,6 +4853,7 @@ def _trusted_release_source_manifest(
         or r55_binding_count != 1
         or r56_binding_count != 1
         or r57_binding_count != 1
+        or r61_binding_count != 1
         or not secrets.compare_digest(
             cast(str, document["aggregate_sha256"]),
             _inventory_sha256(rows, ("relative_path", "role", "size", "sha256")),
