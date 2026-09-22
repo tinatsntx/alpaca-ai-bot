@@ -98,8 +98,8 @@ def compute_weight(test: dict, live_n: int, live_exp_bps: float) -> tuple[float,
     status = "active"
     if n_t + live_n >= BENCH_EVIDENCE and combined < BENCH_EXPECTANCY_BPS:
         weight, status = 0.0, "benched"
-    elif weight < 0.75:
-        status = "reduced"
+    elif weight < 0.95:
+        status = "reduced"  # trades with proportionally smaller positions"
     elif weight > 1.1:
         status = "favored"
     return round(weight, 3), combined, status
