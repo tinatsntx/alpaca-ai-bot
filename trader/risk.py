@@ -109,6 +109,8 @@ class RiskManager:
             return Decision(False, reason="symbol already has a bot position or order")
         if len(exposures) >= cfg.max_positions:
             return Decision(False, reason=f"max {cfg.max_positions} positions reached")
+        if signal.style == "intraday" and len(exposures) >= cfg.max_positions - cfg.swing_reserved_slots:
+            return Decision(False, reason="last slot kept free for swing entries")
         limit = cfg.max_swing_entries_per_day if signal.style == "swing" else cfg.max_entries_per_day
         if entries_today >= limit:
             return Decision(False, reason=f"daily {signal.style} entry limit ({limit}) reached")

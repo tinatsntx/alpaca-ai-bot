@@ -26,7 +26,7 @@ hash-pinned amendments, so each repair took a day and fixed one symptom.
 | Universe | 30 liquid names: SPY QQQ IWM DIA XLF XLE AAPL MSFT NVDA AMZN META GOOGL TSLA AMD AVGO NFLX JPM BAC XOM UNH LLY COST WMT HD CRM ORCL MU PLTR UBER BA (`TRADER_UNIVERSE` can override, max 30) |
 | Data | IEX real-time minute bars (free plan), polled every minute for all symbols in one request; SIP daily history |
 | Styles | intraday (flat by 15:55 ET) and swing (multi-day, broker-side GTC stop), long and short (easy-to-borrow only) |
-| Risk | 0.5% equity risk/trade, 15% max position, 5 positions, 90% gross cap, halt new entries at -2%/day, day trades pause below $25,500 (PDT) |
+| Risk | 0.5% equity risk/trade, 15% max position, 5 positions (day trades use at most 4, keeping one free for the 15:45 swing check), 90% gross cap, halt new entries at -2%/day, day trades pause below $25,500 (PDT) |
 | Orders | marketable limit entry (10 bp collar, 60 s timeout) → immediate OCO take-profit + stop (or a plain stop) at the broker → exits cancel the bot's own protection, then market-close the bot's own shares |
 
 ### Strategies

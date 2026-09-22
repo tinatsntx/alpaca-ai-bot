@@ -41,6 +41,9 @@ class SizingTests(unittest.TestCase):
     def test_max_positions_and_busy_symbol(self):
         full = [Exposure(f"S{i}", 1000.0) for i in range(5)]
         self.assertIn("max 5", self.risk.size(sig(), 100.0, ACCOUNT, full, ETB).reason)
+        four = full[:4]
+        self.assertIn("swing", self.risk.size(sig(), 100.0, ACCOUNT, four, ETB).reason)
+        self.assertTrue(self.risk.size(sig(stop=90.0, style="swing"), 100.0, ACCOUNT, four, ETB).approved)
         busy = self.risk.size(sig(), 100.0, ACCOUNT, [], ETB, busy_symbols={"AAA"})
         self.assertFalse(busy.approved)
 

@@ -32,6 +32,7 @@ class RiskConfig:
     risk_per_trade_pct: float = 0.005  # equity risked between entry and stop
     max_position_pct: float = 0.15  # notional cap per position
     max_positions: int = 5  # concurrent bot positions (intraday + swing)
+    swing_reserved_slots: int = 1  # day trades leave this many slots free for the 15:45 swing check
     max_gross_exposure_pct: float = 0.90  # backstop on total |notional|
     daily_loss_stop_pct: float = 0.02  # halt new entries at -2% vs prior close equity
     max_entries_per_day: int = 20  # intraday entries
