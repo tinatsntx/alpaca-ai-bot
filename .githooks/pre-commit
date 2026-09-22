@@ -5,25 +5,24 @@ repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 run_python() {
-    if command -v py >/dev/null 2>&1; then
+    if [ -x .venv/Scripts/python.exe ]; then
+        .venv/Scripts/python.exe "$@"
+    elif command -v py >/dev/null 2>&1; then
         py -3.12 "$@"
     elif command -v python3 >/dev/null 2>&1; then
         python3 "$@"
-    elif command -v python >/dev/null 2>&1; then
-        python "$@"
     else
-        echo "pre-commit: Python 3 is required for offline verification" >&2
-        return 1
+        python "$@"
     fi
 }
 
-run_preflight() {
-    run_python tools/repository_preflight.py --root . "$@"
-}
-
-run_preflight
-run_preflight --staged
+# Secret / private-file scan over the tree and the staged index.
+run_python tools/repository_preflight.py --root .
+run_python tools/repository_preflight.py --root . --staged
 git diff --cached --check
-run_python -m ruff check alpaca_bot tests tools
-run_python -m pyright
-run_python -m compileall -q alpaca_bot tests tools
+
+# The paper-trading engine (trader/).
+run_python -m ruff check trader ops/render_worker/trader_launcher.py
+run_python -m pyright trader
+run_python -m compileall -q trader ops/render_worker/trader_launcher.py
+run_python -m unittest discover -s trader/tests -t . -q

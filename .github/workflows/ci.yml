@@ -1,28 +1,21 @@
-name: Offline safety CI
+name: Trader CI
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
-    paths-ignore:
-      - "docs/**"
   pull_request:
-    paths-ignore:
-      - "docs/**"
 
 concurrency:
-  group: offline-safety-${{ github.workflow }}-${{ github.ref }}
+  group: trader-ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
-env:
-  AAB4_CI_OFFLINE: "true"
-
 jobs:
-  render-image-contract:
+  tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -30,374 +23,47 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build fixed paper-only Render worker image
-        run: docker build --file Dockerfile.render --tag aab4-render-ci:verified .
-
-      - name: Prove container, disk, secret-file, and sealed-source boundary
-        shell: bash
-        run: |
-          disk="$RUNNER_TEMP/aab4-render-disk"
-          secret_projection="$RUNNER_TEMP/aab4-render-secrets"
-          secret_generation="$secret_projection/..2026_ci_projection"
-          sudo install -d -o 0 -g 1000 -m 2775 "$disk"
-          sudo install -d -o 0 -g 1000 -m 3777 "$secret_projection"
-          sudo install -d -o 0 -g 1000 -m 2755 "$secret_generation"
-          printf 'ALPACA_API_KEY=paper-test-key\nALPACA_SECRET_KEY=paper-test-secret\nAAB4_CREDENTIALS_ROTATED=true\n' | sudo tee "$secret_generation/paper.env" >/dev/null
-          sudo chown root:1000 "$secret_generation/paper.env"
-          sudo chmod 0640 "$secret_generation/paper.env"
-          sudo ln --symbolic "$(basename "$secret_generation")" "$secret_projection/..data"
-          sudo ln --symbolic ..data/paper.env "$secret_projection/paper.env"
-          sudo chown --no-dereference root:1000 "$secret_projection/..data" "$secret_projection/paper.env"
-          docker run --rm --network none --cap-drop ALL \
-            --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
-            --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
-            --security-opt no-new-privileges:true --group-add 1000 \
-            --mount "type=bind,src=$disk,dst=/var/lib/aab4" \
-            --mount "type=bind,src=$secret_projection,dst=/etc/secrets,readonly" \
-            --env RENDER=true --env RENDER_SERVICE_TYPE=worker \
-            --env RENDER_SERVICE_NAME=alpaca-paper-worker \
-            --env RENDER_GIT_REPO_SLUG=tinatsntx/alpaca-ai-bot \
-            --env RENDER_GIT_BRANCH=main \
-            --env RENDER_GIT_COMMIT=0000000000000000000000000000000000000000 \
-            --env RENDER_SERVICE_ID=srv-aab4renderci \
-            --env RENDER_INSTANCE_ID=instance-aab4renderci \
-            --env AAB4_RENDER_CUTOVER_EPOCH=00000000000000000000000000000000 \
-            --env IS_PULL_REQUEST=false \
-            aab4-render-ci:verified \
-            python -I -B /opt/aab4/ops/render_worker/isolated_launcher.py --probe
-          test "$(stat --format='%u:%g:%a' "$disk")" = "0:1000:2775"
-          test -d "$disk/private" && test ! -L "$disk/private"
-          test "$(stat --format='%u:%g:%a' "$disk/private")" = "10001:10001:700"
-
-  linux-systemd-contract:
-    # This is intentionally mandatory: the local Windows checkout may not have
-    # systemd-analyze, so syntax and Linux receipt/runner boundaries must be
-    # proved on an Ubuntu runner rather than silently skipped in release CI.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Normalize fixed Linux trust root
-        run: |
-          sudo test -d /opt
-          sudo test ! -L /opt
-          sudo chown root:root /opt
-          sudo chmod 0755 /opt
-          test "$(sudo stat -c '%u:%g:%a:%F' /opt)" = '0:0:755:directory'
+      - name: Install pinned runtime and tools
+        run: python -m pip install --disable-pip-version-check -r requirements-ci.lock
 
-      - name: Provision fixed Linux helper directories
-        run: |
-          for helper_directory in /usr/local/libexec /usr/local/sbin; do
-            sudo test ! -L "$helper_directory"
-            sudo install -d -o root -g root -m 0755 "$helper_directory"
-            test "$(sudo stat -c '%u:%g:%a:%F' "$helper_directory")" = '0:0:755:directory'
-          done
-
-      - name: Install pinned offline test tools
-        run: |
-          python -m pip install --disable-pip-version-check -r requirements-ci.lock
-          python -m pip install --disable-pip-version-check --no-deps -e .
-
-      - name: Build real root-owned Linux source and dependency image
-        run: |
-          id -u aab4 >/dev/null 2>&1 || sudo useradd --system --user-group --shell /usr/sbin/nologin aab4
-          sudo test ! -e /opt/aab4
-          sudo test ! -L /opt/aab4
-          sudo install -d -o root -g root -m 0755 /opt/aab4
-          test -z "$(sudo find /opt/aab4 -mindepth 1 -maxdepth 1 -print -quit)"
-          git archive --format=tar HEAD | sudo tar -xf - -C /opt/aab4
-          sudo /usr/bin/python3.12 -m venv /opt/aab4/.venv
-          sudo /opt/aab4/.venv/bin/python -m pip install --disable-pip-version-check -r /opt/aab4/requirements.lock
-          sudo rm -f /opt/aab4/.venv/bin/python /opt/aab4/.venv/bin/python3 /opt/aab4/.venv/bin/python3.12
-          sudo ln -s /usr/bin/python3.12 /opt/aab4/.venv/bin/python
-          sudo chown -R root:root /opt/aab4
-          sudo chmod -R go-w /opt/aab4
-          sudo test -d /opt/aab4
-          sudo test ! -L /opt/aab4
-          sudo chmod 0755 /opt/aab4
-          sudo test -d /opt/aab4/.venv
-          sudo test ! -L /opt/aab4/.venv
-          sudo test -f /opt/aab4/.venv/pyvenv.cfg
-          sudo test ! -L /opt/aab4/.venv/pyvenv.cfg
-          test "$(sudo stat -c '%h' /opt/aab4/.venv/pyvenv.cfg)" = '1'
-          sudo chmod 0755 /opt/aab4/.venv
-          sudo chmod 0644 /opt/aab4/.venv/pyvenv.cfg
-          test "$(sudo stat -c '%u:%g:%a:%F' /opt/aab4)" = '0:0:755:directory'
-          test "$(sudo stat -c '%u:%g:%a:%F' /opt/aab4/.venv)" = '0:0:755:directory'
-          test "$(sudo stat -c '%u:%g:%a:%h:%F' /opt/aab4/.venv/pyvenv.cfg)" = '0:0:644:1:regular file'
-          sudo install -d -o aab4 -g aab4 -m 0700 /var/lib/aab4
-          sudo install -d -o root -g root -m 0755 /etc/aab4
-          sudo install -o root -g aab4 -m 0640 /dev/null /etc/aab4/paper.env
-
-      - name: Render exact target package and verify syntax
-        run: |
-          test -x /usr/bin/systemd-analyze
-          stage="$HOME/aab4-systemd-ci-stage"
-          install -d -m 0700 "$stage"
-          python -m ops.linux_systemd.linux_systemd render \
-            --repository-root /opt/aab4 --state-root /var/lib/aab4 \
-            --service-user aab4 --python-path /opt/aab4/.venv/bin/python \
-            --credential-file /etc/aab4/paper.env --output-dir "$stage"
-          sudo install -o root -g root -m 0444 "$stage/aab4-runtime-gate.c" /usr/local/libexec/aab4-runtime-gate.c
-          sudo env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/cc -static -O2 -Wall -Wextra -Werror -std=c11 \
-            /usr/local/libexec/aab4-runtime-gate.c -o /usr/local/libexec/aab4-verify-runtime
-          sudo chown root:root /usr/local/libexec/aab4-verify-runtime
-          sudo chmod 0555 /usr/local/libexec/aab4-verify-runtime
-          test -z "$(/usr/bin/readelf -l /usr/local/libexec/aab4-verify-runtime | grep 'Requesting program interpreter' || true)"
-          systemd-analyze verify "$stage"/*.service "$stage"/*.timer
-
-      - name: Render, receipt, watchdog dependency, and runner contract
-        run: python -m unittest tests.test_linux_systemd_migration -v
-
-      - name: Prove scanner process-group cleanup on Linux
-        run: python -m unittest tests.test_phase13_linux_cleanup -v
-
-      - name: Install exact target package without activation
-        run: |
-          stage="$HOME/aab4-systemd-ci-stage"
-          python -m ops.linux_systemd.linux_systemd verify \
-            --repository-root /opt/aab4 --state-root /var/lib/aab4 \
-            --service-user aab4 --python-path /opt/aab4/.venv/bin/python \
-            --credential-file /etc/aab4/paper.env \
-            --output-dir "$HOME/aab4-systemd-ci-stage"
-          for unit in "$stage"/*.service "$stage"/*.timer; do
-            sudo install -o root -g root -m 0644 "$unit" "/etc/systemd/system/$(basename "$unit")"
-          done
-          sudo install -o root -g root -m 0644 "$stage/aab4-linux-installation.json" /etc/aab4/systemd-installation.json
-          sudo install -o root -g root -m 0444 "$stage/aab4-runtime.sha256" /etc/aab4/runtime.source.sha256
-          sudo install -o root -g root -m 0555 "$stage/aab4-seal-runtime.sh" /usr/local/sbin/aab4-seal-runtime
-          sudo install -o root -g root -m 0444 "$stage/aab4-runtime-seal.py" /usr/local/libexec/aab4-runtime-seal.py
-
-      - name: Seal exact runtime and verify preactivation receipt
-        run: |
-          for trusted_directory in / /opt /opt/aab4 /opt/aab4/.venv; do
-            sudo test -d "$trusted_directory"
-            sudo test ! -L "$trusted_directory"
-            trusted_metadata="$(sudo stat -c '%u:%g:%a:%F' "$trusted_directory")"
-            IFS=: read -r trusted_uid trusted_gid trusted_mode trusted_type <<<"$trusted_metadata"
-            test "$trusted_uid" = '0'
-            test "$trusted_gid" = '0'
-            test "$trusted_type" = 'directory'
-            test $((8#$trusted_mode & 07022)) -eq 0
-          done
-          test "$(sudo stat -c '%u:%g:%a:%h:%F' /opt/aab4/.venv/pyvenv.cfg)" = '0:0:644:1:regular file'
-          sudo /usr/local/sbin/aab4-seal-runtime
-          if sudo /usr/local/libexec/aab4-verify-runtime; then exit 1; fi
-          seal_sha=$(/usr/bin/sha256sum /etc/aab4/runtime-seal.receipt | /usr/bin/cut -d ' ' -f 1)
-          printf 'AAB4_LINUX_BOOTSTRAP_APPROVED_V2\nruntime_seal_receipt_sha256=%s\n' "$seal_sha" | sudo tee /etc/aab4/linux-bootstrap-approved >/dev/null
-          sudo chown root:root /etc/aab4/linux-bootstrap-approved
-          sudo chmod 0400 /etc/aab4/linux-bootstrap-approved
-          sudo /usr/local/libexec/aab4-verify-runtime
-          python -m ops.linux_systemd.linux_systemd verify-installed \
-            --repository-root /opt/aab4 --state-root /var/lib/aab4 \
-            --service-user aab4 --python-path /opt/aab4/.venv/bin/python \
-            --credential-file /etc/aab4/paper.env \
-            --installation-file /etc/aab4/systemd-installation.json \
-            --unit-directory /etc/systemd/system
-
-      - name: Exploit regressions fail closed at the sealed boundary
-        run: |
-          gate_fails() { if sudo /usr/local/libexec/aab4-verify-runtime; then return 1; fi; }
-          printf '#!/bin/sh\ntouch %s/sentinel\n' "$RUNNER_TEMP" | sudo tee /opt/aab4/.venv/bin/evil-python >/dev/null
-          sudo chmod 0555 /opt/aab4/.venv/bin/evil-python
-          sudo rm /opt/aab4/.venv/bin/python
-          sudo ln -s /opt/aab4/.venv/bin/evil-python /opt/aab4/.venv/bin/python
-          if sudo /usr/local/sbin/aab4-seal-runtime; then exit 1; fi
-          test ! -e "$RUNNER_TEMP/sentinel"
-          sudo rm /opt/aab4/.venv/bin/python /opt/aab4/.venv/bin/evil-python
-          sudo ln -s /usr/bin/python3.12 /opt/aab4/.venv/bin/python
-
-          sudo cp -a /opt/aab4/.venv/pyvenv.cfg "$RUNNER_TEMP/pyvenv.cfg"
-          printf 'tampered = true\n' | sudo tee -a /opt/aab4/.venv/pyvenv.cfg >/dev/null
-          gate_fails
-          sudo install -o root -g root -m 0644 "$RUNNER_TEMP/pyvenv.cfg" /opt/aab4/.venv/pyvenv.cfg
-
-          sudo chmod 4556 /etc/aab4/runtime.sha256
-          gate_fails
-          sudo chmod 0444 /etc/aab4/runtime.sha256
-          sudo chown aab4:aab4 /etc/aab4/runtime.sha256
-          gate_fails
-          sudo chown root:root /etc/aab4/runtime.sha256
-          sudo chown aab4:aab4 /opt/aab4/alpaca_bot/domain.py
-          gate_fails
-          sudo chown root:root /opt/aab4/alpaca_bot/domain.py
-          sudo chmod 0755 /opt/aab4/alpaca_bot/domain.py
-          gate_fails
-          sudo chmod 0644 /opt/aab4/alpaca_bot/domain.py
-
-          sudo cp -a /opt/aab4/alpaca_bot/domain.py "$RUNNER_TEMP/domain.py"
-          sudo rm /opt/aab4/alpaca_bot/domain.py
-          sudo ln -s "$RUNNER_TEMP/domain.py" /opt/aab4/alpaca_bot/domain.py
-          gate_fails
-          sudo rm /opt/aab4/alpaca_bot/domain.py
-          sudo install -o root -g root -m 0644 "$RUNNER_TEMP/domain.py" /opt/aab4/alpaca_bot/domain.py
-
-          sudo cp -a /etc/aab4/runtime.source.sha256 "$RUNNER_TEMP/runtime.source.sha256"
-          sudo sed -i '1d' /etc/aab4/runtime.source.sha256
-          if sudo /usr/local/sbin/aab4-seal-runtime; then exit 1; fi
-          sudo install -o root -g root -m 0444 "$RUNNER_TEMP/runtime.source.sha256" /etc/aab4/runtime.source.sha256
-
-          sudo install -o root -g root -m 0644 /dev/null /opt/aab4/sqlite3.py
-          gate_fails
-          sudo rm /opt/aab4/sqlite3.py
-          sudo install -o root -g root -m 0644 /dev/null /opt/aab4/alpaca_bot/extra.py
-          gate_fails
-          sudo rm /opt/aab4/alpaca_bot/extra.py
-          sudo install -o root -g root -m 0644 /dev/null /opt/aab4/artifacts/extra.json
-          gate_fails
-          sudo rm /opt/aab4/artifacts/extra.json
-          sudo install -o root -g root -m 0644 /dev/null /opt/aab4/.venv/lib/python3.12/site-packages/sqlite3.py
-          gate_fails
-          sudo rm /opt/aab4/.venv/lib/python3.12/site-packages/sqlite3.py
-
-          sudo cp -a /etc/aab4/runtime.elf.json "$RUNNER_TEMP/runtime.elf.json"
-          printf 'x' | sudo tee -a /etc/aab4/runtime.elf.json >/dev/null
-          gate_fails
-          sudo install -o root -g root -m 0444 "$RUNNER_TEMP/runtime.elf.json" /etc/aab4/runtime.elf.json
-
-          sudo install -o root -g root -m 0444 /dev/null /etc/ld.so.preload
-          gate_fails
-          if sudo /usr/local/sbin/aab4-seal-runtime; then exit 1; fi
-          sudo rm /etc/ld.so.preload
-
-          printf 'AAB4_LINUX_BOOTSTRAP_APPROVED_V2\nruntime_seal_receipt_sha256=%064d\n' 0 | sudo tee /etc/aab4/linux-bootstrap-approved >/dev/null
-          sudo chmod 0400 /etc/aab4/linux-bootstrap-approved
-          gate_fails
-          seal_sha=$(/usr/bin/sha256sum /etc/aab4/runtime-seal.receipt | /usr/bin/cut -d ' ' -f 1)
-          printf 'AAB4_LINUX_BOOTSTRAP_APPROVED_V2\nruntime_seal_receipt_sha256=%s\n' "$seal_sha" | sudo tee /etc/aab4/linux-bootstrap-approved >/dev/null
-          sudo chmod 0400 /etc/aab4/linux-bootstrap-approved
-
-          cp /usr/lib/python3.12/os.py "$RUNNER_TEMP/os.py"
-          printf '#tamper\n' >> "$RUNNER_TEMP/os.py"
-          sudo chown root:root "$RUNNER_TEMP/os.py"
-          sudo chmod 0644 "$RUNNER_TEMP/os.py"
-          sudo unshare --mount --propagation private /bin/sh -c \
-            'mount --bind '"$RUNNER_TEMP"'/os.py /usr/lib/python3.12/os.py; if /usr/local/libexec/aab4-verify-runtime; then exit 1; fi'
-          cp /usr/lib/x86_64-linux-gnu/libc.so.6 "$RUNNER_TEMP/libc.so.6"
-          printf 'x' >> "$RUNNER_TEMP/libc.so.6"
-          sudo chown root:root "$RUNNER_TEMP/libc.so.6"
-          sudo chmod 0755 "$RUNNER_TEMP/libc.so.6"
-          sudo unshare --mount --propagation private /bin/sh -c \
-            'mount --bind '"$RUNNER_TEMP"'/libc.so.6 /usr/lib/x86_64-linux-gnu/libc.so.6; if /usr/local/libexec/aab4-verify-runtime; then exit 1; fi'
-          sudo /usr/local/libexec/aab4-verify-runtime
-
-      - name: Actually start a networkless sealed test service
-        run: |
-          sudo tee /etc/systemd/system/codex-aab4-runtime-fixture.service >/dev/null <<'EOF'
-          [Unit]
-          Description=Safe sealed AAB4 CI import fixture
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          User=aab4
-          Group=aab4
-          WorkingDirectory=/opt/aab4
-          BindReadOnlyPaths=/etc/aab4/systemd-installation.json:/opt/aab4/.aab4-linux-installation.json
-          BindReadOnlyPaths=/etc/aab4/runtime-seal.receipt:/opt/aab4/.aab4-runtime-seal.receipt
-          ExecCondition=+/usr/local/libexec/aab4-verify-runtime
-          ExecStartPre=+/usr/local/libexec/aab4-verify-runtime
-          ExecStart=/opt/aab4/.venv/bin/python -I -S -B /opt/aab4/ops/linux_systemd/isolated_launcher.py --repository-root /opt/aab4 --state-root /var/lib/aab4 --phase ci-probe
-          UMask=0077
-          NoNewPrivileges=true
-          CapabilityBoundingSet=
-          AmbientCapabilities=
-          ProtectSystem=strict
-          ReadOnlyPaths=/opt/aab4
-          ReadWritePaths=/var/lib/aab4
-          RestrictAddressFamilies=AF_UNIX
-          EOF
-          sudo systemctl daemon-reload
-          sudo systemctl start codex-aab4-runtime-fixture.service
-          test "$(systemctl show -p Result --value codex-aab4-runtime-fixture.service)" = success
-          test "$(systemctl show -p ExecMainStatus --value codex-aab4-runtime-fixture.service)" = 0
-
-  offline-verification:
-    runs-on: windows-latest
-    # The complete suite runs once normally and once under coverage. Preserve
-    # both gates and give the hosted Windows runner enough time to finish them.
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # R36 coverage reconstructs immutable historical blobs from Git;
-          # keep the full repository history available on this CI-only job.
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Prove canonical Windows temporary root
-        env:
-          TMPDIR: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: >-
-          python -c "import os,pathlib,tempfile;
-          p=pathlib.Path(tempfile.gettempdir());
-          assert p.is_absolute() and p.is_dir() and '~' not in str(p);
-          assert p == pathlib.Path(os.environ['RUNNER_TEMP']);
-          f=tempfile.NamedTemporaryFile(dir=p); f.close()"
-
-      - name: Forbidden-file and secret-pattern preflight
-        run: python tools/repository_preflight.py --root . --json
-
-      - name: Install pinned runtime and offline development tools
-        run: |
-          python -m pip install --disable-pip-version-check -r requirements-ci.lock
-          python -m pip install --disable-pip-version-check --no-deps -e .
-
-      - name: Dependency consistency
-        run: |
-          python tools/check_lock_consistency.py --root .
-          python -m pip check
-
-      - name: Compile
-        run: |
-          python -m compileall -q alpaca_bot tests tools
-          python -m py_compile agent.py alpaca_client.py config.py execution.py logger.py main.py sentiment.py test_connection.py test_x_sentiment.py
+      - name: Secret and private-file scan
+        run: python tools/repository_preflight.py --root .
 
       - name: Lint
-        run: python -m ruff check alpaca_bot tests tools
+        run: python -m ruff check trader ops/render_worker/trader_launcher.py
 
-      - name: Type checks
-        run: python -m pyright
+      - name: Type check
+        run: python -m pyright trader
 
-      - name: Complete offline unit and integration tests
-        # Avoid the hosted runner's 8.3 user-profile alias. Path.resolve() and
-        # PowerShell expand RUNNER~1 to runneradmin, which breaks exact-path
-        # safety tests even though both spellings identify the same directory.
-        env:
-          TMPDIR: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: python tools/offline_test_runner.py
+      - name: Unit tests
+        run: python -m unittest discover -s trader/tests -t . -v
 
-      - name: Coverage gate
-        env:
-          TMPDIR: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: python tools/coverage_gate.py
+      - name: Offline full-day rehearsal
+        run: python -m trader selftest
 
-      - name: Production authority and deprecated-field guard
-        run: python -m alpaca_bot.static_guard
+  render-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Deterministic network-free replay
-        shell: pwsh
+      - name: Build the Render worker image
+        run: docker build --file Dockerfile.render --tag trader-render-ci:verified .
+
+      - name: Rehearse a trading day inside the image with no network
         run: >-
-          python -m alpaca_bot.cli
-          --state-root "$env:RUNNER_TEMP\aab4-ci-runtime"
-          replay
-          --fixture tests/fixtures/replay_session.json
-          --verify-determinism
+          docker run --rm --network none --cap-drop ALL
+          trader-render-ci:verified
+          python -I -B /opt/aab4/ops/render_worker/trader_launcher.py selftest
+
+      - name: The image carries no secret file
+        run: >-
+          docker run --rm --network none trader-render-ci:verified
+          sh -c 'test ! -e /opt/aab4/paper.env && test "$(readlink /opt/aab4/.env)" = /etc/secrets/paper.env'

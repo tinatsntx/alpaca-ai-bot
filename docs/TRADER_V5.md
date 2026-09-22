@@ -1,0 +1,127 @@
+# Paper Trader v5 — lean engine
+
+Status: active from 2026-09-22. Paper money only.
+
+## Why it was rebuilt
+
+The previous bot (`alpaca_bot/`, "V4") ran on Render for 17 sessions
+(2026-08-28 → 2026-09-22) and placed **zero** orders:
+
+| Outcome | Sessions | Cause |
+| --- | --- | --- |
+| Whole day blocked by a data/infra exception | 8 | any market-data hiccup, restart, or missing snapshot ended the day |
+| The one setup never appeared | 5 | a single opening-range breakout, 4 ETFs, one try per symbol per day |
+| Setup appeared, then rejected at the last gate | 4 | e.g. a quote 5.3 s old against a 5.0 s limit (2026-09-21) |
+| Every symbol quarantined by 09:49 | 1 | normal IEX bar corrections treated as corruption (2026-09-22) |
+
+The "30 stocks" existed only as a shadow research list with stock orders
+hard-disabled, and the nightly "AI" was a small search that was structurally
+barred from changing live trading. Every fix required hand-sealing a chain of
+hash-pinned amendments, so each repair took a day and fixed one symptom.
+
+## What it does now
+
+| | |
+| --- | --- |
+| Universe | 30 liquid names: SPY QQQ IWM DIA XLF XLE AAPL MSFT NVDA AMZN META GOOGL TSLA AMD AVGO NFLX JPM BAC XOM UNH LLY COST WMT HD CRM ORCL MU PLTR UBER BA (`TRADER_UNIVERSE` can override, max 30) |
+| Data | IEX real-time minute bars (free plan), polled every minute for all symbols in one request; SIP daily history |
+| Styles | intraday (flat by 15:55 ET) and swing (multi-day, broker-side GTC stop), long and short (easy-to-borrow only) |
+| Risk | 0.5% equity risk/trade, 15% max position, 5 positions, 90% gross cap, halt new entries at -2%/day, day trades pause below $25,500 (PDT) |
+| Orders | marketable limit entry (10 bp collar, 60 s timeout) → immediate OCO take-profit + stop (or a plain stop) at the broker → exits cancel the bot's own protection, then market-close the bot's own shares |
+
+### Strategies
+
+| Name | Style | Idea |
+| --- | --- | --- |
+| `orb` | intraday, 1-min | first volume-confirmed close beyond the 15/30-minute opening range; no chasing |
+| `vwap_pullback` | intraday, 5-min | trend-day pullback to VWAP/EMA, entered on resumption |
+| `vwap_reversion` | intraday, 5-min | stretch beyond VWAP bands, entered on the first turn back, target VWAP |
+| `late_momentum` | intraday, 1-min | first half-hour direction continued into the last half hour |
+| `swing_rsi2` | swing, daily | RSI(2) pullback in the direction of the 200-day trend |
+| `swing_breakout` | swing, daily | 20/55-day channel breakout aligned with the 50/200-day trend |
+
+All strategies are pure functions of bar history, used unchanged by the live
+engine and the backtester (tests enforce no look-ahead).
+
+### Nightly study ("learning to trade")
+
+After each close (16:20 ET) `trader/learning.py`:
+
+1. refreshes the cache: the last 60 sessions of IEX minute bars and ~2 years
+   of daily bars for all 30 symbols;
+2. backtests every variant in each strategy's small fixed grid on the older
+   40 sessions, prefers the default unless a variant is clearly better, and
+   checks the choice on the latest 20 sessions (swing: 190/60 days);
+3. blends that with the bot's own closed paper trades (which count double)
+   into a weight: winners get priority, weak strategies trade smaller, and a
+   strategy losing more than 0.5 bp of equity per trade on 30+ trades is
+   **benched** until a later study shows it recovering;
+4. optionally asks an AI coach (OpenAI, only if `OPENAI_API_KEY` is set) for
+   notes and grid variants to try — adopted only if the backtest confirms;
+5. writes tomorrow's settings (`learning/current.json`) and a plain-English
+   report (`reports/latest.md`).
+
+P&L is measured in basis points of equity at the bot's real position sizes
+after estimated costs (2 bp slippage per side + 0.3 bp fees): 1 bp of $30,000
+is $3. Backtests are evidence, not promises.
+
+First real-data study (60 sessions to 2026-09-21): the intraday breakout,
+pullback and late-momentum setups lost money after costs and were benched;
+VWAP mean-reversion (+0.85 bp/trade on 273 recent trades) and the RSI(2) swing
+(+4.8 bp/trade) were favored; the swing breakout had a strong older window but
+a losing recent one and was benched. These weights are re-decided every night.
+
+## Daily timeline (New York time)
+
+| Time | Action |
+| --- | --- |
+| 08:45 | prepare: account, learned settings, daily history, asset flags, reconcile |
+| 09:30–15:40 | every minute: fetch bars, evaluate intraday strategies, size, enter; sync orders every 3–10 s |
+| 15:45 | swing check: rule exits for swing positions, new swing entries |
+| 15:55 | flatten every intraday position |
+| 16:20 | nightly study |
+
+Half days follow the official calendar (all times shift with the close).
+
+## Operating it
+
+- **Status page:** `.\ops\render_dashboard\open_trader_dashboard.ps1` (SSH tunnel to
+  the worker's read-only page on 127.0.0.1:8765, opens http://127.0.0.1:18765/).
+- **Quick status:** `.\ops\render_dashboard\trader_status.ps1 [-Report] [-Log 50]`.
+- **Pause new entries:** create `/var/lib/aab4/private/trader/PAUSE` on the worker
+  (`ssh srv-da7fcr2d0e5s73edq0p0@ssh.oregon.render.com touch /var/lib/aab4/private/trader/PAUSE`);
+  delete it to resume. Exits and protection keep working while paused.
+- **State on the worker** (`/var/lib/aab4/private/trader/`): `trader.sqlite3`
+  (ledger), `status.json`, `learning/`, `reports/`, `cache/`, `logs/trader.log`.
+- The Alpaca paper dashboard shows every order; bot orders have client ids
+  starting with `t5-`.
+
+## Local commands
+
+```powershell
+python -m trader selftest                      # offline full-day rehearsal
+python -m trader doctor                        # read-only connectivity check (no orders)
+python -m trader --state-dir runtime\trader backtest --days 60 [--grid]
+python -m trader --state-dir runtime\trader nightly --no-coach
+python -m trader status
+```
+
+## Deploying
+
+1. All checks pass (see `AGENTS.md`); `main` is pushed.
+2. Market closed; account flat or only bot swing positions.
+3. Deploy the exact commit on the Render worker (auto-deploy is off). The
+   container command is `python -I -B /opt/aab4/ops/render_worker/trader_launcher.py`.
+4. Verify: `trader_status.ps1` shows `"mode": "PAPER"`, a fresh `updated_at`, and
+   after 16:20 ET a new `learned_as_of`.
+
+## Known limits
+
+- IEX is ~2–3% of market volume; bars can be sparse for quieter names. The
+  engine tolerates gaps and revisions (latest bar wins) and skips a symbol
+  only when too little data exists.
+- Paper fills are simulated by Alpaca and are usually kinder than real fills.
+- Intraday sizing is mostly capped by the 15% position limit (tight stops), so
+  a 0.5% risk budget is rarely fully used intraday; swing trades use it.
+- No edge is claimed. The nightly study adapts which strategies trade, but
+  past results do not guarantee future ones.

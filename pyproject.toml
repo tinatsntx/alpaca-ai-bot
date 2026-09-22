@@ -16,10 +16,11 @@ dependencies = [
 ]
 
 [project.scripts]
+trader = "trader.cli:main"
 aab4 = "alpaca_bot.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["alpaca_bot*"]
+include = ["trader*", "alpaca_bot*"]
 
 [tool.ruff]
 target-version = "py312"
@@ -34,6 +35,7 @@ typeCheckingMode = "basic"
 # Ratchet only modules that pass independently. Add a module after its direct
 # check is clean; retain failures outside this list until they are corrected.
 include = [
+  "trader",
   "alpaca_bot/percent_equity_risk.py",
   "alpaca_bot/production_risk.py",
   "alpaca_bot/production_session_engine.py",

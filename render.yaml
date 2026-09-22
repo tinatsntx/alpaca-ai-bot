@@ -17,7 +17,9 @@ services:
     autoDeployTrigger: off
     dockerfilePath: ./Dockerfile.render
     dockerContext: .
-    dockerCommand: python -I -B /opt/aab4/ops/render_worker/isolated_launcher.py
+    # Lean paper-trading engine (trader v5). The retired bot's launcher,
+    # ops/render_worker/isolated_launcher.py, is kept only for reference.
+    dockerCommand: python -I -B /opt/aab4/ops/render_worker/trader_launcher.py
     numInstances: 1
     envVars:
       - key: AAB4_RENDER_CUTOVER_EPOCH

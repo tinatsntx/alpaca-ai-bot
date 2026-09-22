@@ -1,7 +1,11 @@
 # Private credentials and mutable runtime material never enter a Render build.
+# Render places secret files (paper.env) in the build context; keep them out of
+# the image. The container reads the mounted /etc/secrets/paper.env instead.
 .env
 .env.*
 !.env.example
+paper.env
+*.env
 x application.txt
 runtime/
 logs/

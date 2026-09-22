@@ -11,6 +11,7 @@
 *.ps1 text eol=lf
 *.in text eol=lf
 .dockerignore text eol=lf
+.githooks/* text eol=lf
 Dockerfile.render text eol=lf
 requirements-render.lock text eol=lf
 requirements-cloud-operator.lock text eol=lf
