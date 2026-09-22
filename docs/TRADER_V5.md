@@ -47,15 +47,16 @@ engine and the backtester (tests enforce no look-ahead).
 
 After each close (16:20 ET) `trader/learning.py`:
 
-1. refreshes the cache: the last 60 sessions of IEX minute bars and ~2 years
-   of daily bars for all 30 symbols;
+1. refreshes the cache: the last 120 sessions (~6 months) of IEX minute bars
+   and ~2 years of daily bars for all 30 symbols;
 2. backtests every variant in each strategy's small fixed grid on the older
-   40 sessions, prefers the default unless a variant is clearly better, and
-   checks the choice on the latest 20 sessions (swing: 190/60 days);
+   80 sessions, prefers the default unless a variant is clearly better, and
+   checks the choice on the latest 40 sessions (swing: 190/60 days);
 3. blends that with the bot's own closed paper trades (which count double)
-   into a weight: winners get priority, weak strategies trade smaller, and a
-   strategy losing more than 0.5 bp of equity per trade on 30+ trades is
-   **benched** until a later study shows it recovering;
+   into a weight: +0.5 bp/trade or better is favored (weight 1.5 = priority,
+   never more risk), break-even trades at full size, slightly negative trades
+   smaller, and a strategy losing more than 0.5 bp of equity per trade on 30+
+   trades is **benched** until a later study shows it recovering;
 4. optionally asks an AI coach (OpenAI, only if `OPENAI_API_KEY` is set) for
    notes and grid variants to try — adopted only if the backtest confirms;
 5. writes tomorrow's settings (`learning/current.json`) and a plain-English
@@ -65,11 +66,14 @@ P&L is measured in basis points of equity at the bot's real position sizes
 after estimated costs (2 bp slippage per side + 0.3 bp fees): 1 bp of $30,000
 is $3. Backtests are evidence, not promises.
 
-First real-data study (60 sessions to 2026-09-21): the intraday breakout,
-pullback and late-momentum setups lost money after costs and were benched;
-VWAP mean-reversion (+0.85 bp/trade on 273 recent trades) and the RSI(2) swing
-(+4.8 bp/trade) were favored; the swing breakout had a strong older window but
-a losing recent one and was benched. These weights are re-decided every night.
+Real-data findings before launch (2026-09-22). Over 120 sessions all four
+intraday setups lost after costs with their default settings (-0.4 to -0.8
+bp/trade; VWAP reversion's best variant -0.17). The RSI(2) swing was positive
+for every grid variant (+1.0 to +4.6 bp/trade, 59-69% winners) and the channel
+breakout was positive but noisy. A 60-session window had briefly made VWAP
+reversion look good, which is why the study now uses 120 sessions. These
+weights are re-decided every night; expect intraday activity to depend on
+whether the setups start working again.
 
 ## Daily timeline (New York time)
 

@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_nightly)
     p = sub.add_parser("backtest", help="backtest strategies on recent history")
     p.add_argument("--strategy")
-    p.add_argument("--days", type=int, default=60)
+    p.add_argument("--days", type=int, default=120)
     p.add_argument("--swing-days", type=int, default=250)
     p.add_argument("--symbols")
     p.add_argument("--grid", action="store_true")

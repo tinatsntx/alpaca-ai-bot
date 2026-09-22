@@ -1,8 +1,8 @@
 """Nightly study: the bot's self-improvement loop.
 
 Every night after the close it:
-1. refreshes its research cache (IEX minute bars for the last ~60 sessions and
-   ~450 daily bars for all 30 symbols);
+1. refreshes its research cache (IEX minute bars for the last ~120 sessions
+   and ~480 daily bars for all 30 symbols);
 2. backtests every variant in each strategy's small, fixed parameter grid on
    the older sessions ("train"), picks the best (preferring the default unless
    an alternative is clearly better), then checks that choice on the most
@@ -49,7 +49,7 @@ MIN_TRAIN_TRADES = 12
 DEFAULT_PREFERENCE = 0.5  # an alternative must beat the default's t-stat by this much
 BENCH_EVIDENCE = 30
 BENCH_EXPECTANCY_BPS = -0.5
-WEIGHT_PER_BP = 0.5
+WEIGHT_PER_BP = 1.0  # +0.5 bp/trade -> 1.5 (cap); -0.25 bp/trade -> 0.75
 MAX_WEIGHT = 1.5
 
 

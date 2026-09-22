@@ -59,8 +59,8 @@ class Settings:
     live_feed: str = "iex"  # free plan: real-time IEX only
     research_feed: str = "iex"  # same feed as live signals, for parity
     daily_feed: str = "sip"  # prior-session daily bars are old enough for SIP
-    intraday_research_days: int = 60
-    intraday_test_days: int = 20
+    intraday_research_days: int = 120  # ~6 months: choose on the older 80, check on the latest 40
+    intraday_test_days: int = 40
     swing_research_days: int = 250
     swing_test_days: int = 60
     dashboard_port: int = 8765
