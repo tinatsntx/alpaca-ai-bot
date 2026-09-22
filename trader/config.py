@@ -67,7 +67,8 @@ class Settings:
     dashboard_port: int = 8765
     enabled_strategies: tuple[str, ...] | None = None
     openai_api_key: str | None = field(default=None, repr=False)
-    coach_model: str = "gpt-5.6-terra"
+    coach_model: str = "gpt-6-luna"  # owner's choice (2026-09-22): GPT-6 Luna at max reasoning
+    coach_effort: str = "max"
 
     @property
     def has_credentials(self) -> bool:
@@ -150,6 +151,10 @@ def load_settings(
 
     resolved_state = state_dir or (Path(env["TRADER_STATE_DIR"]) if env.get("TRADER_STATE_DIR") else default_state_dir())
 
+    effort = (env.get("TRADER_COACH_EFFORT") or "max").strip().lower()
+    if effort not in ("none", "low", "medium", "high", "xhigh", "max"):
+        raise ConfigError(f"TRADER_COACH_EFFORT {effort!r} is not a reasoning effort")
+
     port = env.get("TRADER_DASHBOARD_PORT")
     return Settings(
         state_dir=resolved_state,
@@ -160,5 +165,6 @@ def load_settings(
         dashboard_port=int(port) if port not in (None, "") else 8765,
         enabled_strategies=enabled,
         openai_api_key=(env.get("OPENAI_API_KEY") or "").strip() or None,
-        coach_model=(env.get("TRADER_COACH_MODEL") or "gpt-5.6-terra").strip(),
+        coach_model=(env.get("TRADER_COACH_MODEL") or "gpt-6-luna").strip(),
+        coach_effort=effort,
     )

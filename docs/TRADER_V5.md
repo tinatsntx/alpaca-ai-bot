@@ -57,8 +57,11 @@ After each close (16:20 ET) `trader/learning.py`:
    never more risk), break-even trades at full size, slightly negative trades
    smaller, and a strategy losing more than 0.5 bp of equity per trade on 30+
    trades is **benched** until a later study shows it recovering;
-4. optionally asks an AI coach (OpenAI, only if `OPENAI_API_KEY` is set) for
-   notes and grid variants to try — adopted only if the backtest confirms;
+4. asks an AI coach — OpenAI `gpt-6-luna` at `max` reasoning effort, active
+   when `OPENAI_API_KEY` is set on the worker — for plain-English notes and up
+   to four grid variants to try; a variant is adopted only if the backtest
+   confirms it (`TRADER_COACH_MODEL` / `TRADER_COACH_EFFORT` override). A first
+   real review (2026-09-22) used 3,340 output tokens, about 0.3 cents;
 5. writes tomorrow's settings (`learning/current.json`) and a plain-English
    report (`reports/latest.md`).
 

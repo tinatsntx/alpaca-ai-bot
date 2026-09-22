@@ -96,6 +96,45 @@ class NightlyTests(unittest.TestCase):
             ledger.close()
             self.assertEqual(md.calls, calls)
 
+    def test_coach_proposals_are_checked_by_the_backtest(self):
+        from trader.strategies import INTRADAY
+
+        class FakeCoach:
+            def review(self, session, results, ledger):
+                grid = INTRADAY["orb"].grid
+                current = results["orb"]["params"]
+                same = grid.index(current) if current in grid else 0
+                return {"notes": "test notes", "model": "gpt-6-luna", "effort": "max", "output_tokens": 1234,
+                        "proposals": [{"strategy": "orb", "grid_index": same, "why": "keep"},
+                                      {"strategy": "orb", "grid_index": (same + 1) % len(grid), "why": "try"},
+                                      {"strategy": "orb", "grid_index": 99, "why": "bad"}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            last = date(2026, 9, 22)
+            clock = FakeClock(Session.regular(last).close + timedelta(hours=1))
+            broker = FakeBroker(clock)
+            symbols = ("AAA", "SPY")
+            sessions = [Session.from_calendar_row(r) for r in broker.calendar(last - timedelta(days=45), last)]
+            minute = {s: [] for s in symbols}
+            for i, sess in enumerate(sessions):
+                for j, s in enumerate(symbols):
+                    minute[s].extend(synthetic_day(sess, 100 + 5 * j, ("breakout_up", "chop")[(i + j) % 2],
+                                                   seed=i * 7 + j))
+            daily = {s: synthetic_daily(s, last, n=480, seed=j) for j, s in enumerate(symbols)}
+            settings = Settings(state_dir=state, universe=symbols, intraday_research_days=30,
+                                intraday_test_days=10, dashboard_port=0)
+            ledger = Ledger(state / "t.sqlite3")
+            run_nightly(settings, FakeMarketData(clock, minute, daily), broker, ledger, Session.regular(last),
+                        coach=FakeCoach())
+            ledger.close()
+            report = (state / "reports" / "latest.md").read_text(encoding="utf-8")
+            self.assertIn("gpt-6-luna, reasoning max, 1,234 output tokens", report)
+            self.assertIn("test notes", report)
+            self.assertIn("agrees with the current setting", report)
+            self.assertIn("#99: invalid", report)
+            self.assertTrue("adopted" in report or "rejected by backtest" in report)
+
 
 if __name__ == "__main__":
     unittest.main()

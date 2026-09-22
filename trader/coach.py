@@ -12,10 +12,19 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Any, cast
 
 from trader.strategies import ALL
 
 log = logging.getLogger(__name__)
+
+REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+MAX_OUTPUT_TOKENS = 64_000  # room for max-effort reasoning plus the short JSON answer
+TIMEOUT_SECONDS = 1200.0  # max effort can think for several minutes; runs after the close
+
+
+class CoachError(RuntimeError):
+    pass
 
 _INSTRUCTIONS = (
     "You are the trading coach for a paper-trading bot. Review the nightly research summary. "
@@ -23,6 +32,8 @@ _INSTRUCTIONS = (
     "Write 3-6 short plain-English sentences on what is working, what is not, and why that may be "
     "(regime, volatility, trend vs. chop). Then propose at most 4 parameter variants to try, each as "
     "a strategy name and an index into that strategy's grid, only when the numbers support it. "
+    "Only propose settings that differ from a strategy's chosen_params; if you agree with the current "
+    "choices, say so in the notes and return no proposals. "
     "You cannot change risk limits, symbols, or position sizes. Be concise and do not invent data."
 )
 
@@ -50,11 +61,15 @@ _SCHEMA = {
 
 
 class Coach:
-    def __init__(self, api_key: str, model: str, client=None):
+    def __init__(self, api_key: str, model: str, effort: str = "max", client=None):
+        if effort not in REASONING_EFFORTS:
+            raise ValueError(f"unsupported reasoning effort {effort!r}")
         self.model = model
+        self.effort = effort
         if client is None:
             from openai import OpenAI
-            client = OpenAI(api_key=api_key, timeout=90.0, max_retries=1)
+            # No automatic retries: one long max-effort request per night is enough.
+            client = OpenAI(api_key=api_key, timeout=TIMEOUT_SECONDS, max_retries=0)
         self.client = client
 
     @staticmethod
@@ -62,7 +77,7 @@ class Coach:
         if not settings.openai_api_key:
             return None
         try:
-            return Coach(settings.openai_api_key, settings.coach_model)
+            return Coach(settings.openai_api_key, settings.coach_model, settings.coach_effort)
         except Exception as exc:  # missing package or bad config: the study runs without a coach
             log.warning("coach unavailable: %s", type(exc).__name__)
             return None
@@ -93,13 +108,18 @@ class Coach:
             model=self.model,
             instructions=_INSTRUCTIONS,
             input=json.dumps(summary, sort_keys=True, default=str),
-            max_output_tokens=1500,
+            reasoning=cast(Any, {"effort": self.effort}),  # validated against REASONING_EFFORTS above
+            max_output_tokens=MAX_OUTPUT_TOKENS,
             text={"format": {"type": "json_schema", "name": "coach_review", "strict": True, "schema": _SCHEMA}},
+            tools=[],
             store=False,
         )
+        status = getattr(response, "status", None)
+        if status != "completed":
+            raise CoachError(f"coach response {status}")
         text = getattr(response, "output_text", None)
         if not isinstance(text, str) or not text.strip():
-            return None
+            raise CoachError("coach response had no text")
         doc = json.loads(text)
         notes = str(doc.get("notes", ""))[:2000]
         proposals = []
@@ -107,7 +127,10 @@ class Coach:
             if isinstance(p, dict) and isinstance(p.get("strategy"), str) and isinstance(p.get("grid_index"), int):
                 proposals.append({"strategy": p["strategy"], "grid_index": p["grid_index"],
                                   "why": str(p.get("why", ""))[:300]})
-        return {"notes": notes, "proposals": proposals}
+        usage = getattr(response, "usage", None)
+        return {"notes": notes, "proposals": proposals, "model": self.model, "effort": self.effort,
+                "input_tokens": getattr(usage, "input_tokens", None),
+                "output_tokens": getattr(usage, "output_tokens", None)}
 
 
 def _brief(m: dict | None) -> dict | None:

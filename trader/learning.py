@@ -372,7 +372,10 @@ def _apply_coach(coach, results, strategies_out, data, train_days, test_days, sw
     if review is None:
         report["status"] = "not configured"
         return report
-    report.update(status="ok", notes=review.get("notes", ""))
+    tokens = review.get("output_tokens")
+    report.update(status=f"ok ({review.get('model')}, reasoning {review.get('effort')}"
+                  + (f", {tokens:,} output tokens)" if isinstance(tokens, int) else ")"),
+                  notes=review.get("notes", ""))
     for prop in review.get("proposals", [])[:4]:
         name = prop.get("strategy")
         strat = ALL.get(name)
@@ -382,6 +385,9 @@ def _apply_coach(coach, results, strategies_out, data, train_days, test_days, sw
             report["proposals"].append({**prop, "outcome": "invalid"})
             continue
         params = strat.grid[idx]
+        if params_key(params) == params_key(res["params"]):
+            report["proposals"].append({**prop, "params": params, "outcome": "agrees with the current setting"})
+            continue
         if name in INTRADAY:
             train = metrics(run_intraday(strat, data, train_days, params, costs, views))
             test = metrics(run_intraday(strat, data, test_days, params, costs, views))
