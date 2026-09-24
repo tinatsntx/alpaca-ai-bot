@@ -55,6 +55,8 @@ def cmd_run(args) -> int:
     _, broker, md = _live_stack(settings)
     if not args.no_dashboard:
         serve(settings.state_dir, settings.dashboard_port)
+        from trader import sites_relay
+        sites_relay.start(settings.state_dir)  # ChatGPT Site dashboard; no-op without its secrets
     Engine(settings, broker, md, SystemClock()).run()
     return 0
 
