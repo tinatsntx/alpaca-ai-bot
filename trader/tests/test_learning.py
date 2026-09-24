@@ -104,7 +104,7 @@ class NightlyTests(unittest.TestCase):
                 grid = INTRADAY["orb"].grid
                 current = results["orb"]["params"]
                 same = grid.index(current) if current in grid else 0
-                return {"notes": "test notes", "model": "gpt-6-luna", "effort": "max", "output_tokens": 1234,
+                return {"notes": "test notes", "model": "gpt-6-sol", "effort": "high", "output_tokens": 1234,
                         "proposals": [{"strategy": "orb", "grid_index": same, "why": "keep"},
                                       {"strategy": "orb", "grid_index": (same + 1) % len(grid), "why": "try"},
                                       {"strategy": "orb", "grid_index": 99, "why": "bad"}]}
@@ -129,7 +129,7 @@ class NightlyTests(unittest.TestCase):
                         coach=FakeCoach())
             ledger.close()
             report = (state / "reports" / "latest.md").read_text(encoding="utf-8")
-            self.assertIn("gpt-6-luna, reasoning max, 1,234 output tokens", report)
+            self.assertIn("gpt-6-sol, reasoning high, 1,234 output tokens", report)
             self.assertIn("test notes", report)
             self.assertIn("agrees with the current setting", report)
             self.assertIn("#99: invalid", report)

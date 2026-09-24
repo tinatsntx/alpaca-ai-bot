@@ -19,8 +19,8 @@ from trader.strategies import ALL
 log = logging.getLogger(__name__)
 
 REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
-MAX_OUTPUT_TOKENS = 64_000  # room for max-effort reasoning plus the short JSON answer
-TIMEOUT_SECONDS = 1200.0  # max effort can think for several minutes; runs after the close
+MAX_OUTPUT_TOKENS = 64_000  # room for high-effort reasoning plus the short JSON answer
+TIMEOUT_SECONDS = 1200.0  # high effort can think for several minutes; runs after the close
 
 
 class CoachError(RuntimeError):
@@ -61,14 +61,14 @@ _SCHEMA = {
 
 
 class Coach:
-    def __init__(self, api_key: str, model: str, effort: str = "max", client=None):
+    def __init__(self, api_key: str, model: str, effort: str = "high", client=None):
         if effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort {effort!r}")
         self.model = model
         self.effort = effort
         if client is None:
             from openai import OpenAI
-            # No automatic retries: one long max-effort request per night is enough.
+            # No automatic retries: one long reasoning request per night is enough.
             client = OpenAI(api_key=api_key, timeout=TIMEOUT_SECONDS, max_retries=0)
         self.client = client
 

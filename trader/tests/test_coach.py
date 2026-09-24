@@ -38,22 +38,22 @@ class CoachTests(unittest.TestCase):
         self.session = Session.regular(date(2026, 9, 22))
 
     def coach(self, responses):
-        return Coach("sk-test", "gpt-6-luna", "max", client=SimpleNamespace(responses=responses))
+        return Coach("sk-test", "gpt-6-sol", "high", client=SimpleNamespace(responses=responses))
 
-    def test_requests_gpt6_luna_at_max_effort_with_strict_json(self):
+    def test_requests_gpt6_sol_at_high_effort_with_strict_json(self):
         fake = FakeResponses({"notes": "Breakouts are failing in chop.",
                               "proposals": [{"strategy": "orb", "grid_index": 3, "why": "wider range"}]})
         review = self.coach(fake).review(self.session, results(), self.ledger)
         call = fake.calls[0]
-        self.assertEqual(call["model"], "gpt-6-luna")
-        self.assertEqual(call["reasoning"], {"effort": "max"})
+        self.assertEqual(call["model"], "gpt-6-sol")
+        self.assertEqual(call["reasoning"], {"effort": "high"})
         self.assertGreaterEqual(call["max_output_tokens"], 32_000)
         self.assertTrue(call["text"]["format"]["strict"])
         self.assertIs(call["store"], False)
         self.assertEqual(call["tools"], [])
         assert review is not None
         self.assertEqual(review["proposals"][0]["grid_index"], 3)
-        self.assertEqual((review["model"], review["effort"], review["output_tokens"]), ("gpt-6-luna", "max", 5400))
+        self.assertEqual((review["model"], review["effort"], review["output_tokens"]), ("gpt-6-sol", "high", 5400))
 
     def test_prompt_carries_numbers_not_secrets(self):
         fake = FakeResponses({"notes": "", "proposals": []})
@@ -69,12 +69,12 @@ class CoachTests(unittest.TestCase):
 
     def test_unknown_effort_is_rejected(self):
         with self.assertRaises(ValueError):
-            Coach("sk-test", "gpt-6-luna", "extreme", client=object())
+            Coach("sk-test", "gpt-6-sol", "extreme", client=object())
 
-    def test_settings_default_to_gpt6_luna_max(self):
+    def test_settings_default_to_gpt6_sol_high(self):
         env = {"ALPACA_API_KEY": "PK1", "ALPACA_SECRET_KEY": "x", "OPENAI_API_KEY": "sk-x"}
         s = load_settings(env_file=Path("/nonexistent"), environ=env)
-        self.assertEqual((s.coach_model, s.coach_effort), ("gpt-6-luna", "max"))
+        self.assertEqual((s.coach_model, s.coach_effort), ("gpt-6-sol", "high"))
         with self.assertRaises(ConfigError):
             load_settings(env_file=Path("/nonexistent"), environ={**env, "TRADER_COACH_EFFORT": "turbo"})
         self.assertEqual(s.openai_api_key, "sk-x")
