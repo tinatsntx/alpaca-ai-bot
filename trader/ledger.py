@@ -129,6 +129,8 @@ class Position:
     pnl: float | None
     r_multiple: float | None
     notes: str | None
+    partial_qty: float = 0.0  # shares already closed by a partly filled protective order
+    partial_pnl: float = 0.0  # realized P&L on those shares
 
     @property
     def is_long(self) -> bool:
@@ -153,6 +155,10 @@ class Ledger:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.executescript(_SCHEMA)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(positions)")}
+        for name in ("partial_qty", "partial_pnl"):  # added 2026-09-24
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE positions ADD COLUMN {name} REAL NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:

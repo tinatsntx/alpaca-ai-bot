@@ -162,6 +162,60 @@ class ExecutionTests(unittest.TestCase):
         working = [o for o in self.broker.orders_by_id.values() if o["status"] in ("new", "held")]
         self.assertEqual(working, [])
 
+    def test_partial_target_fill_reprotects_the_remaining_shares(self):
+        """2026-09-24 UBER: the target filled 33 of 65, Alpaca canceled the stop,
+        and the rest sat unprotected. Now the rest gets a fresh stop and target."""
+        pos = self.enter(qty=10)
+        assert pos.protect_cid is not None
+        self.broker.fill(pos.protect_cid, 102.0, qty=4)  # target partly fills; stop leg auto-canceled
+        self.om.sync()  # cancels the remainder and books 4 shares
+        self.om.sync()
+        pos = self.get(pos.id)
+        self.assertEqual((pos.status, pos.qty, pos.partial_qty), ("open", 6, 4))
+        self.assertAlmostEqual(pos.partial_pnl, 8.0)
+        reprotect = self.broker.submitted[-1]
+        self.assertEqual((reprotect["order_class"], reprotect["qty"]), ("oco", "6"))
+        self.assertTrue(reprotect["client_order_id"].endswith("-p2"))
+        self.broker.on_bar("AAA", 99.5, 99.6, 98.8, 99.0)  # the rest stops out
+        self.om.sync()
+        pos = self.get(pos.id)
+        self.assertEqual((pos.status, pos.qty), ("closed", 10))
+        self.assertAlmostEqual(pos.pnl or 0.0, 8.0 - 6.0)
+        self.assertEqual(self.broker.positions(), [])
+
+    def test_exit_after_partial_fill_sells_only_the_remaining_shares(self):
+        pos = self.enter(qty=10)
+        assert pos.protect_cid is not None
+        self.broker.fill(pos.protect_cid, 102.0, qty=4)
+        self.om.begin_exit(self.get(pos.id), "eod")
+        self.om.sync()
+        pos = self.get(pos.id)
+        self.assertEqual(pos.status, "closed")
+        market = [o for o in self.broker.submitted if o.get("type") == "market"]
+        self.assertEqual(market[-1]["qty"], "6")
+        self.assertEqual(self.broker.positions(), [])
+
+    def test_stuck_exit_is_retried_at_the_next_session(self):
+        pos = self.enter(qty=10)
+        original = self.broker.submit
+
+        def refuse_market(payload):
+            if payload.get("type") == "market":
+                raise AlpacaError("temporarily refused", status=403)
+            return original(payload)
+
+        self.broker.submit = refuse_market
+        self.om.begin_exit(self.get(pos.id), "eod")
+        for _ in range(12):
+            self.om.sync()
+        self.assertEqual(self.get(pos.id).status, "closing")
+        self.broker.submit = original
+        self.om.sync()
+        self.assertEqual(self.get(pos.id).status, "closing")  # still capped within the day
+        self.assertEqual(self.om.retry_stuck_exits(), 1)
+        self.om.sync()
+        self.assertEqual(self.get(pos.id).status, "closed")
+
     def test_position_closed_outside_the_bot_is_detected(self):
         pos = self.enter()
         self.broker.book["AAA"]["qty"] = 0.0

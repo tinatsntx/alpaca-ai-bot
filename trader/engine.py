@@ -219,6 +219,7 @@ class Engine:
             self._flatten_intraday("daily_loss_stop")  # also catches entries that filled late
         if not day.stale_checked and minute >= 1:
             day.stale_checked = True
+            self.orders.retry_stuck_exits()
             for pos in self.ledger.active_positions():
                 if pos.style == "intraday" and pos.session_date < session.day.isoformat():
                     self.orders.begin_exit(pos, "stale_intraday")

@@ -157,6 +157,15 @@ class FakeBroker:
         held = self.book.get(symbol, {"qty": 0.0})["qty"]
         if side == "sell" and held <= 0 and not self.shorting_enabled:
             raise AlpacaError("shorting disabled", status=403)
+        closing = (side == "sell" and held > 0) or (side == "buy" and held < 0)
+        if closing and payload.get("type") in ("market", "stop") or (closing and payload.get("order_class") == "oco"):
+            reserved = sum(float(o["qty"]) - float(o["filled_qty"]) for o in self.orders_by_id.values()
+                           if o["symbol"] == symbol and o["side"] == side and o["status"] in _WORKING
+                           and not o.get("_parent"))
+            available = abs(held) - reserved
+            if qty > available:
+                raise AlpacaError(f"insufficient qty available for order (requested: {qty:g}, available: "
+                                  f"{max(available, 0):g})", status=403)
         order = self._new_order(payload, cid)
         if payload.get("order_class") == "oco":
             tp = float(payload["take_profit"]["limit_price"])
@@ -256,14 +265,12 @@ class FakeBroker:
         prev_avg = float(order["filled_avg_price"] or 0.0)
         order["filled_avg_price"] = f"{(prev_avg * already + price * q) / (already + q):.4f}"
         order["filled_qty"] = f"{already + q:g}"
-        if already + q >= total:
-            order["status"] = "filled"
-            order["filled_at"] = iso(self.clock.now())
-            for sibling in self._siblings(order):
-                if sibling["status"] in _WORKING:
-                    self._set_status(sibling, "canceled")
-        else:
-            order["status"] = "partially_filled"
+        order["filled_at"] = iso(self.clock.now())
+        order["status"] = "filled" if already + q >= total else "partially_filled"
+        # Like Alpaca: once one side of an OCO starts filling, the other side is canceled.
+        for sibling in self._siblings(order):
+            if sibling["status"] in _WORKING:
+                self._set_status(sibling, "canceled")
 
     def _siblings(self, order: dict) -> list[dict]:
         if order.get("_legs"):

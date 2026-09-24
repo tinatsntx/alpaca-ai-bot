@@ -101,6 +101,17 @@ def is_working(order: dict) -> bool:
     return any(o.get("status") in WORKING for o in candidates)
 
 
+def partial_fill(order: dict) -> tuple[float, float] | None:
+    """(shares, average price) already filled across a protective order's parts."""
+    shares, notional = 0.0, 0.0
+    for o in [order] + list(order.get("legs") or []):
+        q, price = _qty(o.get("filled_qty")), _avg(o)
+        if q > 0 and price is not None:
+            shares += q
+            notional += q * price
+    return (shares, notional / shares) if shares > 0 else None
+
+
 class OrderManager:
     def __init__(self, broker: Broker, ledger: Ledger, cfg: RiskConfig, clock):
         self.broker = broker
@@ -265,6 +276,36 @@ class OrderManager:
             return
         self.ledger.update(pos.id, protect_order_id=order.get("id"))
 
+    def _settle_partial(self, pos: Position, prot: dict, now: datetime) -> Position | None:
+        """Handle a protective order that filled only part of the position.
+
+        Alpaca cancels the other side of an OCO as soon as one side starts
+        filling, so the unfilled shares have no stop. Cancel the remainder,
+        book the filled shares, and return the reduced position so the caller
+        can protect (or exit) exactly what is still held. Returns None while a
+        cancel is still settling."""
+        if is_working(prot):
+            for o in [prot] + list(prot.get("legs") or []):
+                if o.get("status") in WORKING and o.get("id"):
+                    self.broker.cancel(o["id"])
+            refreshed = self._safe_lookup(pos.protect_cid) if pos.protect_cid else None
+            if refreshed is None or is_working(refreshed):
+                return None
+            prot = refreshed
+        done = partial_fill(prot)
+        if done is None:
+            return pos
+        shares, price = done
+        entry = pos.entry_price or price
+        per_share = (price - entry) if pos.is_long else (entry - price)
+        remaining = max(pos.qty - shares, 0.0)
+        self.ledger.update(pos.id, qty=remaining, partial_qty=pos.partial_qty + shares,
+                           partial_pnl=pos.partial_pnl + per_share * shares,
+                           protect_cid=None, protect_order_id=None)
+        self.ledger.event("info", "partial_exit", f"{pos.symbol}: {shares:g} of {pos.qty:g} shares filled at "
+                          f"{price:.2f} by the protective order; {remaining:g} left and re-protected")
+        return self.ledger.get(pos.id)
+
     def _sync_open(self, pos: Position, index: dict, broker_qty: dict | None, now: datetime) -> None:
         prot = self._lookup(index, pos.protect_cid)
         if prot is not None:
@@ -272,6 +313,11 @@ class OrderManager:
             if fill is not None:
                 self._closed(pos, fill.price, fill.reason, now)
                 return
+            if partial_fill(prot) is not None:
+                settled = self._settle_partial(pos, prot, now)
+                if settled is None:
+                    return  # remainder cancel still settling
+                pos, prot = settled, None
         if broker_qty is not None and abs(broker_qty.get(pos.symbol, 0.0)) < 1e-9:
             fresh = self._safe_lookup(pos.protect_cid) if pos.protect_cid else None
             fill = protective_fill(fresh) if fresh else None
@@ -326,6 +372,11 @@ class OrderManager:
                         return
                     if is_working(prot):
                         return  # wait for the cancel to settle
+            if prot is not None and partial_fill(prot) is not None:
+                settled = self._settle_partial(pos, prot, now)
+                if settled is None:
+                    return
+                pos = settled
         if pos.exit_cid:
             ex = self._lookup(index, pos.exit_cid)
             if ex is not None:
@@ -344,9 +395,28 @@ class OrderManager:
                 self.ledger.event("error", "exit_failed", f"{pos.symbol}: exit failed {MAX_EXIT_ATTEMPTS} times")
                 self.ledger.update(pos.id, exit_attempts=pos.exit_attempts + 1)
             return
+        if broker_qty is None:
+            try:
+                broker_qty = {p["symbol"]: signed_qty(p) for p in self.broker.positions()}
+            except AlpacaError:
+                broker_qty = None
+        qty = pos.qty
+        if broker_qty is not None:
+            held = abs(broker_qty.get(pos.symbol, 0.0))
+            if held < 1e-9:
+                price = self.last_prices.get(pos.symbol) or pos.entry_price or 0.0
+                self._closed(pos, price, pos.exit_reason or "broker_flat", now, note="flat at broker before exit")
+                return
+            qty = min(pos.qty, held)  # never try to sell more than is actually held
+            if qty < pos.qty:
+                self.ledger.update(pos.id, qty=qty, notes=f"broker held {held:g} of {pos.qty:g} recorded shares")
+                self.ledger.event("warn", "qty_mismatch", f"{pos.symbol}: broker holds {held:g}, ledger had "
+                                  f"{pos.qty:g}; exiting {qty:g}")
+                refreshed = self.ledger.get(pos.id)
+                pos = refreshed if refreshed is not None else pos
         attempt = pos.exit_attempts + 1
         cid = child_client_id(pos.entry_cid, "x", attempt)
-        payload = {"symbol": pos.symbol, "qty": str(int(pos.qty)), "side": "sell" if pos.is_long else "buy",
+        payload = {"symbol": pos.symbol, "qty": str(int(qty)), "side": "sell" if pos.is_long else "buy",
                    "type": "market", "time_in_force": "day", "client_order_id": cid}
         self.ledger.update(pos.id, exit_cid=cid, exit_attempts=attempt)
         try:
@@ -360,13 +430,27 @@ class OrderManager:
         if order.get("status") == "filled" and price is not None:
             self._closed(pos, price, pos.exit_reason or "exit", now)
 
+    def retry_stuck_exits(self) -> int:
+        """Give exits that ran out of attempts a fresh set (called at each session's open)."""
+        count = 0
+        for pos in self.ledger.active_positions():
+            if pos.status == "closing" and pos.exit_attempts >= MAX_EXIT_ATTEMPTS:
+                self.ledger.update(pos.id, exit_attempts=0, exit_cid=None, exit_order_id=None)
+                self.ledger.event("warn", "exit_retry", f"{pos.symbol}: retrying a stuck exit at the new session")
+                count += 1
+        return count
+
     def _closed(self, pos: Position, price: float, reason: str, now: datetime, note: str | None = None) -> None:
         entry = pos.entry_price or price
         per_share = (price - entry) if pos.is_long else (entry - price)
-        pnl = per_share * pos.qty
-        risk = abs(entry - pos.stop) * pos.qty
+        total_qty = pos.qty + pos.partial_qty
+        pnl = pos.partial_pnl + per_share * pos.qty
+        if total_qty > 0 and pos.partial_qty > 0:  # blended exit price across partial fills
+            price = entry + pnl / total_qty if pos.is_long else entry - pnl / total_qty
+        risk = abs(entry - pos.stop) * total_qty
         r = pnl / risk if risk > 0 else 0.0
-        fields = dict(status="closed", exit_price=price, exit_reason=reason, closed_at=iso(now), pnl=pnl, r_multiple=r)
+        fields = dict(status="closed", qty=total_qty, exit_price=price, exit_reason=reason, closed_at=iso(now),
+                      pnl=pnl, r_multiple=r)
         if note:
             fields["notes"] = note
         self.ledger.update(pos.id, **fields)
