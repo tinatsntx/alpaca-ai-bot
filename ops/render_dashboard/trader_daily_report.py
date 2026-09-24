@@ -108,7 +108,11 @@ def main() -> int:
     wins = [p for p in closed if (p["pnl"] or 0) > 0]
     realized = sum(p["pnl"] or 0 for p in closed)
     daily = (data["daily"] or [{}])[0]
+    status = data.get("status") or {}
+    phase = status.get("phase", "unknown")
     day_pnl = daily.get("pnl")
+    if day_pnl is None:  # day still in progress: use the live account change
+        day_pnl = (status.get("account") or {}).get("day_pnl")
     active = [p for p in data["positions"] if p["status"] in ("pending", "open", "closing")]
     b = broker()
     held = {p["symbol"]: p for p in b["positions"]}
@@ -128,6 +132,9 @@ def main() -> int:
         issues.append(f"daily loss stop: {daily.get('halt_reason')}")
 
     print(f"# Paper trader report for {day}\n")
+    if phase != "after close":
+        print(f"NOTE: the session is not over yet (phase: {phase}, as of {status.get('updated_at_ny')}); "
+              "numbers are so far today and the nightly study has not run.\n")
     print(f"Entries: {len([p for p in rows if (p['qty'] or 0) > 0 or p['status'] == 'pending'])}, "
           f"closed trades: {len(closed)} ({len(wins)} winners, {len(closed) - len(wins)} losers), "
           f"realized {money(realized)}; account change for the day {money(day_pnl)}.")
@@ -158,10 +165,10 @@ def main() -> int:
         print("\n## AI coach\n" + (coach or "no coach section"))
     else:
         print("\nNightly report not written yet.")
-    status = data.get("status") or {}
-    headline = (f"Bot {day}: {len(closed)} trades, {len(wins)} wins, realized {money(realized)}, day {money(day_pnl)}; "
-                f"{len(active)} held; " + ("no problems" if not issues else f"{len(issues)} issue(s)") +
-                ("" if report else "; study pending"))
+    headline = (("(so far today) " if phase != "after close" else "")
+                + f"Bot {day}: {len(closed)} trades, {len(wins)} wins, realized {money(realized)}, day {money(day_pnl)}; "
+                f"{len(active)} held; " + ("no problems" if not issues else f"{len(issues)} issue(s)")
+                + ("" if report else "; study pending"))
     if status.get("mode") != "PAPER":
         headline = "WARNING: status not PAPER — " + headline
     print(f"\nHEADLINE: {headline[:195]}")
