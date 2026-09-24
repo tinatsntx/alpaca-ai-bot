@@ -74,104 +74,170 @@ def _money(x) -> str:
     return f"{'+' if v >= 0 else '-'}${abs(v):,.2f}"
 
 
+# The Site validates the status-v1 contract strictly: every evidence block
+# below keeps the exact keys and values the retired bot sent, and
+# paper_order_authority must be one of the values the Site knows. This
+# engine's own state goes into the free-text fields and operator_view.
+AUTHORITY_ENABLED = "ENABLED_WITHIN_FIXED_LIMITS"
+AUTHORITY_STOPPED = "DISABLED"
+AUTHORITY_UNHEALTHY = "DISABLED_AUTOMATION_NOT_HEALTHY"
+_NO_REASON = "CURRENT_CHICAGO_NIGHT_OUTSIDE_WINDOW"
+_LAB_ABSENT = "STRATEGY_LAB_ROOT_UNAVAILABLE"
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat()
+
+
+def _contract_blocks(session_date: str) -> dict:
+    """Evidence blocks of the retired bot, in their honest "not reported" state."""
+    return {
+        "orders_submitted": None,
+        "orders_evidence": {"status": "NOT_VERIFIED", "orders_submitted": None, "session_date": session_date,
+                            "receipt_observed_at_utc": None, "receipt_sha256": None},
+        "today_session_receipt": {"status": "NOT_VERIFIED", "terminal_status": None, "terminal_reason": None,
+                                  "observed_at_utc": None, "receipt_sha256": None},
+        "live_money": "STRUCTURALLY_FORBIDDEN",
+        "nightly_scheduler": {"status": "NOT_REPORTED", "reason_code": _NO_REASON, "scheduled_for_utc": None,
+                              "started_at_utc": None, "finished_at_utc": None,
+                              "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY", "source": "SCHEDULER_SNAPSHOT",
+                              "work_key": None, "night_date_chicago": None, "window_ends_at_utc": None},
+        "research_outcome": {"status": "NOT_REPORTED", "reason_code": "NO_NIGHTLY_RESEARCH_OUTCOME_REPORTED",
+                             "trial_count": None, "failed_trial_count": None, "labels_finalized": None,
+                             "fixture_count": None, "evidence_scope": "INNER_SCHEDULER_RESULT_REQUIRED"},
+        "cloud_operator": {"status": "AWAITING_OPERATOR_RECEIPT", "model_run_status": "NOT_REPORTED",
+                           "model_ran": False, "reason_code": "NO_OPERATOR_RECEIPT_IN_WORKER_STATUS"},
+        "overnight_workflow": {"status": "NOT_REPORTED", "workflow_completed": False, "reason_code": _NO_REASON,
+                               "error_type": None, "scheduled_for_utc": None, "started_at_utc": None,
+                               "finished_at_utc": None, "work_key": None, "night_date_chicago": None,
+                               "window_ends_at_utc": None},
+        "autonomy_progression": {
+            "schema_version": "autonomy-progression-v1", "verification_status": "UNVERIFIED",
+            "current_stage": "UNVERIFIED", "decision": "UNVERIFIED", "decision_blockers": [],
+            "criteria": {"blockers": [], "failed_count": None, "passed_count": None, "total_count": None},
+            "demotion": {"active": False, "from_stage": None, "to_stage": None},
+            "enrollment_state": "NOT_IMPLEMENTED", "entry_lock_active": None, "evaluated_at_utc": None,
+            "evidence_age_seconds": None, "live_unlock_status": "DISABLED", "next_stage": None,
+            "paper_drawdown_recovery_active": None, "policy_id": None, "previous_stage": None,
+            "reason_code": "AUTONOMY_PROGRESSION_RECEIPT_INVALID", "receipt_hash_prefix": None,
+            "risk_ceiling": None, "risk_multiplier": None, "rollback_target": "NO_TRADE",
+            "runtime": {"broker_writes_authorized": False, "live_money": "STRUCTURALLY_FORBIDDEN",
+                        "live_route_authorized": False, "order_submission_authorized": False, "paper_only": True,
+                        "runtime_activation_authorized": False},
+            "runtime_posture": "UNVERIFIED",
+        },
+        "strategy_lab": {
+            "schema_version": "strategy-lab-v1", "report_only": True, "status": "UNVERIFIED",
+            "rollback_target": "NO_TRADE",
+            "authority": {"git_write": "NONE", "source_mutation": "NONE", "deployment": "NONE", "broker": "NONE",
+                          "orders": "NONE", "live_money": "STRUCTURALLY_FORBIDDEN"},
+            "evolution": {"verification_status": "UNVERIFIED", "status": "INVALID", "reason_code": _LAB_ABSENT,
+                          "phase": "NOT_REPORTED", "scheduled_for_utc": None, "evidence_age_seconds": None,
+                          "evidence_fresh": False, "candidate_count": None, "holdout_state": "NOT_REPORTED",
+                          "receipt_hash_prefix": None},
+            "governance": {"verification_status": "UNVERIFIED", "reason_code": _LAB_ABSENT,
+                           "governed_artifact_count": 0, "latest_artifact": None,
+                           "automatic_paper_governance": {"supported_by_governed_pipeline": False,
+                                                          "runtime_enabled": None, "currently_eligible": False,
+                                                          "reason_code": _LAB_ABSENT}},
+        },
+        "findings_queue": {"scan_status": "UNVERIFIED", "reviewable_count": None, "invalid_count": None,
+                           "scanned_at_utc": None},
+        "relay_authority": {"approval": "NONE", "broker": "NONE", "deployment": "NONE", "git_write": "NONE",
+                            "orders": "NONE"},
+    }
+
+
+def _position_text(p: dict) -> str:
+    qty = p.get("qty")
+    size = f"{qty:g} " if isinstance(qty, (int, float)) else ""
+    return f"{p.get('side')} {size}{p.get('symbol')} ({p.get('strategy')}, {p.get('status')})"
+
+
 def build_site_status(status: dict, now: datetime) -> dict:
     """Map the engine's status.json onto the Site's status-v1 document."""
     updated = parse_ts(status["updated_at"]) if status.get("updated_at") else None
-    fresh = updated is not None and timedelta(0) <= now - updated <= timedelta(minutes=5)
-    phase = status.get("phase") or "unknown"
+    age = None if updated is None else now - updated
+    fresh = age is not None and timedelta(0) <= age <= timedelta(minutes=5)
+    phase = str(status.get("phase") or "unknown")
     acct = status.get("account") or {}
     today = status.get("today") or {}
     positions = status.get("positions") or []
     errors = status.get("recent_errors") or []
     session = status.get("session") or {}
     session_date = session.get("date") or now.astimezone(NY).date().isoformat()
-    open_now = phase == "open"
     halted, paused = bool(status.get("halted")), bool(status.get("paused"))
     strategies = status.get("strategies") or {}
+    learned = status.get("learned_as_of")
+    # The session "lease" is the engine's own heartbeat while the market is open.
+    leased = bool(fresh and phase == "open" and age is not None and age < timedelta(minutes=3))
 
     if not fresh:
-        lamp, reason = "RED", "ENGINE_STATUS_STALE"
-        message = "The trading engine has not reported for over 5 minutes."
+        lamp, reason, headline, authority = "RED", "ENGINE_STATUS_STALE", "ENGINE NOT REPORTING", AUTHORITY_UNHEALTHY
+        message = "The paper trading engine has not reported for over 5 minutes."
     elif halted:
-        lamp, reason = "AMBER", "DAILY_LOSS_STOP"
+        lamp, reason, headline, authority = "AMBER", "DAILY_LOSS_STOP", "HALTED — DAILY LOSS STOP", AUTHORITY_STOPPED
         message = str(status.get("halt_reason") or "Daily loss stop reached; no new entries today.")
     elif paused:
-        lamp, reason = "AMBER", "PAUSED_BY_OPERATOR"
-        message = "Paused by operator (PAUSE file): no new entries; exits still managed."
+        lamp, reason, headline, authority = "AMBER", "PAUSED_BY_OPERATOR", "PAUSED BY OPERATOR", AUTHORITY_STOPPED
+        message = "PAUSE file present: no new entries; open positions are still managed."
     elif errors:
-        lamp, reason = "AMBER", "RECENT_ERRORS"
-        message = f"Running; {len(errors)} recent error(s), latest: {errors[-1]}"
+        lamp, reason, authority = "AMBER", "RECENT_ENGINE_ERRORS", AUTHORITY_ENABLED
+        headline = "TRADING — RECENT ERRORS" if phase == "open" else "READY — RECENT ERRORS"
+        message = f"{len(errors)} recent error(s); latest: {errors[-1]}"
     else:
-        lamp, reason = "GREEN", "ENGINE_RUNNING"
-        message = "Engine running normally."
+        lamp, reason, authority = "GREEN", "PAPER_ENGINE_RUNNING", AUTHORITY_ENABLED
+        headline = "TRADING" if phase == "open" else "READY — MARKET CLOSED"
+        message = "Paper trading engine v5 is running normally."
+    message = f"{message} Equity {_money(acct.get('equity')).lstrip('+')}, day {_money(acct.get('day_pnl'))}."
 
-    held = ", ".join(f"{p.get('side')} {p.get('qty')} {p.get('symbol')} ({p.get('strategy')})" for p in positions) or "none"
-    active_weights = [f"{k} {v.get('weight')}" for k, v in strategies.items() if (v.get("weight") or 0) > 0]
-    benched = [k for k, v in strategies.items() if not (v.get("weight") or 0) > 0]
-    headline = (f"Paper trader v5 — {phase} — equity {_money(acct.get('equity')).lstrip('+')}, "
-                f"day {_money(acct.get('day_pnl'))} — {len(positions)} position(s)")
-    activity = (f"{today.get('entries', 0)} entries, {today.get('closed_trades', 0)} closed "
+    activity = (f"Today {session_date}: {today.get('entries', 0)} entries, {today.get('closed_trades', 0)} closed "
                 f"({today.get('wins', 0)} wins), realized {_money(today.get('realized_pnl'))}; "
-                f"signals {today.get('signals', 0)} ({today.get('signals_submitted', 0)} sent). Holding: {held}.")
-    trade_status = ("HALTED — daily loss stop" if halted else "PAUSED" if paused
-                    else "TRADING" if open_now else f"MARKET {phase.upper()}")
-    observed = utc_text(updated) if updated else None
-    heartbeat = {"status": "FRESH" if fresh and open_now else "INACTIVE", "active": bool(fresh and open_now),
-                 "reason_code": "ENGINE_HEARTBEAT_FRESH" if fresh else "ENGINE_HEARTBEAT_STALE",
-                 "heartbeat_at_utc": observed,
-                 "lease_expires_at_utc": utc_text(updated + timedelta(minutes=2)) if updated else None,
-                 "scheduler_heartbeat_at_utc": observed}
-    learned = status.get("learned_as_of")
-    return {
+                f"{today.get('signals', 0)} signals, {today.get('signals_submitted', 0)} sent.")
+    held = "; ".join(_position_text(p) for p in positions)
+    weights = ", ".join(f"{k} {v.get('weight')}" for k, v in strategies.items()) or "none yet"
+    observed = _iso(updated) if updated else None
+    document = {
         "schema_version": STATUS_SCHEMA,
         "headline": headline,
-        "activity": activity,
-        "market_data": f"IEX minute bars for {len(status.get('universe') or [])} symbols; status {observed or 'unknown'}",
-        "trade_status": trade_status,
-        "last_reconciliation": f"Orders and positions synced with Alpaca paper as of {status.get('updated_at_ny', 'unknown')}",
+        "activity": activity[:500],
+        "market_data": (f"IEX minute bars, {len(status.get('universe') or [])} symbols; "
+                        f"engine update {status.get('updated_at_ny') or 'unknown'}"),
+        "trade_status": (f"Holding {len(positions)}: {held}" if positions else "No open positions")[:500],
+        "last_reconciliation": (f"Synced with Alpaca paper {status.get('updated_at_ny')}" if fresh
+                                else "NOT VERIFIED FOR CURRENT SESSION"),
         "last_verified_at": observed or "NOT_VERIFIED",
-        "worker_active": bool(fresh),
-        "worker_lease": heartbeat,
-        "current_session_active": bool(fresh and open_now),
-        "paper_order_authority": "HALTED" if halted else "PAUSED" if paused else "ENABLED",
-        "orders_submitted": int(today.get("entries") or 0),
-        "orders_evidence": {"status": "ENGINE_LEDGER", "orders_submitted": int(today.get("entries") or 0),
-                            "session_date": session_date, "receipt_observed_at_utc": observed, "receipt_sha256": None},
-        "today_session_receipt": {"status": "NOT_APPLICABLE_V5", "terminal_status": None, "terminal_reason": None,
-                                  "observed_at_utc": None, "receipt_sha256": None},
-        "live_money": "STRUCTURALLY_FORBIDDEN",
+        "worker_active": leased,
+        "worker_lease": {
+            "status": "FRESH" if leased else "INACTIVE", "active": leased,
+            "reason_code": ("SESSION_WORKER_LEASE_AND_SCHEDULER_HEARTBEAT_VERIFIED" if leased
+                            else "NO_ACTIVE_SESSION_WORKER_LEASE"),
+            "heartbeat_at_utc": utc_text(updated) if leased and updated else None,
+            "lease_expires_at_utc": utc_text(updated + timedelta(minutes=3)) if leased and updated else None,
+            "scheduler_heartbeat_at_utc": utc_text(updated) if updated else None,
+        },
+        "current_session_active": leased,
+        "paper_order_authority": authority,
         "overall_status": lamp,
         "reason_code": reason,
         "message": message[:500],
-        "session_phase": f"{phase} (session {session_date})",
-        "runtime_snapshot_status": "FRESH" if fresh else "STALE",
+        "session_phase": (f"SESSION ACTIVE — trader v5, session {session_date}" if leased
+                          else f"{phase.upper()} — nightly study {learned or 'not run yet'}: {weights}")[:500],
+        "runtime_snapshot_status": "LIVE_LOCAL_SNAPSHOT" if fresh else "DEGRADED_LAST_COMPLETE_SNAPSHOT",
         "runtime_snapshot_observed_at": observed,
-        "runtime_process_evidence": {"active_phase": "session" if fresh and open_now else None,
-                                     "watchdog_active": False},
-        "nightly_scheduler": {"status": "COMPLETED" if learned else "NOT_REPORTED",
-                              "reason_code": f"NIGHTLY_STUDY_AS_OF_{learned}" if learned else "NO_NIGHTLY_STUDY_YET",
-                              "scheduled_for_utc": None, "started_at_utc": None, "finished_at_utc": None,
-                              "evidence_scope": "ENGINE_V5_NIGHTLY_STUDY", "source": "trader_v5",
-                              "work_key": learned, "night_date_chicago": learned, "window_ends_at_utc": None},
-        "research_outcome": {"status": "VERIFIED_COMPLETED" if learned else "NOT_REPORTED",
-                             "reason_code": "; ".join(active_weights) or "NO_ACTIVE_STRATEGY",
-                             "trial_count": len(strategies) or None, "failed_trial_count": len(benched) or None,
-                             "labels_finalized": None, "fixture_count": None,
-                             "evidence_scope": "ENGINE_V5_STRATEGY_WEIGHTS"},
-        "cloud_operator": {"status": "RETIRED", "model_run_status": "NOT_REPORTED", "model_ran": False,
-                           "reason_code": "COACH_RUNS_INSIDE_NIGHTLY_STUDY"},
-        "overnight_workflow": {"status": "ENGINE_V5", "reason_code": "SEE_NIGHTLY_REPORT"},
-        "autonomy_progression": {"status": "NOT_APPLICABLE_V5"},
-        "strategy_lab": {"status": "ENGINE_V5", "strategies": strategies},
-        "findings_queue": {"scan_status": "NOT_APPLICABLE_V5", "reviewable_count": 0, "invalid_count": 0,
-                           "scanned_at_utc": observed},
-        "operator_view": {"engine": "trader v5", "phase": phase, "account": acct, "today": today,
-                          "positions": positions, "positions_outside_bot": status.get("positions_outside_bot") or [],
-                          "strategies": strategies, "recent_errors": errors[-8:], "halted": halted,
-                          "paused": paused, "learned_as_of": learned},
-        "relay_authority": {"approval": "NONE", "broker": "NONE", "deployment": "NONE", "git_write": "NONE",
-                            "orders": "NONE"},
+        "runtime_process_evidence": {"active_phase": "session" if leased else None, "watchdog_active": False},
+        "operator_view": {
+            "engine": "trader v5 (paper only)", "phase": phase, "session_date": session_date,
+            "account": acct, "today": today,
+            "positions": [{k: p.get(k) for k in ("symbol", "side", "qty", "status", "strategy", "style", "entry",
+                                                 "stop", "target", "last")} for p in positions[:20]],
+            "positions_outside_bot": (status.get("positions_outside_bot") or [])[:20],
+            "strategies": {k: {"weight": v.get("weight"), "note": v.get("note")} for k, v in strategies.items()},
+            "learned_as_of": learned, "halted": halted, "paused": paused, "recent_errors": errors[-8:],
+        },
     }
+    document.update(_contract_blocks(session_date))
+    return document
 
 
 # -------------------------------------------------------- wire protocol
@@ -274,6 +340,15 @@ class SiteRelay:
             if code == 410 and b"expired_unaccepted_envelope" in response:
                 state["pending_envelope_b64"] = None
                 self.store.write(state)
+                continue
+            if code == 400 and b"invalid_content_contract" in response:
+                # Rejected content can never be accepted: drop it (its sequence stays
+                # used) so the next attempt carries fresh content instead of waiting
+                # for the old body to expire.
+                state["pending_envelope_b64"] = None
+                self.store.write(state)
+                if is_request:
+                    raise RelayError("Site rejected the status content (invalid_content_contract)")
                 continue
             if code not in (200, 201):
                 raise RelayError(f"Site answered HTTP {code}")

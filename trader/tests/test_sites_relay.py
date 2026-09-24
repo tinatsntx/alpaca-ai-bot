@@ -46,6 +46,7 @@ class FakeSite:
         self.last_ack = "0" * 64
         self.received = []
         self.fail_next: int | None = None
+        self.reject_content_once = False
 
     def __call__(self, body, token, bypass, timeout):
         assert (token, bypass) == (TOKEN, BYPASS)
@@ -56,6 +57,9 @@ class FakeSite:
         assert env["sequence"] > self.last_sequence, "sequence must increase"
         assert env["previous_ack_sha256"] == self.last_ack, "ack chain broken"
         assert hashlib.sha256(env["content_json"].encode()).hexdigest() == env["content_sha256"]
+        if self.reject_content_once:
+            self.reject_content_once = False
+            return 400, b'{"error":"invalid_content_contract"}'
         if self.fail_next is not None:
             code, self.fail_next = self.fail_next, None
             return code, b'{"error":"unavailable"}'
@@ -99,6 +103,23 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(len(self.site.received), 2)  # the stuck one, then the new one
         self.assertIsNone(self.store.load()["pending_envelope_b64"])
 
+    def test_rejected_content_is_dropped_so_fresh_content_follows(self):
+        self.site.reject_content_once = True
+        with self.assertRaises(Exception):
+            self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertIsNone(self.store.load()["pending_envelope_b64"])
+        self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual((self.site.last_sequence, len(self.site.received)), (2, 1))
+
+    def test_rejected_pending_body_left_by_an_old_build_is_skipped(self):
+        body = self.relay._envelope(canonical_json({"old": True}), utc_text(NOW), 1, 1, "0" * 64)
+        self.store.write({"epoch": 1, "last_sequence": 1, "previous_ack_sha256": "0" * 64,
+                          "pending_envelope_b64": base64.b64encode(body).decode()})
+        self.site.reject_content_once = True
+        self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual((self.site.last_sequence, len(self.site.received)), (2, 1))
+        self.assertIsNone(self.store.load()["pending_envelope_b64"])
+
     def test_missing_or_reused_secrets_disable_the_relay(self):
         self.assertIsNone(SiteRelay.from_environment(Path(self.tmp.name), environ={}))
         with self.assertRaises(Exception):
@@ -106,20 +127,60 @@ class RelayTests(unittest.TestCase):
         self.assertNotIn(TOKEN, repr(self.relay))
 
 
+# Keys and enum values the Site accepted in probes on 2026-09-24 (it answers
+# HTTP 400 invalid_content_contract for anything else).
+CONTRACT_KEYS = {
+    "schema_version", "headline", "activity", "market_data", "trade_status", "last_reconciliation",
+    "last_verified_at", "worker_active", "worker_lease", "current_session_active", "paper_order_authority",
+    "orders_submitted", "orders_evidence", "today_session_receipt", "live_money", "overall_status", "reason_code",
+    "message", "session_phase", "runtime_snapshot_status", "runtime_snapshot_observed_at",
+    "runtime_process_evidence", "nightly_scheduler", "research_outcome", "cloud_operator", "overnight_workflow",
+    "autonomy_progression", "strategy_lab", "findings_queue", "operator_view", "relay_authority",
+}
+ACCEPTED_AUTHORITIES = {"ENABLED_WITHIN_FIXED_LIMITS", "DISABLED", "DISABLED_AUTOMATION_NOT_HEALTHY"}
+
+
 class StatusMappingTests(unittest.TestCase):
-    def test_green_when_fresh_and_trading(self):
+    def test_green_and_leased_when_fresh_and_trading(self):
         doc = build_site_status(status(), NOW)
-        self.assertEqual((doc["overall_status"], doc["trade_status"]), ("GREEN", "TRADING"))
-        self.assertTrue(doc["worker_active"])
-        self.assertEqual(doc["orders_submitted"], 3)
-        self.assertEqual(doc["live_money"], "STRUCTURALLY_FORBIDDEN")
-        self.assertIn("WMT", doc["activity"])
+        self.assertEqual((doc["overall_status"], doc["headline"]), ("GREEN", "TRADING"))
+        self.assertTrue(doc["worker_active"] and doc["current_session_active"])
+        self.assertEqual(doc["worker_lease"]["status"], "FRESH")
+        self.assertEqual(doc["runtime_process_evidence"]["active_phase"], "session")
+        self.assertEqual(doc["paper_order_authority"], "ENABLED_WITHIN_FIXED_LIMITS")
+        self.assertIn("3 entries", doc["activity"])
+        self.assertIn("WMT", doc["trade_status"])
+        self.assertEqual(doc["operator_view"]["positions"][0]["symbol"], "WMT")
+
+    def test_keeps_the_sites_contract(self):
+        cases = [status(), status(phase="closed"), status(halted=True, halt_reason="x"), status(paused=True),
+                 status(recent_errors=["boom"]), status(updated_at=utc_text(NOW - timedelta(minutes=20))),
+                 status(updated_at=None, account=None, positions=None)]
+        for case in cases:
+            doc = build_site_status(case, NOW)
+            self.assertEqual(set(doc), CONTRACT_KEYS)
+            self.assertIn(doc["paper_order_authority"], ACCEPTED_AUTHORITIES)
+            self.assertIn(doc["overall_status"], {"GREEN", "AMBER", "RED"})
+            self.assertIn(doc["worker_lease"]["status"], {"FRESH", "INACTIVE"})
+            self.assertEqual(doc["worker_active"], doc["worker_lease"]["active"])
+            self.assertIsNone(doc["orders_submitted"])
+            self.assertEqual(doc["live_money"], "STRUCTURALLY_FORBIDDEN")
+            self.assertFalse(doc["autonomy_progression"]["runtime"]["runtime_activation_authorized"])
+            self.assertEqual(set(doc["relay_authority"].values()), {"NONE"})
 
     def test_red_when_stale_amber_when_halted_or_paused(self):
-        stale = status(updated_at=utc_text(NOW - timedelta(minutes=20)))
-        self.assertEqual(build_site_status(stale, NOW)["overall_status"], "RED")
-        self.assertEqual(build_site_status(status(halted=True, halt_reason="x"), NOW)["overall_status"], "AMBER")
-        self.assertEqual(build_site_status(status(paused=True), NOW)["paper_order_authority"], "PAUSED")
+        stale = build_site_status(status(updated_at=utc_text(NOW - timedelta(minutes=20))), NOW)
+        self.assertEqual((stale["overall_status"], stale["worker_active"]), ("RED", False))
+        self.assertEqual(stale["paper_order_authority"], "DISABLED_AUTOMATION_NOT_HEALTHY")
+        halted = build_site_status(status(halted=True, halt_reason="x"), NOW)
+        self.assertEqual((halted["overall_status"], halted["paper_order_authority"]), ("AMBER", "DISABLED"))
+        self.assertEqual(build_site_status(status(paused=True), NOW)["reason_code"], "PAUSED_BY_OPERATOR")
+
+    def test_no_session_lease_outside_market_hours(self):
+        doc = build_site_status(status(phase="closed"), NOW)
+        self.assertEqual((doc["overall_status"], doc["worker_active"]), ("GREEN", False))
+        self.assertEqual(doc["worker_lease"]["status"], "INACTIVE")
+        self.assertIsNone(doc["worker_lease"]["heartbeat_at_utc"])
 
     def test_document_fits_and_has_no_secret_shaped_values(self):
         text = canonical_json(build_site_status(status(), NOW))
