@@ -91,6 +91,7 @@ class Engine:
         self.running = True
         self.started_at = clock.now()
         self.nightly_attempts: dict[date, int] = {}
+        self.latest_study: dict | None = None  # re-read after each nightly so status shows it at once
 
     # ------------------------------------------------------------------ run
     def run(self) -> None:
@@ -481,6 +482,7 @@ class Engine:
             summary = self.nightly(self, session)
             self.ledger.upsert_daily(session.day, nightly_done=1)
             self.ledger.event("info", "nightly_done", summary.get("headline", "nightly complete"))
+            self.latest_study = learning.load_current(self.s.state_dir)
             if self.day is not None and self.day.session.day > session.day:
                 self.day.learned = learning.load_current(self.s.state_dir)  # use it today
         except Exception as exc:
@@ -524,6 +526,8 @@ class Engine:
         closed = [p for p in today_rows if p.status == "closed" and p.qty > 0]
         signals = self.ledger.signals_for_session(today, limit=500)
         learned = day.learned if day else learning.load_current(self.s.state_dir)
+        study = self.latest_study or learned  # tonight's study, even before tomorrow's prepare uses it
+        research = study.get("research") or {}
         return {
             "updated_at": iso(now),
             "updated_at_ny": now.astimezone(NY).strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -548,6 +552,12 @@ class Engine:
             "strategies": {name: {"weight": v.get("weight"), "params": v.get("params"), "note": v.get("note")}
                            for name, v in (learned.get("strategies") or {}).items()},
             "learned_as_of": learned.get("as_of"),
+            "nightly": None if not study.get("as_of") else {
+                "as_of": study.get("as_of"), "generated_at": study.get("generated_at"),
+                "sessions": research.get("intraday_sessions"), "symbols": research.get("symbols"),
+                "seconds": research.get("seconds"), "variants": research.get("variants_tested"),
+                "coach": study.get("coach"),
+                "weights": {k: v.get("weight") for k, v in (study.get("strategies") or {}).items()}},
             "universe": list(self.s.universe),
             "recent_errors": list(self.errors)[-8:],
             "started_at": iso(self.started_at),

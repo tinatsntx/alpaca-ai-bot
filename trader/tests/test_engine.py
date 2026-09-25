@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from trader import selftest
-from trader.learning import learning_dir
+from trader.learning import learning_dir, load_current
 
 
 class EngineRehearsalTests(unittest.TestCase):
@@ -36,6 +36,25 @@ class EngineRehearsalTests(unittest.TestCase):
         status = json.loads((self.state / "status.json").read_text())
         self.assertEqual(status["mode"], "PAPER")
         self.assertEqual(status["phase"], "after close")
+
+    def test_status_reports_the_latest_nightly_study(self):
+        r = self.run_day()
+        status = json.loads((self.state / "status.json").read_text())
+        self.assertIsNone(status["nightly"])  # the rehearsal skips the study itself
+        self.assertIsNotNone(r.engine.latest_study)  # but the engine re-read the settings after it
+        learning_dir(self.state).mkdir(parents=True, exist_ok=True)
+        (learning_dir(self.state) / "current.json").write_text(json.dumps({
+            "as_of": "2026-09-23", "generated_at": "2026-09-23T20:20:51Z",
+            "strategies": {"orb": {"params": {}, "weight": 0.0, "note": ""}},
+            "research": {"intraday_sessions": 120, "symbols": 30, "seconds": 49.6, "variants_tested": 55,
+                         "cache": {"errors": ["x"]}},
+            "coach": {"status": "ok (gpt-6-sol, reasoning high, 10 output tokens)", "proposals": 1}}))
+        r.engine.latest_study = load_current(self.state)
+        nightly = r.engine.status(r.clock.now())["nightly"]
+        self.assertEqual((nightly["as_of"], nightly["sessions"], nightly["seconds"]), ("2026-09-23", 120, 49.6))
+        self.assertEqual((nightly["weights"], nightly["variants"]), ({"orb": 0.0}, 55))
+        self.assertEqual(nightly["coach"]["proposals"], 1)
+        self.assertNotIn("cache", json.dumps(nightly))
 
     def test_intraday_positions_are_flat_before_the_close(self):
         r = self.run_day()

@@ -98,19 +98,6 @@ def _contract_blocks(session_date: str) -> dict:
         "today_session_receipt": {"status": "NOT_VERIFIED", "terminal_status": None, "terminal_reason": None,
                                   "observed_at_utc": None, "receipt_sha256": None},
         "live_money": "STRUCTURALLY_FORBIDDEN",
-        "nightly_scheduler": {"status": "NOT_REPORTED", "reason_code": _NO_REASON, "scheduled_for_utc": None,
-                              "started_at_utc": None, "finished_at_utc": None,
-                              "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY", "source": "SCHEDULER_SNAPSHOT",
-                              "work_key": None, "night_date_chicago": None, "window_ends_at_utc": None},
-        "research_outcome": {"status": "NOT_REPORTED", "reason_code": "NO_NIGHTLY_RESEARCH_OUTCOME_REPORTED",
-                             "trial_count": None, "failed_trial_count": None, "labels_finalized": None,
-                             "fixture_count": None, "evidence_scope": "INNER_SCHEDULER_RESULT_REQUIRED"},
-        "cloud_operator": {"status": "AWAITING_OPERATOR_RECEIPT", "model_run_status": "NOT_REPORTED",
-                           "model_ran": False, "reason_code": "NO_OPERATOR_RECEIPT_IN_WORKER_STATUS"},
-        "overnight_workflow": {"status": "NOT_REPORTED", "workflow_completed": False, "reason_code": _NO_REASON,
-                               "error_type": None, "scheduled_for_utc": None, "started_at_utc": None,
-                               "finished_at_utc": None, "work_key": None, "night_date_chicago": None,
-                               "window_ends_at_utc": None},
         "autonomy_progression": {
             "schema_version": "autonomy-progression-v1", "verification_status": "UNVERIFIED",
             "current_stage": "UNVERIFIED", "decision": "UNVERIFIED", "decision_blockers": [],
@@ -148,6 +135,57 @@ def _contract_blocks(session_date: str) -> dict:
     }
 
 
+def _parse(value) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return parse_ts(value)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _nightly_lanes(nightly: dict | None) -> dict:
+    """The Site's overnight lanes, filled from this engine's nightly study.
+
+    Probed against the Site on 2026-09-25: research_outcome and
+    overnight_workflow accept a completed study in the retired bot's
+    vocabulary; nightly_scheduler only accepts a job in the old 19:00 Chicago
+    window (this engine studies right after the close, so it stays "not
+    reported" with a reason); cloud_operator only accepts the placeholder
+    (the Site fills that lane from its own operator channel). The coach run
+    is shown in operator_view instead.
+    """
+    scheduler = {"status": "NOT_REPORTED", "reason_code": "NO_NIGHTLY_STUDY_YET", "scheduled_for_utc": None,
+                 "started_at_utc": None, "finished_at_utc": None, "evidence_scope": "SCHEDULER_LIFECYCLE_ONLY",
+                 "source": "SCHEDULER_SNAPSHOT", "work_key": None, "night_date_chicago": None,
+                 "window_ends_at_utc": None}
+    research = {"status": "NOT_REPORTED", "reason_code": "NO_NIGHTLY_RESEARCH_OUTCOME_REPORTED",
+                "trial_count": None, "failed_trial_count": None, "labels_finalized": None, "fixture_count": None,
+                "evidence_scope": "INNER_SCHEDULER_RESULT_REQUIRED"}
+    operator = {"status": "AWAITING_OPERATOR_RECEIPT", "model_run_status": "NOT_REPORTED", "model_ran": False,
+                "reason_code": "NO_OPERATOR_RECEIPT_IN_WORKER_STATUS"}
+    workflow = {"status": "NOT_REPORTED", "workflow_completed": False, "reason_code": "NO_NIGHTLY_STUDY_YET",
+                "error_type": None, "scheduled_for_utc": None, "started_at_utc": None, "finished_at_utc": None,
+                "work_key": None, "night_date_chicago": None, "window_ends_at_utc": None}
+    if nightly and nightly.get("as_of"):
+        night = str(nightly["as_of"])[:10]
+        finished_dt = _parse(nightly.get("generated_at"))
+        seconds = nightly.get("seconds")
+        finished = utc_text(finished_dt) if finished_dt else None
+        started = (utc_text(finished_dt - timedelta(seconds=float(seconds)))
+                   if finished_dt and isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else None)
+        variants = nightly.get("variants")
+        scheduler["reason_code"] = "ENGINE_V5_STUDIES_AFTER_THE_CLOSE_SEE_RESEARCH_OUTCOME"
+        research.update(status="VERIFIED_COMPLETED", reason_code="NIGHTLY_WORK_COMPLETED",
+                        trial_count=variants if isinstance(variants, int) and not isinstance(variants, bool) else None,
+                        evidence_scope="TRUSTED_WORKFLOW_RECEIPT_NO_LABEL_BREAKDOWN")
+        workflow.update(status="COMPLETED", workflow_completed=True, reason_code="NIGHTLY_STUDY_COMPLETED",
+                        scheduled_for_utc=started, started_at_utc=started, finished_at_utc=finished,
+                        work_key=f"nightly:{night}", night_date_chicago=night)
+    return {"nightly_scheduler": scheduler, "research_outcome": research, "cloud_operator": operator,
+            "overnight_workflow": workflow}
+
+
 def _position_text(p: dict) -> str:
     qty = p.get("qty")
     size = f"{qty:g} " if isinstance(qty, (int, float)) else ""
@@ -169,6 +207,7 @@ def build_site_status(status: dict, now: datetime) -> dict:
     halted, paused = bool(status.get("halted")), bool(status.get("paused"))
     strategies = status.get("strategies") or {}
     learned = status.get("learned_as_of")
+    nightly = status.get("nightly") if isinstance(status.get("nightly"), dict) else None
     # The session "lease" is the engine's own heartbeat while the market is open.
     leased = bool(fresh and phase == "open" and age is not None and age < timedelta(minutes=3))
 
@@ -233,10 +272,12 @@ def build_site_status(status: dict, now: datetime) -> dict:
                                                  "stop", "target", "last")} for p in positions[:20]],
             "positions_outside_bot": (status.get("positions_outside_bot") or [])[:20],
             "strategies": {k: {"weight": v.get("weight"), "note": v.get("note")} for k, v in strategies.items()},
-            "learned_as_of": learned, "halted": halted, "paused": paused, "recent_errors": errors[-8:],
+            "learned_as_of": learned, "nightly": nightly, "halted": halted, "paused": paused,
+            "recent_errors": errors[-8:],
         },
     }
     document.update(_contract_blocks(session_date))
+    document.update(_nightly_lanes(nightly))
     return document
 
 

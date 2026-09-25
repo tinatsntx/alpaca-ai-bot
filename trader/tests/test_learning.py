@@ -86,6 +86,10 @@ class NightlyTests(unittest.TestCase):
             self.assertEqual(current["as_of"], last.isoformat())
             self.assertEqual(set(current["strategies"]), {"orb", "vwap_pullback", "vwap_reversion", "late_momentum",
                                                           "swing_rsi2", "swing_breakout"})
+            self.assertEqual(current["coach"], {"status": "not run", "proposals": 0})
+            self.assertEqual(current["research"]["symbols"], 4)
+            self.assertGreater(current["research"]["variants_tested"], 6)
+            self.assertTrue(current["generated_at"].endswith("Z"))
             report = (state / "reports" / "latest.md").read_text(encoding="utf-8")
             self.assertIn("## What it studied", report)
             self.assertIn("weights", summary["headline"])
@@ -133,6 +137,8 @@ class NightlyTests(unittest.TestCase):
             self.assertIn("test notes", report)
             self.assertIn("agrees with the current setting", report)
             self.assertIn("#99: invalid", report)
+            coach = load_current(state)["coach"]
+            self.assertEqual(coach, {"status": "ok (gpt-6-sol, reasoning high, 1,234 output tokens)", "proposals": 3})
             self.assertTrue("adopted" in report or "rejected by backtest" in report)
 
 

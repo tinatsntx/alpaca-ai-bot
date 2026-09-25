@@ -68,8 +68,20 @@ def load_current(state_dir: Path) -> dict:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"as_of": None, "strategies": {}}
-    out = {"as_of": doc.get("as_of"), "strategies": {}}
+        return {"as_of": None, "strategies": {}, "generated_at": None, "research": None, "coach": None}
+    out: dict = {"as_of": doc.get("as_of"), "strategies": {}, "generated_at": None, "research": None, "coach": None}
+    if isinstance(doc.get("generated_at"), str):
+        out["generated_at"] = doc["generated_at"][:40]
+    research = doc.get("research")
+    if isinstance(research, dict):  # counts only; the cache error list stays in the file
+        out["research"] = {k: research[k] for k in ("intraday_sessions", "train_sessions", "test_sessions",
+                                                    "symbols", "variants_tested", "seconds")
+                           if isinstance(research.get(k), (int, float)) and not isinstance(research.get(k), bool)}
+    coach = doc.get("coach")
+    if isinstance(coach, dict):
+        proposals = coach.get("proposals")
+        out["coach"] = {"status": str(coach.get("status") or "not run")[:200],
+                        "proposals": proposals if isinstance(proposals, int) and not isinstance(proposals, bool) else 0}
     for name, entry in (doc.get("strategies") or {}).items():
         strat = ALL.get(name)
         if strat is None or not isinstance(entry, dict):
@@ -306,7 +318,11 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
                      "test_sessions": len(test_days), "symbols": len(universe),
                      "swing_train_start": swing_train_start.isoformat() if swing_train_start else None,
                      "swing_test_start": swing_test_start.isoformat() if swing_test_start else None,
+                     "variants_tested": sum(int(r.get("variants_tested") or 0) for r in results.values()),
                      "cache": cache_report, "seconds": round(time.monotonic() - started, 1)},
+        # A compact, secret-free record of the coach run for status displays.
+        "coach": {"status": coach_report["status"] if coach_report else "not run",
+                  "proposals": len(coach_report["proposals"]) if coach_report else 0},
     }
     out_dir = learning_dir(settings.state_dir)
     atomic_write_json(out_dir / "history" / f"{session.day.isoformat()}.json", {**doc, "detail": results})

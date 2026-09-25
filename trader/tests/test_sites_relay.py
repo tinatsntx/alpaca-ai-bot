@@ -33,6 +33,9 @@ def status(**overrides):
                   "signals_submitted": 3},
         "strategies": {"vwap_reversion": {"weight": 1.5}, "orb": {"weight": 0.0}},
         "learned_as_of": "2026-09-23", "universe": ["SPY"] * 30, "recent_errors": [],
+        "nightly": {"as_of": "2026-09-23", "generated_at": "2026-09-23T20:20:51Z", "sessions": 120, "symbols": 30,
+                    "seconds": 49.6, "variants": 55, "weights": {"vwap_reversion": 1.5, "orb": 0.0},
+                    "coach": {"status": "ok (gpt-6-sol, reasoning high, 1,658 output tokens)", "proposals": 2}},
     }
     doc.update(overrides)
     return doc
@@ -138,6 +141,16 @@ CONTRACT_KEYS = {
     "autonomy_progression", "strategy_lab", "findings_queue", "operator_view", "relay_authority",
 }
 ACCEPTED_AUTHORITIES = {"ENABLED_WITHIN_FIXED_LIMITS", "DISABLED", "DISABLED_AUTOMATION_NOT_HEALTHY"}
+LANE_KEYS = {
+    "nightly_scheduler": {"status", "reason_code", "scheduled_for_utc", "started_at_utc", "finished_at_utc",
+                          "evidence_scope", "source", "work_key", "night_date_chicago", "window_ends_at_utc"},
+    "research_outcome": {"status", "reason_code", "trial_count", "failed_trial_count", "labels_finalized",
+                         "fixture_count", "evidence_scope"},
+    "cloud_operator": {"status", "model_run_status", "model_ran", "reason_code"},
+    "overnight_workflow": {"status", "workflow_completed", "reason_code", "error_type", "scheduled_for_utc",
+                           "started_at_utc", "finished_at_utc", "work_key", "night_date_chicago",
+                           "window_ends_at_utc"},
+}
 
 
 class StatusMappingTests(unittest.TestCase):
@@ -155,10 +168,16 @@ class StatusMappingTests(unittest.TestCase):
     def test_keeps_the_sites_contract(self):
         cases = [status(), status(phase="closed"), status(halted=True, halt_reason="x"), status(paused=True),
                  status(recent_errors=["boom"]), status(updated_at=utc_text(NOW - timedelta(minutes=20))),
-                 status(updated_at=None, account=None, positions=None)]
+                 status(updated_at=None, account=None, positions=None), status(nightly=None),
+                 status(nightly={"as_of": "2026-09-23", "coach": {"status": "failed: CoachError"}})]
         for case in cases:
             doc = build_site_status(case, NOW)
             self.assertEqual(set(doc), CONTRACT_KEYS)
+            for lane, keys in LANE_KEYS.items():
+                self.assertEqual(set(doc[lane]), keys, lane)
+                self.assertRegex(doc[lane]["reason_code"], r"^[A-Z][A-Z0-9_]{0,127}$")  # the Site's token rule
+            self.assertIn(doc["research_outcome"]["status"], {"NOT_REPORTED", "VERIFIED_COMPLETED"})
+            self.assertEqual(doc["cloud_operator"]["status"], "AWAITING_OPERATOR_RECEIPT")
             self.assertIn(doc["paper_order_authority"], ACCEPTED_AUTHORITIES)
             self.assertIn(doc["overall_status"], {"GREEN", "AMBER", "RED"})
             self.assertIn(doc["worker_lease"]["status"], {"FRESH", "INACTIVE"})
@@ -175,6 +194,38 @@ class StatusMappingTests(unittest.TestCase):
         halted = build_site_status(status(halted=True, halt_reason="x"), NOW)
         self.assertEqual((halted["overall_status"], halted["paper_order_authority"]), ("AMBER", "DISABLED"))
         self.assertEqual(build_site_status(status(paused=True), NOW)["reason_code"], "PAUSED_BY_OPERATOR")
+
+    def test_overnight_lanes_report_the_nightly_study(self):
+        doc = build_site_status(status(), NOW)
+        sched = doc["nightly_scheduler"]  # the Site only accepts its old 19:00 Chicago jobs here
+        self.assertEqual((sched["status"], sched["reason_code"]),
+                         ("NOT_REPORTED", "ENGINE_V5_STUDIES_AFTER_THE_CLOSE_SEE_RESEARCH_OUTCOME"))
+        research = doc["research_outcome"]
+        self.assertEqual((research["status"], research["reason_code"], research["trial_count"]),
+                         ("VERIFIED_COMPLETED", "NIGHTLY_WORK_COMPLETED", 55))
+        self.assertEqual(research["evidence_scope"], "TRUSTED_WORKFLOW_RECEIPT_NO_LABEL_BREAKDOWN")
+        workflow = doc["overnight_workflow"]
+        self.assertEqual((workflow["status"], workflow["workflow_completed"], workflow["work_key"],
+                          workflow["night_date_chicago"]), ("COMPLETED", True, "nightly:2026-09-23", "2026-09-23"))
+        self.assertEqual(workflow["finished_at_utc"], "2026-09-23T20:20:51.000000Z")
+        self.assertEqual(workflow["started_at_utc"], "2026-09-23T20:20:01.400000Z")
+        self.assertEqual(doc["cloud_operator"]["status"], "AWAITING_OPERATOR_RECEIPT")  # the Site fills this lane
+        self.assertFalse(doc["cloud_operator"]["model_ran"])
+        view = doc["operator_view"]["nightly"]
+        self.assertEqual((view["coach"]["proposals"], view["weights"]["vwap_reversion"]), (2, 1.5))
+        self.assertIn("gpt-6-sol, reasoning high", view["coach"]["status"])
+
+    def test_overnight_lanes_before_the_first_study_and_without_timing(self):
+        doc = build_site_status(status(nightly=None), NOW)
+        self.assertEqual(doc["nightly_scheduler"]["reason_code"], "NO_NIGHTLY_STUDY_YET")
+        self.assertEqual(doc["research_outcome"]["status"], "NOT_REPORTED")
+        self.assertFalse(doc["overnight_workflow"]["workflow_completed"])
+        self.assertIsNone(doc["operator_view"]["nightly"])
+        partial = build_site_status(status(nightly={"as_of": "2026-09-23"}), NOW)
+        self.assertEqual(partial["research_outcome"]["status"], "VERIFIED_COMPLETED")
+        self.assertIsNone(partial["research_outcome"]["trial_count"])
+        self.assertIsNone(partial["overnight_workflow"]["finished_at_utc"])
+        self.assertEqual(partial["overnight_workflow"]["night_date_chicago"], "2026-09-23")
 
     def test_no_session_lease_outside_market_hours(self):
         doc = build_site_status(status(phase="closed"), NOW)
