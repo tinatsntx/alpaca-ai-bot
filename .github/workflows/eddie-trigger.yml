@@ -1,0 +1,28 @@
+# Pings Eddie (Tina's engineering dispatcher) when an issue gets the `eddie` label.
+# The job is skipped (no Actions minutes used) for any other label, or if the
+# label was added by anyone other than the repo owner.
+name: Eddie trigger
+
+on:
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.label.name == 'eddie' && github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Notify Eddie
+        env:
+          EDDIE_WEBHOOK_URL: ${{ secrets.EDDIE_WEBHOOK_URL }}
+          EDDIE_WEBHOOK_AUTH: ${{ secrets.EDDIE_WEBHOOK_AUTH }}
+        run: |
+          jq -c '{repo: .repository.full_name, issue_number: .issue.number, title: .issue.title, body: (.issue.body // ""), url: .issue.html_url, label: .label.name, labeled_by: .sender.login}' "$GITHUB_EVENT_PATH" > payload.json
+          curl -fsS --max-time 30 -X POST \
+            -H "Authorization: $EDDIE_WEBHOOK_AUTH" \
+            -H "Content-Type: application/json" \
+            --data @payload.json "$EDDIE_WEBHOOK_URL" > /dev/null
+          echo "Eddie notified for issue #$(jq -r .issue_number payload.json)"
