@@ -30,7 +30,7 @@ On failure, retry once with `--model swe-2-max`.
 
 - Every task handed to SWE-2 must be fully specified: files to touch, acceptance criteria, and what not to change. Nobody is there to answer its questions.
 - If it asks anyway, you answer. If you can't, escalate the task to Sol, never to Tina.
-- After ~Oct 10 2026 (end of SWE-2 free window) the routine tier becomes `codex exec -m gpt-6-luna -c model_reasoning_effort=high` unless Tina says otherwise.
+- After Oct 15 2026 (end of the free SWE-2 window on Devin) the routine tier becomes `codex exec -m gpt-6-luna -c model_reasoning_effort=high` unless Tina says otherwise.
 
 ## Output
 
