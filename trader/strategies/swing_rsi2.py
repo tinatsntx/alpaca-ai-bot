@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from trader.indicators import atr, rsi, sma
-from trader.strategies.base import LONG, SHORT, SwingEntry, SwingStrategy, valid_levels
+from trader.strategies.base import LONG, SHORT, Range, SwingEntry, SwingStrategy, valid_levels
 
 
 class SwingRsi2(SwingStrategy):
@@ -17,6 +17,8 @@ class SwingRsi2(SwingStrategy):
         {"rsi_entry": r, "exit_sma": e, "max_hold": mh}
         for r in (5, 10, 15) for e in (5, 10) for mh in (5, 10)
     ]
+    bounds = {"rsi_entry": Range(2, 30, integer=True), "exit_sma": Range(3, 20, integer=True),
+              "max_hold": Range(3, 20, integer=True)}
     STOP_ATR = 2.5
 
     def entries(self, daily, params):

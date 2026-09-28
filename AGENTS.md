@@ -28,10 +28,12 @@ trade. Keep the real safety rails below; do not rebuild the bureaucracy.
    provider payloads. `tools/repository_preflight.py` runs in the commit hook
    and CI. Render secret files must never be copied into the image
    (`.dockerignore`).
-5. **AI is advisory.** The nightly coach may only propose variants from each
-   strategy's fixed grid, and a proposal is adopted only if the backtest
-   confirms it. AI, news, or social text can never place orders or change risk
-   limits, symbols, or code.
+5. **AI is advisory.** The nightly coach may only propose setting values
+   within each strategy's declared `bounds` (owner-approved 2026-09-28). A
+   proposal is adopted only if the backtest confirms it on both windows, and
+   then trades at half size as a paper trial until the bot's own paper trades
+   confirm it. AI, news, or social text can never place orders or change risk
+   limits, bounds, symbols, or code.
 6. **No runtime authority over source or deploys.** The running bot never
    pulls, pushes, merges, deploys, or modifies its own source.
 

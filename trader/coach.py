@@ -1,11 +1,14 @@
 """Optional AI coach for the nightly study.
 
 It reads a compact numeric summary (no credentials, account ids, or raw market
-payloads) and returns short notes plus at most four proposals, each naming an
-index into a strategy's fixed parameter grid. The nightly study backtests
-every proposal and adopts it only if it also wins on both windows, so the
-model can suggest but never decide, and it can never touch risk limits,
-symbols, orders, or code.
+payloads): every setting the study tested, each strategy's declared bounds,
+the settings it found on earlier nights and how their paper trials went, and
+what was already rejected. It returns short notes plus at most four proposals,
+each a complete set of setting values within the strategy's bounds. The
+nightly study backtests every proposal and adopts one only if it wins on both
+windows, and then only at reduced size until the bot's own paper trades
+confirm it. The model can suggest but never decide, and it can never touch
+risk limits, symbols, orders, or code.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import json
 import logging
 from typing import Any, cast
 
-from trader.strategies import ALL
+from trader.strategies import ALL, Choice
 
 log = logging.getLogger(__name__)
 
@@ -27,13 +30,20 @@ class CoachError(RuntimeError):
     pass
 
 _INSTRUCTIONS = (
-    "You are the trading coach for a paper-trading bot. Review the nightly research summary. "
-    "P&L figures are basis points of account equity per trade at the bot's real position sizes. "
+    "You are the research coach for a paper-trading bot. Each night it backtests a small set of settings "
+    "per strategy on older sessions, checks the chosen one on the most recent sessions, and sizes each "
+    "strategy by how it did (weight 0 = benched). P&L figures are basis points of account equity per trade "
+    "at the bot's real position sizes, after costs. "
     "Write 3-6 short plain-English sentences on what is working, what is not, and why that may be "
-    "(regime, volatility, trend vs. chop). Then propose at most 4 parameter variants to try, each as "
-    "a strategy name and an index into that strategy's grid, only when the numbers support it. "
-    "Only propose settings that differ from a strategy's chosen_params; if you agree with the current "
-    "choices, say so in the notes and return no proposals. "
+    "(regime, volatility, trend vs. chop). Then propose at most 4 NEW settings worth testing: for a strategy, "
+    "give a value for every one of its settings, each within that strategy's bounds. Look for settings "
+    "between or beyond the ones already tested, where the older-session results suggest improvement; "
+    "benched strategies are the biggest opportunity. Do not repeat the current setting, a setting already "
+    "tested tonight, or one listed as rejected. "
+    "The bot backtests each proposal: it is adopted only if it matches or beats the current setting on the "
+    "older sessions and makes money on the recent sessions, better than the current setting; it then "
+    "trades at half size as a paper trial until 15 paper trades confirm it. "
+    "If the numbers give no reason to try anything, say so and return no proposals. "
     "You cannot change risk limits, symbols, or position sizes. Be concise and do not invent data."
 )
 
@@ -48,16 +58,34 @@ _SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["strategy", "grid_index", "why"],
+                "required": ["strategy", "settings", "why"],
                 "properties": {
                     "strategy": {"type": "string"},
-                    "grid_index": {"type": "integer"},
+                    "settings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["name", "value"],
+                            "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
+                        },
+                    },
                     "why": {"type": "string"},
                 },
             },
         },
     },
 }
+
+
+def describe_bounds(strategy) -> dict:
+    out = {}
+    for key, bound in strategy.bounds.items():
+        if isinstance(bound, Choice):
+            out[key] = {"choices": list(bound.values)}
+        else:
+            out[key] = {"min": bound.lo, "max": bound.hi, "whole_number": bound.integer}
+    return out
 
 
 class Coach:
@@ -82,19 +110,37 @@ class Coach:
             log.warning("coach unavailable: %s", type(exc).__name__)
             return None
 
-    def review(self, session, results: dict, ledger) -> dict | None:
+    def review(self, session, results: dict, ledger, memory: dict | None = None) -> dict | None:
+        memory = memory or {}
+        found = memory.get("ai_variants") or {}
+        rejected = memory.get("rejected") or {}
         summary = {
             "session": session.day.isoformat(),
             "strategies": {
                 name: {
                     "description": ALL[name].description,
-                    "grid": ALL[name].grid,
-                    "chosen_params": res.get("params"),
-                    "train": _brief(res.get("train")),
-                    "test": _brief(res.get("test")),
+                    "bounds": describe_bounds(ALL[name]),
+                    "current_settings": res.get("params"),
+                    "current_older_sessions": _brief(res.get("train")),
+                    "current_recent_sessions": _brief(res.get("test")),
+                    "settings_tested_tonight_on_older_sessions": [
+                        {"settings": row.get("params"), "trades": row.get("train_trades"),
+                         "exp_bps": _round(row.get("train_exp_bps")),
+                         # below the minimum trade count the study scores a setting -1e9; show that as unrated
+                         "t_stat": _round(row["score"]) if (row.get("score") or 0.0) > -1e8 else None}
+                        for row in (res.get("grid") or [])[:30]
+                    ],
                     "paper_trades": res.get("live_trades"),
-                    "paper_exp_bps": res.get("live_exp_bps"),
+                    "paper_exp_bps": _round(res.get("live_exp_bps")),
                     "weight": res.get("weight"),
+                    "status": res.get("status"),
+                    "settings_found_on_earlier_nights": [
+                        {k: v.get(k) for k in ("params", "status", "added", "paper_trades", "paper_exp_bps")}
+                        for v in (found.get(name) or [])[:10]
+                    ],
+                    "rejected_recently": [
+                        {k: v.get(k) for k in ("params", "night", "reason")} for v in (rejected.get(name) or [])[:12]
+                    ],
                 }
                 for name, res in results.items()
             },
@@ -124,13 +170,22 @@ class Coach:
         notes = str(doc.get("notes", ""))[:2000]
         proposals = []
         for p in (doc.get("proposals") or [])[:4]:
-            if isinstance(p, dict) and isinstance(p.get("strategy"), str) and isinstance(p.get("grid_index"), int):
-                proposals.append({"strategy": p["strategy"], "grid_index": p["grid_index"],
-                                  "why": str(p.get("why", ""))[:300]})
+            if not isinstance(p, dict) or not isinstance(p.get("strategy"), str):
+                continue
+            settings = {}
+            for item in p.get("settings") or []:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    settings[item["name"][:40]] = str(item.get("value", ""))[:40]
+            proposals.append({"strategy": p["strategy"][:40], "settings": settings,
+                              "why": str(p.get("why", ""))[:300]})
         usage = getattr(response, "usage", None)
         return {"notes": notes, "proposals": proposals, "model": self.model, "effort": self.effort,
                 "input_tokens": getattr(usage, "input_tokens", None),
                 "output_tokens": getattr(usage, "output_tokens", None)}
+
+
+def _round(value):
+    return round(value, 3) if isinstance(value, float) else value
 
 
 def _brief(m: dict | None) -> dict | None:

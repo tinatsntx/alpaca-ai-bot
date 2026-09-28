@@ -227,6 +227,28 @@ class StatusMappingTests(unittest.TestCase):
         self.assertIsNone(partial["overnight_workflow"]["finished_at_utc"])
         self.assertEqual(partial["overnight_workflow"]["night_date_chicago"], "2026-09-23")
 
+    def test_the_ai_coach_is_summarized_in_the_status_text_outside_market_hours(self):
+        nightly = {**status()["nightly"], "coach": {"status": "ok (gpt-6-sol, reasoning high, 900 output tokens)",
+                                                    "proposals": 3, "adopted": 1},
+                   "ai_settings": {"trial": 1, "proven": 2, "retired": 0}}
+        text = build_site_status(status(phase="after close", nightly=nightly), NOW)["session_phase"]
+        self.assertIn("AI coach (gpt-6-sol) proposed 3 setting(s), 1 started a paper trial", text)
+        self.assertIn("AI-found settings: 1 on trial, 2 kept", text)
+        failed = {**nightly, "coach": {"status": "failed: CoachError", "proposals": 0}}
+        self.assertIn("AI coach failed: CoachError",
+                      build_site_status(status(phase="after close", nightly=failed), NOW)["session_phase"])
+
+    def test_weekend_posts_carry_the_new_york_date_the_site_expects(self):
+        saturday = datetime(2026, 9, 26, 14, 0, tzinfo=UTC)
+        friday = status(phase="after close", session={"date": "2026-09-25"},
+                        updated_at=utc_text(saturday - timedelta(seconds=20)))
+        doc = build_site_status(friday, saturday)
+        self.assertEqual(doc["orders_evidence"]["session_date"], "2026-09-26")
+        self.assertIn("2026-09-25", doc["activity"])  # the counts still describe Friday's session
+        just_after_midnight = datetime(2026, 9, 26, 4, 0, 30, tzinfo=UTC)  # 00:00:30 New York time
+        self.assertEqual(build_site_status(friday, just_after_midnight)["orders_evidence"]["session_date"],
+                         "2026-09-26")
+
     def test_no_session_lease_outside_market_hours(self):
         doc = build_site_status(status(phase="closed"), NOW)
         self.assertEqual((doc["overall_status"], doc["worker_active"]), ("GREEN", False))

@@ -49,20 +49,33 @@ After each close (16:20 ET) `trader/learning.py`:
 
 1. refreshes the cache: the last 120 sessions (~6 months) of IEX minute bars
    and ~2 years of daily bars for all 30 symbols;
-2. backtests every variant in each strategy's small fixed grid on the older
-   80 sessions, prefers the default unless a variant is clearly better, and
-   checks the choice on the latest 40 sessions (swing: 190/60 days);
+2. backtests every setting in each strategy's small fixed grid, plus the
+   settings the AI coach found on earlier nights, on the older 80 sessions;
+   keeps the current setting (yesterday's pick, else the default) unless
+   another is clearly better; and checks the choice on the latest 40 sessions
+   (swing: 190/60 days);
 3. blends that with the bot's own closed paper trades (which count double)
    into a weight: +0.5 bp/trade or better is favored (weight 1.5 = priority,
    never more risk), break-even trades at full size, slightly negative trades
    smaller, and a strategy losing more than 0.5 bp of equity per trade on 30+
    trades is **benched** until a later study shows it recovering;
 4. asks an AI coach — OpenAI `gpt-6-sol` at `high` reasoning effort, active
-   when `OPENAI_API_KEY` is set on the worker — for plain-English notes and up
-   to four grid variants to try; a variant is adopted only if the backtest
-   confirms it (`TRADER_COACH_MODEL` / `TRADER_COACH_EFFORT` override). It ran
-   on `gpt-6-luna` at `max` for its first two nights (under a cent each); the
-   owner switched it to Sol (about $2/$10 per 1M tokens) on 2026-09-24;
+   when `OPENAI_API_KEY` is set on the worker (`TRADER_COACH_MODEL` /
+   `TRADER_COACH_EFFORT` override) — for plain-English notes and up to four
+   **new settings** to try. It sees every setting tested that night, each
+   strategy's declared bounds, what it found before and how those paper trials
+   went, and what was already rejected. Each proposal must lie within the
+   bounds and is backtested; it is adopted only if it matches or beats the
+   current setting on the older sessions **and** makes money on the recent
+   sessions, better than the current setting (one change per strategy per
+   night). An adopted setting trades at **half size as a paper trial**; after
+   15 of the bot's own paper trades it is kept at full size if it did not lose
+   money per trade, otherwise retired. Found settings join the nightly
+   candidates (`learning/variants.json`); rejected ones are remembered so the
+   coach does not repeat them. The coach ran on `gpt-6-luna` at `max` for its
+   first two nights (under a cent each); the owner switched it to Sol (about
+   $2/$10 per 1M tokens) on 2026-09-24 and allowed values beyond the fixed
+   grids on 2026-09-28;
 5. writes tomorrow's settings (`learning/current.json`) and a plain-English
    report (`reports/latest.md`).
 

@@ -86,7 +86,8 @@ class NightlyTests(unittest.TestCase):
             self.assertEqual(current["as_of"], last.isoformat())
             self.assertEqual(set(current["strategies"]), {"orb", "vwap_pullback", "vwap_reversion", "late_momentum",
                                                           "swing_rsi2", "swing_breakout"})
-            self.assertEqual(current["coach"], {"status": "not run", "proposals": 0})
+            self.assertEqual(current["coach"], {"status": "not run", "proposals": 0, "adopted": 0})
+            self.assertEqual(current["ai_settings"], {"trial": 0, "proven": 0, "retired": 0})
             self.assertEqual(current["research"]["symbols"], 4)
             self.assertGreater(current["research"]["variants_tested"], 6)
             self.assertTrue(current["generated_at"].endswith("Z"))
@@ -101,17 +102,15 @@ class NightlyTests(unittest.TestCase):
             self.assertEqual(md.calls, calls)
 
     def test_coach_proposals_are_checked_by_the_backtest(self):
-        from trader.strategies import INTRADAY
-
         class FakeCoach:
-            def review(self, session, results, ledger):
-                grid = INTRADAY["orb"].grid
-                current = results["orb"]["params"]
-                same = grid.index(current) if current in grid else 0
+            def review(self, session, results, ledger, memory=None):
+                current = {k: str(v) for k, v in results["orb"]["params"].items()}
+                new = {**current, "range_minutes": "20", "target_r": "2.25"}  # not in the declared grid
                 return {"notes": "test notes", "model": "gpt-6-sol", "effort": "high", "output_tokens": 1234,
-                        "proposals": [{"strategy": "orb", "grid_index": same, "why": "keep"},
-                                      {"strategy": "orb", "grid_index": (same + 1) % len(grid), "why": "try"},
-                                      {"strategy": "orb", "grid_index": 99, "why": "bad"}]}
+                        "proposals": [{"strategy": "orb", "settings": current, "why": "keep"},
+                                      {"strategy": "orb", "settings": new, "why": "try"},
+                                      {"strategy": "orb", "settings": {**current, "range_minutes": "999"},
+                                       "why": "bad"}]}
 
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -136,10 +135,11 @@ class NightlyTests(unittest.TestCase):
             self.assertIn("gpt-6-sol, reasoning high, 1,234 output tokens", report)
             self.assertIn("test notes", report)
             self.assertIn("agrees with the current setting", report)
-            self.assertIn("#99: invalid", report)
+            self.assertIn("invalid: missing a setting or outside the allowed bounds", report)
             coach = load_current(state)["coach"]
-            self.assertEqual(coach, {"status": "ok (gpt-6-sol, reasoning high, 1,234 output tokens)", "proposals": 3})
-            self.assertTrue("adopted" in report or "rejected by backtest" in report)
+            self.assertEqual((coach["status"], coach["proposals"]),
+                             ("ok (gpt-6-sol, reasoning high, 1,234 output tokens)", 3))
+            self.assertTrue("adopted for a half-size paper trial" in report or "rejected by the backtest" in report)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,11 @@ class FakeResponses:
 def results():
     return {"orb": {"params": INTRADAY["orb"].defaults, "train": {"trades": 40, "exp_bps": -1.0},
                     "test": {"trades": 20, "exp_bps": -1.2}, "live_trades": 0, "live_exp_bps": 0.0,
-                    "weight": 0.0}}
+                    "weight": 0.0, "status": "benched",
+                    "grid": [{"params": INTRADAY["orb"].grid[0], "train_trades": 40, "train_exp_bps": -1.0,
+                              "score": -2.1},
+                             {"params": INTRADAY["orb"].grid[1], "train_trades": 3, "train_exp_bps": 4.0,
+                              "score": -1e9}]}}
 
 
 class CoachTests(unittest.TestCase):
@@ -42,7 +46,9 @@ class CoachTests(unittest.TestCase):
 
     def test_requests_gpt6_sol_at_high_effort_with_strict_json(self):
         fake = FakeResponses({"notes": "Breakouts are failing in chop.",
-                              "proposals": [{"strategy": "orb", "grid_index": 3, "why": "wider range"}]})
+                              "proposals": [{"strategy": "orb", "why": "wider range",
+                                             "settings": [{"name": "range_minutes", "value": "20"},
+                                                          {"name": "target_r", "value": "2.5"}]}]})
         review = self.coach(fake).review(self.session, results(), self.ledger)
         call = fake.calls[0]
         self.assertEqual(call["model"], "gpt-6-sol")
@@ -52,8 +58,24 @@ class CoachTests(unittest.TestCase):
         self.assertIs(call["store"], False)
         self.assertEqual(call["tools"], [])
         assert review is not None
-        self.assertEqual(review["proposals"][0]["grid_index"], 3)
+        self.assertEqual(review["proposals"][0]["settings"], {"range_minutes": "20", "target_r": "2.5"})
         self.assertEqual((review["model"], review["effort"], review["output_tokens"]), ("gpt-6-sol", "high", 5400))
+
+    def test_prompt_shows_every_tested_setting_bounds_and_earlier_findings(self):
+        fake = FakeResponses({"notes": "", "proposals": []})
+        found = {"orb": [{"params": INTRADAY["orb"].defaults, "status": "retired", "added": "2026-09-20",
+                          "paper_trades": 15, "paper_exp_bps": -0.8, "why": "x", "note": "lost"}]}
+        rejected = {"orb": [{"params": INTRADAY["orb"].grid[2], "night": "2026-09-21", "reason": "worse"}]}
+        self.coach(fake).review(self.session, results(), self.ledger,
+                                memory={"ai_variants": found, "rejected": rejected})
+        sent = json.loads(fake.calls[0]["input"])["strategies"]["orb"]
+        self.assertEqual(sent["bounds"]["range_minutes"], {"min": 5, "max": 60, "whole_number": True})
+        self.assertEqual(sent["bounds"]["stop_mode"], {"choices": ["mid", "range"]})
+        tested = sent["settings_tested_tonight_on_older_sessions"]
+        self.assertEqual([row["t_stat"] for row in tested], [-2.1, None])  # too few trades is unrated, not -1e9
+        self.assertEqual(sent["settings_found_on_earlier_nights"][0]["status"], "retired")
+        self.assertEqual(sent["rejected_recently"][0]["reason"], "worse")
+        self.assertEqual(sent["status"], "benched")
 
     def test_prompt_carries_numbers_not_secrets(self):
         fake = FakeResponses({"notes": "", "proposals": []})

@@ -5,11 +5,14 @@ from __future__ import annotations
 from trader.strategies.base import (
     LONG,
     SHORT,
+    Choice,
     DayContext,
     IntradayStrategy,
+    Range,
     Signal,
     SwingEntry,
     SwingStrategy,
+    clean_params,
 )
 from trader.strategies.late_momentum import LateDayMomentum
 from trader.strategies.orb import OpeningRangeBreakout
@@ -26,6 +29,6 @@ ALL: dict[str, IntradayStrategy | SwingStrategy] = {**INTRADAY, **SWING}
 BY_CODE = {s.code: s for s in ALL.values()}
 
 __all__ = [
-    "ALL", "BY_CODE", "INTRADAY", "SWING", "LONG", "SHORT", "DayContext", "IntradayStrategy",
-    "Signal", "SwingEntry", "SwingStrategy",
+    "ALL", "BY_CODE", "INTRADAY", "SWING", "LONG", "SHORT", "Choice", "DayContext", "IntradayStrategy",
+    "Range", "Signal", "SwingEntry", "SwingStrategy", "clean_params",
 ]

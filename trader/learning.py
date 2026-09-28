@@ -11,14 +11,18 @@ Every night after the close it:
    weight per strategy: better-performing strategies get priority, weak ones
    get smaller risk, and consistently losing ones are benched until they
    recover in later studies;
-4. optionally asks an AI coach to review the numbers and propose grid
-   variants, which are adopted only if they also win the backtest check;
+4. optionally asks an AI coach to review every tested setting and propose new
+   ones within each strategy's declared bounds. A proposal is adopted only if
+   the backtest confirms it on both windows; it then trades at half size as a
+   paper trial until the bot's own paper trades prove it (kept, full size) or
+   disprove it (retired). Settings found this way join the candidates the
+   study tests every night (learning/variants.json);
 5. writes tomorrow's settings (learning/current.json) and a plain-English
    report (reports/nightly-YYYY-MM-DD.md).
 
-Bounds: it only ever chooses among the pre-declared grids and weights in
-[0, 1.5]; the weight can reduce risk per trade but never raise it above the
-configured 0.5%. It cannot change risk limits, symbols, or code.
+Bounds: settings always lie within each strategy's declared bounds and
+weights in [0, 1.5]; the weight can reduce risk per trade but never raise it
+above the configured 0.5%. It cannot change risk limits, symbols, or code.
 """
 
 from __future__ import annotations
@@ -36,7 +40,7 @@ import numpy as np
 from trader.backtest import Costs, TradeResult, metrics, score, simulate_intraday_day, simulate_swing
 from trader.data import BarCache, DailyBars, DayBars, atomic_write_json
 from trader.indicators import atr
-from trader.strategies import ALL, INTRADAY, SWING, DayContext
+from trader.strategies import ALL, INTRADAY, SWING, DayContext, clean_params
 from trader.timeutil import NY, Session, iso, utcnow
 
 log = logging.getLogger(__name__)
@@ -51,6 +55,13 @@ BENCH_EVIDENCE = 30
 BENCH_EXPECTANCY_BPS = -0.5
 WEIGHT_PER_BP = 1.0  # +0.5 bp/trade -> 1.5 (cap); -0.25 bp/trade -> 0.75
 MAX_WEIGHT = 1.5
+# AI-found settings: half size until this many of the bot's own paper trades
+# decide them (kept if they did not lose money per trade, retired otherwise).
+TRIAL_WEIGHT_CAP = 0.5
+TRIAL_TRADES = 15
+MAX_AI_SETTINGS = 6  # per strategy, on trial or kept
+MAX_REJECTED_MEMORY = 12  # per strategy, so the coach does not repeat itself
+VARIANT_STATUSES = ("trial", "proven", "retired")
 
 
 # --------------------------------------------------------------- settings
@@ -63,13 +74,17 @@ def params_key(params: dict) -> str:
 
 
 def load_current(state_dir: Path) -> dict:
-    """Tomorrow's learned settings, sanitized against the declared grids."""
+    """Tomorrow's learned settings, sanitized against each strategy's bounds."""
     path = learning_dir(state_dir) / "current.json"
+    empty = {"as_of": None, "strategies": {}, "generated_at": None, "research": None, "coach": None,
+             "ai_settings": None}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"as_of": None, "strategies": {}, "generated_at": None, "research": None, "coach": None}
-    out: dict = {"as_of": doc.get("as_of"), "strategies": {}, "generated_at": None, "research": None, "coach": None}
+        return empty
+    if not isinstance(doc, dict):
+        return empty
+    out: dict = {**empty, "as_of": doc.get("as_of")}
     if isinstance(doc.get("generated_at"), str):
         out["generated_at"] = doc["generated_at"][:40]
     research = doc.get("research")
@@ -79,16 +94,17 @@ def load_current(state_dir: Path) -> dict:
                            if isinstance(research.get(k), (int, float)) and not isinstance(research.get(k), bool)}
     coach = doc.get("coach")
     if isinstance(coach, dict):
-        proposals = coach.get("proposals")
         out["coach"] = {"status": str(coach.get("status") or "not run")[:200],
-                        "proposals": proposals if isinstance(proposals, int) and not isinstance(proposals, bool) else 0}
+                        "proposals": _count(coach.get("proposals")), "adopted": _count(coach.get("adopted"))}
+    found = doc.get("ai_settings")
+    out["ai_settings"] = ({s: _count(found.get(s)) for s in VARIANT_STATUSES}
+                          if isinstance(found, dict) else None)
     for name, entry in (doc.get("strategies") or {}).items():
         strat = ALL.get(name)
         if strat is None or not isinstance(entry, dict):
             continue
-        allowed = {params_key(p) for p in strat.grid} | {params_key(strat.defaults)}
-        params = entry.get("params") if isinstance(entry.get("params"), dict) else None
-        if params is None or params_key(params) not in allowed:
+        params = clean_params(strat, entry.get("params"))
+        if params is None:
             params = dict(strat.defaults)
         try:
             weight = float(entry.get("weight", 1.0))
@@ -99,6 +115,103 @@ def load_current(state_dir: Path) -> dict:
         out["strategies"][name] = {"params": params, "weight": min(max(weight, 0.0), MAX_WEIGHT),
                                    "note": str(entry.get("note", ""))[:300]}
     return out
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+# ------------------------------------------------------- AI-found settings
+def variants_path(state_dir: Path) -> Path:
+    return learning_dir(state_dir) / "variants.json"
+
+
+def _day_text(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def load_variants(state_dir: Path) -> dict:
+    """Settings the AI coach found (with their paper-trial state) and the
+    proposals the backtest rejected recently, sanitized against the bounds."""
+    out: dict = {"found": {}, "rejected": {}}
+    try:
+        doc = json.loads(variants_path(state_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if not isinstance(doc, dict):
+        return out
+    found = doc.get("found")
+    rejected = doc.get("rejected")
+    found = found if isinstance(found, dict) else {}
+    rejected = rejected if isinstance(rejected, dict) else {}
+    for name, items in found.items():
+        strat = ALL.get(name)
+        if strat is None or not isinstance(items, list):
+            continue
+        kept = []
+        for item in items[:50]:
+            params = clean_params(strat, item.get("params")) if isinstance(item, dict) else None
+            if params is None or item.get("status") not in VARIANT_STATUSES:
+                continue
+            exp = item.get("paper_exp_bps")
+            kept.append({
+                "params": params, "status": item["status"], "added": _day_text(item.get("added")),
+                "why": str(item.get("why") or "")[:300], "trial_since": _day_text(item.get("trial_since")),
+                "paper_trades": _count(item.get("paper_trades")),
+                "paper_exp_bps": float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool)
+                and math.isfinite(exp) else 0.0,
+                "decided": _day_text(item.get("decided")), "note": str(item.get("note") or "")[:300],
+            })
+        out["found"][name] = kept
+    for name, items in rejected.items():
+        strat = ALL.get(name)
+        if strat is None or not isinstance(items, list):
+            continue
+        kept = []
+        for item in items[-MAX_REJECTED_MEMORY:]:
+            params = clean_params(strat, item.get("params")) if isinstance(item, dict) else None
+            if params is not None:
+                kept.append({"params": params, "night": _day_text(item.get("night")),
+                             "reason": str(item.get("reason") or "")[:200]})
+        out["rejected"][name] = kept
+    return out
+
+
+def _find(items: list[dict], params: dict) -> dict | None:
+    key = params_key(params)
+    return next((v for v in items if params_key(v["params"]) == key), None)
+
+
+def settle_trials(found: dict, ledger, today: date) -> None:
+    """Record each AI-found setting's paper results since its trial began and
+    decide the trials that have enough of them."""
+    for name, items in found.items():
+        for v in items:
+            if v["status"] == "retired" or not v.get("trial_since"):
+                continue
+            n, exp = live_stats(ledger, name, date.fromisoformat(v["trial_since"]) + timedelta(days=1))
+            v["paper_trades"], v["paper_exp_bps"] = n, round(exp, 3)
+            if v["status"] == "trial" and n >= TRIAL_TRADES:
+                v["decided"] = today.isoformat()
+                if exp >= 0.0:
+                    v["status"], v["note"] = "proven", f"kept: {n} paper trades, {exp:+.2f} bp per trade"
+                else:
+                    v["status"], v["note"] = "retired", f"paper trial lost {exp:+.2f} bp per trade over {n} trades"
+
+
+def _limit_found(items: list[dict], keep: dict, today: date) -> None:
+    """Retire the oldest trials beyond MAX_AI_SETTINGS (never ``keep``)."""
+    active = [v for v in items if v["status"] != "retired"]
+    for v in active:
+        if len([a for a in items if a["status"] != "retired"]) <= MAX_AI_SETTINGS:
+            break
+        if v["status"] == "trial" and v is not keep:
+            v.update(status="retired", decided=today.isoformat(), note="retired to make room for newer settings")
 
 
 def compute_weight(test: dict, live_n: int, live_exp_bps: float) -> tuple[float, float, str]:
@@ -216,22 +329,36 @@ def run_swing(strategy, data: ResearchSet, start_day: date, end_day: date, param
     return trades
 
 
-def select_params(strategy, evaluate_train, evaluate_test) -> dict:
+def select_params(strategy, evaluate_train, evaluate_test, extra: list[dict] | tuple = (),
+                  incumbent: dict | None = None) -> dict:
+    """Pick the setting with the best older-session score, preferring the
+    current one (yesterday's pick, else the default) unless another is clearly
+    better, so settings do not flip on noise. ``extra`` adds AI-found settings
+    to the declared grid."""
     default_key = params_key(strategy.defaults)
     grid = list(strategy.grid)
     if default_key not in {params_key(p) for p in grid}:
         grid.insert(0, dict(strategy.defaults))
+    seen = {params_key(p) for p in grid}
+    for params in extra:
+        if params_key(params) not in seen:
+            seen.add(params_key(params))
+            grid.append(dict(params))
     rows = []
     for params in grid:
         m = metrics(evaluate_train(params))
         rows.append({"params": params, "train": m, "score": score(m) if m["trades"] >= MIN_TRAIN_TRADES else -1e9})
-    default_row = next(r for r in rows if params_key(r["params"]) == default_key)
+    by_key = {params_key(r["params"]): r for r in rows}
+    anchor = by_key.get(params_key(incumbent)) if incumbent is not None else None
+    if anchor is None:
+        anchor = by_key[default_key]
     best = max(rows, key=lambda r: r["score"])
-    chosen = best if best["score"] > max(default_row["score"], -1e8) + DEFAULT_PREFERENCE else default_row
+    chosen = best if best["score"] > max(anchor["score"], -1e8) + DEFAULT_PREFERENCE else anchor
     test_m = metrics(evaluate_test(chosen["params"]))
     return {"params": chosen["params"], "train": chosen["train"], "test": test_m,
             "variants_tested": len(rows), "best_train_score": best["score"],
-            "chose_default": chosen is default_row,
+            "chose_default": params_key(chosen["params"]) == default_key,
+            "kept_current": chosen is anchor,
             "grid": [{"params": r["params"], "train_trades": r["train"]["trades"],
                       "train_exp_bps": r["train"]["exp_bps"], "score": round(r["score"], 3)} for r in rows]}
 
@@ -265,6 +392,15 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
     views: dict = {}
     since = session.day - timedelta(days=90)
     results: dict[str, dict] = {}
+    variants = load_variants(settings.state_dir)
+    found: dict[str, list[dict]] = variants["found"]
+    settle_trials(found, ledger, session.day)
+    previous = load_current(settings.state_dir)["strategies"]
+
+    def candidates(name: str) -> tuple[list[dict], dict | None]:
+        extra = [v["params"] for v in found.get(name, []) if v["status"] != "retired"]
+        incumbent = (previous.get(name) or {}).get("params")
+        return extra, incumbent
 
     for name, strat in INTRADAY.items():
         if time.monotonic() > deadline:
@@ -273,10 +409,12 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
             results[name] = {"params": dict(strat.defaults), "train": metrics([]), "test": metrics([]),
                              "note": "not enough history yet"}
             continue
+        extra, incumbent = candidates(name)
         results[name] = select_params(
             strat,
             lambda p, s=strat: run_intraday(s, data, train_days, p, costs, views),
             lambda p, s=strat: run_intraday(s, data, test_days, p, costs, views),
+            extra=extra, incumbent=incumbent,
         )
 
     swing_end = session.day
@@ -290,24 +428,50 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
                              "note": "not enough daily history yet"}
             continue
         train_end = swing_test_start - timedelta(days=1)
+        extra, incumbent = candidates(name)
         results[name] = select_params(
             strat,
             lambda p, s=strat: run_swing(s, data, swing_train_start, train_end, p, costs),
             lambda p, s=strat: run_swing(s, data, swing_test_start, swing_end, p, costs),
+            extra=extra, incumbent=incumbent,
         )
 
     strategies_out: dict[str, dict] = {}
     for name, res in results.items():
-        live_n, live_exp = live_stats(ledger, name, since)
+        variant = _find(found.get(name, []), res["params"])
+        if variant is not None and variant["status"] == "trial":
+            # Only paper trades made with this setting judge its trial.
+            if not variant.get("trial_since"):
+                variant["trial_since"] = session.day.isoformat()
+            live_n, live_exp = live_stats(ledger, name, date.fromisoformat(variant["trial_since"]) + timedelta(days=1))
+        else:
+            live_n, live_exp = live_stats(ledger, name, since)
         weight, combined, status = compute_weight(res["test"], live_n, live_exp)
+        if variant is not None:
+            res["found_by_ai"] = variant["status"]
+            if variant["status"] == "trial" and status == "benched":
+                variant.update(status="retired", decided=session.day.isoformat(),
+                               note="retired: its recent backtest turned negative during the paper trial")
+            elif variant["status"] == "trial":
+                weight, status = min(weight, TRIAL_WEIGHT_CAP), "trial"
         res.update({"live_trades": live_n, "live_exp_bps": live_exp, "weight": weight,
                     "combined_exp_bps": combined, "status": status})
         strategies_out[name] = {"params": res["params"], "weight": weight, "note": _note(name, res)}
+    for name, items in found.items():  # a trial pauses while the study prefers another setting
+        chosen = params_key(results[name]["params"]) if name in results else None
+        for v in items:
+            if v["status"] == "trial" and params_key(v["params"]) != chosen:
+                v["trial_since"] = None
 
     coach_report = None
     if coach is not None and time.monotonic() < deadline:
         coach_report = _apply_coach(coach, results, strategies_out, data, train_days, test_days,
-                                    swing_train_start, swing_test_start, swing_end, costs, views, ledger, session)
+                                    swing_train_start, swing_test_start, swing_end, costs, views, ledger, session,
+                                    variants)
+    for name in list(variants["rejected"]):
+        variants["rejected"][name] = variants["rejected"][name][-MAX_REJECTED_MEMORY:]
+    atomic_write_json(variants_path(settings.state_dir), variants)
+    ai_counts = {s: sum(1 for items in found.values() for v in items if v["status"] == s) for s in VARIANT_STATUSES}
 
     today_trades = [p for p in ledger.positions_for_session(session.day) if p.status == "closed" and p.qty > 0]
     doc = {
@@ -322,14 +486,16 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
                      "cache": cache_report, "seconds": round(time.monotonic() - started, 1)},
         # A compact, secret-free record of the coach run for status displays.
         "coach": {"status": coach_report["status"] if coach_report else "not run",
-                  "proposals": len(coach_report["proposals"]) if coach_report else 0},
+                  "proposals": len(coach_report["proposals"]) if coach_report else 0,
+                  "adopted": coach_report["adopted"] if coach_report else 0},
+        "ai_settings": ai_counts,
     }
     out_dir = learning_dir(settings.state_dir)
     atomic_write_json(out_dir / "history" / f"{session.day.isoformat()}.json", {**doc, "detail": results})
     atomic_write_json(out_dir / "current.json", doc)
     equity = (ledger.daily(session.day) or {}).get("end_equity") or next(
         (d["start_equity"] for d in ledger.recent_daily(10) if d.get("start_equity")), None)
-    report = render_report(session, doc, results, today_trades, ledger, coach_report, equity)
+    report = render_report(session, doc, results, today_trades, ledger, coach_report, equity, found)
     (settings.state_dir / "reports").mkdir(parents=True, exist_ok=True)
     report_path = settings.state_dir / "reports" / f"nightly-{session.day.isoformat()}.md"
     report_path.write_text(report, encoding="utf-8")
@@ -373,15 +539,37 @@ def _note(name: str, res: dict) -> str:
     parts = [f"recent backtest {t['trades']} trades, {_fmt_bps(t['exp_bps'])} of equity per trade"]
     if live:
         parts.append(f"paper {live} trades {_fmt_bps(res.get('live_exp_bps'))}/trade")
-    parts.append(res.get("status", ""))
+    if res.get("found_by_ai") == "trial":
+        parts.append("AI-found setting on a half-size paper trial")
+    elif res.get("found_by_ai") == "proven":
+        parts.append("AI-found setting, kept after its paper trial")
+    if res.get("status") != "trial":
+        parts.append(res.get("status", ""))
     return "; ".join(p for p in parts if p)
 
 
+def judge_proposal(train: dict, test: dict, current: dict) -> str | None:
+    """None if a proposed setting should start a paper trial, else why not."""
+    if train["trades"] < MIN_TRAIN_TRADES:
+        return f"too few trades on the older sessions ({train['trades']})"
+    if score(train) < score(current["train"]):
+        return "worse than the current setting on the older sessions"
+    if test["exp_bps"] is None or test["exp_bps"] <= 0.0:
+        return "did not make money on the recent sessions"
+    current_test = current["test"]["exp_bps"]
+    if current_test is not None and test["exp_bps"] <= current_test:
+        return "not better than the current setting on the recent sessions"
+    if test["trades"] < max(5, current["test"]["trades"] // 2):
+        return f"too few trades on the recent sessions ({test['trades']})"
+    return None
+
+
 def _apply_coach(coach, results, strategies_out, data, train_days, test_days, swing_train_start,
-                 swing_test_start, swing_end, costs, views, ledger, session) -> dict:
-    report = {"status": "not run", "notes": "", "proposals": []}
+                 swing_test_start, swing_end, costs, views, ledger, session, variants) -> dict:
+    report = {"status": "not run", "notes": "", "proposals": [], "adopted": 0}
+    found, rejected = variants["found"], variants["rejected"]
     try:
-        review = coach.review(session, results, ledger)
+        review = coach.review(session, results, ledger, memory={"ai_variants": found, "rejected": rejected})
     except Exception as exc:
         report["status"] = f"failed: {type(exc).__name__}"
         return report
@@ -392,17 +580,39 @@ def _apply_coach(coach, results, strategies_out, data, train_days, test_days, sw
     report.update(status=f"ok ({review.get('model')}, reasoning {review.get('effort')}"
                   + (f", {tokens:,} output tokens)" if isinstance(tokens, int) else ")"),
                   notes=review.get("notes", ""))
+    night = session.day.isoformat()
+    changed: set[str] = set()
     for prop in review.get("proposals", [])[:4]:
         name = prop.get("strategy")
         strat = ALL.get(name)
         res = results.get(name)
-        idx = prop.get("grid_index")
-        if strat is None or res is None or not isinstance(idx, int) or not (0 <= idx < len(strat.grid)):
-            report["proposals"].append({**prop, "outcome": "invalid"})
+        entry = {"strategy": name, "settings": prop.get("settings"), "why": prop.get("why", "")}
+        report["proposals"].append(entry)
+        if strat is None or res is None:
+            entry["outcome"] = "invalid: unknown strategy"
             continue
-        params = strat.grid[idx]
-        if params_key(params) == params_key(res["params"]):
-            report["proposals"].append({**prop, "params": params, "outcome": "agrees with the current setting"})
+        params = clean_params(strat, prop.get("settings"))
+        if params is None:
+            entry["outcome"] = "invalid: missing a setting or outside the allowed bounds"
+            continue
+        entry["settings"] = params
+        key = params_key(params)
+        earlier = _find(found.get(name, []), params)
+        refused = next((r for r in rejected.get(name, []) if params_key(r["params"]) == key), None)
+        if key == params_key(res["params"]):
+            entry["outcome"] = "agrees with the current setting"
+            continue
+        if name in changed:
+            entry["outcome"] = "not tried: one change per strategy per night"
+            continue
+        if earlier is not None and earlier["status"] == "retired":
+            entry["outcome"] = f"not tried: retired earlier ({earlier['note'] or 'failed its paper trial'})"
+            continue
+        if key in {params_key(row["params"]) for row in res.get("grid") or []}:
+            entry["outcome"] = "not tried: already tested tonight and not chosen"
+            continue
+        if refused is not None:
+            entry["outcome"] = f"not tried: rejected on {refused['night']} ({refused['reason']})"
             continue
         if name in INTRADAY:
             train = metrics(run_intraday(strat, data, train_days, params, costs, views))
@@ -411,22 +621,36 @@ def _apply_coach(coach, results, strategies_out, data, train_days, test_days, sw
             train = metrics(run_swing(strat, data, swing_train_start, swing_test_start - timedelta(days=1), params, costs))
             test = metrics(run_swing(strat, data, swing_test_start, swing_end, params, costs))
         else:
-            report["proposals"].append({**prop, "outcome": "no data"})
+            entry["outcome"] = "not tried: not enough history"
             continue
-        better = (train["trades"] >= MIN_TRAIN_TRADES and score(train) >= score(res["train"])
-                  and (test["exp_bps"] or -99) > (res["test"]["exp_bps"] or -99)
-                  and test["trades"] >= max(5, res["test"]["trades"] // 2))
-        if better:
-            res.update(params=params, train=train, test=test, adopted_from_coach=True)
-            strategies_out[name]["params"] = params
-            strategies_out[name]["note"] = f"coach variant adopted; {_note(name, res)}"
-        report["proposals"].append({**prop, "params": params, "outcome": "adopted" if better else "rejected by backtest",
-                                    "test_exp_bps": test["exp_bps"], "test_trades": test["trades"]})
+        entry.update(test_exp_bps=test["exp_bps"], test_trades=test["trades"],
+                     train_exp_bps=train["exp_bps"], train_trades=train["trades"])
+        reason = judge_proposal(train, test, res)
+        if reason is not None:
+            entry["outcome"] = f"rejected by the backtest: {reason}"
+            recent = f"; recent {test['trades']} trades, {_fmt_bps(test['exp_bps'])} per trade"
+            rejected.setdefault(name, []).append({"params": params, "night": night, "reason": reason + recent})
+            continue
+        variant = {"params": params, "status": "trial", "added": night, "why": str(prop.get("why", ""))[:300],
+                   "trial_since": night, "paper_trades": 0, "paper_exp_bps": 0.0, "decided": None, "note": ""}
+        items = found.setdefault(name, [])
+        for other in items:  # the setting it replaces stops accumulating trial evidence
+            if other["status"] == "trial":
+                other["trial_since"] = None
+        items.append(variant)
+        _limit_found(items, variant, session.day)
+        weight, combined, _ = compute_weight(test, 0, 0.0)
+        res.update(params=params, train=train, test=test, found_by_ai="trial", adopted_tonight=True, live_trades=0,
+                   live_exp_bps=0.0, weight=min(weight, TRIAL_WEIGHT_CAP), combined_exp_bps=combined, status="trial")
+        strategies_out[name] = {"params": params, "weight": res["weight"], "note": _note(name, res)}
+        changed.add(name)
+        report["adopted"] += 1
+        entry["outcome"] = "adopted for a half-size paper trial"
     return report
 
 
 def render_report(session: Session, doc: dict, results: dict, today_trades, ledger, coach_report,
-                  equity: float | None = None) -> str:
+                  equity: float | None = None, found: dict | None = None) -> str:
     daily = ledger.daily(session.day) or {}
     lines = [f"# Nightly study — {session.day.isoformat()}", ""]
     if daily.get("end_equity"):
@@ -479,10 +703,17 @@ def render_report(session: Session, doc: dict, results: dict, today_trades, ledg
             continue
         verdict = {"benched": "is benched (no new trades) until a later study shows it working again",
                    "reduced": "keeps trading with smaller positions", "favored": "gets priority when slots are scarce",
+                   "trial": "trades at half size as a paper trial of a setting the AI coach found",
                    "active": "trades normally"}.get(res.get("status"), "trades normally")
-        default_txt = ("kept its default settings" if res.get("chose_default")
-                       else "switched to a variant that tested better")
-        lines.append(f"- **{name}** ({desc}): tested {res.get('variants_tested', 0)} variants and {default_txt}. "
+        if res.get("adopted_tonight"):
+            default_txt = "adopted a setting the AI coach proposed tonight"
+        elif res.get("chose_default"):
+            default_txt = "kept its default settings"
+        elif res.get("kept_current"):
+            default_txt = "kept its current settings"
+        else:
+            default_txt = "switched to settings that tested better"
+        lines.append(f"- **{name}** ({desc}): tested {res.get('variants_tested', 0)} settings and {default_txt}. "
                      f"Over the latest sessions it made {_fmt_bps(res['test']['exp_bps'], equity)} per trade over "
                      f"{res['test']['trades']} trades, so it {verdict} (weight {res.get('weight')}).")
     lines += ["", "## AI coach", ""]
@@ -492,8 +723,30 @@ def render_report(session: Session, doc: dict, results: dict, today_trades, ledg
         lines.append(f"Status: {coach_report['status']}.")
         if coach_report.get("notes"):
             lines += ["", coach_report["notes"]]
+        if coach_report.get("proposals"):
+            lines += ["", f"It proposed {len(coach_report['proposals'])} new setting(s); "
+                          f"{coach_report.get('adopted', 0)} started a paper trial:", ""]
         for p in coach_report.get("proposals", []):
-            lines.append(f"- proposal {p.get('strategy')} #{p.get('grid_index')}: {p.get('outcome')} — {p.get('why', '')}")
+            settings = p.get("settings")
+            shown = json.dumps(settings, sort_keys=True) if isinstance(settings, dict) else "?"
+            tested = (f" (recent: {p['test_trades']} trades, {_fmt_bps(p.get('test_exp_bps'))} per trade)"
+                      if "test_trades" in p else "")
+            lines.append(f"- {p.get('strategy')} `{shown}`: {p.get('outcome')}{tested}. Why: {p.get('why', '')}")
+    lines += ["", "## Settings the AI has found", ""]
+    items = [(name, v) for name, vs in (found or {}).items() for v in vs]
+    if not items:
+        lines.append("None yet. A proposal must beat the current setting in the backtest before it can trade.")
+    else:
+        lines += [f"New settings trade at half size until {TRIAL_TRADES} of the bot's own paper trades show "
+                  "whether they lose money per trade (retired) or not (kept at full size).", "",
+                  "| strategy | settings | status | found | paper trades | paper per trade | note |",
+                  "|---|---|---|---|---|---|---|"]
+        for name, v in items:
+            paper = _fmt_bps(v["paper_exp_bps"]) if v["paper_trades"] else "n/a"
+            status = {"trial": "on trial" if v.get("trial_since") else "on trial (paused: not chosen)",
+                      "proven": "kept", "retired": "retired"}[v["status"]]
+            lines.append(f"| {name} | `{json.dumps(v['params'], sort_keys=True)}` | {status} | {v['added']} | "
+                         f"{v['paper_trades']} | {paper} | {v['note']} |")
     lines += ["", "_Backtests and paper results are evidence, not a promise of future returns._", ""]
     return "\n".join(lines)
 

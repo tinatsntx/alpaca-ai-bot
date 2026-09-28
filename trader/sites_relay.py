@@ -186,6 +186,24 @@ def _nightly_lanes(nightly: dict | None) -> dict:
             "overnight_workflow": workflow}
 
 
+def _coach_text(nightly: dict | None) -> str:
+    """One plain line about the AI coach (the Site's own AI panel only accepts
+    receipts from the retired cloud operator, so the coach is reported here)."""
+    coach = (nightly or {}).get("coach")
+    if not isinstance(coach, dict):
+        return ""
+    status = str(coach.get("status") or "not run")
+    if not status.startswith("ok"):
+        return f"; AI coach {status[:80]}"
+    model = status[4:].split(",")[0] if status.startswith("ok (") else "ran"
+    text = (f"; AI coach ({model}) proposed {coach.get('proposals') or 0} setting(s), "
+            f"{coach.get('adopted') or 0} started a paper trial")
+    found = (nightly or {}).get("ai_settings")
+    if isinstance(found, dict) and (found.get("trial") or found.get("proven")):
+        text += f"; AI-found settings: {found.get('trial') or 0} on trial, {found.get('proven') or 0} kept"
+    return text
+
+
 def _position_text(p: dict) -> str:
     qty = p.get("qty")
     size = f"{qty:g} " if isinstance(qty, (int, float)) else ""
@@ -261,7 +279,8 @@ def build_site_status(status: dict, now: datetime) -> dict:
         "reason_code": reason,
         "message": message[:500],
         "session_phase": (f"SESSION ACTIVE — trader v5, session {session_date}" if leased
-                          else f"{phase.upper()} — nightly study {learned or 'not run yet'}: {weights}")[:500],
+                          else f"{phase.upper()} — nightly study {learned or 'not run yet'}: {weights}"
+                          f"{_coach_text(nightly)}")[:500],
         "runtime_snapshot_status": "LIVE_LOCAL_SNAPSHOT" if fresh else "DEGRADED_LAST_COMPLETE_SNAPSHOT",
         "runtime_snapshot_observed_at": observed,
         "runtime_process_evidence": {"active_phase": "session" if leased else None, "watchdog_active": False},
@@ -276,7 +295,9 @@ def build_site_status(status: dict, now: datetime) -> dict:
             "recent_errors": errors[-8:],
         },
     }
-    document.update(_contract_blocks(session_date))
+    # The Site requires the New York calendar date of this post, which on
+    # weekends and holidays is not the engine's last session date.
+    document.update(_contract_blocks(now.astimezone(NY).date().isoformat()))
     document.update(_nightly_lanes(nightly))
     return document
 

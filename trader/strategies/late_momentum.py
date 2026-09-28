@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from trader.indicators import vwap
-from trader.strategies.base import LONG, SHORT, IntradayStrategy, valid_levels
+from trader.strategies.base import LONG, SHORT, Choice, IntradayStrategy, Range, valid_levels
 
 
 class LateDayMomentum(IntradayStrategy):
@@ -17,6 +17,7 @@ class LateDayMomentum(IntradayStrategy):
     description = "First-half-hour direction continued into the last half hour"
     defaults = {"threshold_bps": 30, "confirm_vwap": True}
     grid = [{"threshold_bps": t, "confirm_vwap": cv} for t in (15, 30, 50) for cv in (True, False)]
+    bounds = {"threshold_bps": Range(5, 100, integer=True), "confirm_vwap": Choice((True, False))}
     STOP_ATR_FRACTION = 0.25
 
     def signals(self, bars, ctx, params):

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from trader.indicators import ema, sma, vwap
-from trader.strategies.base import LONG, SHORT, IntradayStrategy, valid_levels
+from trader.strategies.base import LONG, SHORT, IntradayStrategy, Range, valid_levels
 
 
 class VwapPullback(IntradayStrategy):
@@ -13,6 +13,7 @@ class VwapPullback(IntradayStrategy):
     description = "5-minute trend pullback to VWAP / EMA, entered on resumption"
     defaults = {"target_r": 2.0, "band_bps": 20}
     grid = [{"target_r": tr, "band_bps": b} for tr in (1.5, 2.0, 2.5) for b in (10, 20, 35)]
+    bounds = {"target_r": Range(1.0, 4.0), "band_bps": Range(5, 60, integer=True)}
     FIRST_BAR = 6  # >= 30 minutes after the open
     LAST_ENTRY_MINUTE = 330  # 15:00 New York on a regular session
 

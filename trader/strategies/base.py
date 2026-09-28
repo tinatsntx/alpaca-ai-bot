@@ -7,14 +7,74 @@ actually does.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
-from typing import ClassVar
+from typing import ClassVar, Mapping
 
 from trader.data import DailyBars, DayBars
 from trader.timeutil import Session
 
 LONG = "long"
 SHORT = "short"
+
+
+@dataclass(frozen=True)
+class Range:
+    """Allowed numeric values for one setting (inclusive)."""
+
+    lo: float
+    hi: float
+    integer: bool = False
+
+
+@dataclass(frozen=True)
+class Choice:
+    """Allowed values for one categorical or on/off setting."""
+
+    values: tuple
+
+
+def clean_params(strategy, params: object) -> dict | None:
+    """Settings coerced to their declared types, or None if any value is
+    missing, unknown, or outside the strategy's declared bounds.
+
+    The nightly study, the AI coach, and the engine's settings loader all go
+    through this, so no setting outside the bounds can ever reach trading.
+    Numbers may arrive as text (the AI coach answers in strings).
+    """
+    if not isinstance(params, Mapping) or set(params) != set(strategy.defaults):
+        return None
+    out: dict = {}
+    for key in strategy.defaults:
+        bound = strategy.bounds[key]
+        value = params[key]
+        if isinstance(bound, Choice):
+            if any(isinstance(v, bool) for v in bound.values):
+                if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                    value = value.strip().lower() == "true"
+                if not isinstance(value, bool):
+                    return None
+            elif not isinstance(value, str):
+                return None
+            if value not in bound.values:
+                return None
+            out[key] = value
+            continue
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(number) or not (bound.lo <= number <= bound.hi):
+            return None
+        if bound.integer:
+            if not number.is_integer():
+                return None
+            out[key] = int(number)
+        else:
+            out[key] = round(number, 2)
+    return out
 
 
 @dataclass(frozen=True)
@@ -54,6 +114,7 @@ class IntradayStrategy:
     description: ClassVar[str] = ""
     defaults: ClassVar[dict]
     grid: ClassVar[list[dict]]
+    bounds: ClassVar[dict[str, Range | Choice]]  # the only settings the nightly study or AI may use
 
     def signals(self, bars: DayBars, ctx: DayContext, params: dict) -> list[Signal]:
         """Every causal entry signal for the day, in time order."""
@@ -86,6 +147,7 @@ class SwingStrategy:
     description: ClassVar[str] = ""
     defaults: ClassVar[dict]
     grid: ClassVar[list[dict]]
+    bounds: ClassVar[dict[str, Range | Choice]]
 
     def entries(self, daily: DailyBars, params: dict) -> list[SwingEntry]:
         """Causal entries; the entry at index t uses the close of day t."""

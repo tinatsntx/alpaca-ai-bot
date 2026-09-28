@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from trader.indicators import atr, rolling_max, rolling_min, shift, sma
-from trader.strategies.base import LONG, SHORT, SwingEntry, SwingStrategy, valid_levels
+from trader.strategies.base import LONG, SHORT, Range, SwingEntry, SwingStrategy, valid_levels
 
 
 class SwingBreakout(SwingStrategy):
@@ -17,6 +17,8 @@ class SwingBreakout(SwingStrategy):
         {"lookback": lb, "exit_lookback": el, "stop_atr": sa}
         for lb in (20, 55) for el in (10, 20) for sa in (2.0, 3.0)
     ]
+    bounds = {"lookback": Range(10, 100, integer=True), "exit_lookback": Range(5, 50, integer=True),
+              "stop_atr": Range(1.0, 5.0)}
     MAX_HOLD = 30
 
     def entries(self, daily, params):

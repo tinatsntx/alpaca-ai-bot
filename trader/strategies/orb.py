@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from trader.strategies.base import LONG, SHORT, IntradayStrategy, valid_levels
+from trader.strategies.base import LONG, SHORT, Choice, IntradayStrategy, Range, valid_levels
 
 
 class OpeningRangeBreakout(IntradayStrategy):
@@ -18,6 +18,8 @@ class OpeningRangeBreakout(IntradayStrategy):
         {"range_minutes": rm, "target_r": tr, "stop_mode": sm, "vol_mult": 1.2}
         for rm in (15, 30) for tr in (1.5, 2.0, 3.0) for sm in ("mid", "range")
     ]
+    bounds = {"range_minutes": Range(5, 60, integer=True), "target_r": Range(1.0, 4.0),
+              "stop_mode": Choice(("mid", "range")), "vol_mult": Range(0.8, 3.0)}
     LAST_ENTRY_MINUTE = 120
     MAX_CHASE_RANGE = 0.5  # skip if the close is already more than half a range beyond the level
 

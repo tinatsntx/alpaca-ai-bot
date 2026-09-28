@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from trader.indicators import expanding_std, rsi, sma, vwap
-from trader.strategies.base import LONG, SHORT, IntradayStrategy, valid_levels
+from trader.strategies.base import LONG, SHORT, IntradayStrategy, Range, valid_levels
 
 
 class VwapReversion(IntradayStrategy):
@@ -13,6 +13,7 @@ class VwapReversion(IntradayStrategy):
     description = "5-minute stretch beyond VWAP bands, entered on the first turn back, target VWAP"
     defaults = {"band_k": 2.0, "stop_atr": 1.25}
     grid = [{"band_k": k, "stop_atr": s} for k in (1.75, 2.0, 2.5) for s in (1.0, 1.5)]
+    bounds = {"band_k": Range(1.25, 3.5), "stop_atr": Range(0.5, 3.0)}
     FIRST_BAR = 6
     LAST_ENTRY_MINUTE = 315  # 14:45 New York on a regular session
     TREND_DAY_LIMIT = 0.025
