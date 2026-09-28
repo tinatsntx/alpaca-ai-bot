@@ -163,6 +163,9 @@ def main() -> int:
                 print(f"- {cells[0]}: weight {cells[9]} ({cells[10]}); recent {cells[5]}/trade over {cells[4]} trades")
         coach = report.split("## AI coach", 1)[1].split("_Backtests", 1)[0].strip() if "## AI coach" in report else ""
         print("\n## AI coach\n" + (coach or "no coach section"))
+        if "## Scoreboard" in report:
+            board = report.split("## Scoreboard", 1)[1].split("## What it studied", 1)[0].strip()
+            print("\n## Scoreboard\n" + board)
     else:
         print("\nNightly report not written yet.")
     headline = (("(so far today) " if phase != "after close" else "")

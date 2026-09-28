@@ -557,6 +557,7 @@ class Engine:
                 "sessions": research.get("intraday_sessions"), "symbols": research.get("symbols"),
                 "seconds": research.get("seconds"), "variants": research.get("variants_tested"),
                 "coach": study.get("coach"), "ai_settings": study.get("ai_settings"),
+                "scoreboard": study.get("scoreboard"),
                 "weights": {k: v.get("weight") for k, v in (study.get("strategies") or {}).items()}},
             "universe": list(self.s.universe),
             "recent_errors": list(self.errors)[-8:],

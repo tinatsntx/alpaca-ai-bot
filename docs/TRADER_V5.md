@@ -77,7 +77,11 @@ After each close (16:20 ET) `trader/learning.py`:
    $2/$10 per 1M tokens) on 2026-09-24 and allowed values beyond the fixed
    grids on 2026-09-28;
 5. writes tomorrow's settings (`learning/current.json`) and a plain-English
-   report (`reports/latest.md`).
+   report (`reports/latest.md`), including the **scoreboard**
+   (`trader/scoreboard.py`, measurement only): the account since the bot's
+   first session beside the same money held in SPY, paper results by strategy,
+   and every closed day trade replayed through the backtester on the same
+   minute bars, to show whether paper fills match what the backtest assumes.
 
 P&L is measured in basis points of equity at the bot's real position sizes
 after estimated costs (2 bp slippage per side + 0.3 bp fees): 1 bp of $30,000
@@ -91,6 +95,35 @@ breakout was positive but noisy. A 60-session window had briefly made VWAP
 reversion look good, which is why the study now uses 120 sessions. These
 weights are re-decided every night; expect intraday activity to depend on
 whether the setups start working again.
+
+### Long-history test (2026-09-28)
+
+`python -m trader history-test` downloads about ten years of daily bars and
+replays the swing strategies as one account (real sizing, at most five
+positions, marked to market daily), beside holding SPY with the same share of
+the money. It is read-only and writes `reports/history-test.md`.
+
+First run, 2016-10-25 to 2026-09-25, 30 symbols, both swing strategies:
+
+| | per year | worst fall |
+| --- | --- | --- |
+| Bot's swing strategies (46% of the money at work on average) | +6.0% | -19.3% |
+| The same share of money held in SPY | +7.3% | -16.8% |
+| All of it held in SPY | +15.6% | -33.8% |
+
+- The swing strategies did **not** beat simply holding SPY with the same
+  money. They held up in the 2018 and 2020 falls and lagged badly in strong
+  years (2019, 2023, 2025).
+- `swing_rsi2` was close to zero over ten years (+0.3 bp per trade, t 0.2).
+  Its good result over the last year does not hold up over the longer period.
+- `swing_breakout` made +12 bp per trade (t 2.9), almost all from buying
+  individual stocks. Those stocks were chosen in 2026 knowing they had done
+  well, which flatters the result; on the six ETFs it made +5 bp (t 0.8),
+  which cannot be told apart from luck.
+- Short sales lost money in both strategies, and so did trades entered while
+  SPY was below its 200-day average.
+- The nightly study weights swing strategies on about 60 recent days
+  (30-45 trades), too few to tell a good strategy from a lucky one.
 
 ## Daily timeline (New York time)
 
@@ -124,6 +157,8 @@ python -m trader selftest                      # offline full-day rehearsal
 python -m trader doctor                        # read-only connectivity check (no orders)
 python -m trader --state-dir runtime\trader backtest --days 60 [--grid]
 python -m trader --state-dir runtime\trader nightly --no-coach
+python -m trader --state-dir runtime\trader history-test   # swing strategies over ~10 years vs holding SPY
+python -m trader --state-dir runtime\trader scoreboard     # needs the ledger and bar cache (run on the worker)
 python -m trader status
 ```
 

@@ -1,4 +1,4 @@
-"""Command line: run | nightly | backtest | status | doctor | selftest."""
+"""Command line: run | nightly | backtest | history-test | scoreboard | status | doctor | selftest."""
 
 from __future__ import annotations
 
@@ -121,6 +121,60 @@ def cmd_backtest(args) -> int:
     return 0
 
 
+def cmd_history_test(args) -> int:
+    """Replay the swing strategies over many years of daily bars. Read-only."""
+    from trader import history, learning
+    from trader.data import BarCache
+    from trader.strategies import SWING
+    from trader.timeutil import utcnow
+    settings = _settings(args, require_credentials=not args.offline)
+    setup_logging(None, args.verbose)
+    universe = [s.strip().upper() for s in args.symbols.split(",")] if args.symbols else list(settings.universe)
+    cache = BarCache(settings.state_dir / "cache")
+    if args.offline:
+        daily = history.load_cached(cache, universe)
+    else:
+        _, _, md = _live_stack(settings)
+        start = date.fromisoformat(args.start) if args.start else history.default_start()
+        # Up to yesterday, so a half-finished bar for today is never part of the test.
+        daily = history.download(md, cache, universe, start, utcnow().date() - timedelta(days=1),
+                                 settings.daily_feed)
+    learned = learning.load_current(settings.state_dir)["strategies"]
+    current = {name: (learned.get(name) or {}).get("params") or dict(SWING[name].defaults) for name in SWING}
+    weights = {name: float((learned.get(name) or {}).get("weight", 1.0)) for name in SWING}
+    try:
+        doc, path = history.run_and_write(settings.state_dir, daily, current, weights=weights)
+    except ValueError as exc:
+        print(f"cannot run the test: {exc}", file=sys.stderr)
+        return 1
+    main = doc["variants"]["current settings, all symbols"]
+    same = main["benchmark_same_money"]
+    print(f"{doc['test_from']} to {doc['test_to']}: bot {main['curve']['per_year'] * 100:+.1f}% a year "
+          f"(worst fall {main['curve']['max_drawdown'] * 100:.1f}%); the same share of money held in SPY "
+          f"{same['per_year'] * 100:+.1f}% a year (worst fall {same['max_drawdown'] * 100:.1f}%)")
+    print(f"report: {path}")
+    return 0
+
+
+def cmd_scoreboard(args) -> int:
+    """Account vs SPY, paper results by strategy, and paper fills vs the backtest. Read-only."""
+    from trader import scoreboard
+    from trader.data import BarCache
+    from trader.ledger import Ledger
+    settings = _settings(args, require_credentials=False)
+    setup_logging(None, args.verbose)
+    cache = BarCache(settings.state_dir / "cache")
+    ledger = Ledger(settings.state_dir / "trader.sqlite3")
+    try:
+        board = scoreboard.build(ledger, cache, settings.research_feed,
+                                 cache.load_daily("daily", scoreboard.BENCHMARK, "all"))
+    finally:
+        ledger.close()
+    for line in scoreboard.render(board):
+        print(line)
+    return 0
+
+
 def cmd_status(args) -> int:
     settings = _settings(args, require_credentials=False)
     path = settings.state_dir / "status.json"
@@ -182,6 +236,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--symbols")
     p.add_argument("--grid", action="store_true")
     p.set_defaults(func=cmd_backtest)
+    p = sub.add_parser("history-test", help="test the swing strategies over many years (read-only)")
+    p.add_argument("--start", help="first day of history to download (default: about 11 years ago)")
+    p.add_argument("--symbols")
+    p.add_argument("--offline", action="store_true", help="use the long history already in the cache")
+    p.set_defaults(func=cmd_history_test)
+    sub.add_parser("scoreboard", help="account vs SPY and paper fills vs the backtest (read-only)"
+                   ).set_defaults(func=cmd_scoreboard)
     sub.add_parser("status", help="print the last status snapshot").set_defaults(func=cmd_status)
     sub.add_parser("doctor", help="read-only connectivity check").set_defaults(func=cmd_doctor)
     sub.add_parser("selftest", help="offline full-day rehearsal").set_defaults(func=cmd_selftest)

@@ -37,6 +37,7 @@ from pathlib import Path
 
 import numpy as np
 
+from trader import scoreboard
 from trader.backtest import Costs, TradeResult, metrics, score, simulate_intraday_day, simulate_swing
 from trader.data import BarCache, DailyBars, DayBars, atomic_write_json
 from trader.indicators import atr
@@ -77,7 +78,7 @@ def load_current(state_dir: Path) -> dict:
     """Tomorrow's learned settings, sanitized against each strategy's bounds."""
     path = learning_dir(state_dir) / "current.json"
     empty = {"as_of": None, "strategies": {}, "generated_at": None, "research": None, "coach": None,
-             "ai_settings": None}
+             "ai_settings": None, "scoreboard": None}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -99,6 +100,7 @@ def load_current(state_dir: Path) -> dict:
     found = doc.get("ai_settings")
     out["ai_settings"] = ({s: _count(found.get(s)) for s in VARIANT_STATUSES}
                           if isinstance(found, dict) else None)
+    out["scoreboard"] = doc["scoreboard"][:300] if isinstance(doc.get("scoreboard"), str) else None
     for name, entry in (doc.get("strategies") or {}).items():
         strat = ALL.get(name)
         if strat is None or not isinstance(entry, dict):
@@ -472,6 +474,13 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
         variants["rejected"][name] = variants["rejected"][name][-MAX_REJECTED_MEMORY:]
     atomic_write_json(variants_path(settings.state_dir), variants)
     ai_counts = {s: sum(1 for items in found.values() for v in items if v["status"] == s) for s in VARIANT_STATUSES}
+    board = None
+    try:  # measurement only: a scoreboard problem must never fail the study
+        board = scoreboard.build(ledger, cache, settings.research_feed, data.daily_adj.get(scoreboard.BENCHMARK),
+                                 sessions)
+        atomic_write_json(learning_dir(settings.state_dir) / "scoreboard.json", board)
+    except Exception as exc:
+        log.warning("scoreboard failed: %s: %s", type(exc).__name__, exc)
 
     today_trades = [p for p in ledger.positions_for_session(session.day) if p.status == "closed" and p.qty > 0]
     doc = {
@@ -489,13 +498,14 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
                   "proposals": len(coach_report["proposals"]) if coach_report else 0,
                   "adopted": coach_report["adopted"] if coach_report else 0},
         "ai_settings": ai_counts,
+        "scoreboard": scoreboard.headline(board) if board else None,
     }
     out_dir = learning_dir(settings.state_dir)
     atomic_write_json(out_dir / "history" / f"{session.day.isoformat()}.json", {**doc, "detail": results})
     atomic_write_json(out_dir / "current.json", doc)
     equity = (ledger.daily(session.day) or {}).get("end_equity") or next(
         (d["start_equity"] for d in ledger.recent_daily(10) if d.get("start_equity")), None)
-    report = render_report(session, doc, results, today_trades, ledger, coach_report, equity, found)
+    report = render_report(session, doc, results, today_trades, ledger, coach_report, equity, found, board)
     (settings.state_dir / "reports").mkdir(parents=True, exist_ok=True)
     report_path = settings.state_dir / "reports" / f"nightly-{session.day.isoformat()}.md"
     report_path.write_text(report, encoding="utf-8")
@@ -650,7 +660,7 @@ def _apply_coach(coach, results, strategies_out, data, train_days, test_days, sw
 
 
 def render_report(session: Session, doc: dict, results: dict, today_trades, ledger, coach_report,
-                  equity: float | None = None, found: dict | None = None) -> str:
+                  equity: float | None = None, found: dict | None = None, board: dict | None = None) -> str:
     daily = ledger.daily(session.day) or {}
     lines = [f"# Nightly study — {session.day.isoformat()}", ""]
     if daily.get("end_equity"):
@@ -679,6 +689,11 @@ def render_report(session: Session, doc: dict, results: dict, today_trades, ledg
         if rejected:
             lines.append("Skipped signals by reason: " + "; ".join(
                 f"{k} ({v})" for k, v in sorted(rejected.items(), key=lambda kv: -kv[1])[:8]))
+    if board:
+        try:
+            lines += ["", *scoreboard.render(board)]
+        except Exception as exc:  # the report must still be written
+            log.warning("scoreboard section failed: %s", type(exc).__name__)
     r = doc["research"]
     lines += ["", "## What it studied", "",
               f"Intraday: {r['intraday_sessions']} sessions x {r['symbols']} symbols of IEX minute bars "
