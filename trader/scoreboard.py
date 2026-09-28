@@ -242,7 +242,8 @@ def render(board: dict) -> list[str]:
                   f"| Difference | {_bps(gap)}{sure} |",
                   "",
                   f"Paper was {verdict} the backtest predicted. Paper entries were on average "
-                  f"{_bps(f['entry_worse_bps'])} {'worse' if (f['entry_worse_bps'] or 0) > 0 else 'better'} "
+                  f"{abs(f['entry_worse_bps'] or 0.0):.1f} bp "
+                  f"{'worse' if (f['entry_worse_bps'] or 0) > 0 else 'better'} "
                   f"than the backtest's entry price, which already assumes {f['assumed_costs']['slippage_bps']:g} bp "
                   f"of slippage. {f['same_exit']} of {f['compared']} trades ended the same way (stop, target or "
                   "end of day) in both.",

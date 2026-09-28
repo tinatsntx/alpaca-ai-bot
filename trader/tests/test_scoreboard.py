@@ -80,6 +80,10 @@ class FillCheckTests(Case):
         self.assertAlmostEqual(check["entry_worse_bps"], 5.0, places=3)
         self.assertLess(check["difference_bps"], -4.0)
         self.assertEqual(check["largest_gaps"][0]["symbol"], "AAA")
+        board = scoreboard.build(self.ledger, self.cache, "iex", None, [SESSION])
+        self.assertIn("on average 5.0 bp worse than", "\n".join(scoreboard.render(board)))
+        board["fills"]["entry_worse_bps"] = -0.3
+        self.assertIn("on average 0.3 bp better than", "\n".join(scoreboard.render(board)))
 
     def test_trades_that_cannot_be_replayed_are_counted_not_guessed(self):
         bars = day_bars()
