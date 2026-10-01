@@ -44,6 +44,13 @@ _INSTRUCTIONS = (
     "older sessions and makes money on the recent sessions, better than the current setting; it then "
     "trades at half size as a paper trial until 15 paper trades confirm it. "
     "If the numbers give no reason to try anything, say so and return no proposals. "
+    "One strategy, swing_recipe, is a recipe slot: a daily swing strategy assembled from building blocks "
+    "(its recipe_guide explains each setting). Propose a complete recipe for it when you have a reasoned idea "
+    "for a lasting edge. Recipes are judged by a stricter strategy lab over about ten years of daily bars: at "
+    "least 40 trades, a t-statistic of at least 2, beating the same share of money simply held in SPY over "
+    "the search period and making money on the six ETFs alone (the stocks were picked with hindsight), and then "
+    "also profitable and ahead of SPY in a held-back final two years whose results "
+    "you never see (you only learn pass or fail). Most recipes fail; do not repeat a rejected one. "
     "You cannot change risk limits, symbols, or position sizes. Be concise and do not invent data."
 )
 
@@ -135,9 +142,11 @@ class Coach:
                     "weight": res.get("weight"),
                     "status": res.get("status"),
                     "settings_found_on_earlier_nights": [
-                        {k: v.get(k) for k in ("params", "status", "added", "paper_trades", "paper_exp_bps")}
+                        {k: v.get(k) for k in ("params", "status", "added", "paper_trades", "paper_exp_bps", "lab")
+                         if k != "lab" or v.get("lab")}
                         for v in (found.get(name) or [])[:10]
                     ],
+                    **({"recipe_guide": getattr(ALL[name], "guide")} if hasattr(ALL[name], "guide") else {}),
                     "rejected_recently": [
                         {k: v.get(k) for k in ("params", "night", "reason")} for v in (rejected.get(name) or [])[:12]
                     ],

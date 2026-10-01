@@ -186,6 +186,49 @@ def _nightly_lanes(nightly: dict | None) -> dict:
             "overnight_workflow": workflow}
 
 
+# The Site rejects a whole status post if any text looks like a credential, an
+# identifier, a URL or a file path (its lib/sensitive-content.ts). AI-written
+# notes are free text, so anything near those patterns is withheld rather than
+# risking a blank dashboard.
+_RISKY_WORDS = re.compile(
+    r"token|auth|bearer|secret|passw|credential|api.?key|private.?key|signing.?key|access.?key|"
+    r"account.?(?:id|number|uuid)|order.?id|client.?order|broker.?id|https?|www\.|file\.?:|\bsk-",
+    re.IGNORECASE)
+_UNSAFE_CHARS = re.compile(r"[^\w\s.,;()%+'!?–—-]")
+
+
+def site_safe_text(value: object, limit: int = 600) -> str | None:
+    """``value`` as one plain line the Site accepts, or None if it must be withheld."""
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    if _RISKY_WORDS.search(text):
+        return None
+    text = _UNSAFE_CHARS.sub(" ", text.replace(":", " -"))
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0] + " ..."
+    return text
+
+
+def _nightly_for_site(nightly: dict | None) -> dict | None:
+    """The nightly study for the Site's operator view, with the AI's free text made safe."""
+    if not nightly:
+        return None
+    out = {k: v for k, v in nightly.items() if k != "coach"}
+    coach = nightly.get("coach")
+    if isinstance(coach, dict):
+        notes = site_safe_text(coach.get("notes"))
+        out["coach"] = {
+            "status": coach.get("status"), "proposals": coach.get("proposals"), "adopted": coach.get("adopted"),
+            "notes": notes or "", "notes_withheld": notes is None,
+            "outcomes": [{"strategy": site_safe_text(o.get("strategy"), 40) or "",
+                          "result": site_safe_text(o.get("result"), 200) or "withheld"}
+                         for o in (coach.get("outcomes") or [])[:4] if isinstance(o, dict)],
+        }
+    return out
+
+
 def _coach_text(nightly: dict | None) -> str:
     """One plain line about the AI coach (the Site's own AI panel only accepts
     receipts from the retired cloud operator, so the coach is reported here)."""
@@ -291,7 +334,7 @@ def build_site_status(status: dict, now: datetime) -> dict:
                                                  "stop", "target", "last")} for p in positions[:20]],
             "positions_outside_bot": (status.get("positions_outside_bot") or [])[:20],
             "strategies": {k: {"weight": v.get("weight"), "note": v.get("note")} for k, v in strategies.items()},
-            "learned_as_of": learned, "nightly": nightly, "halted": halted, "paused": paused,
+            "learned_as_of": learned, "nightly": _nightly_for_site(nightly), "halted": halted, "paused": paused,
             "recent_errors": errors[-8:],
         },
     }
@@ -299,6 +342,11 @@ def build_site_status(status: dict, now: datetime) -> dict:
     # weekends and holidays is not the engine's last session date.
     document.update(_contract_blocks(now.astimezone(NY).date().isoformat()))
     document.update(_nightly_lanes(nightly))
+    if nightly and nightly.get("as_of"):
+        # The Site's scheduler chip reads nightly_scheduler first and only falls back to
+        # overnight_workflow when it is absent; that lane cannot describe this engine's
+        # after-close study, so leave it out once a study has completed.
+        document.pop("nightly_scheduler")
     return document
 
 

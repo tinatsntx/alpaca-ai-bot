@@ -85,8 +85,11 @@ class NightlyTests(unittest.TestCase):
             current = load_current(state)
             self.assertEqual(current["as_of"], last.isoformat())
             self.assertEqual(set(current["strategies"]), {"orb", "vwap_pullback", "vwap_reversion", "late_momentum",
-                                                          "swing_rsi2", "swing_breakout"})
-            self.assertEqual(current["coach"], {"status": "not run", "proposals": 0, "adopted": 0})
+                                                          "swing_rsi2", "swing_breakout", "swing_recipe"})
+            self.assertEqual(current["strategies"]["swing_recipe"]["weight"], 0.0)  # idle until a recipe passes
+            self.assertEqual(current["lab"], {"tested": 0, "passed": 0})
+            self.assertEqual(current["coach"], {"status": "not run", "proposals": 0, "adopted": 0, "notes": "",
+                                                "outcomes": []})
             self.assertEqual(current["ai_settings"], {"trial": 0, "proven": 0, "retired": 0})
             self.assertEqual(current["research"]["symbols"], 4)
             self.assertGreater(current["research"]["variants_tested"], 6)

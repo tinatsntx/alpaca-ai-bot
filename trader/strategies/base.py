@@ -115,6 +115,7 @@ class IntradayStrategy:
     defaults: ClassVar[dict]
     grid: ClassVar[list[dict]]
     bounds: ClassVar[dict[str, Range | Choice]]  # the only settings the nightly study or AI may use
+    default_weight: ClassVar[float] = 1.0  # size multiplier before any nightly study has judged it
 
     def signals(self, bars: DayBars, ctx: DayContext, params: dict) -> list[Signal]:
         """Every causal entry signal for the day, in time order."""
@@ -148,6 +149,7 @@ class SwingStrategy:
     defaults: ClassVar[dict]
     grid: ClassVar[list[dict]]
     bounds: ClassVar[dict[str, Range | Choice]]
+    default_weight: ClassVar[float] = 1.0
 
     def entries(self, daily: DailyBars, params: dict) -> list[SwingEntry]:
         """Causal entries; the entry at index t uses the close of day t."""

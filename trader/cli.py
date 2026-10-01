@@ -140,8 +140,10 @@ def cmd_history_test(args) -> int:
         daily = history.download(md, cache, universe, start, utcnow().date() - timedelta(days=1),
                                  settings.daily_feed)
     learned = learning.load_current(settings.state_dir)["strategies"]
-    current = {name: (learned.get(name) or {}).get("params") or dict(SWING[name].defaults) for name in SWING}
-    weights = {name: float((learned.get(name) or {}).get("weight", 1.0)) for name in SWING}
+    weights = {name: float((learned.get(name) or {}).get("weight", SWING[name].default_weight)) for name in SWING}
+    # An idle recipe slot has no recipe of its own; leave it out rather than replay its placeholder.
+    current = {name: (learned.get(name) or {}).get("params") or dict(SWING[name].defaults) for name in SWING
+               if SWING[name].default_weight > 0 or weights[name] > 0}
     try:
         doc, path = history.run_and_write(settings.state_dir, daily, current, weights=weights)
     except ValueError as exc:

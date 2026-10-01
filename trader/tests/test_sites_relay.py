@@ -12,6 +12,7 @@ from trader.sites_relay import (
     SiteRelay,
     build_site_status,
     canonical_json,
+    site_safe_text,
     utc_text,
 )
 from trader.timeutil import UTC
@@ -172,8 +173,11 @@ class StatusMappingTests(unittest.TestCase):
                  status(nightly={"as_of": "2026-09-23", "coach": {"status": "failed: CoachError"}})]
         for case in cases:
             doc = build_site_status(case, NOW)
-            self.assertEqual(set(doc), CONTRACT_KEYS)
+            studied = bool((case.get("nightly") or {}).get("as_of"))
+            self.assertEqual(set(doc), CONTRACT_KEYS - ({"nightly_scheduler"} if studied else set()))
             for lane, keys in LANE_KEYS.items():
+                if lane not in doc:
+                    continue
                 self.assertEqual(set(doc[lane]), keys, lane)
                 self.assertRegex(doc[lane]["reason_code"], r"^[A-Z][A-Z0-9_]{0,127}$")  # the Site's token rule
             self.assertIn(doc["research_outcome"]["status"], {"NOT_REPORTED", "VERIFIED_COMPLETED"})
@@ -197,9 +201,9 @@ class StatusMappingTests(unittest.TestCase):
 
     def test_overnight_lanes_report_the_nightly_study(self):
         doc = build_site_status(status(), NOW)
-        sched = doc["nightly_scheduler"]  # the Site only accepts its old 19:00 Chicago jobs here
-        self.assertEqual((sched["status"], sched["reason_code"]),
-                         ("NOT_REPORTED", "ENGINE_V5_STUDIES_AFTER_THE_CLOSE_SEE_RESEARCH_OUTCOME"))
+        # The Site only accepts its old 19:00 Chicago jobs in nightly_scheduler and reads that lane
+        # before overnight_workflow, so it is left out once a study has completed.
+        self.assertNotIn("nightly_scheduler", doc)
         research = doc["research_outcome"]
         self.assertEqual((research["status"], research["reason_code"], research["trial_count"]),
                          ("VERIFIED_COMPLETED", "NIGHTLY_WORK_COMPLETED", 55))
@@ -226,6 +230,37 @@ class StatusMappingTests(unittest.TestCase):
         self.assertIsNone(partial["research_outcome"]["trial_count"])
         self.assertIsNone(partial["overnight_workflow"]["finished_at_utc"])
         self.assertEqual(partial["overnight_workflow"]["night_date_chicago"], "2026-09-23")
+
+    def test_ai_notes_reach_the_operator_view_only_when_the_site_will_accept_them(self):
+        coach = {"status": "ok (gpt-6-sol, reasoning high, 900 output tokens)", "proposals": 2, "adopted": 1,
+                 "notes": "VWAP reversion is flat:   longs fade while declines run.\nTry 50/200-day filters.",
+                 "outcomes": [{"strategy": "orb", "result": "rejected by the backtest: worse on the older sessions"},
+                              {"strategy": "swing_rsi2", "result": "adopted for a half-size paper trial"}]}
+        doc = build_site_status(status(nightly={**status()["nightly"], "coach": coach}), NOW)
+        sent = doc["operator_view"]["nightly"]["coach"]
+        self.assertEqual(sent["notes"], "VWAP reversion is flat - longs fade while declines run. "
+                                        "Try 50 200-day filters.")
+        self.assertFalse(sent["notes_withheld"])
+        self.assertEqual(sent["outcomes"][0], {"strategy": "orb",
+                                               "result": "rejected by the backtest - worse on the older sessions"})
+        self.assertEqual((sent["proposals"], sent["adopted"]), (2, 1))
+        risky = {**coach, "notes": "The auth token budget ran out; see https://example.com"}
+        sent = build_site_status(status(nightly={**status()["nightly"], "coach": risky}), NOW)["operator_view"]
+        self.assertEqual((sent["nightly"]["coach"]["notes"], sent["nightly"]["coach"]["notes_withheld"]), ("", True))
+        self.assertNotIn("token budget", canonical_json(build_site_status(
+            status(nightly={**status()["nightly"], "coach": risky}), NOW)))
+
+    def test_site_safe_text(self):
+        self.assertEqual(site_safe_text("  two\nlines  "), "two lines")
+        self.assertEqual(site_safe_text(None), "")
+        for risky in ("API key", "secret sauce", "Bearer abc", "order id 12", "see www.x.com", "sk-abc", "password",
+                      "account number", "Authorization"):
+            self.assertIsNone(site_safe_text(risky), risky)
+        self.assertEqual(site_safe_text("a/b \\c =d @e [f] {g} <h> \"i\""), "a b c d e f g h i")
+        self.assertEqual(site_safe_text("C:\\Windows\\x and /tmp/y"), "C - Windows x and tmp y")
+        long = site_safe_text("word " * 300, limit=50)
+        assert long is not None
+        self.assertTrue(long.endswith(" ...") and len(long) <= 54)
 
     def test_the_ai_coach_is_summarized_in_the_status_text_outside_market_hours(self):
         nightly = {**status()["nightly"], "coach": {"status": "ok (gpt-6-sol, reasoning high, 900 output tokens)",

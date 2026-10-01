@@ -39,6 +39,7 @@ hash-pinned amendments, so each repair took a day and fixed one symptom.
 | `late_momentum` | intraday, 1-min | first half-hour direction continued into the last half hour |
 | `swing_rsi2` | swing, daily | RSI(2) pullback in the direction of the 200-day trend |
 | `swing_breakout` | swing, daily | 20/55-day channel breakout aligned with the 50/200-day trend |
+| `swing_recipe` | swing, daily | recipe slot: a swing strategy assembled from fixed building blocks, proposed by the AI coach; idle until a recipe passes the strategy lab |
 
 All strategies are pure functions of bar history, used unchanged by the live
 engine and the backtester (tests enforce no look-ahead).
@@ -125,6 +126,44 @@ First run, 2016-10-25 to 2026-09-25, 30 symbols, both swing strategies:
 - The nightly study weights swing strategies on about 60 recent days
   (30-45 trades), too few to tell a good strategy from a lucky one.
 
+### Strategy lab (2026-10-01)
+
+Tuning six strategies that have no edge cannot create one, so the AI coach can
+also propose whole swing **recipes** for the `swing_recipe` slot
+(`trader/strategies/recipe.py`). A recipe is data: a setup (`rsi_dip`,
+`channel_break`, `ma_cross`, `n_day_low`, `momentum`) with its length and level,
+a trend filter, a side (buy, sell short, or both), an exit rule
+(`ma_reclaim`, `channel_exit`, `rsi_recover`, `time_only`), an ATR stop and a
+maximum hold, each within declared bounds. The code that runs a recipe is
+fixed; the AI cannot change it.
+
+Each proposed recipe goes through `trader/lab.py`: about ten years of daily
+bars for the universe, replayed as one account with real sizing and the
+position limit, split into a **search period** and a **held-back final two
+years**. It must, in the search period, make at least 40 trades, have a
+t-statistic of at least 2, beat the same share of money held in SPY, and make
+money on the six ETFs alone (the stocks were picked with hindsight); and in the
+held-back years, make at least 10 trades, make money per trade, and beat the
+same money in SPY again. The AI sees search-period numbers but only pass or
+fail for the held-back years. Every recipe tested is counted: with enough
+tries, about one in twenty passes by luck, which is why a passing recipe then
+trades at **half size** until 15 of its own paper trades confirm it (kept at
+full size) or not (retired). While a recipe's positions are open, the slot
+keeps that recipe and takes no new entries, so exits follow the rules the
+positions were opened with.
+
+Preview on real data (2016-10-25 to 2026-09-25), plain recipes, none passed:
+
+| recipe | verdict |
+| --- | --- |
+| RSI(2) dip, buy only, above the 200-day average | search period +2.4%/yr vs +2.8% for the same money in SPY |
+| 20-day breakout, both sides | held back +4.8%/yr vs +7.8% |
+| 55-day breakout, buy only, 50-day above 200-day | held back +6.0%/yr vs +6.0% (tie) |
+| 10-day closing low, buy only | search period t 1.9 (needs 2.0) |
+| 60-day momentum above 10%, buy only | search period t 1.6 |
+
+Each test takes about 0.3 seconds, so up to four recipes a night cost little.
+
 ## Daily timeline (New York time)
 
 | Time | Action |
@@ -142,6 +181,12 @@ Half days follow the official calendar (all times shift with the close).
 - **Status page:** `.\ops\render_dashboard\open_trader_dashboard.ps1` (SSH tunnel to
   the worker's read-only page on 127.0.0.1:8765, opens http://127.0.0.1:18765/).
 - **Quick status:** `.\ops\render_dashboard\trader_status.ps1 [-Report] [-Log 50]`.
+- **ChatGPT Site dashboard:** `trader/sites_relay.py` posts the status every 60 s.
+  The Overnight findings tab's "Bot's nightly study and AI coach" card reads
+  `operator_view.nightly` (Site commit `ccc3432`); the AI's notes are sent only
+  after `site_safe_text` removes anything the Site's content checks reject,
+  because one rejected word blanks the whole dashboard. The "old cloud AI"
+  card is the retired cloud-operator job (stopped 2026-09-22).
 - **Pause new entries:** create `/var/lib/aab4/private/trader/PAUSE` on the worker
   (`ssh srv-da7fcr2d0e5s73edq0p0@ssh.oregon.render.com touch /var/lib/aab4/private/trader/PAUSE`);
   delete it to resume. Exits and protection keep working while paused.

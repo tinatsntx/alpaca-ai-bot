@@ -29,11 +29,16 @@ trade. Keep the real safety rails below; do not rebuild the bureaucracy.
    and CI. Render secret files must never be copied into the image
    (`.dockerignore`).
 5. **AI is advisory.** The nightly coach may only propose setting values
-   within each strategy's declared `bounds` (owner-approved 2026-09-28). A
-   proposal is adopted only if the backtest confirms it on both windows, and
-   then trades at half size as a paper trial until the bot's own paper trades
-   confirm it. AI, news, or social text can never place orders or change risk
-   limits, bounds, symbols, or code.
+   within each strategy's declared `bounds` (owner-approved 2026-09-28),
+   including complete recipes for the `swing_recipe` slot assembled from its
+   fixed building blocks (owner-approved 2026-10-01). A setting is adopted
+   only if the backtest confirms it on both windows; a recipe only if it
+   passes the strategy lab (`trader/lab.py`: ten years of daily bars, beats
+   the same money held in SPY, profitable on the ETFs alone, and passes a
+   held-back final two years the AI never sees). Either then trades at half
+   size as a paper trial until the bot's own paper trades confirm it. AI,
+   news, or social text can never place orders or change risk limits, bounds,
+   building blocks, lab thresholds, symbols, or code.
 6. **No runtime authority over source or deploys.** The running bot never
    pulls, pushes, merges, deploys, or modifies its own source.
 

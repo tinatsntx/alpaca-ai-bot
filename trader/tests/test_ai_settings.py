@@ -180,7 +180,7 @@ class TrialTests(unittest.TestCase):
         self.assertNotIn("made_up", loaded["found"])
         self.assertEqual(len(loaded["rejected"]["orb"]), learning.MAX_REJECTED_MEMORY)
         variants_path(state).write_text("{broken")
-        self.assertEqual(load_variants(state), {"found": {}, "rejected": {}})
+        self.assertEqual(load_variants(state), {"found": {}, "rejected": {}, "lab": {"tested": 0, "passed": 0}})
 
 
 class ProposingCoach:
