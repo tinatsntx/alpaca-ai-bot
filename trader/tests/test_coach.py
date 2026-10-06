@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from trader.coach import Coach, CoachError
-from trader.config import ConfigError, load_settings
+from trader.config import ConfigError, Settings, load_settings
 from trader.ledger import Ledger
 from trader.strategies import INTRADAY
 from trader.timeutil import Session
@@ -42,16 +42,16 @@ class CoachTests(unittest.TestCase):
         self.session = Session.regular(date(2026, 9, 22))
 
     def coach(self, responses):
-        return Coach("sk-test", "gpt-6-sol", "high", client=SimpleNamespace(responses=responses))
+        return Coach("sk-test", "gpt-6.1-sol", "high", client=SimpleNamespace(responses=responses))
 
-    def test_requests_gpt6_sol_at_high_effort_with_strict_json(self):
+    def test_requests_gpt61_sol_at_high_effort_with_strict_json(self):
         fake = FakeResponses({"notes": "Breakouts are failing in chop.",
                               "proposals": [{"strategy": "orb", "why": "wider range",
                                              "settings": [{"name": "range_minutes", "value": "20"},
                                                           {"name": "target_r", "value": "2.5"}]}]})
         review = self.coach(fake).review(self.session, results(), self.ledger)
         call = fake.calls[0]
-        self.assertEqual(call["model"], "gpt-6-sol")
+        self.assertEqual(call["model"], "gpt-6.1-sol")
         self.assertEqual(call["reasoning"], {"effort": "high"})
         self.assertGreaterEqual(call["max_output_tokens"], 32_000)
         self.assertTrue(call["text"]["format"]["strict"])
@@ -59,7 +59,7 @@ class CoachTests(unittest.TestCase):
         self.assertEqual(call["tools"], [])
         assert review is not None
         self.assertEqual(review["proposals"][0]["settings"], {"range_minutes": "20", "target_r": "2.5"})
-        self.assertEqual((review["model"], review["effort"], review["output_tokens"]), ("gpt-6-sol", "high", 5400))
+        self.assertEqual((review["model"], review["effort"], review["output_tokens"]), ("gpt-6.1-sol", "high", 5400))
 
     def test_prompt_shows_every_tested_setting_bounds_and_earlier_findings(self):
         fake = FakeResponses({"notes": "", "proposals": []})
@@ -91,12 +91,14 @@ class CoachTests(unittest.TestCase):
 
     def test_unknown_effort_is_rejected(self):
         with self.assertRaises(ValueError):
-            Coach("sk-test", "gpt-6-sol", "extreme", client=object())
+            Coach("sk-test", "gpt-6.1-sol", "extreme", client=object())
 
-    def test_settings_default_to_gpt6_sol_high(self):
+    def test_settings_default_to_gpt61_sol_high(self):
         env = {"ALPACA_API_KEY": "PK1", "ALPACA_SECRET_KEY": "x", "OPENAI_API_KEY": "sk-x"}
         s = load_settings(env_file=Path("/nonexistent"), environ=env)
-        self.assertEqual((s.coach_model, s.coach_effort), ("gpt-6-sol", "high"))
+        self.assertEqual((s.coach_model, s.coach_effort), ("gpt-6.1-sol", "high"))
+        defaults = Settings(state_dir=Path(self.tmp.name))
+        self.assertEqual((defaults.coach_model, defaults.coach_effort), (s.coach_model, s.coach_effort))
         with self.assertRaises(ConfigError):
             load_settings(env_file=Path("/nonexistent"), environ={**env, "TRADER_COACH_EFFORT": "turbo"})
         self.assertEqual(s.openai_api_key, "sk-x")

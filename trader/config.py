@@ -67,7 +67,7 @@ class Settings:
     dashboard_port: int = 8765
     enabled_strategies: tuple[str, ...] | None = None
     openai_api_key: str | None = field(default=None, repr=False)
-    coach_model: str = "gpt-6-sol"  # owner's choice (2026-09-24): GPT-6 Sol at high reasoning
+    coach_model: str = "gpt-6.1-sol"  # owner's choice (2026-10-06): GPT-6.1 Sol at high reasoning
     coach_effort: str = "high"
 
     @property
@@ -165,6 +165,6 @@ def load_settings(
         dashboard_port=int(port) if port not in (None, "") else 8765,
         enabled_strategies=enabled,
         openai_api_key=(env.get("OPENAI_API_KEY") or "").strip() or None,
-        coach_model=(env.get("TRADER_COACH_MODEL") or "gpt-6-sol").strip(),
+        coach_model=(env.get("TRADER_COACH_MODEL") or "gpt-6.1-sol").strip(),
         coach_effort=effort,
     )

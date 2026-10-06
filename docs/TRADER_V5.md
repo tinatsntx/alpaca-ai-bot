@@ -60,7 +60,8 @@ After each close (16:20 ET) `trader/learning.py`:
    never more risk), break-even trades at full size, slightly negative trades
    smaller, and a strategy losing more than 0.5 bp of equity per trade on 30+
    trades is **benched** until a later study shows it recovering;
-4. asks an AI coach — OpenAI `gpt-6-sol` at `high` reasoning effort, active
+4. asks an AI coach — OpenAI `gpt-6.1-sol` at `high` reasoning effort (owner's
+   choice, 2026-10-06), active
    when `OPENAI_API_KEY` is set on the worker (`TRADER_COACH_MODEL` /
    `TRADER_COACH_EFFORT` override) — for plain-English notes and up to four
    **new settings** to try. It sees every setting tested that night, each
