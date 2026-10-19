@@ -2,8 +2,9 @@
 
 Daily timeline (New York time, regular session 09:30-16:00):
     08:45  prepare: account, learned params/weights, daily history, assets
-    09:30+ every minute: fetch new IEX bars for the universe, evaluate the
-           intraday strategies, size and send entries; sync orders ~10 s
+    09:30+ every minute: fetch new IEX bars for the universe (the swing check
+           needs today's range), evaluate the intraday strategies when day
+           trading is on, size and send entries; sync orders ~10 s
     15:40  last new intraday entries (20 minutes before the close)
     15:45  swing check: exits for swing positions, new swing entries
     15:55  flatten every intraday position (swing positions keep their stops)
@@ -231,7 +232,7 @@ class Engine:
         if current_minute > day.last_fetch_minute and now.second >= BAR_FETCH_OFFSET_SECONDS:
             day.last_fetch_minute = current_minute
             self._fetch_bars(now)
-            if minute < session.minutes - self.s.risk.no_new_intraday_minutes_before_close:
+            if self.s.day_trading and minute < session.minutes - self.s.risk.no_new_intraday_minutes_before_close:
                 self._evaluate_intraday(now)
         swing_at = session.minutes - self.s.risk.swing_minutes_before_close
         if not day.swing_done and swing_at <= minute < flatten_at:

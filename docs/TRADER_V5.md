@@ -25,7 +25,7 @@ hash-pinned amendments, so each repair took a day and fixed one symptom.
 | --- | --- |
 | Universe | 30 liquid names: SPY QQQ IWM DIA XLF XLE AAPL MSFT NVDA AMZN META GOOGL TSLA AMD AVGO NFLX JPM BAC XOM UNH LLY COST WMT HD CRM ORCL MU PLTR UBER BA (`TRADER_UNIVERSE` can override, max 30) |
 | Data | IEX real-time minute bars (free plan), polled every minute for all symbols in one request; SIP daily history |
-| Styles | intraday (flat by 15:55 ET) and swing (multi-day, broker-side GTC stop), long and short (easy-to-borrow only) |
+| Styles | swing (multi-day, broker-side GTC stop), long and short (easy-to-borrow only). **Day trading is off** since 2026-10-19 (owner's decision after 115+ day trades with no edge); the intraday strategies are still studied nightly and `TRADER_DAY_TRADING=on` turns them back on (flat by 15:55 ET) |
 | Risk | 0.5% equity risk/trade, 15% max position, 5 positions (day trades use at most 4, keeping one free for the 15:45 swing check), 90% gross cap, halt new entries at -2%/day, day trades pause below $25,500 (PDT) |
 | Orders | marketable limit entry (10 bp collar, 60 s timeout) → immediate OCO take-profit + stop (or a plain stop) at the broker → exits cancel the bot's own protection, then market-close the bot's own shares |
 
@@ -170,7 +170,7 @@ Each test takes about 0.3 seconds, so up to four recipes a night cost little.
 | Time | Action |
 | --- | --- |
 | 08:45 | prepare: account, learned settings, daily history, asset flags, reconcile |
-| 09:30–15:40 | every minute: fetch bars, evaluate intraday strategies, size, enter; sync orders every 3–10 s |
+| 09:30–15:40 | every minute: fetch bars (the swing check needs today's range) and, only when day trading is on, evaluate intraday strategies, size and enter; sync orders every 3–10 s |
 | 15:45 | swing check: rule exits for swing positions, new swing entries |
 | 15:55 | flatten every intraday position |
 | 16:20 | nightly study |

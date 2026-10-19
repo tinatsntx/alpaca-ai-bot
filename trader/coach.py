@@ -123,6 +123,7 @@ class Coach:
         rejected = memory.get("rejected") or {}
         summary = {
             "session": session.day.isoformat(),
+            **({"owner_notice": str(memory["notice"])[:400]} if memory.get("notice") else {}),
             "strategies": {
                 name: {
                     "description": ALL[name].description,

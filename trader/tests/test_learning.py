@@ -129,7 +129,7 @@ class NightlyTests(unittest.TestCase):
                                                    seed=i * 7 + j))
             daily = {s: synthetic_daily(s, last, n=480, seed=j) for j, s in enumerate(symbols)}
             settings = Settings(state_dir=state, universe=symbols, intraday_research_days=30,
-                                intraday_test_days=10, dashboard_port=0)
+                                intraday_test_days=10, dashboard_port=0, day_trading=True)
             ledger = Ledger(state / "t.sqlite3")
             run_nightly(settings, FakeMarketData(clock, minute, daily), broker, ledger, Session.regular(last),
                         coach=FakeCoach())

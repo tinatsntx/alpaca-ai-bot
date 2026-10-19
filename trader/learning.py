@@ -533,6 +533,8 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
                                note="retired: its recent backtest turned negative during the paper trial")
             elif variant["status"] == "trial":
                 weight, status = min(weight, TRIAL_WEIGHT_CAP), "trial"
+        if name in INTRADAY and not settings.day_trading:
+            weight, status = 0.0, "off"  # still studied, so the report shows if it ever starts working
         res.update({"live_trades": live_n, "live_exp_bps": live_exp, "weight": weight,
                     "combined_exp_bps": combined, "status": status})
         strategies_out[name] = {"params": res["params"], "weight": weight, "note": _note(name, res)}
@@ -546,7 +548,7 @@ def run_nightly(settings, md, broker, ledger, session: Session, *, coach=None,
     if coach is not None and time.monotonic() < deadline:
         coach_report = _apply_coach(coach, results, strategies_out, data, train_days, test_days,
                                     swing_train_start, swing_test_start, swing_end, costs, views, ledger, session,
-                                    variants, lab_data)
+                                    variants, lab_data, day_trading=settings.day_trading)
     for name in list(variants["rejected"]):
         variants["rejected"][name] = variants["rejected"][name][-MAX_REJECTED_MEMORY:]
     atomic_write_json(variants_path(settings.state_dir), variants)
@@ -635,7 +637,9 @@ def _note(name: str, res: dict) -> str:
         parts.append("AI-found setting on a half-size paper trial")
     elif res.get("found_by_ai") == "proven":
         parts.append("AI-found setting, kept after its paper trial")
-    if res.get("status") != "trial":
+    if res.get("status") == "off":
+        parts.append("off: day trading is turned off by the owner")
+    elif res.get("status") != "trial":
         parts.append(res.get("status", ""))
     return "; ".join(p for p in parts if p)
 
@@ -658,11 +662,15 @@ def judge_proposal(train: dict, test: dict, current: dict) -> str | None:
 
 def _apply_coach(coach, results, strategies_out, data, train_days, test_days, swing_train_start,
                  swing_test_start, swing_end, costs, views, ledger, session, variants,
-                 lab_data: lab.LabData | None = None) -> dict:
+                 lab_data: lab.LabData | None = None, *, day_trading: bool = True) -> dict:
     report = {"status": "not run", "notes": "", "proposals": [], "adopted": 0}
     found, rejected = variants["found"], variants["rejected"]
+    memory: dict = {"ai_variants": found, "rejected": rejected}
+    if not day_trading:
+        memory["notice"] = ("Day trading is turned off by the owner: the intraday strategies are shown for context "
+                            "only. Propose only swing settings or swing_recipe recipes.")
     try:
-        review = coach.review(session, results, ledger, memory={"ai_variants": found, "rejected": rejected})
+        review = coach.review(session, results, ledger, memory=memory)
     except Exception as exc:
         report["status"] = f"failed: {type(exc).__name__}"
         return report
@@ -706,6 +714,9 @@ def _apply_coach(coach, results, strategies_out, data, train_days, test_days, sw
             continue
         if refused is not None:
             entry["outcome"] = f"not tried: rejected on {refused['night']} ({refused['reason']})"
+            continue
+        if name in INTRADAY and not day_trading:
+            entry["outcome"] = "not tried: day trading is turned off by the owner"
             continue
         if name == lab.RECIPE:
             _try_recipe(entry, params, prop, res, strategies_out, found, rejected, variants["lab"], lab_data,
@@ -880,6 +891,7 @@ def render_report(session: Session, doc: dict, results: dict, today_trades, ledg
         verdict = {"benched": "is benched (no new trades) until a later study shows it working again",
                    "reduced": "keeps trading with smaller positions", "favored": "gets priority when slots are scarce",
                    "trial": "trades at half size as a paper trial of a setting the AI coach found",
+                   "off": "does not trade because day trading is turned off by the owner (still studied nightly)",
                    "active": "trades normally"}.get(res.get("status"), "trades normally")
         if res.get("adopted_tonight"):
             default_txt = "adopted a setting the AI coach proposed tonight"

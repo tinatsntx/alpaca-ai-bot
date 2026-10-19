@@ -30,7 +30,7 @@ class Rehearsal:
 
 def build(state_dir: Path, day: date = date(2026, 9, 23), *, equity: float = 30_000.0,
           patterns: dict[str, str] | None = None, step_seconds: float = 5.0,
-          enabled: tuple[str, ...] | None = None) -> Rehearsal:
+          enabled: tuple[str, ...] | None = None, day_trading: bool = True) -> Rehearsal:
     patterns = patterns or {"AAA": "breakout_up", "BBB": "breakout_down", "CCC": "chop"}
     session = Session.regular(day)
     clock = FakeClock(session.open - timedelta(minutes=50))
@@ -40,8 +40,9 @@ def build(state_dir: Path, day: date = date(2026, 9, 23), *, equity: float = 30_
              for i, sym in enumerate(patterns)}
     broker = FakeBroker(clock, equity)
     md = FakeMarketData(clock, minute, daily)
+    # The rehearsal exercises the day-trading plumbing even while live day trading is off.
     settings = Settings(state_dir=state_dir, universe=tuple(patterns), dashboard_port=0,
-                        enabled_strategies=enabled)
+                        enabled_strategies=enabled, day_trading=day_trading)
     engine = Engine(settings, broker, md, clock, nightly=lambda e, s: {"headline": "nightly skipped in rehearsal"})
     engine._rehearsal_minute = minute  # type: ignore[attr-defined]
     engine._rehearsal_step = step_seconds  # type: ignore[attr-defined]

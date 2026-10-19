@@ -214,7 +214,7 @@ class NightlyAdoptionTests(unittest.TestCase):
         daily = {s: synthetic_daily(s, LAST, n=480, seed=j) for j, s in enumerate(symbols)}
         self.md = FakeMarketData(clock, minute, daily)
         self.settings = Settings(state_dir=self.state, universe=symbols, intraday_research_days=30,
-                                 intraday_test_days=10, dashboard_port=0)
+                                 intraday_test_days=10, dashboard_port=0, day_trading=True)
 
     def night(self, coach) -> None:
         ledger = Ledger(self.state / "t.sqlite3")

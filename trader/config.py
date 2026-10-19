@@ -66,6 +66,9 @@ class Settings:
     swing_test_days: int = 60
     dashboard_port: int = 8765
     enabled_strategies: tuple[str, ...] | None = None
+    # Owner's decision (2026-10-19): no day trades. Intraday strategies are still
+    # studied nightly; TRADER_DAY_TRADING=on turns them back on.
+    day_trading: bool = False
     openai_api_key: str | None = field(default=None, repr=False)
     coach_model: str = "gpt-6.1-sol"  # owner's choice (2026-10-06): GPT-6.1 Sol at high reasoning
     coach_effort: str = "high"
@@ -164,6 +167,7 @@ def load_settings(
         risk=risk,
         dashboard_port=int(port) if port not in (None, "") else 8765,
         enabled_strategies=enabled,
+        day_trading=_bool(env.get("TRADER_DAY_TRADING"), False),
         openai_api_key=(env.get("OPENAI_API_KEY") or "").strip() or None,
         coach_model=(env.get("TRADER_COACH_MODEL") or "gpt-6.1-sol").strip(),
         coach_effort=effort,

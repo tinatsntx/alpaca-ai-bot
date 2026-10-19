@@ -84,6 +84,14 @@ class CoachTests(unittest.TestCase):
         for secret in ("sk-test", "ALPACA", "account"):
             self.assertNotIn(secret, sent)
 
+    def test_the_owner_notice_reaches_the_prompt(self):
+        fake = FakeResponses({"notes": "", "proposals": []})
+        self.coach(fake).review(self.session, results(), self.ledger, memory={"notice": "Day trading is off."})
+        self.assertEqual(json.loads(fake.calls[0]["input"])["owner_notice"], "Day trading is off.")
+        fake = FakeResponses({"notes": "", "proposals": []})
+        self.coach(fake).review(self.session, results(), self.ledger)
+        self.assertNotIn("owner_notice", json.loads(fake.calls[0]["input"]))
+
     def test_incomplete_response_is_an_error_not_a_decision(self):
         fake = FakeResponses(None, status="incomplete")
         with self.assertRaises(CoachError):
