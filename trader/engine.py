@@ -46,6 +46,7 @@ ACCOUNT_REFRESH_SECONDS = 30
 SYNC_SECONDS = 10
 SYNC_SECONDS_URGENT = 3  # while an entry or exit is in flight
 BAR_FETCH_OFFSET_SECONDS = 4
+ERROR_DISPLAY_HOURS = 24  # one transient timeout must not be reported as "recent" forever
 
 
 @dataclass
@@ -87,7 +88,7 @@ class Engine:
         self.account_at: datetime | None = None
         self.last_sync_at: datetime | None = None
         self.broker_positions: list[dict] = []
-        self.errors: deque[str] = deque(maxlen=20)
+        self.errors: deque[tuple[datetime, str]] = deque(maxlen=20)
         self.last_status_at: datetime | None = None
         self.running = True
         self.started_at = clock.now()
@@ -498,8 +499,9 @@ class Engine:
 
     # --------------------------------------------------------------- status
     def _error(self, message: str) -> None:
-        stamp = self.clock.now().astimezone(NY).strftime("%m-%d %H:%M:%S")
-        self.errors.append(f"{stamp} {message}"[:300])
+        at = self.clock.now()
+        stamp = at.astimezone(NY).strftime("%m-%d %H:%M:%S")
+        self.errors.append((at, f"{stamp} {message}"[:300]))
         log.warning(message)
 
     def status(self, now: datetime) -> dict:
@@ -529,6 +531,9 @@ class Engine:
         learned = day.learned if day else learning.load_current(self.s.state_dir)
         study = self.latest_study or learned  # tonight's study, even before tomorrow's prepare uses it
         research = study.get("research") or {}
+        # now is the tick-start time; an error raised later in the same tick may be a few seconds newer.
+        window = timedelta(hours=ERROR_DISPLAY_HOURS)
+        recent_errors = [text for at, text in self.errors if now - at <= window][-8:]
         return {
             "updated_at": iso(now),
             "updated_at_ny": now.astimezone(NY).strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -561,7 +566,7 @@ class Engine:
                 "scoreboard": study.get("scoreboard"), "lab": study.get("lab"),
                 "weights": {k: v.get("weight") for k, v in (study.get("strategies") or {}).items()}},
             "universe": list(self.s.universe),
-            "recent_errors": list(self.errors)[-8:],
+            "recent_errors": recent_errors,
             "started_at": iso(self.started_at),
         }
 

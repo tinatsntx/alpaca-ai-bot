@@ -57,6 +57,19 @@ class RelayError(RuntimeError):
     pass
 
 
+_SITE_ERROR_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def _site_error_suffix(response: bytes) -> str:
+    """' (code)' when the Site answered {"error": "<fixed token>"}; never echoes any other response bytes."""
+    try:
+        parsed = json.loads(response.decode("utf-8"))
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+        return ""
+    code = parsed.get("error") if isinstance(parsed, dict) else None
+    return f" ({code})" if isinstance(code, str) and _SITE_ERROR_CODE.fullmatch(code) else ""
+
+
 def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
@@ -284,7 +297,9 @@ def build_site_status(status: dict, now: datetime) -> dict:
     elif errors:
         lamp, reason, authority = "AMBER", "RECENT_ENGINE_ERRORS", AUTHORITY_ENABLED
         headline = "TRADING — RECENT ERRORS" if phase == "open" else "READY — RECENT ERRORS"
-        message = f"{len(errors)} recent error(s); latest: {errors[-1]}"
+        # Exception text may contain paths, provider identifiers, or credentials.
+        # Keep details in the worker logs, never in the outbound Site document.
+        message = f"{len(errors)} recent error(s); details are available in the worker logs."
     else:
         lamp, reason, authority = "GREEN", "PAPER_ENGINE_RUNNING", AUTHORITY_ENABLED
         headline = "TRADING" if phase == "open" else "READY — MARKET CLOSED"
@@ -335,7 +350,7 @@ def build_site_status(status: dict, now: datetime) -> dict:
             "positions_outside_bot": (status.get("positions_outside_bot") or [])[:20],
             "strategies": {k: {"weight": v.get("weight"), "note": v.get("note")} for k, v in strategies.items()},
             "learned_as_of": learned, "nightly": _nightly_for_site(nightly), "halted": halted, "paused": paused,
-            "recent_errors": errors[-8:],
+            "recent_errors": ["Engine error details withheld; see worker logs." for _ in errors[-8:]],
         },
     }
     # The Site requires the New York calendar date of this post, which on
@@ -451,17 +466,18 @@ class SiteRelay:
                 state["pending_envelope_b64"] = None
                 self.store.write(state)
                 continue
-            if code == 400 and b"invalid_content_contract" in response:
+            if code == 400 and any(reason in response for reason in
+                                   (b"invalid_content_contract", b"unsafe_content")):
                 # Rejected content can never be accepted: drop it (its sequence stays
                 # used) so the next attempt carries fresh content instead of waiting
                 # for the old body to expire.
                 state["pending_envelope_b64"] = None
                 self.store.write(state)
                 if is_request:
-                    raise RelayError("Site rejected the status content (invalid_content_contract)")
+                    raise RelayError(f"Site rejected the status content{_site_error_suffix(response)}")
                 continue
             if code not in (200, 201):
-                raise RelayError(f"Site answered HTTP {code}")
+                raise RelayError(f"Site answered HTTP {code}{_site_error_suffix(response)}")
             ack = json.loads(response.decode("utf-8"))
             if (ack.get("envelope_sha256") != envelope_sha or ack.get("content_sha256") != content_sha
                     or (code, ack.get("disposition")) not in {(201, "inserted"), (200, "duplicate")}):

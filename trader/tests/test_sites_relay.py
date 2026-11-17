@@ -51,6 +51,8 @@ class FakeSite:
         self.received = []
         self.fail_next: int | None = None
         self.reject_content_once = False
+        self.reject_unsafe_once = False
+        self.fail_body = b'{"error":"unavailable"}'
 
     def __call__(self, body, token, bypass, timeout):
         assert (token, bypass) == (TOKEN, BYPASS)
@@ -64,9 +66,12 @@ class FakeSite:
         if self.reject_content_once:
             self.reject_content_once = False
             return 400, b'{"error":"invalid_content_contract"}'
+        if self.reject_unsafe_once:
+            self.reject_unsafe_once = False
+            return 400, b'{"error":"unsafe_content"}'
         if self.fail_next is not None:
             code, self.fail_next = self.fail_next, None
-            return code, b'{"error":"unavailable"}'
+            return code, self.fail_body
         self.last_sequence = env["sequence"]
         self.received.append(json.loads(env["content_json"]))
         ack = json.dumps({"content_sha256": env["content_sha256"],
@@ -109,8 +114,9 @@ class RelayTests(unittest.TestCase):
 
     def test_rejected_content_is_dropped_so_fresh_content_follows(self):
         self.site.reject_content_once = True
-        with self.assertRaises(Exception):
+        with self.assertRaises(Exception) as caught:
             self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual(str(caught.exception), "Site rejected the status content (invalid_content_contract)")
         self.assertIsNone(self.store.load()["pending_envelope_b64"])
         self.relay.post_status(build_site_status(status(), NOW), NOW)
         self.assertEqual((self.site.last_sequence, len(self.site.received)), (2, 1))
@@ -129,6 +135,45 @@ class RelayTests(unittest.TestCase):
         with self.assertRaises(Exception):
             SiteRelay(TOKEN, TOKEN, KEY, self.store, transport=self.site)
         self.assertNotIn(TOKEN, repr(self.relay))
+
+    def test_unsafe_content_is_dropped_without_resetting_the_chain(self):
+        self.relay.post_status(build_site_status(status(), NOW), NOW)
+        previous_ack = self.store.load()["previous_ack_sha256"]
+        self.site.reject_unsafe_once = True
+        with self.assertRaisesRegex(Exception, "Site rejected the status content") as caught:
+            self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual(str(caught.exception), "Site rejected the status content (unsafe_content)")
+        rejected = self.store.load()
+        self.assertIsNone(rejected["pending_envelope_b64"])
+        self.assertEqual(rejected["previous_ack_sha256"], previous_ack)
+        self.assertEqual((rejected["epoch"], rejected["last_sequence"]), (1, 2))
+        self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual((self.site.last_sequence, len(self.site.received)), (3, 2))
+
+    def test_unsafe_pending_body_from_old_build_is_skipped(self):
+        body = self.relay._envelope(canonical_json({"old": True}), utc_text(NOW), 1, 1, "0" * 64)
+        self.store.write({"epoch": 1, "last_sequence": 1, "previous_ack_sha256": "0" * 64,
+                          "pending_envelope_b64": base64.b64encode(body).decode()})
+        self.site.reject_unsafe_once = True
+        self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual((self.site.last_sequence, len(self.site.received)), (2, 1))
+        self.assertIsNone(self.store.load()["pending_envelope_b64"])
+
+    def test_site_error_code_is_named_in_the_failure(self):
+        self.site.fail_next, self.site.fail_body = 400, b'{"error":"invalid_envelope_values"}'
+        with self.assertRaises(Exception) as caught:
+            self.relay.post_status(build_site_status(status(), NOW), NOW)
+        self.assertEqual(str(caught.exception), "Site answered HTTP 400 (invalid_envelope_values)")
+
+    def test_unexpected_site_bodies_are_never_echoed(self):
+        for body in (b"<html>secret-looking stuff</html>", b'{"error": "Has Spaces/and/paths"}',
+                     b'{"error": ["unsafe_content"]}', b'["unsafe_content"]', b'{"error":"' + b"a" * 65 + b'"}',
+                     b'{"error":"code\\n"}', b"\xff\xfe", b""):
+            with self.subTest(body=body):
+                self.site.fail_next, self.site.fail_body = 500, body
+                with self.assertRaises(Exception) as caught:
+                    self.relay.post_status(build_site_status(status(), NOW), NOW)
+                self.assertEqual(str(caught.exception), "Site answered HTTP 500")
 
 
 # Keys and enum values the Site accepted in probes on 2026-09-24 (it answers
@@ -155,6 +200,37 @@ LANE_KEYS = {
 
 
 class StatusMappingTests(unittest.TestCase):
+    def test_error_details_never_enter_the_site_document(self):
+        errors = [
+            "11-05 10:02:33 bars: GET /v2/stocks/bars: network ReadTimeout",
+            r"unable to open C:\private\runtime.json",
+            "provider account_id=synthetic-account-identifier",
+            "provider diagnostic: /private/provider-error.txt",
+        ]
+        for overrides in ({}, {"phase": "closed"}, {"halted": True}, {"paused": True},
+                          {"updated_at": utc_text(NOW - timedelta(minutes=20))}):
+            with self.subTest(overrides=overrides):
+                source = status(recent_errors=errors.copy(), **overrides)
+                doc = build_site_status(source, NOW)
+                encoded = canonical_json(doc)
+                for error in errors:
+                    self.assertNotIn(error, encoded)
+                for marker in ("/v2/stocks/bars", "runtime.json", "synthetic-account-identifier",
+                               "provider-error.txt"):
+                    self.assertNotIn(marker, encoded)
+                self.assertEqual(doc["operator_view"]["recent_errors"],
+                                 ["Engine error details withheld; see worker logs."] * len(errors))
+                self.assertEqual(source["recent_errors"], errors)
+        fresh = build_site_status(status(recent_errors=errors), NOW)
+        self.assertEqual((fresh["overall_status"], fresh["reason_code"]), ("AMBER", "RECENT_ENGINE_ERRORS"))
+        self.assertIn("4 recent error(s)", fresh["message"])
+        self.assertEqual(fresh["paper_order_authority"], "ENABLED_WITHIN_FIXED_LIMITS")
+
+    def test_site_error_list_remains_bounded(self):
+        doc = build_site_status(status(recent_errors=["error"] * 12), NOW)
+        self.assertEqual(len(doc["operator_view"]["recent_errors"]), 8)
+        self.assertIn("12 recent error(s)", doc["message"])
+
     def test_green_and_leased_when_fresh_and_trading(self):
         doc = build_site_status(status(), NOW)
         self.assertEqual((doc["overall_status"], doc["headline"]), ("GREEN", "TRADING"))

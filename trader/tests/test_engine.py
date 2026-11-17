@@ -5,6 +5,7 @@ from pathlib import Path
 
 from trader import selftest
 from trader.learning import learning_dir, load_current
+from trader.timeutil import NY
 
 
 class EngineRehearsalTests(unittest.TestCase):
@@ -106,7 +107,23 @@ class EngineRehearsalTests(unittest.TestCase):
         selftest.run_day(r)
         closed = [p for p in r.engine.ledger.positions_for_session(r.session.day) if p.status == "closed"]
         self.assertTrue(closed)
-        self.assertTrue(any("temporary data outage" in e for e in r.engine.errors))
+        self.assertTrue(any("temporary data outage" in e for _, e in r.engine.errors))
+
+    def test_old_errors_age_out_of_status(self):
+        r = selftest.build(self.state)
+        self.addCleanup(r.engine.ledger.close)
+        tick_start = r.clock.now()
+        r.clock.sleep(3)
+        r.engine._error("bars: network ReadTimeout")  # raised a few seconds after the tick started
+        self.assertEqual(len(r.engine.status(tick_start)["recent_errors"]), 1)
+        self.assertIn("bars: network ReadTimeout", r.engine.status(r.clock.now())["recent_errors"][0])
+        r.clock.sleep(24 * 3600 + 1)
+        self.assertEqual(r.engine.status(r.clock.now())["recent_errors"], [])
+        r.engine._error("quotes: newer failure")
+        recent = r.engine.status(r.clock.now())["recent_errors"]
+        self.assertEqual(len(recent), 1)
+        self.assertIn("quotes: newer failure", recent[0])
+        self.assertTrue(recent[0].startswith(r.clock.now().astimezone(NY).strftime("%m-%d %H:%M:%S ")))
 
 
 if __name__ == "__main__":
