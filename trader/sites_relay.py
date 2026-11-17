@@ -490,7 +490,11 @@ class SiteRelay:
         raise RelayError("status was not acknowledged")
 
 
-def start(state_dir: Path, *, interval: float = INTERVAL_SECONDS) -> threading.Thread | None:
+RELAY_ALERT_AFTER = 30  # failed posts (about 30 minutes)
+RELAY_ALERT_REPEAT = 1440  # then about once a day while it stays down
+
+
+def start(state_dir: Path, *, interval: float = INTERVAL_SECONDS, alerter=None) -> threading.Thread | None:
     """Push status.json to the Site every minute from a daemon thread."""
     try:
         relay = SiteRelay.from_environment(state_dir.parent)
@@ -510,18 +514,39 @@ def start(state_dir: Path, *, interval: float = INTERVAL_SECONDS) -> threading.T
                 relay.post_status(build_site_status(status, now), now)
                 if failures:
                     log.info("Site relay recovered after %d failed attempt(s)", failures)
+                if failures >= RELAY_ALERT_AFTER and alerter is not None:
+                    alerter.notify("relay_ok", "Dashboard updates are working again.")
                 failures = 0
             except (OSError, ValueError, RelayError, URLError) as exc:
                 failures += 1
+                detail = str(exc) if isinstance(exc, RelayError) else type(exc).__name__
                 if failures in (1, 5) or failures % 60 == 0:
-                    detail = str(exc) if isinstance(exc, RelayError) else type(exc).__name__
                     log.warning("Site relay attempt failed (%d in a row): %s", failures, detail)
+                _alert_down(alerter, failures, interval, detail)
             except Exception as exc:  # never let the dashboard affect trading
                 failures += 1
                 log.warning("Site relay unexpected error: %s", type(exc).__name__)
+                _alert_down(alerter, failures, interval, type(exc).__name__)
             time.sleep(interval)
 
     thread = threading.Thread(target=loop, name="site-relay", daemon=True)
     thread.start()
     log.info("Site relay started (every %.0f s)", interval)
     return thread
+
+
+def outage_text(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    return f"about {minutes} minutes" if minutes < 120 else f"about {round(seconds / 3600)} hours"
+
+
+def _alert_down(alerter, failures: int, interval: float, detail: str) -> None:
+    """Phone alert at 30 failures in a row, then every further 1440. ``detail`` is the same safe text the log
+    line uses (fixed strings, an HTTP status and a validated Site error token, or an exception class name)."""
+    if alerter is None or failures < RELAY_ALERT_AFTER or (failures - RELAY_ALERT_AFTER) % RELAY_ALERT_REPEAT:
+        return
+    try:
+        alerter.notify("relay_down", f"Dashboard updates have failed for {outage_text(failures * interval)} "
+                                     f"({detail}).")
+    except Exception:  # notify never raises; belt and braces for the relay thread
+        pass

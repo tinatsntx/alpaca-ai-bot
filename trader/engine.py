@@ -18,6 +18,7 @@ the explicit daily-loss stop or an operator PAUSE file.
 from __future__ import annotations
 
 import logging
+import os
 import signal as signals_module
 from collections import deque
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from typing import Callable
 import numpy as np
 
 from trader import learning
+from trader.alerts import Alerter, NullAlerter, build_tag, daily_summary_text
 from trader.alpaca_rest import AlpacaError
 from trader.broker import Broker
 from trader.config import Settings
@@ -47,6 +49,10 @@ SYNC_SECONDS = 10
 SYNC_SECONDS_URGENT = 3  # while an entry or exit is in flight
 BAR_FETCH_OFFSET_SECONDS = 4
 ERROR_DISPLAY_HOURS = 24  # one transient timeout must not be reported as "recent" forever
+TICK_FAILURES_ALERT = 10
+FETCH_FAILURES_ALERT = 5
+RESTART_ALERTS_PER_DAY = 5
+NIGHTLY_BUSY_MINUTES = 45  # status.json stays "fresh" for the heartbeat this long while the study blocks the loop
 
 
 @dataclass
@@ -71,13 +77,19 @@ class DayState:
 class Engine:
     def __init__(self, settings: Settings, broker: Broker, market_data: MarketData, clock, *,
                  ledger: Ledger | None = None,
-                 nightly: Callable[["Engine", Session], dict] | None = None):
+                 nightly: Callable[["Engine", Session], dict] | None = None,
+                 alerter: Alerter | NullAlerter | None = None):
         self.s = settings
         self.broker = broker
         self.md = market_data
         self.clock = clock
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         self.ledger = ledger or Ledger(settings.state_dir / "trader.sqlite3")
+        self.alerts: Alerter | NullAlerter = alerter if alerter is not None else NullAlerter()
+        if isinstance(self.alerts, Alerter):
+            self.ledger.observer = self.alerts.on_ledger_event
+        self.tick_failures = 0
+        self.fetch_failures = 0
         self.risk = RiskManager(settings.risk)
         self.orders = OrderManager(broker, self.ledger, settings.risk, clock)
         self.nightly = nightly if nightly is not None else learning.nightly_for_engine
@@ -94,6 +106,7 @@ class Engine:
         self.started_at = clock.now()
         self.nightly_attempts: dict[date, int] = {}
         self.latest_study: dict | None = None  # re-read after each nightly so status shows it at once
+        self.busy_until: datetime | None = None  # set while the nightly study blocks the loop
 
     # ------------------------------------------------------------------ run
     def run(self) -> None:
@@ -107,11 +120,32 @@ class Engine:
                 pass
         log.info("engine started (paper only); universe=%d symbols", len(self.s.universe))
         self.ledger.event("info", "engine_started", f"universe {len(self.s.universe)} symbols")
+        starts = self._count_start()
+        if starts <= RESTART_ALERTS_PER_DAY:
+            self.alerts.notify("started", f"started, paper only, {len(self.s.universe)} symbols{build_tag(os.environ)}")
+        elif starts == RESTART_ALERTS_PER_DAY + 1:
+            self.alerts.notify("restarts_muted", "The bot has restarted more than 5 times today; further restart "
+                                                 "alerts are muted until tomorrow.")
         while self.running:
             self.tick()
             self.clock.sleep(self._sleep_seconds())
         self._write_status(self.clock.now(), force=True)
+        if starts <= RESTART_ALERTS_PER_DAY:
+            self.alerts.notify("stopped", "stopping (shutdown signal or exit).")
+        self.alerts.flush(3.0)
         log.info("engine stopped")
+
+    def _count_start(self) -> int:
+        """This start's number today (New York date), kept in the ledger so a crash loop cannot flood the
+        phone. A ledger problem never stops the engine: it then counts as the first start."""
+        try:
+            key = f"started_alerts:{self.clock.now().astimezone(NY).date().isoformat()}"
+            count = int(self.ledger.kv_get(key, 0) or 0) + 1
+            self.ledger.kv_set(key, count)
+            return count
+        except Exception as exc:
+            log.warning("start count unavailable: %s", type(exc).__name__)
+            return 1
 
     def _sleep_seconds(self) -> float:
         now = self.clock.now()
@@ -123,26 +157,33 @@ class Engine:
     def tick(self) -> None:
         now = self.clock.now()
         try:
-            session = self._session_for(now)
-            self._catch_up_nightly(now)
-            if session is None:
-                self._write_status(now)
-                return
-            if self.day is None or self.day.session.day != session.day:
-                self.day = DayState(session=session, store=LiveBarStore(session))
-            if now < session.open - timedelta(minutes=PREPARE_MINUTES_BEFORE_OPEN):
-                self._write_status(now)
-                return
-            if not self.day.prepared:
-                self._prepare(now)
-            if session.open <= now < session.close:
-                self._trading_tick(now)
-            elif now >= session.close:
-                self._after_close(now)
+            self._tick(now)
         except Exception as exc:  # the loop must survive anything
             log.exception("tick failed")
             self._error(f"tick: {type(exc).__name__}: {exc}")
+            self.tick_failures += 1
+            if self.tick_failures == TICK_FAILURES_ALERT:
+                self.alerts.notify("engine_loop", "The trading loop has failed 10 times in a row. "
+                                                  "It keeps retrying; check the worker log.")
+        else:
+            self.tick_failures = 0
         self._write_status(now)
+
+    def _tick(self, now: datetime) -> None:
+        session = self._session_for(now)
+        self._catch_up_nightly(now)
+        if session is None:
+            return
+        if self.day is None or self.day.session.day != session.day:
+            self.day = DayState(session=session, store=LiveBarStore(session))
+        if now < session.open - timedelta(minutes=PREPARE_MINUTES_BEFORE_OPEN):
+            return
+        if not self.day.prepared:
+            self._prepare(now)
+        if session.open <= now < session.close:
+            self._trading_tick(now)
+        elif now >= session.close:
+            self._after_close(now)
 
     # ------------------------------------------------------------- calendar
     def _session_for(self, now: datetime) -> Session | None:
@@ -288,7 +329,14 @@ class Engine:
             rows = self.md.minute_bars(list(self.s.universe), start, None, self.s.live_feed)
         except AlpacaError as exc:
             self._error(f"bars: {exc}")
+            self.fetch_failures += 1
+            if self.fetch_failures == FETCH_FAILURES_ALERT:
+                self.alerts.notify("market_data", "Market data has been unavailable for about 5 minutes "
+                                                  "during the session.")
             return
+        if self.fetch_failures >= FETCH_FAILURES_ALERT:
+            self.alerts.notify("market_data_ok", "Market data is back.")
+        self.fetch_failures = 0
         for sym, bars in rows.items():
             day.store.update(sym, bars, now)
             if bars:
@@ -388,6 +436,8 @@ class Engine:
                         decision_ts=int(now.timestamp()), entry_ref=price, stop=e.stop, target=e.target,
                         score=e.score, reason=e.reason)))
         self._consider_all(candidates, now, prices={k: v[0] for k, v in prices.items()})
+        # Persisted so a restart after the check does not report it as missed.
+        self.ledger.kv_set(f"swing_done:{day.session.day.isoformat()}", True)
 
     def _consider_all(self, candidates: list[tuple[float, Signal]], now: datetime,
                       prices: dict[str, float] | None = None) -> None:
@@ -464,6 +514,13 @@ class Engine:
                 self.ledger.upsert_daily(day.session.day, end_equity=self.account.equity,
                                          pnl=self.account.equity - self.account.last_equity)
             self.ledger.event("info", "session_closed", self._day_summary(day.session.day))
+            session_day = day.session.day.isoformat()
+            if not self.ledger.kv_get("swing_tracking_since"):
+                # Builds before this one never recorded the check; start tracking without a false alarm.
+                self.ledger.kv_set("swing_tracking_since", session_day)
+            elif not self.ledger.kv_get(f"swing_done:{session_day}"):
+                self.alerts.notify("swing_missed", "Today's end-of-day swing check did not run, so no swing exits "
+                                                   "or entries were evaluated today.", key=session_day)
 
     def _catch_up_nightly(self, now: datetime) -> None:
         session = self.last_completed_session(now)
@@ -480,17 +537,46 @@ class Engine:
             return
         self.nightly_attempts[session.day] = attempts + 1
         log.info("running nightly study for %s (attempt %d)", session.day, attempts + 1)
+        ok = False
         try:
-            summary = self.nightly(self, session)
+            # The study blocks this loop; mark the status busy first so the outside heartbeat keeps pinging.
+            self.busy_until = self.clock.now() + timedelta(minutes=NIGHTLY_BUSY_MINUTES)
+            self._write_status(now, force=True)
+            try:
+                summary = self.nightly(self, session)
+            finally:
+                self.busy_until = None
             self.ledger.upsert_daily(session.day, nightly_done=1)
             self.ledger.event("info", "nightly_done", summary.get("headline", "nightly complete"))
             self.latest_study = learning.load_current(self.s.state_dir)
             if self.day is not None and self.day.session.day > session.day:
                 self.day.learned = learning.load_current(self.s.state_dir)  # use it today
+            ok = True
         except Exception as exc:
             log.exception("nightly failed")
             self._error(f"nightly: {type(exc).__name__}: {exc}")
             self.ledger.event("error", "nightly_failed", f"{type(exc).__name__}: {exc}")
+        if ok or attempts + 1 >= 2:
+            self._send_daily_summary(session, study_ok=ok)
+
+    def _send_daily_summary(self, session: Session, *, study_ok: bool) -> None:
+        """One phone summary per session; a problem here never touches the study or the loop."""
+        key = f"summary_sent:{session.day.isoformat()}"
+        try:
+            if self.ledger.kv_get(key):
+                return
+            # Exits are counted by the day they closed: swing positions usually opened on an earlier session.
+            exits = [p for p in self.ledger.closed_trades(limit=500)
+                     if p.closed_at and datetime.fromisoformat(p.closed_at.replace("Z", "+00:00")).astimezone(NY).date()
+                     == session.day]
+            text = daily_summary_text(session.day, entries=self.ledger.positions_for_session(session.day),
+                                      exits=exits, holding=self.ledger.active_positions(),
+                                      daily=self.ledger.daily(session.day),
+                                      study=self.latest_study if study_ok else None, study_ok=study_ok)
+            if self.alerts.notify("daily_summary", text, key=session.day.isoformat()):
+                self.ledger.kv_set(key, True)
+        except Exception as exc:
+            log.warning("daily summary failed: %s", type(exc).__name__)
 
     def _day_summary(self, day: date) -> str:
         closed = [p for p in self.ledger.positions_for_session(day) if p.status == "closed" and p.qty > 0]
@@ -568,6 +654,7 @@ class Engine:
             "universe": list(self.s.universe),
             "recent_errors": recent_errors,
             "started_at": iso(self.started_at),
+            "busy_until": iso(self.busy_until),
         }
 
     def _write_status(self, now: datetime, force: bool = False) -> None:

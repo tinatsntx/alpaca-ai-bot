@@ -6,10 +6,17 @@ than runtime switches, so they only change through a reviewed commit.
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
+from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
+
+_SLACK_WEBHOOK = re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+")
 
 # 30 liquid, normally easy-to-borrow names: 6 ETFs + 24 large caps.
 DEFAULT_UNIVERSE: tuple[str, ...] = (
@@ -72,6 +79,8 @@ class Settings:
     openai_api_key: str | None = field(default=None, repr=False)
     coach_model: str = "gpt-6.1-sol"  # owner's choice (2026-10-06): GPT-6.1 Sol at high reasoning
     coach_effort: str = "high"
+    slack_webhook_url: str | None = field(default=None, repr=False)  # phone alerts (trader/alerts.py)
+    heartbeat_url: str | None = field(default=None, repr=False)  # outside dead-worker monitor
 
     @property
     def has_credentials(self) -> bool:
@@ -105,6 +114,31 @@ def _bool(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_slack_webhook(value: str) -> bool:
+    return _SLACK_WEBHOOK.fullmatch(value) is not None
+
+
+def _is_heartbeat_url(value: str) -> bool:
+    if len(value) > 300 or "@" in value or not value.isprintable() or any(ch.isspace() for ch in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        return parts.scheme == "https" and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def _optional_url(env: Mapping[str, str], name: str, valid: Callable[[str], bool]) -> str | None:
+    """An optional URL setting; a malformed one is ignored (fail small) and never logged."""
+    value = (env.get(name) or "").strip()
+    if not value:
+        return None
+    if not valid(value):
+        log.warning("%s is malformed; ignoring it", name)
+        return None
+    return value
 
 
 def default_state_dir() -> Path:
@@ -171,4 +205,6 @@ def load_settings(
         openai_api_key=(env.get("OPENAI_API_KEY") or "").strip() or None,
         coach_model=(env.get("TRADER_COACH_MODEL") or "gpt-6.1-sol").strip(),
         coach_effort=effort,
+        slack_webhook_url=_optional_url(env, "TRADER_SLACK_WEBHOOK_URL", _is_slack_webhook),
+        heartbeat_url=_optional_url(env, "TRADER_HEARTBEAT_URL", _is_heartbeat_url),
     )

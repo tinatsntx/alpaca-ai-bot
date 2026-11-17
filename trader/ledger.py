@@ -13,7 +13,7 @@ import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from trader.timeutil import UTC, iso, utcnow
 
@@ -148,6 +148,7 @@ class Position:
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
+        self.observer: Callable[[str, str, str], None] | None = None  # called after each event() insert
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), timeout=30, check_same_thread=False, isolation_level=None)
@@ -287,6 +288,11 @@ class Ledger:
     def event(self, level: str, kind: str, message: str) -> None:
         self._exec("INSERT INTO events (at, level, kind, message) VALUES (?, ?, ?, ?)",
                    (iso(utcnow()), level, kind, message[:1000]))
+        if self.observer is not None:
+            try:
+                self.observer(level, kind, message)
+            except Exception:  # an observer (the phone alerts) can never break the ledger
+                pass
 
     def recent_events(self, limit: int = 50) -> list[dict]:
         rows = self._exec("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

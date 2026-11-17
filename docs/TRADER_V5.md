@@ -188,6 +188,23 @@ Half days follow the official calendar (all times shift with the close).
   after `site_safe_text` removes anything the Site's content checks reject,
   because one rejected word blanks the whole dashboard. The "old cloud AI"
   card is the retired cloud-operator job (stopped 2026-09-22).
+- **Phone alerts (Slack):** set `TRADER_SLACK_WEBHOOK_URL` (a Slack incoming-webhook
+  URL) on the worker. `trader/alerts.py` then alerts on engine start/stop, failed
+  protection or exits, share mismatches, the daily loss stop, a missed swing check, 10
+  failed loop ticks, 5 minutes without market data, and 30 minutes of failed dashboard
+  updates (with recovery notes), and sends one daily summary after the nightly study
+  (which also reports a study that failed on both attempts). Alerts are fixed wording
+  (only a validated symbol comes from the ledger; never exception text or AI notes), at
+  most one per kind every 30 minutes and 40 a day; restart alerts mute after 5 starts
+  in a day. Sending runs in its own thread: a Slack failure is only logged and never
+  blocks trading. A malformed URL is ignored with a warning.
+- **Outside heartbeat:** set `TRADER_HEARTBEAT_URL` (an `https://` ping URL, e.g. a
+  free healthchecks.io check the owner creates). The worker sends a GET to it each
+  minute while the engine's `status.json` is under 3 minutes old and stays silent
+  otherwise, so the monitor alerts when the worker is dead or stuck. Set the check's
+  period to 2 minutes and its grace to 5 minutes. The nightly study blocks the loop, so
+  the engine marks itself busy for up to 45 minutes while it runs and the pings
+  continue; a study that overruns that silences them.
 - **Pause new entries:** create `/var/lib/aab4/private/trader/PAUSE` on the worker
   (`ssh srv-da7fcr2d0e5s73edq0p0@ssh.oregon.render.com touch /var/lib/aab4/private/trader/PAUSE`);
   delete it to resume. Exits and protection keep working while paused.

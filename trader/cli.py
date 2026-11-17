@@ -46,6 +46,7 @@ def _live_stack(settings: Settings):
 
 
 def cmd_run(args) -> int:
+    from trader import alerts
     from trader.dashboard import serve
     from trader.engine import Engine
     from trader.timeutil import SystemClock
@@ -53,11 +54,13 @@ def cmd_run(args) -> int:
     settings.state_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(settings.state_dir, args.verbose)
     _, broker, md = _live_stack(settings)
+    alerter = alerts.Alerter.from_settings(settings)  # Slack phone alerts; does nothing without the webhook
+    alerts.start_heartbeat(settings.state_dir, settings.heartbeat_url)  # outside monitor; no-op without its URL
     if not args.no_dashboard:
         serve(settings.state_dir, settings.dashboard_port)
         from trader import sites_relay
-        sites_relay.start(settings.state_dir)  # ChatGPT Site dashboard; no-op without its secrets
-    Engine(settings, broker, md, SystemClock()).run()
+        sites_relay.start(settings.state_dir, alerter=alerter)  # ChatGPT Site dashboard; no-op without its secrets
+    Engine(settings, broker, md, SystemClock(), alerter=alerter).run()
     return 0
 
 
